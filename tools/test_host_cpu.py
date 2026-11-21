@@ -29,7 +29,7 @@ using json=nlohmann::json;
 SocketWriter* output;
 bool send_json(int fd,const json& j){return output->send(fd,j.dump()+"\n");}
 void finish_socket(int fd){output->finish(fd);}
-struct Request {int fd; json req; std::vector<uint8_t> bin; std::shared_ptr<std::atomic<bool>> cancel; double t_recv=0;};  // t_recv: for queue_ms logging
+struct Request {int fd; json req; std::vector<int32_t> ids; std::vector<uint8_t> bin; std::shared_ptr<std::atomic<bool>> cancel; double t_recv=0;};  // t_recv: for queue_ms logging
 '''
 TEST=r'''
 int main(){
