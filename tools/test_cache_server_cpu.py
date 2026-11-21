@@ -56,7 +56,10 @@ class FakeHived:
         op = req.get('op', 'generate')
         self.ops.append(req)
         if op == 'generate':
-            self.state[req['session']] = ('vram', len(req['ids']) + 1, 0)
+            if req.get('bin'):
+                await reader.readexactly(int(req['bin']))
+            n_ids = int(req['ids_n']) if 'ids_n' in req else len(req['ids'])
+            self.state[req['session']] = ('vram', n_ids + 1, 0)
             for line in ({'id': 1}, {'id': 2}, {'done': True, 'n': 2, 'finish': 'length', 'cached_prefix': 0}):
                 writer.write((json.dumps(line) + '\n').encode())
         elif op == 'where':

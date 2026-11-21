@@ -1136,8 +1136,7 @@ int main(int argc, char** argv) {
   const double store_gb = getenv("HIVE_SESSION_STORE_GB") && *getenv("HIVE_SESSION_STORE_GB") ? std::max(0.000001, atof(getenv("HIVE_SESSION_STORE_GB"))) : 64.0;
   // HIVE_SESSION_STORE_MIN_FREE_GB (default 32, 0 = off): space the store leaves free on its filesystem — when other files fill the disk the
   //   budget shrinks below HIVE_SESSION_STORE_GB and the store gives back its own oldest entries first (session_store.h effective_budget)
-  const double store_min_free_gb = getenv("HIVE_SESSION_STORE_MIN_FREE_GB") && *getenv("HIVE_SESSION_STORE_MIN_FREE_GB")
-                                       ? std::max(0.0, atof(getenv("HIVE_SESSION_STORE_MIN_FREE_GB"))) : 32.0;
+  const double store_min_free_gb = getenv("HIVE_SESSION_STORE_MIN_FREE_GB") && *getenv("HIVE_SESSION_STORE_MIN_FREE_GB") ? std::max(0.0, atof(getenv("HIVE_SESSION_STORE_MIN_FREE_GB"))) : 32.0;
   auto store_init = [&] {
     if (sstore || store_root.empty() || seq_pool.empty()) return;
     SeqImage probe;
