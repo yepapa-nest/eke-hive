@@ -33,9 +33,9 @@ struct State {
 
 // The request's rule over the penalized row. c: the GPU candidates (may be invalid); full: the full row (may be empty for greedy rows —
 //   then the candidates decide). full is modified and restored in place.
-inline int32_t sample(const sampling::Cands& c, std::vector<float>& full, const State& P, float temperature, float top_p, int top_k, float min_p,
+inline int32_t sample(const sampling::Cands& c, float* full, int V, const State& P, float temperature, float top_p, int top_k, float min_p,
                       std::mt19937_64& rng) {
-  const int V = (int)full.size();
+  if (!full) V = 0;
   // shift the full row (restored below, bit for bit)
   std::vector<float> keep;
   if (V > 0) {
@@ -45,7 +45,7 @@ inline int32_t sample(const sampling::Cands& c, std::vector<float>& full, const 
   auto restore = [&] { if (V > 0) for (size_t i = 0; i < P.seen.size(); ++i) full[P.seen[i]] = keep[i]; };
   int32_t out;
   if (!c.valid) {
-    out = sampling::sample(full, temperature, top_p, top_k, min_p, rng);
+    out = sampling::sample(full, V, temperature, top_p, top_k, min_p, rng);
     restore();
     return out;
   }
@@ -83,12 +83,16 @@ inline int32_t sample(const sampling::Cands& c, std::vector<float>& full, const 
   if (best >= 0) a.argmax = a.idx[best];
   if (best < 0 || a.val[best] < vmin) need_full = V > 0;
   if (need_full) {
-    out = sampling::sample(full, temperature, top_p, top_k, min_p, rng);
+    out = sampling::sample(full, V, temperature, top_p, top_k, min_p, rng);
   } else {
-    out = sampling::sample_cands(a, full, temperature, top_p, top_k, min_p, rng);
+    out = sampling::sample_cands(a, full, V, temperature, top_p, top_k, min_p, rng);
   }
   restore();
   return out;
+}
+inline int32_t sample(const sampling::Cands& c, std::vector<float>& full, const State& P, float temperature, float top_p, int top_k, float min_p,
+                      std::mt19937_64& rng) {
+  return sample(c, full.empty() ? nullptr : full.data(), (int)full.size(), P, temperature, top_p, top_k, min_p, rng);
 }
 
 }  // namespace hive::presence

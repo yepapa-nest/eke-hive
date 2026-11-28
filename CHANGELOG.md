@@ -1,6 +1,18 @@
 # Changelog
 
 
+## 2026-11-28 — SM120 native MXFP8 tensor-core decode GEMV and lossless decode/verify fusions
+
+- **SM120 native MXFP8 tensor-core decode GEMV (`HIVE_DECODE_MXTC`, default on; `0` = off).** Replaces scalar FP8 decode GEMVs on Blackwell (`sm_120a`) with a warp-persistent 4-stage `cp.async` pipeline with bank-conflict-free swizzle (constant 16.5 / 33 KB shared memory, zero register spills) issuing native `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0` (`QMMA.SF.16832`) for `M <= 16`. Covers `q_b` (with in-register RoPE) and Engram `E.wkv` for `M >= 1`, and `wo_b`, shared experts (`w1`/`w3`+SwiGLU+`w2`), and MTP `M0.main_proj` for `M >= 2` (keeping existing kernels at `M = 1` where microbenchmarks showed them faster). Measured on RTX PRO 6000 Blackwell (600 W, `test_decode_mxtc`): at `M = 8`, `q_b` 51.2 → 14.4 µs (3.56×), `E.wkv` 49.2 → 16.4 µs (2.99×), shared experts 62.6 → 24.7 µs (2.54×), `wo_b` 50.2 → 20.5 µs (2.45×; `M = 16` 651.9 → 22.6 µs, 28.85×), `M0.main_proj` 56.5 → 30.8 µs (1.84×); `rel_l2` 0.00000–0.00024.
+- **Fused attention-output FP8 quantization (`dec_attn3`).** Fuses `rope_last_quant(rd=0)` into the `dec_attn3_kernel` store epilogue via half-warp `__shfl_xor_sync` reductions, eliminating 40 kernel launches and 2.56–20.5 MB of intermediate global traffic per decode step (bit-identical; `test_decode_attn3` all pass).
+- **Fused greedy Markov draft head (`markov_add_bias_argmax`) and vectorized activation quantizer (`act_quant_fp8_vec4`).** Single-pass bias-add + argmax with deterministic tie-breaking (`34.3 → 20.5 µs`, 1.68×, bit-identical) and 16-byte `uint4` vectorized FP8 quantization for `M <= 16`.
+- **Host/verify path cleanups (bit-identical).** Zero-copy verify logit sampling (`sampler.h`/`presence.h` pointer overloads) with `Runtime::set_verify_logits(bool)` skipping unused `[M, vocab]` D2H copies; `_mm_pause()` in CPU expert pool barriers; batched `rollback_batch` `M0.main_proj`+`wkv` and fused stream synchronization in `forward_batch`; synced `HIVE_DECODE_TOPK2=1` and `HIVE_DECODE_IDXSCORE2=1` into `config/hive.env`.
+- **Measured end-to-end (RTX PRO 6000 Blackwell, 600 W, `bench_chat.py`, previous → this build):**
+  - Greedy (`reasoning_effort=none`, `temperature=0`): c1 80.3 → 83.1 (+3.5 %), c2 99.2 → 102.8 (+3.6 %), c4 117.0 → 117.3 (per-stream median 31.4 → 32.5, +3.5 %), c8 161.9 → 167.0 (+3.2 %, per-stream +5.1 %, TTFT median 0.56 → 0.44 s), c16 161.8 → 170.6 (+5.4 %).
+  - Thinking (`reasoning_effort=low`, `temperature=1.0`): c1 78.9 → 79.9 (+1.3 %, per-stream +2.9 %), c4 109.7 → 111.3 (+1.5 %, per-stream +3.1 %), c8 149.1 → 149.1.
+  - Per-step GPU breakdown at `M = 8`: `segA.comp` 12.64 → 10.34 ms (−18.2 %), `segA.index` 3.69 → 3.13 ms (−15.2 %), `segA.engram` 1.23 → 1.02 ms (−17.1 %).
+  - Validation: `quality_eval.py` 141/143 (98.6 %: `qa` 79/80, `code` 20/20, `tool` 22/22, `ruler` 4K–32K 20/21); with `HIVE_DECODE_MXTC=0`, `test_decode_attn` 90/90 and `test_verify_decode` 893/893 bit-identical pass.
+
 ## 2026-11-21 — Faster long-context server preparation and IPC, deduplicated near-snap disk checkpoints, vision OOM trim, and bounded pack fds on restore
 
 - **Binary token-id IPC (`HIVE_IPC_BIN_IDS`, default on).** The Python server sends prompt token ids to `hived` as a little-endian `int32` prefix inside the existing binary payload (`"ids_n": N`) instead of a JSON integer array, eliminating JSON serialization and parsing of 500K-token arrays on every turn while keeping backward compatibility with JSON `"ids"`. Measured in production at 300K+ context: `send → admit` median dropped from 104.6 ms to 36.6 ms (450K–800K: 146 ms p50 → 22–38 ms).

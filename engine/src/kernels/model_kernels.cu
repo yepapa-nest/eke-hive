@@ -5,6 +5,9 @@
 #include <cfloat>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
 
 #include "hive/model_kernels.h"
 #include "hive/warp_reduce.cuh"
@@ -1577,6 +1580,58 @@ __global__ void markov_add_bias_kernel(float* __restrict__ logits, const bf16* _
   acc = warp_sum(acc);
   if (lane == 0) logits[warp] += acc;
 }
+__device__ __forceinline__ uint32_t mk_f2ord(float f) {
+  uint32_t u = __float_as_uint(f);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+// Fused read-only markov_add_bias + argmax (greedy draft): avoids writing back [V] logits and a second pass in argmax_rows.
+// Uses per-stream 16B scratch (best_packed u64, done_cnt u32) reset by the last exiting block (CUDA-graph safe).
+__global__ void __launch_bounds__(256) markov_add_bias_argmax_kernel(const float* __restrict__ logits, const bf16* __restrict__ head,
+                                                                     const bf16* __restrict__ e, int V, int rank,
+                                                                     unsigned long long* __restrict__ g_best, int* __restrict__ g_done,
+                                                                     int32_t* __restrict__ out) {
+  __shared__ float bv[8];
+  __shared__ int bi[8];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int total_warps = (int)gridDim.x * 8;
+  float best = -FLT_MAX;
+  int besti = 0;
+  bool have = false;
+  for (int v = (int)blockIdx.x * 8 + warp; v < V; v += total_warps) {
+    const bf16* hr = head + (size_t)v * rank;
+    float acc = 0.f;
+    for (int r = lane; r < rank; r += 32) acc = fmaf(bf2f(hr[r]), bf2f(e[r]), acc);
+    acc = warp_sum(acc);
+    if (lane == 0) {
+      const float val = logits[v] + acc;
+      if (!have || val > best || (val == best && v < besti)) { best = val; besti = v; have = true; }
+    }
+  }
+  if (lane == 0) {
+    bv[warp] = have ? best : -FLT_MAX;
+    bi[warp] = have ? besti : V;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float b = bv[0];
+    int idx = bi[0];
+    for (int w = 1; w < 8; ++w) {
+      if (bv[w] > b || (bv[w] == b && bi[w] < idx)) { b = bv[w]; idx = bi[w]; }
+    }
+    if (idx < V) {
+      const unsigned long long packed = ((unsigned long long)mk_f2ord(b) << 32) | (unsigned long long)(0xFFFFFFFFu - (uint32_t)idx);
+      atomicMax(g_best, packed);
+    }
+    __threadfence();
+    if (atomicAdd(g_done, 1) == (int)gridDim.x - 1) {
+      const unsigned long long win = *reinterpret_cast<volatile unsigned long long*>(g_best);
+      *out = win ? (int32_t)(0xFFFFFFFFu - (uint32_t)(win & 0xFFFFFFFFull)) : 0;
+      *g_best = 0ull;
+      *g_done = 0;
+      __threadfence();
+    }
+  }
+}
 // Confidence: out[b] = Σ_d w[d]·x[b,d] + Σ_r w[dim+r]·e[b,r]  (reference proj(cat[hidden, markov_embed].float()) — fp32)
 __global__ void conf_dot_kernel(const bf16* __restrict__ x, int dim, const bf16* __restrict__ e, int rank, const float* __restrict__ w,
                                 float* __restrict__ out) {
@@ -1668,6 +1723,27 @@ void markov_gather(const bf16* embed, const int32_t* id, int rank, bf16* dst, cu
 }
 void markov_add_bias(float* logits, const bf16* head, const bf16* e, int V, int rank, cudaStream_t st) {
   markov_add_bias_kernel<<<grid1d((size_t)V * 32), 256, 0, st>>>(logits, head, e, V, rank);
+}
+void markov_add_bias_argmax(const float* logits, const bf16* head, const bf16* e, int V, int rank, int32_t* out, cudaStream_t st) {
+  static std::mutex mu;
+  static std::unordered_map<cudaStream_t, std::pair<unsigned long long*, int*>> scratch;
+  unsigned long long* g_best = nullptr;
+  int* g_done = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto& ent = scratch[st];
+    if (!ent.first) {
+      void* p = nullptr;
+      CUDA_CHECK(cudaMalloc(&p, 16));
+      CUDA_CHECK(cudaMemsetAsync(p, 0, 16, st));
+      ent.first = reinterpret_cast<unsigned long long*>(p);
+      ent.second = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(p) + 8);
+    }
+    g_best = ent.first;
+    g_done = ent.second;
+  }
+  const int blocks = std::min(512, std::max(1, (V + 7) / 8));
+  markov_add_bias_argmax_kernel<<<blocks, 256, 0, st>>>(logits, head, e, V, rank, g_best, g_done, out);
 }
 void conf_dot(const bf16* x, int dim, const bf16* e, int rank, const float* w, int B, float* out, cudaStream_t st) {
   conf_dot_kernel<<<B, 256, 0, st>>>(x, dim, e, rank, w, out);

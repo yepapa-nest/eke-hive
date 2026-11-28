@@ -343,7 +343,7 @@ struct ExpertStore::Pool {
         const uint8_t* sp = h + hl.s2 + (size_t)lr0 * srow; const uint8_t* se = h + hl.s2 + (size_t)lr1 * srow;
         for (; sp < se; sp += 64) _mm_prefetch(reinterpret_cast<const char*>(sp), _MM_HINT_T1);
       }
-      while (p1_left[it.job].load(std::memory_order_acquire) > 0) std::this_thread::yield();
+      while (p1_left[it.job].load(std::memory_order_acquire) > 0) _mm_pause();
       const float* yqc[ExpertStore::kMaxRows]; const float* syc[ExpertStore::kMaxRows];
       float* o_out[ExpertStore::kMaxRows];
       const int base = it.half * (int)hl.w2_rows;
@@ -1631,7 +1631,7 @@ void ExpertStore::wait_jobs() {
   for (int n = 0; n < 2; ++n) {
     Pool* p = pool_[n];
     if (p->n_items.load(std::memory_order_acquire) == 0) continue;
-    while (!p->fin.load(std::memory_order_acquire)) std::this_thread::yield();  // D7: until t_done has been published
+    while (!p->fin.load(std::memory_order_acquire)) _mm_pause();  // D7: until t_done has been published
   }
   jobs_active_ = false;
 }

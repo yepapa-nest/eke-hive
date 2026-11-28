@@ -3708,16 +3708,15 @@ int main(int argc, char** argv) {
         Cands rc;
         auto sample_row = [&](int i) {
           // tool-name constraint: the accepted drafts before this row were emitted, so the state is the one this row predicts from
-          if (A.tool.in_span() && !rows.empty()) return A.tool.sample(rows.data() + (size_t)i * V, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+          float* rp = rows.empty() ? nullptr : rows.data() + (size_t)i * V;
+          const int rv = rows.empty() ? 0 : V;
+          if (A.tool.in_span() && rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           snapshot_cands(rt, i, rc);
           if (A.pres.active()) {   // presence_penalty: the drafts accepted before this row were emitted, so they count
-            std::vector<float> row;
-            if (!rows.empty()) row.assign(rows.begin() + (size_t)i * V, rows.begin() + (size_t)(i + 1) * V);
-            return hive::presence::sample(rc, row, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+            return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           }
-          if (rows.empty() && rc.valid && A.temperature <= 0.f) return rc.argmax;   // greedy without the full rows (see above)
-          std::vector<float> row(rows.begin() + (size_t)i * V, rows.begin() + (size_t)(i + 1) * V);
-          return sample_cands(rc, row, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+          if (!rp && rc.valid && A.temperature <= 0.f) return rc.argmax;   // greedy without the full rows (see above)
+          return sample_cands(rc, rp, rv, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
         };
         // Sampled drafts (HIVE_MTP_SAMPLE_DRAFTS): draft i was drawn from qd[i]; row i's target distribution p (the same rule, from the device
         //   candidates and the full row) accepts it with probability min(1, p/q), else the correction token comes from norm(max(0, p − q)).
@@ -3916,16 +3915,15 @@ int main(int argc, char** argv) {
           Active& A = *stepping[s];
           Cands rc;
           auto sample_at = [&](int r) {
-            if (A.tool.in_span() && !brows.empty()) return A.tool.sample(brows.data() + (size_t)r * V, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+            float* rp = brows.empty() ? nullptr : brows.data() + (size_t)r * V;
+            const int rv = brows.empty() ? 0 : V;
+            if (A.tool.in_span() && rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             snapshot_cands(rt, r, rc);
             if (A.pres.active()) {
-              std::vector<float> rowp;
-              if (!brows.empty()) rowp.assign(brows.begin() + (size_t)r * V, brows.begin() + (size_t)(r + 1) * V);
-              return hive::presence::sample(rc, rowp, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+              return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             }
-            if (brows.empty() && rc.valid && A.temperature <= 0.f) return rc.argmax;
-            std::vector<float> rowv(brows.begin() + (size_t)r * V, brows.begin() + (size_t)(r + 1) * V);
-            return sample_cands(rc, rowv, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+            if (!rp && rc.valid && A.temperature <= 0.f) return rc.argmax;
+            return sample_cands(rc, rp, rv, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           };
           const bool sd = A.temperature > 0.f && !A.pres.active() && bqd[s].size() >= (size_t)ch.k[s] && !brows.empty();   // bqd[s] is filled only when the drafts were sampled
           for (int i = 0; i < ch.k[s]; ++i) {  // same acceptance rule as the single path

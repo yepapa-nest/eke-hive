@@ -19,6 +19,7 @@
 
 #include "hive/attn_decode_fused.h"
 #include "hive/decode_attn2.h"  // HIVE_DECODE_ATTN2 (q_b columns — dec_attention_front ②)
+#include "hive/decode_mxtc.h"   // HIVE_DECODE_MXTC (SM120 MXFP8 tensor-core q_b)
 #include "hive/decode_attn3.h"  // HIVE_DECODE_QKV3 · HIVE_DECODE_SPARSE3 (① q_a‖kv · ⑤ sparse attention)
 #include "hive/decode_longctx.h"  // HIVE_DECODE_TOPK2 · HIVE_DECODE_IDXSCORE2 (④ indexer — indexer_stage)
 #include "hive/cublas_ops.h"
@@ -964,9 +965,10 @@ bool dec_attention_front(const DecAttnArgs& a, Blas* blas, cudaStream_t st) {
   // HIVE_DECODE_ATTN2: the q_b columns (+RoPE, side outputs qrq/qrs) use the decode_attn2.cu version (bit-identical, positions = row-table pos). Only the indexer query blocks
   //   and the iw scale (index layers) run this kernel with N = 0 (all blocks are indexer blocks, no side_q) — if that version declines the shape, the original launch runs.
   static_assert(sizeof(DecRow) % 4 == 0, "DecRow pos stride");
-  if (decode_attn2_on() && attn2_qb(a.qrn, a.q_lora, a.wqb, a.sqb, M, HD, D, a.rd, a.freqs,
-                                    reinterpret_cast<const int32_t*>(reinterpret_cast<const char*>(a.tab) + offsetof(DecRow, pos)), (int)(sizeof(DecRow) / 4), a.q,
-                                    a.qrq, a.qrs, st)) {
+  const int32_t* tab_pos = reinterpret_cast<const int32_t*>(reinterpret_cast<const char*>(a.tab) + offsetof(DecRow, pos));
+  const bool qb_done = (decode_mxtc_on() && mxtc_qb(a.qrn, a.q_lora, a.wqb, a.sqb, M, HD, D, a.rd, a.freqs, tab_pos, (int)(sizeof(DecRow) / 4), a.q, a.qrq, a.qrs, st)) ||
+                       (decode_attn2_on() && attn2_qb(a.qrn, a.q_lora, a.wqb, a.sqb, M, HD, D, a.rd, a.freqs, tab_pos, (int)(sizeof(DecRow) / 4), a.q, a.qrq, a.qrs, st));
+  if (qb_done) {
     if (NI > 0)
       dec_qb_kernel<<<NI / OUT_I, FT, s2, st>>>(a.qrn, a.q_lora, a.wqb, a.sqb, M, 0, D, a.rd, a.freqs, a.tab, a.q, nullptr, nullptr, a.idx_wqb, a.idx_sqb, NI,
                                                a.Di, a.freqs_idx, a.iq, idx_on ? a.iw : nullptr, M * a.Hi, wscale, pack_q ? a.iqp : nullptr);
@@ -1012,6 +1014,7 @@ bool dec_attention_front(const DecAttnArgs& a, Blas* blas, cudaStream_t st) {
   dec_attn_kernel<<<M * a.H * S, DEC_THREADS, smem, st>>>(a.q, a.H, a.tab, a.kv, M, a.win, a.idx, a.idx_stride, a.sink, 1.0f / sqrtf((float)D), S, a.o, a.pacc,
                                                           a.pm, a.ps, a.freqs, a.rd, a.attn_cnt);
   launch_check("attn");
+  if (a.quant_out) rope_last_quant(a.o, M, a.H, D, 0, nullptr, nullptr, false, st);
   }
   // ⑥ verify mode: the ring write comes **after** attention (same kernel as attention_verify_dev ③) — all rows have read their windows before a later row of the same sequence overwrites the oldest slot of an earlier row's window
   if (a.vgrp) {
