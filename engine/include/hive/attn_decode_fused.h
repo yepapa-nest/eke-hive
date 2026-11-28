@@ -115,6 +115,8 @@ struct DecAttnArgs {
   const int32_t* vgrp = nullptr;
   float* vsave = nullptr;
   size_t vsave_rows = 0;
+  // Fuse the post-attention FP8 roundtrip quantization (rope_last_quant rd=0) into dec_attn3_kernel's output store (bit-identical; skips 40 launches/step).
+  bool quant_out = false;
 };
 
 // Whole front (q/kv -> [compressor] -> [indexer] -> sparse attention (+ inverse RoPE) -> [verify variant: ring write]). Returns whether this call built the candidate table (cand) (layer 20).

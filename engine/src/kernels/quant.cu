@@ -146,9 +146,49 @@ __global__ void rmsnorm_kernel(const bf16* __restrict__ x, const bf16* __restric
 
 }  // namespace
 
+// 4-lane vectorized quantization for small M (1..16): 4 lanes per 32-element block (8 bf16 = 16B uint4 load each, 2 xor shuffles).
+// Bit-identical to act_quant_fp8_kernel<false>: same per-element division/clamp/e4m3 rounding; fmaxf is associative/commutative.
+__global__ void act_quant_fp8_vec4_kernel(const bf16* __restrict__ x, int M, int K, uint8_t* __restrict__ y, uint8_t* __restrict__ s) {
+  const int nb = K / 32;
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int blk = tid >> 2, q = tid & 3;
+  const int total = M * nb;
+  const bool live = blk < total;
+  const int m = live ? (blk / nb) : 0, b = live ? (blk - m * nb) : 0;
+  uint4 raw = live ? *reinterpret_cast<const uint4*>(x + (size_t)m * K + (size_t)b * 32 + q * 8) : make_uint4(0u, 0u, 0u, 0u);
+  const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+  float v[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[2 * i] = __uint_as_float(w[i] << 16);
+    v[2 * i + 1] = __uint_as_float(w[i] & 0xFFFF0000u);
+  }
+  float amax = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+  if (!live) return;
+  amax = fmaxf(amax, 1e-4f);
+  const uint8_t code = f32_ceil_pow2_e8m0(amax * kFp8MaxInv);
+  const float sc = e8m0_to_f32(code);
+  uint32_t lo = 0, hi = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) lo |= (uint32_t)f32_to_e4m3(fminf(fmaxf(v[i] / sc, -448.f), 448.f)) << (8 * i);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) hi |= (uint32_t)f32_to_e4m3(fminf(fmaxf(v[4 + i] / sc, -448.f), 448.f)) << (8 * i);
+  *reinterpret_cast<uint2*>(y + (size_t)m * K + (size_t)b * 32 + q * 8) = make_uint2(lo, hi);
+  if (q == 0) s[(size_t)m * nb + b] = code;
+}
+
 void act_quant_fp8(const bf16* x, int M, int K, uint8_t* y, uint8_t* s, cudaStream_t st) {
   HIVE_CHECK(K % 32 == 0, "K % 32");
   const int n = M * (K / 32);
+  if (M <= 16 && (((uintptr_t)x & 15) == 0) && (((uintptr_t)y & 7) == 0)) {
+    const int threads = n * 4;
+    act_quant_fp8_vec4_kernel<<<(threads + 127) / 128, 128, 0, st>>>(x, M, K, y, s);
+    return;
+  }
   act_quant_fp8_kernel<false><<<(n + 127) / 128, 128, 0, st>>>(x, nullptr, M, K, y, s);
 }
 

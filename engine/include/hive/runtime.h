@@ -314,6 +314,7 @@ class Runtime {
   // {"op":"set","mtp_batch":0|1} (hived): switch batched speculation at run time for interleaved A/B in one process. Engine thread only.
   //   Has an effect only when the verify decode path was allocated at startup (HIVE_MTP_VERIFY2 or HIVE_MTP_BATCH — v2_ok_); otherwise mtp_batch_enabled() stays false.
   void set_mtp_batch(bool on) { mtp_batch_ = on; }
+  void set_verify_logits(bool on) { verify_logits_ = on; }
   int mtp_batch_rows() const { return v2_ok_ ? v2_rows_ : 0; }  // row cap for one verify (decode kernel M <= 8, row table max_batch)
   bool mtp_verify2() const { return verify2_ && v2_ok_; }
   void set_mtp_verify2_for_test(bool on) { verify2_ = on; }
@@ -568,6 +569,7 @@ class Runtime {
   bool pf_embed_dev_ = true;            // HIVE_PF_EMBED_DEV: prefill embedding rows go to the device once and are expanded there
   bool pf_engram_dev_ = true;           // HIVE_PF_ENGRAM_DEV: prefill engram rows go to the device once and are dequantized there
   bool pf_cpu_rows_dev_ = true;         // HIVE_PF_CPU_ROWS_DEV: the prefill CPU share's gather/accumulate kernels read the row map from device memory
+  bool verify_logits_ = true;           // set_verify_logits(false): skip full [M, vocab] D2H logit copy on greedy verify steps
   int idx_msub_max_ = 256;              // HIVE_IDX_MSUB_MAX: rows topk_pos is sized for, the cap of that sub-chunk at long T (0 = constructor Msub)
   bool idx_msub_actual_ = false;        // HIVE_IDX_MSUB_ACTUAL: indexer sub-chunk rows = actual T (within the same scratch capacity)
   int host_par_threads_ = 1;            // parallel threads for EARLY_STREAM/ENGRAM_PAR = CPU expert pool thread count (the pool is idle at that moment)

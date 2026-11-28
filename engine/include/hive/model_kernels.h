@@ -232,6 +232,8 @@ void hc_mean_rows(const bf16* h, int hc, int dim, int row0, int n, bf16* dst, in
 // markov head: dst[rank] = embed[*id] · logits[v] += Σ_r head[v,r]·e[r] (fp32)
 void markov_gather(const bf16* embed, const int32_t* id, int rank, bf16* dst, cudaStream_t st);
 void markov_add_bias(float* logits, const bf16* head, const bf16* e, int V, int rank, cudaStream_t st);
+// Fused read-only markov_add_bias + argmax (greedy draft): out[0] = argmax_v (logits[v] + dot(head[v], e)), bit-identical tie-breaking (smaller v).
+void markov_add_bias_argmax(const float* logits, const bf16* head, const bf16* e, int V, int rank, int32_t* out, cudaStream_t st);
 // confidence head: out[b] = w[:dim]·x[b] + w[dim:]·e[b]  (fp32)
 void conf_dot(const bf16* x, int dim, const bf16* e, int rank, const float* w, int B, float* out, cudaStream_t st);
 // window ring snapshot/restore (rollback after speculative verification): slots (start_pos+i)%win of L layers, i<n. Restore only covers i ∈ [i0, n).

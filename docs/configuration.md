@@ -287,6 +287,7 @@ read by `hived_glm` too; `config/glm.env` sets `HIVE_CACHE_FIT`, `HIVE_CACHE_RES
 | `HIVE_HEAD_ROWS` | on | — | Head kernel reads each vocabulary row once for all rows of the step (≤ 8; verify rows, MTP draft block); `0` = one pass per row. Bit-identical | adopted (step 22): 4 rows 1,169 → 911 µs, 8 rows 2,170 → 950 µs |
 | `HIVE_DECODE_ATTN_FUSED` | off | `1` | Fused decode attention front (q, kv, compressor, indexer, top-k, sparse attention) with fewer launches; same top-k set | adopted (step 3): ×1.12–1.94 |
 | `HIVE_DECODE_ATTN2` | off | `1` | Router, shared experts, q_a/q_b and wo_b GEMVs in one wave with a `cp.async` ring and warp-parallel top-k (bit-identical) | adopted (step 7): layer chain ×1.14–1.50; c1 +4 %, c4 +7 %, c8 +12 % |
+| `HIVE_DECODE_MXTC` | **on** | — | SM120 native MXFP8 tensor-core (`m16n8k32` block-scaled) decode GEMVs (`M <= 16`) for `q_b`+RoPE / `E.wkv` (`M >= 1`) and `wo_b` / shared experts / `M0.main_proj` (`M >= 2`); `0` = fall back to scalar `attn2`/`gemm_bs` | adopted (step 37, 2026-11-28): at M = 8, `q_b` 3.56×, `E.wkv` 2.99×, shared 2.54×, `wo_b` 2.45× (`M = 16` 28.85×), `M0.main_proj` 1.84×; real-chat 600 W c1 +3.5 %, c2 +3.6 %, c8 +3.2 %, c16 +5.4 % |
 | `HIVE_DECODE_ROUTER3` | off | `1` | Router v3 (`cp.async` input, parallel tail) | adopted (step 8) |
 | `HIVE_DECODE_SPARSE3` | off | `1` | Sparse attention where G heads share key tiles (split order kept) | adopted (step 8) |
 | `HIVE_DECODE_SPARSE3_G` | auto | — | G = 1, 2, 4 or 8; other values = automatic | 2 rejected |

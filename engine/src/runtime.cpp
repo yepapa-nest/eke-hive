@@ -29,6 +29,7 @@
 #include "hive/pregate.h"      // P1 HIVE_DECODE_PREGATE (pre-gate, owned prefetch — host rules)
 #include "hive/early_route.h"  // S1 HIVE_DECODE_EARLY_ROUTE (published-sequence wait, per-layer host order — host-only)
 #include "hive/decode_attn2.h"  // A1 HIVE_DECODE_ATTN2: bandwidth-oriented router, q_b, wo_b, shared expert (bit-identical) — attention_decode_dev, moe_router_shared
+#include "hive/decode_mxtc.h"   // HIVE_DECODE_MXTC: SM120 MXFP8 tensor-core decode GEMV (M <= 16)
 #include "hive/decode_attn3.h"  // A2 HIVE_DECODE_ROUTER3 (moe_router_shared), HIVE_DECODE_HCMIX3 (hc_attn_pre/hc_ffn_pre FUSE2); QKV3/SPARSE3 live inside the D2 front
 #include "hive/gemv_decode.h"  // D2b HIVE_DECODE_GEMV2 (+HIVE_DECODE_PDL): bandwidth-oriented decode dense GEMV, router, hc mix — bit-identical to the base functions
 #include "hive/kernels.h"
@@ -4406,8 +4407,9 @@ void Runtime::engram_host(const LayerWeights& L, int M, const int32_t* ids_host,
   if (E.hash_index == 0) {
     if (seqs) {  // each row with its own sequence's history
       hashes.clear();
+      hashes.reserve((size_t)M * eh_->n_layers() * cols);
+      std::vector<int64_t> hm;
       for (int m = 0; m < M; ++m) {
-        std::vector<int64_t> hm;
         eh_->compute(ids_host + m, w.is_image_h + m, 1, (*seqs)[m]->engram_history, hm);
         hashes.insert(hashes.end(), hm.begin(), hm.end());
       }
@@ -4516,8 +4518,10 @@ void Runtime::engram_dev(const LayerWeights& L, int M) {
   }
   k::engram_dequant(eg_v, eg_s, M, cols, hd, w.eg_vals.as<bf16>(), st_);
   k::act_quant_fp8(w.eg_vals.as<bf16>(), M, cols * hd, w.eg_q.as<uint8_t>(), w.eg_sc.as<uint8_t>(), st_);
-  k::gemm_bs(w.eg_q.as<uint8_t>(), w.eg_sc.as<uint8_t>(), E.wkv.w.as<uint8_t>(), E.wkv.s.as<uint8_t>(), false, M, E.wkv.N, cols * hd,
-             w.eg_kv.as<bf16>(), nullptr, st_);
+  if (!(M <= 16 && k::mxtc_gemv(w.eg_q.as<uint8_t>(), w.eg_sc.as<uint8_t>(), E.wkv.w.as<uint8_t>(), E.wkv.s.as<uint8_t>(), M, E.wkv.N, cols * hd,
+                                w.eg_kv.as<bf16>(), st_)))
+    k::gemm_bs(w.eg_q.as<uint8_t>(), w.eg_sc.as<uint8_t>(), E.wkv.w.as<uint8_t>(), E.wkv.s.as<uint8_t>(), false, M, E.wkv.N, cols * hd,
+               w.eg_kv.as<bf16>(), nullptr, st_);
   k::engram_gate(w.eg_kv.as<bf16>(), E.qk.as<float>(), w.is_image_d, M, c.hc, c.dim, c.norm_eps, w.h.as<bf16>(), st_);
 }
 
@@ -4593,6 +4597,9 @@ void Runtime::moe_router_shared(const LayerWeights& L, int M, bool copy_acts) {
     pmark("moe.router");
     // S1 HIVE_DECODE_EARLY_ROUTE: move only the routing to the host now + publish a sequence number (no input overlap with the shared expert — both read only xn, neither reads the router output)
     if (er_post) k::er_route_post(w.ids.as<int32_t>(), w.rw.as<float>(), M * k, w.route_ids_d, w.rw_d, dov_->er_ctr_d, dov_->er_flag_d, st_);
+    if (!(M >= 2 && k::mxtc_shared_experts(w.xn.as<bf16>(), dim, F.sh_w1.w.as<uint8_t>(), F.sh_w1.s.as<uint8_t>(), F.sh_w3.w.as<uint8_t>(), F.sh_w3.s.as<uint8_t>(),
+                                F.sh_w2.w.as<uint8_t>(), F.sh_w2.s.as<uint8_t>(), M, I, c.swiglu_limit, w.y.as<bf16>(), w.xq.as<uint8_t>(),
+                                w.xs.as<uint8_t>(), w.yq.as<uint8_t>(), w.ys.as<uint8_t>(), w.acc.as<float>(), st_)))
     (k::decode_attn2_on() ? k::attn2_shared_experts : k::decode_gemv2_on() ? k::gemv2_shared_experts : k::fused_shared_experts)(w.xn.as<bf16>(), dim, F.sh_w1.w.as<uint8_t>(), F.sh_w1.s.as<uint8_t>(), F.sh_w3.w.as<uint8_t>(), F.sh_w3.s.as<uint8_t>(),
                             F.sh_w2.w.as<uint8_t>(), F.sh_w2.s.as<uint8_t>(), M, I, c.swiglu_limit, w.y.as<bf16>(), w.xq.as<uint8_t>(), w.xs.as<uint8_t>(),
                             w.acc.as<float>(), st_);
@@ -6267,13 +6274,17 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
         CUDA_CHECK(cudaMemcpyAsync((*logits_out)[m].data(), w.logits_b.as<float>() + (size_t)m * c.vocab, (size_t)c.vocab * 4,
                                    cudaMemcpyDeviceToHost, st_));
     }
+    if (mtp_on_ && opt_.dump_dir.empty()) { mtp_sync_batch(seqs, M); pmark("mtp.sync"); }
     CUDA_CHECK(cudaStreamSynchronize(st_));
     for (int m = 0; m < M; ++m) next[m] = w.next_b_h[m];
-    if (!opt_.dump_dir.empty()) dump("logits.f32", w.logits_b.p, (size_t)M * c.vocab * 4);
+    if (!opt_.dump_dir.empty()) {
+      dump("logits.f32", w.logits_b.p, (size_t)M * c.vocab * 4);
+      if (mtp_on_) { mtp_sync_batch(seqs, M); pmark("mtp.sync"); CUDA_CHECK(cudaStreamSynchronize(st_)); }
+    }
+  } else {
+    CUDA_CHECK(cudaStreamSynchronize(st_));
   }
   pmark("head");
-  if (mtp_on_ && head) { mtp_sync_batch(seqs, M); pmark("mtp.sync"); }
-  CUDA_CHECK(cudaStreamSynchronize(st_));
   if (!opt_.dump_dir.empty()) {  // final state (for comparing the graph path with eager execution — written in both modes)
     dump_final_ = true;
     dump("h_final.bf16", w.h.p, (size_t)M * c.hc * c.dim * 2);
@@ -6391,12 +6402,16 @@ void Runtime::attention_decode_dev(const LayerWeights& L, int l, int M, int Tmax
     a.ring_ptrs = w.ringp_d;
     // R3 HIVE_DECODE_TOPK2: union buffer of the split top-k = iscore_f (the fused path uses bf16 scores, so this buffer is free — with HIVE_IDX_F32 this branch is not taken)
     a.scratch = w.iscore_f.p; a.scratch_bytes = w.iscore_f.n;
+    a.quant_out = true;
     if (k::dec_attention_front(a, blas_.get(), st_)) have_candidates_ = true;  // set at the same point as the cand_src branch of the path below
     front_done = true;
     pmark("attn.sparse");
   }
   if (!front_done) {
   if (fuse_) {  // fused q/kv chain + ring write (per-row ring pointers and positions)
+    if (!k::mxtc_q_proj(w.xn.as<bf16>(), dim, A.wq_a.w.as<uint8_t>(), A.wq_a.s.as<uint8_t>(), A.wq_a.N, A.q_norm.as<bf16>(), c.norm_eps,
+                        A.wq_b.w.as<uint8_t>(), A.wq_b.s.as<uint8_t>(), H, D, rd, freqs, w.pos_d, M, w.qr.as<bf16>(), w.qrn.as<bf16>(),
+                        w.q.as<bf16>(), w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), w.qrq.as<uint8_t>(), w.qrs.as<uint8_t>(), w.counters.as<int>() + 0, st_))
     (k::decode_attn2_on() ? k::attn2_q_proj : k::decode_gemv2_on() ? k::gemv2_q_proj : k::fused_q_proj)(w.xn.as<bf16>(), dim, A.wq_a.w.as<uint8_t>(), A.wq_a.s.as<uint8_t>(), A.wq_a.N, A.q_norm.as<bf16>(), c.norm_eps, A.wq_b.w.as<uint8_t>(),
                     A.wq_b.s.as<uint8_t>(), H, D, rd, freqs, w.pos_d, M, w.qr.as<bf16>(), w.qrn.as<bf16>(), w.q.as<bf16>(), w.qrq.as<uint8_t>(),
                     w.qrs.as<uint8_t>(), w.counters.as<int>() + 0, st_);
@@ -6518,7 +6533,7 @@ void Runtime::attention_decode_dev(const LayerWeights& L, int l, int M, int Tmax
   pmark("attn.sparse");
   }  // !front_done (D2)
   {
-    k::rope_last_quant(w.o.as<bf16>(), M, H, D, 0, nullptr, nullptr, false, st_);  // reference act_quant(o) before wo_a (see attention()) — rd 0 = quantize only
+    if (!front_done) k::rope_last_quant(w.o.as<bf16>(), M, H, D, 0, nullptr, nullptr, false, st_);  // reference act_quant(o) before wo_a (fused into dec_attn3 when front_done)
     const int G = c.o_groups, sub = H * D / G, R = c.o_lora_rank;
     // decode: bf16 activations × original fp8 wo_a (same values, half the bytes). Prefill (M>8) uses cuBLAS bf16.
     if (M <= 8) (k::decode_gemv2_on() ? k::gemv2_bf16_fp8_grouped : k::gemv_bf16_fp8_grouped)(w.o.as<bf16>(), H * D, A.wo_a_q.w.as<uint8_t>(), A.wo_a_q.s.as<uint8_t>(), M, G, R, sub, w.og.as<bf16>(), st_);
@@ -6528,6 +6543,8 @@ void Runtime::attention_decode_dev(const LayerWeights& L, int l, int M, int Tmax
                               A.wo_a_q.s.as<uint8_t>() + (size_t)g * R * (sub / 32), M, R, sub, w.og.as<bf16>() + (size_t)g * R, G * R, st_);
   }
   if (fuse_) {
+    if (!(M >= 2 && k::mxtc_gemv_quantin(w.og.as<bf16>(), c.o_groups * c.o_lora_rank, A.wo_b.w.as<uint8_t>(), A.wo_b.s.as<uint8_t>(), M, dim,
+                              w.attn_out.as<bf16>(), w.ogq.as<uint8_t>(), w.ogs.as<uint8_t>(), st_)))
     (k::decode_attn2_on() ? k::attn2_gemv_quantin : k::decode_gemv2_on() ? k::gemv2_quantin : k::fused_gemv_quantin)(w.og.as<bf16>(), c.o_groups * c.o_lora_rank, A.wo_b.w.as<uint8_t>(), A.wo_b.s.as<uint8_t>(), M, dim, w.attn_out.as<bf16>(), st_);
   } else {
     k::act_quant_fp8(w.og.as<bf16>(), M, c.o_groups * c.o_lora_rank, w.ogq.as<uint8_t>(), w.ogs.as<uint8_t>(), st_);
@@ -6575,14 +6592,17 @@ void Runtime::mtp_sync_seq(Seq& seq, int64_t pos0, int n, int row0) {
   const MtpWeights& M0 = model_.mtp(0);
   const bf16* mh = w.mh.as<bf16>() + (size_t)row0 * K;  // R1: partial rows of a multi-sequence verify (rollback_batch) — default row0 = 0 is the plain address
   k::act_quant_fp8(mh, n, K, w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), st_);
-  k::gemm_bs(w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), M0.main_proj.w.as<uint8_t>(), M0.main_proj.s.as<uint8_t>(), false, n, dim, K,
-             w.mx.as<bf16>(), nullptr, st_);
+  if (!(n >= 2 && n <= 16 && k::mxtc_gemv(w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), M0.main_proj.w.as<uint8_t>(), M0.main_proj.s.as<uint8_t>(), n, dim, K,
+                                w.mx.as<bf16>(), st_)))
+    k::gemm_bs(w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), M0.main_proj.w.as<uint8_t>(), M0.main_proj.s.as<uint8_t>(), false, n, dim, K,
+               w.mx.as<bf16>(), nullptr, st_);
   k::rmsnorm(w.mx.as<bf16>(), M0.main_norm.as<bf16>(), c.norm_eps, n, dim, w.mx.as<bf16>(), st_);
   k::act_quant_fp8(w.mx.as<bf16>(), n, dim, w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), st_);
   for (int i = 0; i < n; ++i) w.mpos_h[i] = (int32_t)(pos0 + i);
   for (int s = 0; s < model_.n_mtp(); ++s) {
     const AttnWeights& A = model_.mtp(s).L.attn;
-    k::gemm_bs(w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), A.wkv.w.as<uint8_t>(), A.wkv.s.as<uint8_t>(), false, n, D, dim, w.kv.as<bf16>(), nullptr, st_);
+    if (!(n <= 16 && k::mxtc_gemv(w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), A.wkv.w.as<uint8_t>(), A.wkv.s.as<uint8_t>(), n, D, dim, w.kv.as<bf16>(), st_)))
+      k::gemm_bs(w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), A.wkv.w.as<uint8_t>(), A.wkv.s.as<uint8_t>(), false, n, D, dim, w.kv.as<bf16>(), nullptr, st_);
     k::rmsnorm(w.kv.as<bf16>(), A.kv_norm.as<bf16>(), c.norm_eps, n, D, w.kv.as<bf16>(), st_);
     k::rope_last(w.kv.as<bf16>(), n, 1, D, rd, model_.rope_window(), w.mpos_d, false, st_);
     k::act_quant_fp8_roundtrip(w.kv.as<bf16>(), n, D, st_);
@@ -6602,14 +6622,17 @@ void Runtime::mtp_sync_batch(std::vector<Seq*>& seqs, int M) {
   const MtpWeights& M0 = model_.mtp(0);
   for (int m = 0; m < M; ++m) HIVE_CHECK(!seqs[m]->mtp_ring.empty(), "seq without mtp rings");
   k::act_quant_fp8(w.mh.as<bf16>(), M, K, w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), st_);
-  k::gemm_bs(w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), M0.main_proj.w.as<uint8_t>(), M0.main_proj.s.as<uint8_t>(), false, M, dim, K,
-             w.mx.as<bf16>(), nullptr, st_);
+  if (!(M >= 2 && M <= 16 && k::mxtc_gemv(w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), M0.main_proj.w.as<uint8_t>(), M0.main_proj.s.as<uint8_t>(), M, dim, K,
+                                w.mx.as<bf16>(), st_)))
+    k::gemm_bs(w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), M0.main_proj.w.as<uint8_t>(), M0.main_proj.s.as<uint8_t>(), false, M, dim, K,
+               w.mx.as<bf16>(), nullptr, st_);
   k::rmsnorm(w.mx.as<bf16>(), M0.main_norm.as<bf16>(), c.norm_eps, M, dim, w.mx.as<bf16>(), st_);
   k::act_quant_fp8(w.mx.as<bf16>(), M, dim, w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), st_);
   for (int s = 0; s < model_.n_mtp(); ++s) {
     const AttnWeights& A = model_.mtp(s).L.attn;
     for (int m = 0; m < M; ++m) w.mringp_h[s][m] = seqs[m]->mtp_ring[s].as<bf16>();
-    k::gemm_bs(w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), A.wkv.w.as<uint8_t>(), A.wkv.s.as<uint8_t>(), false, M, D, dim, w.kv.as<bf16>(), nullptr, st_);
+    if (!(M <= 16 && k::mxtc_gemv(w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), A.wkv.w.as<uint8_t>(), A.wkv.s.as<uint8_t>(), M, D, dim, w.kv.as<bf16>(), st_)))
+      k::gemm_bs(w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), A.wkv.w.as<uint8_t>(), A.wkv.s.as<uint8_t>(), false, M, D, dim, w.kv.as<bf16>(), nullptr, st_);
     k::rmsnorm(w.kv.as<bf16>(), A.kv_norm.as<bf16>(), c.norm_eps, M, D, w.kv.as<bf16>(), st_);
     k::rope_last(w.kv.as<bf16>(), M, 1, D, rd, model_.rope_window(), w.pos_d, false, st_);
     k::act_quant_fp8_roundtrip(w.kv.as<bf16>(), M, D, st_);
@@ -6629,7 +6652,10 @@ void Runtime::mtp_attention(Seq& seq, int s, int B, int64_t pos0, int filled) {
   const float2* freqs = model_.rope_window();
   (void)pos0;
   if (fuse_) {
-    (k::decode_gemv2_on() ? k::gemv2_q_proj : k::fused_q_proj)(w.xn.as<bf16>(), dim, A.wq_a.w.as<uint8_t>(), A.wq_a.s.as<uint8_t>(), A.wq_a.N, A.q_norm.as<bf16>(), c.norm_eps, A.wq_b.w.as<uint8_t>(),
+    if (!k::mxtc_q_proj(w.xn.as<bf16>(), dim, A.wq_a.w.as<uint8_t>(), A.wq_a.s.as<uint8_t>(), A.wq_a.N, A.q_norm.as<bf16>(), c.norm_eps,
+                        A.wq_b.w.as<uint8_t>(), A.wq_b.s.as<uint8_t>(), H, D, rd, freqs, w.pos_d, B, w.qr.as<bf16>(), w.qrn.as<bf16>(),
+                        w.q.as<bf16>(), w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), w.qrq.as<uint8_t>(), w.qrs.as<uint8_t>(), w.counters.as<int>() + 0, st_))
+    (k::decode_attn2_on() ? k::attn2_q_proj : k::decode_gemv2_on() ? k::gemv2_q_proj : k::fused_q_proj)(w.xn.as<bf16>(), dim, A.wq_a.w.as<uint8_t>(), A.wq_a.s.as<uint8_t>(), A.wq_a.N, A.q_norm.as<bf16>(), c.norm_eps, A.wq_b.w.as<uint8_t>(),
                     A.wq_b.s.as<uint8_t>(), H, D, rd, freqs, w.pos_d, B, w.qr.as<bf16>(), w.qrn.as<bf16>(), w.q.as<bf16>(), nullptr, nullptr,
                     w.counters.as<int>() + 0, st_);
     k::fused_kv_proj(w.xn.as<bf16>(), dim, A.wkv.w.as<uint8_t>(), A.wkv.s.as<uint8_t>(), D, A.kv_norm.as<bf16>(), c.norm_eps, rd, freqs, w.pos_d, B,
@@ -6659,7 +6685,9 @@ void Runtime::mtp_attention(Seq& seq, int s, int B, int64_t pos0, int filled) {
   const int G = c.o_groups, sub = H * D / G, R = c.o_lora_rank;
   (k::decode_gemv2_on() ? k::gemv2_bf16_fp8_grouped : k::gemv_bf16_fp8_grouped)(w.o.as<bf16>(), H * D, A.wo_a_q.w.as<uint8_t>(), A.wo_a_q.s.as<uint8_t>(), B, G, R, sub, w.og.as<bf16>(), st_);
   if (fuse_) {
-    (k::decode_gemv2_on() ? k::gemv2_quantin : k::fused_gemv_quantin)(w.og.as<bf16>(), G * R, A.wo_b.w.as<uint8_t>(), A.wo_b.s.as<uint8_t>(), B, dim, w.attn_out.as<bf16>(), st_);
+    if (!(B >= 2 && k::mxtc_gemv_quantin(w.og.as<bf16>(), G * R, A.wo_b.w.as<uint8_t>(), A.wo_b.s.as<uint8_t>(), B, dim, w.attn_out.as<bf16>(),
+                              w.ogq.as<uint8_t>(), w.ogs.as<uint8_t>(), st_)))
+    (k::decode_attn2_on() ? k::attn2_gemv_quantin : k::decode_gemv2_on() ? k::gemv2_quantin : k::fused_gemv_quantin)(w.og.as<bf16>(), G * R, A.wo_b.w.as<uint8_t>(), A.wo_b.s.as<uint8_t>(), B, dim, w.attn_out.as<bf16>(), st_);
   } else {
   k::act_quant_fp8(w.og.as<bf16>(), B, G * R, w.ogq.as<uint8_t>(), w.ogs.as<uint8_t>(), st_);
   k::gemm_bs(w.ogq.as<uint8_t>(), w.ogs.as<uint8_t>(), A.wo_b.w.as<uint8_t>(), A.wo_b.s.as<uint8_t>(), false, B, dim, G * R, w.attn_out.as<bf16>(), nullptr, st_);
@@ -6734,6 +6762,11 @@ void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std
   if (sampled) for (int i = 0; i < B; ++i) cand_it_h_[i] = 1.f / sd->temperature;   // mapped: row_max_sumexp reads it on the device
   for (int i = 0; i < B; ++i) {
     k::markov_gather(Wl.markov_embed.as<bf16>(), w.dids.as<int32_t>() + i, rank, w.membed.as<bf16>() + (size_t)i * rank, st_);
+    if (!sampled && opt_.dump_dir.empty()) {
+      k::markov_add_bias_argmax(w.logits_b.as<float>() + (size_t)i * V, Wl.markov_head.as<bf16>(), w.membed.as<bf16>() + (size_t)i * rank, V, rank,
+                                w.dids.as<int32_t>() + i + 1, st_);
+      continue;
+    }
     k::markov_add_bias(w.logits_b.as<float>() + (size_t)i * V, Wl.markov_head.as<bf16>(), w.membed.as<bf16>() + (size_t)i * rank, V, rank, st_);
     if (!sampled) { k::argmax_rows(w.logits_b.as<float>() + (size_t)i * V, 1, V, w.dids.as<int32_t>() + i + 1, st_); continue; }
     // sampled draft: candidates + the row to the host, one draw under the request's rule, the token back to the device for the next row's bias
@@ -6896,6 +6929,7 @@ void Runtime::attention_verify_dev(const LayerWeights& L, int l, int M, int Tmax
     a.ring_ptrs = w.ringp_d;
     // R3 HIVE_DECODE_TOPK2: union buffer of the split top-k = iscore_f (the fused path uses bf16 scores, so this buffer is free — with HIVE_IDX_F32 this branch is not taken)
     a.scratch = w.iscore_f.p; a.scratch_bytes = w.iscore_f.n;
+    a.quant_out = true;
     // ↑ identical text to the D2 argument fill in attention_decode_dev (compared by tools/test_verify_fused_cpu.py); ↓ verify mode only
     a.vgrp = w.vgrp_d;
     // HIVE_VERIFY_TAB_DEV: the front's first kernel also stages the ring pointers, and the verify compressor and ring write read the device row table
@@ -6908,6 +6942,9 @@ void Runtime::attention_verify_dev(const LayerWeights& L, int l, int M, int Tmax
     pmark("attn.sparse");
   }
   if (!front_done) {
+  if (!k::mxtc_q_proj(w.xn.as<bf16>(), dim, A.wq_a.w.as<uint8_t>(), A.wq_a.s.as<uint8_t>(), A.wq_a.N, A.q_norm.as<bf16>(), c.norm_eps,
+                      A.wq_b.w.as<uint8_t>(), A.wq_b.s.as<uint8_t>(), H, D, rd, freqs, w.pos_d, M, w.qr.as<bf16>(), w.qrn.as<bf16>(),
+                      w.q.as<bf16>(), w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), w.qrq.as<uint8_t>(), w.qrs.as<uint8_t>(), w.counters.as<int>() + 0, st_))
   (k::decode_attn2_on() ? k::attn2_q_proj : k::decode_gemv2_on() ? k::gemv2_q_proj : k::fused_q_proj)(w.xn.as<bf16>(), dim, A.wq_a.w.as<uint8_t>(), A.wq_a.s.as<uint8_t>(), A.wq_a.N, A.q_norm.as<bf16>(), c.norm_eps, A.wq_b.w.as<uint8_t>(),
                   A.wq_b.s.as<uint8_t>(), H, D, rd, freqs, w.pos_d, M, w.qr.as<bf16>(), w.qrn.as<bf16>(), w.q.as<bf16>(), w.qrq.as<uint8_t>(),
                   w.qrs.as<uint8_t>(), w.counters.as<int>() + 0, st_);
@@ -7015,10 +7052,12 @@ void Runtime::attention_verify_dev(const LayerWeights& L, int l, int M, int Tmax
   pmark("attn.sparse");
   }  // !front_done (Q2)
   {
-    k::rope_last_quant(w.o.as<bf16>(), M, H, D, 0, nullptr, nullptr, false, st_);  // reference act_quant(o) before wo_a (see attention()) — rd 0 = quantize only
+    if (!front_done) k::rope_last_quant(w.o.as<bf16>(), M, H, D, 0, nullptr, nullptr, false, st_);  // reference act_quant(o) before wo_a (fused into dec_attn3 when front_done)
     const int G = c.o_groups, sub = H * D / G, R = c.o_lora_rank;
     (k::decode_gemv2_on() ? k::gemv2_bf16_fp8_grouped : k::gemv_bf16_fp8_grouped)(w.o.as<bf16>(), H * D, A.wo_a_q.w.as<uint8_t>(), A.wo_a_q.s.as<uint8_t>(), M, G, R, sub, w.og.as<bf16>(), st_);
   }
+  if (!(M >= 2 && k::mxtc_gemv_quantin(w.og.as<bf16>(), c.o_groups * c.o_lora_rank, A.wo_b.w.as<uint8_t>(), A.wo_b.s.as<uint8_t>(), M, dim,
+                            w.attn_out.as<bf16>(), w.ogq.as<uint8_t>(), w.ogs.as<uint8_t>(), st_)))
   (k::decode_attn2_on() ? k::attn2_gemv_quantin : k::decode_gemv2_on() ? k::gemv2_quantin : k::fused_gemv_quantin)(w.og.as<bf16>(), c.o_groups * c.o_lora_rank, A.wo_b.w.as<uint8_t>(), A.wo_b.s.as<uint8_t>(), M, dim, w.attn_out.as<bf16>(), st_);
   // (3) the ring is written after attention (each row into its own sequence's ring and position) — every row has read before a later row of the same sequence overwrites the oldest cell of an earlier row's window
   //   (the Q2 fused front already wrote it after attention with the same kernel — never written twice)
@@ -7109,8 +7148,12 @@ void Runtime::verify_decode(std::vector<VerifyPart>& parts, std::vector<float>& 
   };
   dov_->mark(dov_->slot(nL, 0), DecodeOverlap::kPre, st_);
   run_graph(nL, M, 0, head_body);
-  logits_rows.resize((size_t)M * c.vocab);
-  CUDA_CHECK(cudaMemcpyAsync(logits_rows.data(), w.logits_b.p, (size_t)M * c.vocab * 4, cudaMemcpyDeviceToHost, st_));
+  if (verify_logits_) {
+    logits_rows.resize((size_t)M * c.vocab);
+    CUDA_CHECK(cudaMemcpyAsync(logits_rows.data(), w.logits_b.p, (size_t)M * c.vocab * 4, cudaMemcpyDeviceToHost, st_));
+  } else {
+    logits_rows.clear();
+  }
   for (const VPart& vp : vparts_) {
     vp.seq->tokens.insert(vp.seq->tokens.end(), w.ids_h + vp.row0, w.ids_h + vp.row0 + vp.M);
     vp.seq->pos += vp.M;
@@ -7142,6 +7185,7 @@ void Runtime::rollback_batch(const std::vector<int>& n_keep) {
   for (size_t p = 0; p < vparts_.size(); ++p) HIVE_CHECK(n_keep[p] >= 1 && n_keep[p] <= vparts_[p].M, "rollback range");
   struct Clear { Runtime* r; ~Clear() { r->vparts_.clear(); r->vseqs_.clear(); r->v_M_ = 0; } } clr{this};
   const int L = c.n_layers, D = c.head_dim;
+  const bool batch_sync = vparts_.size() > 1 && opt_.dump_dir.empty() && v_M_ >= 1 && v_M_ <= w.mh_rows;
   for (size_t p = 0; p < vparts_.size(); ++p) {
     const VPart& vp = vparts_[p];
     Seq& seq = *vp.seq;
@@ -7162,9 +7206,46 @@ void Runtime::rollback_batch(const std::vector<int>& n_keep) {
                                  seq.comp_state_kv[l].as<float>(), seq.comp_state_score[l].as<float>(), st_);
       }
     }
-    // mtp_sync_seq passes row positions through a mapped table (mpos_h) — overwrite it only after the previous part's kernels have read it
-    if (p > 0) CUDA_CHECK(cudaStreamSynchronize(st_));
-    mtp_sync_seq(seq, vp.pos0, nk, vp.row0);
+    if (!batch_sync) {
+      // mtp_sync_seq passes row positions through a mapped table (mpos_h) — overwrite it only after the previous part's kernels have read it
+      if (p > 0) CUDA_CHECK(cudaStreamSynchronize(st_));
+      mtp_sync_seq(seq, vp.pos0, nk, vp.row0);
+    }
+  }
+  if (batch_sync) {
+    // One main_proj + wkv pass across all v_M_ rows (reads 78.6 MB main_proj once instead of P times with P-1 syncs), then writes only each part's accepted [0, nk) rows.
+    const int dim = c.dim, rd = c.rd, win = c.window, K = ntgt_ * dim, M = v_M_;
+    const MtpWeights& M0 = model_.mtp(0);
+    for (const VPart& vp : vparts_) {
+      HIVE_CHECK(!vp.seq->mtp_ring.empty(), "seq without mtp rings");
+      for (int i = 0; i < vp.M; ++i) w.mpos_h[vp.row0 + i] = (int32_t)(vp.pos0 + i);
+    }
+    k::act_quant_fp8(w.mh.as<bf16>(), M, K, w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), st_);
+    if (!(M >= 2 && M <= 16 && k::mxtc_gemv(w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), M0.main_proj.w.as<uint8_t>(), M0.main_proj.s.as<uint8_t>(), M, dim, K,
+                                  w.mx.as<bf16>(), st_)))
+      k::gemm_bs(w.mhq.as<uint8_t>(), w.mhs.as<uint8_t>(), M0.main_proj.w.as<uint8_t>(), M0.main_proj.s.as<uint8_t>(), false, M, dim, K,
+                 w.mx.as<bf16>(), nullptr, st_);
+    k::rmsnorm(w.mx.as<bf16>(), M0.main_norm.as<bf16>(), c.norm_eps, M, dim, w.mx.as<bf16>(), st_);
+    k::act_quant_fp8(w.mx.as<bf16>(), M, dim, w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), st_);
+    for (int s = 0; s < model_.n_mtp(); ++s) {
+      const AttnWeights& A = model_.mtp(s).L.attn;
+      if (!(M <= 16 && k::mxtc_gemv(w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), A.wkv.w.as<uint8_t>(), A.wkv.s.as<uint8_t>(), M, D, dim, w.kv.as<bf16>(), st_)))
+        k::gemm_bs(w.xq.as<uint8_t>(), w.xs.as<uint8_t>(), A.wkv.w.as<uint8_t>(), A.wkv.s.as<uint8_t>(), false, M, D, dim, w.kv.as<bf16>(), nullptr, st_);
+      k::rmsnorm(w.kv.as<bf16>(), A.kv_norm.as<bf16>(), c.norm_eps, M, D, w.kv.as<bf16>(), st_);
+      k::rope_last(w.kv.as<bf16>(), M, 1, D, rd, model_.rope_window(), w.mpos_d, false, st_);
+      k::act_quant_fp8_roundtrip(w.kv.as<bf16>(), M, D, st_);
+      for (size_t p = 0; p < vparts_.size(); ++p) {
+        const VPart& vp = vparts_[p];
+        k::ring_write(w.kv.as<bf16>() + (size_t)vp.row0 * D, n_keep[p], D, win, vp.pos0, vp.seq->mtp_ring[s].as<bf16>(), st_);
+      }
+    }
+    for (size_t p = 0; p < vparts_.size(); ++p) {
+      const VPart& vp = vparts_[p];
+      const int nk = n_keep[p];
+      CUDA_CHECK(cudaMemcpyAsync(vp.seq->mtp_hidden.p, w.mh.as<bf16>() + (size_t)(vp.row0 + nk - 1) * K, (size_t)K * 2, cudaMemcpyDeviceToDevice, st_));
+      vp.seq->mtp_hidden_valid = true;
+      vp.seq->mtp_pos = vp.pos0 + nk - 1;
+    }
   }
   CUDA_CHECK(cudaStreamSynchronize(st_));
 }

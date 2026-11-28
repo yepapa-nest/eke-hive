@@ -45,6 +45,7 @@ add_library(hive_core STATIC
   src/kernels/attn_decode_fused.cu
   src/kernels/gemv_decode.cu
   src/kernels/decode_attn2.cu
+  src/kernels/decode_mxtc.cu
   src/kernels/decode_attn3.cu
   src/kernels/decode_longctx.cu
   src/kernels/hc_decode_fused.cu
@@ -217,6 +218,9 @@ target_link_libraries(test_decode_gemv hive_core)
 # HIVE_DECODE_ATTN2: new router, q_b, wo_b and shared-expert kernels vs the previous ones (real layer shapes, M 1/3/4/8, bit comparison + µs and GB/s with L2 flushed, layer chain eager/graph)
 add_executable(test_decode_attn2 tests/test_decode_attn2.cu)
 target_link_libraries(test_decode_attn2 hive_core)
+
+add_executable(test_decode_mxtc tests/test_decode_mxtc.cu)
+target_link_libraries(test_decode_mxtc hive_core)
 # HIVE_DECODE_ROUTER3/SPARSE3/QKV3/HCMIX3: new router, sparse attention, q_a‖kv and hc mix kernels vs the serving kernels (M 1/4/8, context 4K/32K/128K, bit comparison + µs with L2 flushed, layer chain as graph)
 add_executable(test_decode_attn3 tests/test_decode_attn3.cu)
 target_link_libraries(test_decode_attn3 hive_core)

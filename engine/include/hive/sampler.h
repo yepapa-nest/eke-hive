@@ -28,11 +28,11 @@ struct ByProbDesc {
 };
 
 // Host sampling: temperature → top_k → top_p → min_p → multinomial
-inline int32_t sample(std::vector<float>& logits, float temperature, float top_p, int top_k, float min_p, std::mt19937_64& rng) {
-  const int V = (int)logits.size();
-  if (temperature <= 0.f) return (int32_t)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+inline int32_t sample(const float* logits, int V, float temperature, float top_p, int top_k, float min_p, std::mt19937_64& rng) {
+  if (V <= 0 || !logits) return 0;
+  if (temperature <= 0.f) return (int32_t)(std::max_element(logits, logits + V) - logits);
   float mx = -INFINITY;
-  for (float v : logits) mx = std::max(mx, v);
+  for (int i = 0; i < V; ++i) mx = std::max(mx, logits[i]);
   // No nucleus and no top-k (top_p ≥ 1 or unset, top_k ≤ 0): the remaining rule needs no ordering — min_p keeps p_i ≥ min_p·p_max, i.e.
   //   e_i = exp((l_i − max)/T) ≥ min_p (e_max = 1), and the multinomial draw over the kept mass is order-free. One pass instead of building and
   //   fully sorting 129K pairs: the 1024 candidates never reach the mass 1.0 that "no top_p" asks for, so that sort ran for every token.
@@ -48,7 +48,7 @@ inline int32_t sample(std::vector<float>& logits, float temperature, float top_p
       e[i] = (min_p > 0.f && x < min_p) ? 0.f : x;
       sum += e[i];
     }
-    if (!(sum > 0)) return (int32_t)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    if (!(sum > 0)) return (int32_t)(std::max_element(logits, logits + V) - logits);
     std::uniform_real_distribution<double> U(0.0, sum);
     const double r = U(rng);
     double c = 0;
@@ -82,6 +82,9 @@ inline int32_t sample(std::vector<float>& logits, float temperature, float top_p
   for (int i = 0; i < keep; ++i) { c += p[i].first; if (r <= c) return p[i].second; }
   return p[keep - 1].second;
 }
+inline int32_t sample(const std::vector<float>& logits, float temperature, float top_p, int top_k, float min_p, std::mt19937_64& rng) {
+  return sample(logits.data(), (int)logits.size(), temperature, top_p, top_k, min_p, rng);
+}
 
 // Apply the same rule (temperature → top_k → top_p → min_p → multinomial) within the GPU-selected candidates (top NC values and
 // indices + row max and Σexp). Removes the cost of the host partial sort over 129K (~1 ms per row, 6 rows for MTP verification).
@@ -93,11 +96,12 @@ struct Cands {
   int32_t argmax = -1;
   bool valid = false;
 };
-inline int32_t sample_cands(const Cands& c, std::vector<float>& full_logits, float temperature, float top_p, int top_k, float min_p, std::mt19937_64& rng) {
-  if (!c.valid) return sample(full_logits, temperature, top_p, top_k, min_p, rng);
+inline int32_t sample_cands(const Cands& c, const float* full_logits, int V, float temperature, float top_p, int top_k, float min_p, std::mt19937_64& rng) {
+  if (!full_logits) V = 0;
+  if (!c.valid) return sample(full_logits, V, temperature, top_p, top_k, min_p, rng);
   if (temperature <= 0.f) return c.argmax;
   const int NC = (int)c.idx.size();
-  if (top_k > NC) return sample(full_logits, temperature, top_p, top_k, min_p, rng);
+  if (top_k > NC) return sample(full_logits, V, temperature, top_p, top_k, min_p, rng);
   if (top_k <= 0 && !(top_p > 0.f && top_p < 1.f)) {
     // No nucleus: two stages over the GPU's numbers — e_i = exp((l_i − mx)·it) with mx, it and c.sum = Σ_V e_i the device computed for this row.
     //   Draw u in [0, c.sum): below the candidates' mass the token is a candidate (picked in candidate order); above it, a token outside the
@@ -107,13 +111,12 @@ inline int32_t sample_cands(const Cands& c, std::vector<float>& full_logits, flo
     //   the full pass. Measured 2026-10-24 (DeepSeek production deployment, temperature 1.0 · top_p 1.0, HIVE_PROFILE step-host): after the
     //   order-free full pass the verify steps still spent 2.27 ms per step sampling their rows (0.70 ms per row at V 129,280).
     const float it = 1.f / temperature;
-    const int V = (int)full_logits.size();
     double ec = 0, emin = INFINITY;
     int nvalid = 0;
     for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { const double e = expf((c.val[i] - c.mx) * it); ec += e; emin = std::min(emin, e); ++nvalid; }
     const bool all_in = nvalid >= V;
     if (min_p > 0.f) {
-      if (!(all_in || emin < (double)min_p)) return sample(full_logits, temperature, top_p, top_k, min_p, rng);
+      if (!(all_in || emin < (double)min_p)) return sample(full_logits, V, temperature, top_p, top_k, min_p, rng);
       double tot = 0;
       for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { const double e = expf((c.val[i] - c.mx) * it); if (e >= (double)min_p) tot += e; }
       if (!(tot > 0)) return c.argmax;
@@ -124,7 +127,7 @@ inline int32_t sample_cands(const Cands& c, std::vector<float>& full_logits, flo
       for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { const double e = expf((c.val[i] - c.mx) * it); if (e < (double)min_p) continue; cum += e; last = c.idx[i]; if (r <= cum) return c.idx[i]; }
       return last;
     }
-    if (!(ec > 0) || !std::isfinite(c.sum) || nvalid == 0) return sample(full_logits, temperature, top_p, top_k, min_p, rng);
+    if (!(ec > 0) || !std::isfinite(c.sum) || nvalid == 0) return sample(full_logits, V, temperature, top_p, top_k, min_p, rng);
     const double total = std::max((double)c.sum, ec);  // fp32 rounding can leave c.sum a hair below the candidates' own sum: no mass outside then
     std::uniform_real_distribution<double> U(0.0, total);
     const double u = U(rng);
@@ -160,7 +163,7 @@ inline int32_t sample_cands(const Cands& c, std::vector<float>& full_logits, flo
   double mass = 0;
   for (int i = 0; i < cand; ++i) mass += p[i].first;
   const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;
-  if (top_k <= 0 && mass < need) return sample(full_logits, temperature, top_p, top_k, min_p, rng);  // mass outside the candidates is needed — full path
+  if (top_k <= 0 && mass < need) return sample(full_logits, V, temperature, top_p, top_k, min_p, rng);  // mass outside the candidates is needed — full path
   p.resize(cand);
   int keep = cand;
   if (min_p > 0.f) { float thr = p[0].first * min_p; int k2 = 0; while (k2 < keep && p[k2].first >= thr) ++k2; keep = std::max(1, k2); }
@@ -171,6 +174,9 @@ inline int32_t sample_cands(const Cands& c, std::vector<float>& full_logits, flo
   double r = U(rng), cum = 0;
   for (int i = 0; i < keep; ++i) { cum += p[i].first; if (r <= cum) return p[i].second; }
   return p[keep - 1].second;
+}
+inline int32_t sample_cands(const Cands& c, const std::vector<float>& full_logits, float temperature, float top_p, int top_k, float min_p, std::mt19937_64& rng) {
+  return sample_cands(c, full_logits.data(), (int)full_logits.size(), temperature, top_p, top_k, min_p, rng);
 }
 // Seed: a seed derived only from the clock (`seed ? seed : (uint64_t)now_ms()`) gave requests received in the same millisecond
 //   (batched prefill admit_batch accepts several requests in one loop) the same seed = the same random stream — parallel

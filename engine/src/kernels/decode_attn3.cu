@@ -642,22 +642,38 @@ constexpr int S3AD = 512;
 __device__ __forceinline__ uint32_t s3_pack2bf(float a, float b) {
   return (uint32_t)__bfloat16_as_ushort(f2bf(a)) | ((uint32_t)__bfloat16_as_ushort(f2bf(b)) << 16);
 }
+template <bool QUANT_OUT>
 __device__ __forceinline__ void s3_store_o_pair(bf16* __restrict__ orow_base, int d0, float v0, float v1, int D, int rd, const float2* __restrict__ rope_freqs,
-                                                int pos) {  // same as attn_decode_fused.cu store_o_pair
+                                                int pos) {  // same as attn_decode_fused.cu store_o_pair (+ optional bit-identical rope_last_quant rd=0)
+  float a, b;
   if (rope_freqs && d0 >= D - rd) {
     const int half = rd / 2, p = (d0 - (D - rd)) >> 1;
     float2 f = rope_freqs[(size_t)pos * half + p];
     f.y = -f.y;
-    const float a = bf2f(f2bf(v0)), b = bf2f(f2bf(v1));
-    orow_base[d0] = f2bf(a * f.x - b * f.y);
-    orow_base[d0 + 1] = f2bf(a * f.y + b * f.x);
+    const float r0 = bf2f(f2bf(v0)), r1 = bf2f(f2bf(v1));
+    a = bf2f(f2bf(r0 * f.x - r1 * f.y));
+    b = bf2f(f2bf(r0 * f.y + r1 * f.x));
   } else {
-    orow_base[d0] = f2bf(v0);
-    orow_base[d0 + 1] = f2bf(v1);
+    a = bf2f(f2bf(v0));
+    b = bf2f(f2bf(v1));
   }
+  if constexpr (QUANT_OUT) {
+    // 16 consecutive threads hold 32 consecutive dims [32*blk .. 32*blk+31] (d0 = tid * 2, S3T = 256, S3AD = 512) -> exact half-warp block.
+    float amax = fmaxf(fabsf(a), fabsf(b));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, 1e-4f);
+    const float sc = e8m0_to_f32(f32_ceil_pow2_e8m0(amax * kFp8MaxInv3));
+    a = e4m3_to_f32(f32_to_e4m3(fminf(fmaxf(a / sc, -448.f), 448.f))) * sc;
+    b = e4m3_to_f32(f32_to_e4m3(fminf(fmaxf(b / sc, -448.f), 448.f))) * sc;
+  }
+  orow_base[d0] = f2bf(a);
+  orow_base[d0 + 1] = f2bf(b);
 }
 struct S3Raw { uint4 a, b; };  // bf16 key: 32B · compressed key: a.x/a.y = 8B of nibbles, a.z = scale byte
-template <int G>
+template <int G, bool QUANT_OUT>
 __global__ void __launch_bounds__(S3T, 2) dec_attn3_kernel(const bf16* __restrict__ q, int H, const DecRow* __restrict__ tab, const bf16* __restrict__ chunk,
                                                            int chunk_len, int win, const int32_t* __restrict__ idx, int idx_stride,
                                                            const float* __restrict__ sink, float scale, int S, int cmax, bf16* __restrict__ o,
@@ -825,7 +841,7 @@ __global__ void __launch_bounds__(S3T, 2) dec_attn3_kernel(const bf16* __restric
     for (int g = 0; g < G; ++g) {
       const int h = h0 + g;
       const float denom = stat[g][1] + expf(sink[h] - mxg[g]);
-      s3_store_o_pair(o + ((size_t)m * H + h) * S3AD, d0, a0[g] / denom, a1[g] / denom, S3AD, rd, rope_freqs, rpos);
+      s3_store_o_pair<QUANT_OUT>(o + ((size_t)m * H + h) * S3AD, d0, a0[g] / denom, a1[g] / denom, S3AD, rd, rope_freqs, rpos);
     }
     return;
   }
@@ -861,7 +877,7 @@ __global__ void __launch_bounds__(S3T, 2) dec_attn3_kernel(const bf16* __restric
       const float* pp = pacc + (base + ss) * S3AD + d0;
       b0 = fmaf(scs[g][ss], __ldcg(pp), b0); b1 = fmaf(scs[g][ss], __ldcg(pp + 1), b1);
     }
-    s3_store_o_pair(o + ((size_t)m * H + h0 + g) * S3AD, d0, b0 / stat[g][1], b1 / stat[g][1], S3AD, rd, rope_freqs, rpos);
+    s3_store_o_pair<QUANT_OUT>(o + ((size_t)m * H + h0 + g) * S3AD, d0, b0 / stat[g][1], b1 / stat[g][1], S3AD, rd, rope_freqs, rpos);
   }
 }
 
@@ -1006,9 +1022,15 @@ bool attn3_sparse(const DecAttnArgs& a, int G, cudaStream_t st) {
   const float scale = 1.0f / sqrtf((float)a.D);
 #define A3_SPARSE(GG)                                                                                                                            \
   do {                                                                                                                                           \
-    (void)a3_occupancy(dec_attn3_kernel<GG>, S3T, smem);                                                                                        \
-    dec_attn3_kernel<GG><<<grid, S3T, smem, st>>>(a.q, H, a.tab, a.kv, M, a.win, a.idx, a.idx_stride, a.sink, scale, S, cmax, a.o, a.pacc, a.pm, a.ps, \
-                                                  a.freqs, a.rd, a.attn_cnt);                                                                    \
+    if (a.quant_out) {                                                                                                                           \
+      (void)a3_occupancy(dec_attn3_kernel<GG, true>, S3T, smem);                                                                                 \
+      dec_attn3_kernel<GG, true><<<grid, S3T, smem, st>>>(a.q, H, a.tab, a.kv, M, a.win, a.idx, a.idx_stride, a.sink, scale, S, cmax, a.o,       \
+                                                          a.pacc, a.pm, a.ps, a.freqs, a.rd, a.attn_cnt);                                        \
+    } else {                                                                                                                                     \
+      (void)a3_occupancy(dec_attn3_kernel<GG, false>, S3T, smem);                                                                                \
+      dec_attn3_kernel<GG, false><<<grid, S3T, smem, st>>>(a.q, H, a.tab, a.kv, M, a.win, a.idx, a.idx_stride, a.sink, scale, S, cmax, a.o,      \
+                                                           a.pacc, a.pm, a.ps, a.freqs, a.rd, a.attn_cnt);                                       \
+    }                                                                                                                                            \
   } while (0)
   switch (G) {
     case 8: A3_SPARSE(8); break;
