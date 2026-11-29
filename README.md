@@ -343,6 +343,16 @@ yourself; they are not part of this repository. Licenses as stated in each relea
 
 Details and what is measured vs. estimated: [docs/requirements.md](docs/requirements.md).
 
+### RTX PRO 6000 Blackwell Linux host notes
+
+On Linux with the NVIDIA open kernel modules (`580+` branches), Blackwell workstation GPUs can hit `Xid 79 (GPU has fallen off the bus)` / `Xid 154 (Node Reboot Required)` on sharp idle-to-compute transitions (`P8 180 MHz` to peak boost; tracked upstream under NVIDIA bug `6426268` and `NVIDIA/open-gpu-kernel-modules` `#1151` / `#1495`). Recovery requires a cold power cycle. To avoid `P8` drop-offs and boost spikes on 24/7 servers:
+
+- Disable runtime dynamic power management (`options nvidia NVreg_DynamicPowerManagement=0x00` in `/etc/modprobe.d/` and rebuild initramfs) and PCIe ASPM (`pcie_aspm=off` on the kernel command line).
+- Keep persistence mode enabled (`nvidia-smi -pm 1`) and bound the SM clock range at boot (for example, `nvidia-smi -i 0 -pl 450` and `nvidia-smi -i 0 -lgc 1800,2600`; memory clock stays at `13,365 MHz`).
+- Measured on DeepSeek-V4.1-Flash (`bench_chat.py`, greedy): `450 W` + `-lgc 1800,2600` showed no throughput loss vs. `600 W` unlocked (`c1 85.7` · `c2 107.9` · `c4 123.0` · `c8 172.2` · `c16 172.2 tok/s`; long-prompt TTFT `4.82 / 5.64 / 4.55 s` for `17.2K / 42.8K / 56.0K` tokens, compared with `600 W` unlocked `83.1 / 102.8 / 117.3 / 167.0 / 170.6 tok/s`).
+
+Step-by-step host commands and persistence setup: [docs/install.md](docs/install.md#rtx-pro-6000-blackwell-linux-stability-settings).
+
 ## Quick start
 
 ```bash
