@@ -16,6 +16,38 @@ The steps are the same for both models apart from the checkpoint (step 2) and th
 - The daemon pins hundreds of GB of RAM. The scripts run the container with `--ulimit memlock=-1:-1`; if you run
   the binaries yourself, raise `memlock` for that user.
 
+### RTX PRO 6000 Blackwell Linux stability settings
+
+On Linux with the NVIDIA open kernel modules (`580+` branches), Blackwell GPUs (including RTX PRO 6000 Blackwell) have an upstream GSP/power-transition issue (NVIDIA bug `6426268`; `NVIDIA/open-gpu-kernel-modules` `#1151`, `#1495`) where abrupt transitions from deep idle (`P8`, `180 MHz`) into peak boost (`~2,880 MHz`) can trigger `Xid 79 (GPU has fallen off the bus)` followed by `Xid 154 (Node Reboot Required)`. A warm reboot does not re-enumerate the card; a full cold power cycle is required.
+
+On our reference RTX PRO 6000 Blackwell host, applying the three mitigations below eliminated `Xid 79` across repeated cold-start canary runs, idle-to-burst multi-chunk prefill stress cycles, and full `bench_chat.py` runs:
+
+1. **Disable runtime dynamic power management (D3/GC6):**
+
+   ```bash
+   printf 'options nvidia NVreg_DynamicPowerManagement=0x00\n' | sudo tee /etc/modprobe.d/nvidia-xid-mitigation.conf
+   sudo update-initramfs -u -k "$(uname -r)"
+   ```
+
+2. **Disable PCIe ASPM** by adding `pcie_aspm=off` to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` and running `sudo update-grub`, then cold-rebooting. Verify after boot with `cat /proc/cmdline` and `grep DynamicPowerManagement /proc/driver/nvidia/params` (`0`).
+
+3. **Keep persistence mode on and bound the SM clock range at every boot** (`-pl` and `-lgc` are volatile across reboots, so run them in a `systemd` oneshot unit ordered `Before=` your inference service):
+
+   ```bash
+   sudo nvidia-smi -i 0 -pm 1
+   sudo nvidia-smi -i 0 -pl 450
+   sudo nvidia-smi -i 0 -lgc 1800,2600
+   ```
+
+   Locking SM clocks to `1800,2600 MHz` keeps the card in `P1` (avoiding `P8` `180 MHz` drops and `~2,880 MHz` transient boost jumps) while leaving memory clocks untouched (`13,365 MHz`). Because hybrid MoE decode is primarily VRAM-bandwidth and CPU-expert bound, locking SM clocks within this band did not reduce throughput on DeepSeek-V4.1-Flash (`bench_chat.py`, greedy, same build):
+
+   | Setting | c1 | c2 | c4 | c8 | c16 | 17K / 42K / 54K TTFT |
+   | --- | ---: | ---: | ---: | ---: | ---: | --- |
+   | `600 W`, unlocked clocks | 83.1 | 102.8 | 117.3 | 167.0 | 170.6 | *(4.90 / 7.49 / 9.59 s, earlier build)* |
+   | `450 W` + `-lgc 1800,2600` (`DPM=0`, `pcie_aspm=off`) | **85.7** | **107.9** | **123.0** | **172.2** | **172.2** | **4.82 / 5.64 / 4.55 s** |
+
+   *(On platforms with PCIe BAR allocation issues under older BIOSes, `pci=realloc` may also be needed alongside `pcie_aspm=off`.)*
+
 ## 2. Checkpoint
 
 DeepSeek-V4.1-Flash:
