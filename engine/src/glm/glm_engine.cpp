@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Eke Hive Authors
 #include "hive/glm/glm_engine.h"
 #include "hive/decode_handshake.h"
+#include "hive/decode_mxtc.h"
+#include "hive/glm/mxfp8.h"
 
 #include <algorithm>
 #include <chrono>
@@ -132,6 +134,8 @@ GlmEngine::GlmEngine(GlmModel& m, GlmExperts& x, int max_chunk) : m_(m), ex_(x),
   }
   CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
   blas_.set_stream(stream_);
+  if (const char* v = getenv("HIVE_GLM_KV_FP8")) kv_fp8_ = *v && strcmp(v, "0") != 0;
+  if (kv_fp8_) HIVE_CHECK(c_.kv_lora == kDsaLat, "GLM FP8 KV requires a 512-value latent");
   kv_base_ = max_chunk;
   if (const char* v = getenv("HIVE_GLM_KV_BASE")) { const long long x = atoll(v); if (x >= 0 && *v) kv_base_ = x; }
   if (const char* v = getenv("HIVE_GLM_KV_STEP")) { const long long x = atoll(v); if (x > 0) kv_step_ = x; }
@@ -160,10 +164,18 @@ GlmEngine::GlmEngine(GlmModel& m, GlmExperts& x, int max_chunk) : m_(m), ex_(x),
   al(mlp_out_f32_, R * H * 4); al(mlp_out_, R * H * 2); al(sh_gu_, R * 2 * c_.moe_inter * 2); al(sh_y_, R * c_.moe_inter * 2);
   al(dense_gu_, R * 2 * c_.dense_inter * 2); al(dense_y_, R * c_.dense_inter * 2);
   al(router_logits_, R * 2 * c_.n_routed * 4); al(router_ids_, R * c_.n_act * 4); al(router_w_, R * c_.n_act * 4);
-  al(deq_, std::max<size_t>({(size_t)c_.dense_inter * H, (size_t)c_.n_heads * c_.qk_head * c_.q_lora, (size_t)H * c_.n_heads * c_.v_head}) * 2);
+  size_t deq_elements = std::max<size_t>({(size_t)c_.dense_inter * H, (size_t)c_.n_heads * c_.qk_head * c_.q_lora,
+                                        (size_t)H * c_.n_heads * c_.v_head});
+  for (int l = 0; l < n_gpu_; ++l) {
+    const Mat& qkv = m_.layer(l).kda_w.qkv;
+    if (qkv.mxfp8) deq_elements = std::max(deq_elements, size_t(qkv.out) * qkv.in);
+  }
+  al(deq_, deq_elements * 2);
   ws_bytes_ = std::max({kda_workspace_bytes(max_chunk), dsa_select_ws_bytes(max_chunk, 262144), dsa_attention_ws_bytes(max_chunk),
                         dsa_select_decode_ws_bytes(8, 262144), dsa_attention_decode_ws_bytes(8)});
   al(ws_, ws_bytes_);
+  const int mx_k = std::max({c_.hidden * 2, c_.dense_inter, c_.kda_heads * c_.kda_dim, c_.n_heads * c_.v_head, c_.q_lora});
+  al(mx_decode_ws_, k::mxtc_w8a16_workspace_bytes(16, mx_k));
   al(logits_dev_, (size_t)64 * c_.vocab * 4); al(final_x_, 64 * H * 2); al(final_xn_, 64 * H * 2);
   // layer-major prefill buffers for up to tiles × max_chunk rows (HIVE_GLM_PREFILL_TILES, default 4; 1 = off)
   tiles_ = std::max(1, getenv("HIVE_GLM_PREFILL_TILES") ? atoi(getenv("HIVE_GLM_PREFILL_TILES")) : 4);
@@ -185,8 +197,14 @@ GlmEngine::GlmEngine(GlmModel& m, GlmExperts& x, int max_chunk) : m_(m), ex_(x),
     fprintf(stderr, "[glm] layer-major prefill: up to %zu rows per call (%d blocks of %d) · %.2f GiB\n", RA, tiles_, max_chunk,
             (double)(hall_.n + xnall_.n + outall_.n + postall_.n + comball_.n + rlog_all_.n + rids_all_.n + rw_all_.n) / 1073741824.0);
   }
+  if (const char* dir = dflash2_dir()) {
+    HIVE_CHECK(!m_.mtp(), "DFlash2 must replace the NextN weights at model load");
+    HIVE_CHECK(c_.hidden == 4096 && c_.vocab == 154880 && c_.n_layers == 45, "DFlash2 requires the GLM-5.3-Flash target");
+    dflash2_ = std::make_unique<DFlash2>(dir, stream_, max_chunk);
+  }
   // MTP (HIVE_GLM_MTP_K drafts per step, default 3; 0 = off) — needs the NextN layer (GlmModel load_mtp + FP8 experts)
   mtp_k_ = m_.mtp() ? (getenv("HIVE_GLM_MTP_K") ? std::max(0, std::min(7, atoi(getenv("HIVE_GLM_MTP_K")))) : 3) : 0;
+  if (dflash2_) { mtp_k_ = dflash2_max_drafts(); alloc_snapshots(1); }
   if (m_.mtp()) {
     al(fx_, R * H * 2); al(fh_, R * H * 2);
     CUDA_CHECK(cudaMallocHost(&mtp_emb_pin_, R * H * 2));
@@ -196,7 +214,10 @@ GlmEngine::GlmEngine(GlmModel& m, GlmExperts& x, int max_chunk) : m_(m), ex_(x),
     alloc_snapshots(1);
     al(mtp_ids_d_, 16 * 4); al(mtp_conf_d_, 32 * 4);
     if (!one_f_.p) { one_f_.alloc(16); const float one = 1.f; CUDA_CHECK(cudaMemcpy(one_f_.p, &one, 4, cudaMemcpyHostToDevice)); }
-    mtp_moe_tab_ = glm_moe_fp8_table_create(m_.mtp()->experts.data()->data(), (int)m_.mtp()->experts.size(), c_.hidden, c_.moe_inter);
+    if (m_.mtp()->nvfp4) {
+      mtp_nv_arena_ = m_.mtp()->expert_arena.as<uint8_t>();
+      al(mtp_nv_pairs_, size_t(c_.n_act) * sizeof(MoePair));
+    } else mtp_moe_tab_ = glm_moe_fp8_table_create(m_.mtp()->experts.data()->data(), (int)m_.mtp()->experts.size(), c_.hidden, c_.moe_inter);
     if (const char* v = getenv("HIVE_GLM_MTP_LEND"); v && *v && strcmp(v, "0") != 0 && mtp_k_ > 0) {
       const char* mb = getenv("HIVE_MTP_BATCH");
       const MtpW& w = *m_.mtp();
@@ -230,7 +251,7 @@ GlmEngine::GlmEngine(GlmModel& m, GlmExperts& x, int max_chunk) : m_(m), ex_(x),
                         "drafts (≥ %.0f ms between switches; pinned copy kept)\n", lend_.bytes / 1073741824.0, lend_.lend_after, lend_.reclaim_after, lend_.gap_ms);
       }
     }
-    al(mtp_moe_ws_, glm_moe_fp8_ws_bytes(1, c_.n_act, c_.moe_inter));
+    al(mtp_moe_ws_, m_.mtp()->nvfp4 ? moe_decode_ws_bytes(c_.n_act, c_.hidden, c_.moe_inter) : glm_moe_fp8_ws_bytes(1, c_.n_act, c_.moe_inter));
     // the embedding table read by the draft chain on the device (embed_gather_dev): pin + map it (it stays in host RAM)
     CUDA_CHECK(cudaHostRegister(const_cast<bf16*>(m_.embed_host()), (size_t)c_.vocab * c_.hidden * 2, cudaHostRegisterMapped));
     // HIVE_GLM_DRAFT_VOCAB=FILE (little-endian int32 token ids, tools/build_draft_vocab.py; unset/""/"0" = whole vocabulary): the draft
@@ -259,6 +280,15 @@ GlmEngine::GlmEngine(GlmModel& m, GlmExperts& x, int max_chunk) : m_(m), ex_(x),
       }
     }
   }
+  const int kv_layers = (int)std::count_if(dsa_layer_.begin(), dsa_layer_.end(), [this](int l) { return l < n_gpu_; }) + (m_.mtp() ? 1 : 0);
+  const size_t row_c = dsa_latent_row_bytes(kv_fp8_);
+  const size_t row_all = row_c + (size_t)c_.index_dim * 2 * 2 + (size_t)c_.index_dim * 2 / c_.index_kpool;
+  const size_t saved_256k = (dsa_latent_row_bytes(false) - row_c) * kv_layers * 262144ull;
+  const size_t record = ex_.record_bytes();
+  fprintf(stderr, "[glm] kv_fp8=%d: latent %zu B/pos, total %zu B/pos/layer, %d GPU DSA caches (MTP %d); "
+                  "saved at 256K %.3f GiB (~%zu expert slots), at 1M %.3f GiB (~%zu slots), before VMM rounding\n",
+          (int)kv_fp8_, row_c, row_all, kv_layers, m_.mtp() ? 1 : 0, saved_256k / 1073741824.0, record ? saved_256k / record : 0,
+          4.0 * saved_256k / 1073741824.0, record ? 4 * saved_256k / record : 0);
   fprintf(stderr, "[glm] engine: chunk %d · work buffers ready (attention workspace %.0f MiB)\n", max_chunk, ws_bytes_ / 1048576.0);
 }
 
@@ -270,6 +300,7 @@ std::unique_ptr<GlmSeq> GlmEngine::new_seq(int64_t cap) {
 
 void GlmEngine::init_seq(GlmSeq& seq, int64_t cap) {
   GlmSeq* s = &seq;
+  s->kv_fp8 = kv_fp8_;
   s->cap = cap; s->device_bytes = 0; s->kv_tokens = 0;
   const size_t W = (size_t)c_.kda_heads * c_.kda_dim;
   s->conv.resize(n_kda_); s->state.resize(n_kda_);
@@ -284,16 +315,22 @@ void GlmEngine::init_seq(GlmSeq& seq, int64_t cap) {
   s->c.resize(n_dsa_); s->kI.resize(n_dsa_); s->gs.resize(n_dsa_); s->pooled.resize(n_dsa_); s->dsa.resize(n_dsa_);
   for (int i = 0; i < n_dsa_; ++i) {
     if (dsa_layer_of(i) >= n_gpu_) { s->dsa[i] = DsaSeqCache{nullptr, nullptr, nullptr, nullptr, (int)cap}; continue; }
-    s->c[i].reserve((size_t)cap * c_.kv_lora * 2); s->kI[i].reserve((size_t)cap * c_.index_dim * 2); s->gs[i].reserve((size_t)cap * c_.index_dim * 2);
+    s->c[i].reserve((size_t)cap * dsa_latent_row_bytes(s->kv_fp8)); s->kI[i].reserve((size_t)cap * c_.index_dim * 2); s->gs[i].reserve((size_t)cap * c_.index_dim * 2);
     s->pooled[i].reserve((size_t)(cap / c_.index_kpool + 1) * c_.index_dim * 2);
-    s->dsa[i] = DsaSeqCache{s->c[i].as<bf16>(), s->kI[i].as<bf16>(), s->gs[i].as<bf16>(), s->pooled[i].as<bf16>(), (int)cap};
+    s->dsa[i] = DsaSeqCache{s->kv_fp8 ? nullptr : s->c[i].as<bf16>(), s->kI[i].as<bf16>(), s->gs[i].as<bf16>(), s->pooled[i].as<bf16>(),
+                            (int)cap, s->kv_fp8 ? s->c[i].as<uint8_t>() : nullptr};
   }
   if (m_.mtp()) {
-    s->mtp_c.reserve((size_t)cap * c_.kv_lora * 2); s->mtp_kI.reserve((size_t)cap * c_.index_dim * 2); s->mtp_gs.reserve((size_t)cap * c_.index_dim * 2);
+    s->mtp_c.reserve((size_t)cap * dsa_latent_row_bytes(s->kv_fp8)); s->mtp_kI.reserve((size_t)cap * c_.index_dim * 2); s->mtp_gs.reserve((size_t)cap * c_.index_dim * 2);
     s->mtp_pooled.reserve((size_t)(cap / c_.index_kpool + 1) * c_.index_dim * 2);
-    s->mtp_cache = DsaSeqCache{s->mtp_c.as<bf16>(), s->mtp_kI.as<bf16>(), s->mtp_gs.as<bf16>(), s->mtp_pooled.as<bf16>(), (int)cap};
+    s->mtp_cache = DsaSeqCache{s->kv_fp8 ? nullptr : s->mtp_c.as<bf16>(), s->mtp_kI.as<bf16>(), s->mtp_gs.as<bf16>(), s->mtp_pooled.as<bf16>(),
+                                (int)cap, s->kv_fp8 ? s->mtp_c.as<uint8_t>() : nullptr};
     s->h_last.alloc((size_t)c_.hidden * 2);
     s->device_bytes += s->h_last.n;
+  }
+  if (dflash2_) {
+    s->dflash2 = std::make_unique<DFlash2State>();
+    s->dflash2->reserve(cap, dflash2_->config());
   }
   kv_reserve(*s, std::min<int64_t>(kv_base_, cap), false);
   reset_seq(*s);
@@ -304,11 +341,12 @@ size_t GlmEngine::kv_bytes(const GlmSeq& s, int64_t t) const {
   size_t n = 0;
   const size_t T = (size_t)t;
   for (size_t i = 0; i < s.c.size(); ++i)
-    if (s.c[i].n) n += cost(s.c[i], T * c_.kv_lora * 2) + cost(s.kI[i], T * c_.index_dim * 2) + cost(s.gs[i], T * c_.index_dim * 2) +
+    if (s.c[i].n) n += cost(s.c[i], T * dsa_latent_row_bytes(s.kv_fp8)) + cost(s.kI[i], T * c_.index_dim * 2) + cost(s.gs[i], T * c_.index_dim * 2) +
          cost(s.pooled[i], (T / c_.index_kpool + 1) * c_.index_dim * 2);
   if (s.h_last.p)
-    n += cost(s.mtp_c, T * c_.kv_lora * 2) + cost(s.mtp_kI, T * c_.index_dim * 2) + cost(s.mtp_gs, T * c_.index_dim * 2) +
+    n += cost(s.mtp_c, T * dsa_latent_row_bytes(s.kv_fp8)) + cost(s.mtp_kI, T * c_.index_dim * 2) + cost(s.mtp_gs, T * c_.index_dim * 2) +
          cost(s.mtp_pooled, (T / c_.index_kpool + 1) * c_.index_dim * 2);
+  if (s.dflash2) n += s.dflash2->grow_cost(t);
   return n;
 }
 
@@ -351,13 +389,14 @@ void GlmEngine::kv_reserve(GlmSeq& s, int64_t tokens, bool reclaim) {
   auto grow = [&](GrowBuf& b, size_t bytes) { ok = ok && b.ensure(bytes); };
   for (size_t i = 0; i < s.c.size(); ++i) {
     if (!s.c[i].n) continue;  // CPU-placed DSA layer
-    grow(s.c[i], T * c_.kv_lora * 2); grow(s.kI[i], T * c_.index_dim * 2); grow(s.gs[i], T * c_.index_dim * 2);
+    grow(s.c[i], T * dsa_latent_row_bytes(s.kv_fp8)); grow(s.kI[i], T * c_.index_dim * 2); grow(s.gs[i], T * c_.index_dim * 2);
     grow(s.pooled[i], (T / c_.index_kpool + 1) * c_.index_dim * 2);
   }
   if (s.h_last.p) {
-    grow(s.mtp_c, T * c_.kv_lora * 2); grow(s.mtp_kI, T * c_.index_dim * 2); grow(s.mtp_gs, T * c_.index_dim * 2);
+    grow(s.mtp_c, T * dsa_latent_row_bytes(s.kv_fp8)); grow(s.mtp_kI, T * c_.index_dim * 2); grow(s.mtp_gs, T * c_.index_dim * 2);
     grow(s.mtp_pooled, (T / c_.index_kpool + 1) * c_.index_dim * 2);
   }
+  if (s.dflash2) ok = s.dflash2->ensure(t) && ok;
   if (!ok) {
     kv_trim(s, s.kv_tokens);  // give back what this call mapped before failing (kv_tokens is still the old size)
     size_t fr = 0, tot = 0;
@@ -391,11 +430,12 @@ void GlmEngine::kv_trim(GlmSeq& s, int64_t tokens) {
   const size_t T = (size_t)std::max<int64_t>(tokens, 0);
   size_t freed = 0;
   for (size_t i = 0; i < s.c.size(); ++i)
-    freed += s.c[i].trim(T * c_.kv_lora * 2) + s.kI[i].trim(T * c_.index_dim * 2) + s.gs[i].trim(T * c_.index_dim * 2) +
+    freed += s.c[i].trim(T * dsa_latent_row_bytes(s.kv_fp8)) + s.kI[i].trim(T * c_.index_dim * 2) + s.gs[i].trim(T * c_.index_dim * 2) +
              s.pooled[i].trim((T / c_.index_kpool + 1) * c_.index_dim * 2);
   if (s.h_last.p)
-    freed += s.mtp_c.trim(T * c_.kv_lora * 2) + s.mtp_kI.trim(T * c_.index_dim * 2) + s.mtp_gs.trim(T * c_.index_dim * 2) +
+    freed += s.mtp_c.trim(T * dsa_latent_row_bytes(s.kv_fp8)) + s.mtp_kI.trim(T * c_.index_dim * 2) + s.mtp_gs.trim(T * c_.index_dim * 2) +
              s.mtp_pooled.trim((T / c_.index_kpool + 1) * c_.index_dim * 2);
+  if (s.dflash2) freed += s.dflash2->trim(tokens);
   s.kv_tokens = tokens;
   if (freed && !no_regrow_) ex_.regrow_cache(kv_headroom_);
 }
@@ -408,6 +448,7 @@ void GlmEngine::reset_seq(GlmSeq& s) {
   kv_trim(s, std::min<int64_t>(kv_base_, s.cap));  // a long conversation's KV goes back to the expert cache
   s.pos = 0; s.tokens.clear(); s.broken = false;
   s.h_last_valid = false; s.mtp_written = 0;
+  if (s.dflash2) s.dflash2->length = 0;
 }
 
 void GlmEngine::hc_pre_norm(const HcW& w, const DevBuf& norm_w, int rows) {
@@ -433,10 +474,68 @@ void GlmEngine::hc_pre_norm(const HcW& w, const DevBuf& norm_w, int rows) {
 }
 
 void GlmEngine::lin(const Mat& W, const bf16* A, int lda, int rows, bf16* C, int ldc) {
+  if (W.mxfp8) { lin_mx(W, A, lda, rows, C, nullptr, ldc); return; }
   if (!W.fp8) { gemm_into(blas_, A, lda, W.p(), C, ldc, rows, W.out, W.in); return; }
   if (rows <= 8) { fp8b_gemv(W.f8(), A, lda, rows, C, ldc, stream_); return; }
+  HIVE_CHECK(size_t(W.out) * W.in * 2 <= deq_.n, "GLM: FP8 prefill scratch too small");
   fp8b_dequant(W.f8(), deq_.as<bf16>(), stream_);
   gemm_into(blas_, A, lda, deq_.as<bf16>(), C, ldc, rows, W.out, W.in);
+}
+
+void GlmEngine::lin_mx(const Mat& W, const bf16* A, int lda, int rows, bf16* C, float* Cf, int ldc,
+                       const int32_t* weight_rows, int selected) {
+  static const bool native = !(getenv("HIVE_GLM_DECODE_MXTC") && strcmp(getenv("HIVE_GLM_DECODE_MXTC"), "0") == 0);
+  static const int min_m = getenv("HIVE_GLM_MXTC_MIN_M") ? std::clamp(atoi(getenv("HIVE_GLM_MXTC_MIN_M")), 1, 17) : 9;
+  const int N = selected > 0 ? selected : W.out, K = W.in;
+  const uint8_t *q = W.f8w.as<uint8_t>(), *sc = W.f8s.as<uint8_t>();
+  if (rows <= 16) {
+    if (native && rows >= min_m && k::mxtc_gemv_bf16in(A, lda, q, sc, rows, N, K, C, Cf, ldc, mx_decode_ws_.p, mx_decode_ws_.n, stream_, weight_rows)) return;
+    mxfp8_gemv(q, sc, N, K, A, lda, rows, C, Cf, ldc, stream_, weight_rows);
+    return;
+  }
+  HIVE_CHECK(!weight_rows, "GLM: selected MXFP8 rows are a decode-only operation");
+  // Reuse the prefill scratch one output-row tile at a time, including the much larger lm_head.
+  const int tile = int(std::min<size_t>(N, deq_.n / (size_t(K) * 2)));
+  HIVE_CHECK(tile > 0, "GLM: MXFP8 prefill scratch too small");
+  for (int n = 0; n < N; n += tile) {
+    const int count = std::min(tile, N - n);
+    cudaEvent_t start = nullptr, expanded = nullptr;
+    if (pf_) { start = pf_event(); CUDA_CHECK(cudaEventRecord(start, stream_)); }
+    mxfp8_dequant(q + size_t(n) * K, sc + size_t(n) * (K / 32), count, K, deq_.as<bf16>(), stream_);
+    if (pf_) {
+      expanded = pf_event(); CUDA_CHECK(cudaEventRecord(expanded, stream_));
+      pf_->mx_deq.push_back({start, expanded});
+      pf_->mx_bytes += size_t(count) * K * 33 / 32;
+    }
+    if (Cf) blas_.gemm_bf16_f32out_ld(A, lda, deq_.as<bf16>(), K, Cf + n, ldc, rows, count, K);
+    else gemm_into(blas_, A, lda, deq_.as<bf16>(), C + n, ldc, rows, count, K);
+    if (pf_) {
+      cudaEvent_t end = pf_event(); CUDA_CHECK(cudaEventRecord(end, stream_));
+      pf_->mx_gemm.push_back({expanded, end});
+    }
+  }
+}
+
+void GlmEngine::lin_f32(const Mat& W, const bf16* A, int lda, int rows, float* C, int ldc) {
+  if (W.mxfp8) { lin_mx(W, A, lda, rows, nullptr, C, ldc); return; }
+  const bf16* weights = W.p();
+  if (W.fp8) {
+    HIVE_CHECK(size_t(W.out) * W.in * 2 <= deq_.n, "GLM: FP8 projection scratch too small");
+    fp8b_dequant(W.f8(), deq_.as<bf16>(), stream_); weights = deq_.as<bf16>();
+  }
+  blas_.gemm_bf16_f32out_ld(A, lda, weights, W.in, C, ldc, rows, W.out, W.in);
+}
+
+DsaLayerW GlmEngine::dsa_weights(const DsaW& w) {
+  const Mat& m = w.kv_b;
+  const bf16* weights = m.p();
+  if (m.mxfp8 || m.fp8) {
+    HIVE_CHECK(size_t(m.out) * m.in * 2 <= deq_.n, "GLM: kv_b scratch too small");
+    if (m.mxfp8) mxfp8_dequant(m.f8w.as<uint8_t>(), m.f8s.as<uint8_t>(), m.out, m.in, deq_.as<bf16>(), stream_);
+    else fp8b_dequant(m.f8(), deq_.as<bf16>(), stream_);
+    weights = deq_.as<bf16>();
+  }
+  return DsaLayerW{weights, w.idx_ape.as<bf16>()};
 }
 
 // KDA verify snapshots for `parts` parts × kmax rows (conv window + recurrent state after each row but the last) and the pointer table
@@ -478,7 +577,14 @@ void GlmEngine::kda_layer(int l, GlmSeq* const* seqs, int M, int T, bool prefill
   const int H = c_.hidden, W = c_.kda_heads * c_.kda_dim, rows = prefill ? T : M;
   bf16* xn = xn_.as<bf16>();
   bf16* qkv = qkv_.as<bf16>();
-  const bool fast = dec_fast(prefill, rows) && w.f_a.out % 32 == 0 && w.g_a.out % 32 == 0;
+  const auto bf = [](const Mat& m) { return !m.fp8 && !m.mxfp8; };
+  const bool gates_fast = dec_fast(prefill, rows) && w.f_a.out % 32 == 0 && w.g_a.out % 32 == 0 &&
+      bf(w.f_a) && bf(w.f_b) && bf(w.g_a) && bf(w.g_b) && bf(w.b);
+  const bool fast = gates_fast && !w.qkv.mxfp8 && bf(w.q) && bf(w.k) && bf(w.v) && bf(w.o);
+  auto contiguous = [&](const Mat& m, const bf16* x, bf16* y) {
+    if (bf(m)) blas_.gemm_bf16(x, m.p(), y, rows, m.out, m.in);
+    else lin(m, x, m.in, rows, y, m.out);
+  };
   if (fast) {  // q|k|v|f_a|g_a|b in one launch, then f_b|g_b
     GemvSeg a[6] = {{w.q.p(), xn, qkv, W, H, H, 3 * W}, {w.k.p(), xn, qkv + W, W, H, H, 3 * W}, {w.v.p(), xn, qkv + 2 * W, W, H, H, 3 * W},
                     {w.f_a.p(), xn, fa_.as<bf16>(), w.f_a.out, H, H, w.f_a.out}, {w.g_a.p(), xn, ga_.as<bf16>(), w.g_a.out, H, H, w.g_a.out},
@@ -487,14 +593,25 @@ void GlmEngine::kda_layer(int l, GlmSeq* const* seqs, int M, int T, bool prefill
     GemvSeg b[2] = {{w.f_b.p(), fa_.as<bf16>(), gpre_.as<bf16>(), W, w.f_b.in, w.f_b.in, W}, {w.g_b.p(), ga_.as<bf16>(), gate_.as<bf16>(), W, w.g_b.in, w.g_b.in, W}};
     glm_gemv_bf16_multi(b, 2, rows, stream_);
   } else {
-  gemm_into(blas_, xn, H, w.q.p(), qkv, 3 * W, rows, W, H);
-  gemm_into(blas_, xn, H, w.k.p(), qkv + W, 3 * W, rows, W, H);
-  gemm_into(blas_, xn, H, w.v.p(), qkv + 2 * W, 3 * W, rows, W, H);
-  blas_.gemm_bf16(xn, w.f_a.p(), fa_.as<bf16>(), rows, w.f_a.out, H);
-  blas_.gemm_bf16(fa_.as<bf16>(), w.f_b.p(), gpre_.as<bf16>(), rows, W, w.f_b.in);
-  blas_.gemm_bf16(xn, w.g_a.p(), ga_.as<bf16>(), rows, w.g_a.out, H);
-  blas_.gemm_bf16(ga_.as<bf16>(), w.g_b.p(), gate_.as<bf16>(), rows, W, w.g_b.in);
-  blas_.gemm_bf16(xn, w.b.p(), beta_.as<bf16>(), rows, c_.kda_heads, H);
+    if (w.qkv.mxfp8) lin(w.qkv, xn, H, rows, qkv, 3 * W);
+    else {
+      lin(w.q, xn, H, rows, qkv, 3 * W);
+      lin(w.k, xn, H, rows, qkv + W, 3 * W);
+      lin(w.v, xn, H, rows, qkv + 2 * W, 3 * W);
+    }
+    if (gates_fast) {
+      GemvSeg a[3] = {{w.f_a.p(), xn, fa_.as<bf16>(), w.f_a.out, H, H, w.f_a.out},
+                      {w.g_a.p(), xn, ga_.as<bf16>(), w.g_a.out, H, H, w.g_a.out},
+                      {w.b.p(), xn, beta_.as<bf16>(), c_.kda_heads, H, H, c_.kda_heads}};
+      glm_gemv_bf16_multi(a, 3, rows, stream_);
+      GemvSeg b[2] = {{w.f_b.p(), fa_.as<bf16>(), gpre_.as<bf16>(), W, w.f_b.in, w.f_b.in, W},
+                      {w.g_b.p(), ga_.as<bf16>(), gate_.as<bf16>(), W, w.g_b.in, w.g_b.in, W}};
+      glm_gemv_bf16_multi(b, 2, rows, stream_);
+    } else {
+      contiguous(w.f_a, xn, fa_.as<bf16>()); contiguous(w.f_b, fa_.as<bf16>(), gpre_.as<bf16>());
+      contiguous(w.g_a, xn, ga_.as<bf16>()); contiguous(w.g_b, ga_.as<bf16>(), gate_.as<bf16>());
+      contiguous(w.b, xn, beta_.as<bf16>());
+    }
   }
   prof_mark(&st_.ms_kda_proj);
   KdaParams p{w.conv_w.as<float>(), w.A_log.as<float>(), w.dt_bias.as<float>(), w.o_norm.as<bf16>()};
@@ -537,7 +654,7 @@ void GlmEngine::kda_layer(int l, GlmSeq* const* seqs, int M, int T, bool prefill
   }
   prof_mark(&st_.ms_kda_core);
   if (fast) { GemvSeg o{w.o.p(), kda_out_.as<bf16>(), attn_.as<bf16>(), H, W, W, H}; glm_gemv_bf16_multi(&o, 1, rows, stream_); }
-  else blas_.gemm_bf16(kda_out_.as<bf16>(), w.o.p(), attn_.as<bf16>(), rows, H, W);
+  else contiguous(w.o, kda_out_.as<bf16>(), attn_.as<bf16>());
 }
 
 void GlmEngine::dsa_layer(int l, GlmSeq* const* seqs, int M, int T, bool prefill) {
@@ -550,28 +667,37 @@ void GlmEngine::dsa_layer(int l, GlmSeq* const* seqs, int M, int T, bool prefill
   lin(w.kv_a, xn, H, rows, ckv_.as<bf16>(), c_.kv_lora);
   rmsnorm(ckv_.as<bf16>(), w.kv_a_norm.as<bf16>(), c_.rms_eps, rows, c_.kv_lora, cn_.as<bf16>(), stream_);
   const bool fast = dec_fast(prefill, rows);
-  if (fast) {  // indexer projections wq_b (from q_resid) | wk | kpool gate (from xn) in one launch
+  if (fast && !w.idx_wq_b.mxfp8 && !w.idx_wk.mxfp8 && !w.idx_gate.mxfp8 &&
+      !w.idx_wq_b.fp8 && !w.idx_wk.fp8 && !w.idx_gate.fp8) {  // indexer projections wq_b (from q_resid) | wk | kpool gate (from xn) in one launch
     GemvSeg sg[3] = {{w.idx_wq_b.p(), qres_.as<bf16>(), qI_.as<bf16>(), w.idx_wq_b.out, c_.q_lora, c_.q_lora, w.idx_wq_b.out},
                      {w.idx_wk.p(), xn, kI_raw_.as<bf16>(), c_.index_dim, H, H, c_.index_dim},
                      {w.idx_gate.p(), xn, gs_.as<bf16>(), c_.index_dim, H, H, c_.index_dim}};
     glm_gemv_bf16_multi(sg, 3, rows, stream_);
-  } else {
+  } else if (!w.idx_wq_b.mxfp8 && !w.idx_wk.mxfp8 && !w.idx_gate.mxfp8 &&
+             !w.idx_wq_b.fp8 && !w.idx_wk.fp8 && !w.idx_gate.fp8) {
     blas_.gemm_bf16(qres_.as<bf16>(), w.idx_wq_b.p(), qI_.as<bf16>(), rows, w.idx_wq_b.out, c_.q_lora);
     blas_.gemm_bf16(xn, w.idx_wk.p(), kI_raw_.as<bf16>(), rows, c_.index_dim, H);
     blas_.gemm_bf16(xn, w.idx_gate.p(), gs_.as<bf16>(), rows, c_.index_dim, H);
+  } else {
+    lin(w.idx_wq_b, qres_.as<bf16>(), c_.q_lora, rows, qI_.as<bf16>(), w.idx_wq_b.out);
+    lin(w.idx_wk, xn, H, rows, kI_raw_.as<bf16>(), c_.index_dim);
+    lin(w.idx_gate, xn, H, rows, gs_.as<bf16>(), c_.index_dim);
   }
   layernorm(kI_raw_.as<bf16>(), w.idx_k_norm_w.as<bf16>(), w.idx_k_norm_b.as<bf16>(), 1e-6f, rows, c_.index_dim, kI_.as<bf16>(), stream_);
   // head weights as weights_proj(x) — the DSA selection kernels apply the 32^-0.5 head scale themselves (dsa.cu score_kernel)
-  blas_.gemm_bf16_f32out(xn, w.idx_weights.p(), wI_.as<float>(), rows, c_.index_heads, H);
-  DsaLayerW dw{w.kv_b.p(), w.idx_ape.as<bf16>()};
+  lin_f32(w.idx_weights, xn, H, rows, wI_.as<float>(), c_.index_heads);
+  const DsaLayerW dw = dsa_weights(w);
   const int di = dsa_index_[l];
   const int qI_w = c_.index_heads * c_.index_dim, q_w = c_.n_heads * c_.qk_head, out_w = c_.n_heads * c_.v_head, sel_w = c_.index_topk + 3;
   if (prefill) {
     GlmSeq& s = *seqs[0];
     dsa_append(dw, s.dsa[di], (int)s.pos, T, cn_.as<bf16>(), kI_.as<bf16>(), gs_.as<bf16>(), stream_);
     dsa_select(s.dsa[di], (int)s.pos, T, qI_.as<bf16>(), wI_.as<float>(), idx_.as<int32_t>(), ws_.p, ws_bytes_, stream_);
-    dsa_attention(dw, s.dsa[di], (int)s.pos, T, q_.as<bf16>(), idx_.as<int32_t>(), dsa_out_.as<bf16>(), ws_.p, ws_bytes_, stream_);
-  } else if (fast) {  // batched decode: row table for this DSA layer was uploaded once for the step (forward)
+    // Projection scratch is dead here unless a legacy quantized kv_b still uses it.
+    const bool scratch_free = !w.kv_b.fp8 && !w.kv_b.mxfp8;
+    dsa_attention(dw, s.dsa[di], (int)s.pos, T, q_.as<bf16>(), idx_.as<int32_t>(), dsa_out_.as<bf16>(), ws_.p, ws_bytes_, stream_,
+                  scratch_free ? deq_.p : nullptr, scratch_free ? deq_.n : 0);
+  } else if (fast || (verify_ && kv_fp8_)) {  // FP8 verify also needs the consecutive positions when fused projections are off
     const DsaDecodeRow* dr = dsa_rows_h_ + (size_t)di * 8;  // pinned host table (UVA)
     dsa_append_decode(dw, dr, M, cn_.as<bf16>(), kI_.as<bf16>(), gs_.as<bf16>(), stream_);
     dsa_select_decode(dr, M, dsa_max_ctx_, qI_.as<bf16>(), wI_.as<float>(), idx_.as<int32_t>(), ws_.p, ws_bytes_, stream_);
@@ -579,11 +705,12 @@ void GlmEngine::dsa_layer(int l, GlmSeq* const* seqs, int M, int T, bool prefill
   } else {
     for (int m = 0; m < M; ++m) {
       GlmSeq& s = *seqs[m];
-      dsa_append(dw, s.dsa[di], (int)s.pos, 1, cn_.as<bf16>() + (size_t)m * c_.kv_lora, kI_.as<bf16>() + (size_t)m * c_.index_dim,
+      const int pos = (int)s.pos + (dflash2_ && verify_ ? vrow_off_[m] : 0);
+      dsa_append(dw, s.dsa[di], pos, 1, cn_.as<bf16>() + (size_t)m * c_.kv_lora, kI_.as<bf16>() + (size_t)m * c_.index_dim,
                  gs_.as<bf16>() + (size_t)m * c_.index_dim, stream_);
-      dsa_select(s.dsa[di], (int)s.pos, 1, qI_.as<bf16>() + (size_t)m * qI_w, wI_.as<float>() + (size_t)m * c_.index_heads,
+      dsa_select(s.dsa[di], pos, 1, qI_.as<bf16>() + (size_t)m * qI_w, wI_.as<float>() + (size_t)m * c_.index_heads,
                  idx_.as<int32_t>() + (size_t)m * sel_w, ws_.p, ws_bytes_, stream_);
-      dsa_attention(dw, s.dsa[di], (int)s.pos, 1, q_.as<bf16>() + (size_t)m * q_w, idx_.as<int32_t>() + (size_t)m * sel_w,
+      dsa_attention(dw, s.dsa[di], pos, 1, q_.as<bf16>() + (size_t)m * q_w, idx_.as<int32_t>() + (size_t)m * sel_w,
                     dsa_out_.as<bf16>() + (size_t)m * out_w, ws_.p, ws_bytes_, stream_);
     }
   }
@@ -655,7 +782,12 @@ void GlmEngine::mlp_layer(int l, int rows, bool prefill) {
   if (!L.moe) {
     const int I = c_.dense_inter;
     bf16* gu = dense_gu_.as<bf16>();
-    if (dec_fast(prefill, rows)) {
+    if (!L.dense.nvfp4) {
+      lin(L.dense.proj[0], xn, H, rows, gu, 2 * I);
+      lin(L.dense.proj[1], xn, H, rows, gu + I, 2 * I);
+      swiglu_rows(gu, rows, I, c_.swiglu_limit, dense_y_.as<bf16>(), stream_);
+      lin(L.dense.proj[2], dense_y_.as<bf16>(), I, rows, attn_.as<bf16>(), H);
+    } else if (dec_fast(prefill, rows)) {
       glm_dense_nvfp4_decode(m_.dense_mat(l, 0), m_.dense_mat(l, 1), m_.dense_mat(l, 2), xn, H, rows, c_.swiglu_limit, dense_y_.as<bf16>(), attn_.as<bf16>(), H, stream_);
     } else if (rows <= 4) {  // (nvfp4_gemv stages rows·12288 bf16 of the down input in ≤ 96 KB shared memory)
       // NVFP4 gemv: fp32 outputs → bf16 (reuse mlp_out_f32_ as scratch)
@@ -850,6 +982,7 @@ void GlmEngine::sample_report(int rows, const GlmForwardStats& s0, const GlmCach
 
 void GlmEngine::forward(GlmSeq* const* seqs, int M, const int32_t* ids, int T, bool prefill, float* logits_host, bool all_logits) {
   const int H = c_.hidden, rows = prefill ? T : M;
+  auto capture = dflash2_ ? dflash2_->capture(rows, [this](size_t n) { make_room(n); }) : DFlash2::CaptureLease{};
   int64_t pos_before[8] = {};
   if (prefill) pos_before[0] = seqs[0]->pos; else for (int m = 0; m < M && m < 8; ++m) pos_before[m] = seqs[m]->pos;
   const double t0 = now_ms();
@@ -892,7 +1025,7 @@ void GlmEngine::forward(GlmSeq* const* seqs, int M, const int32_t* ids, int T, b
     for (int d2 = 0; d2 < n_dsa_; ++d2)
       for (int m = 0; m < M; ++m) {
         const DsaSeqCache& sc = seqs[m]->dsa[d2];
-        dsa_rows_h_[(size_t)d2 * 8 + m] = DsaDecodeRow{sc.c, sc.kI, sc.gs, sc.pooled, (int)seqs[m]->pos + (verify_ ? vrow_off_[m] : 0)};
+        dsa_rows_h_[(size_t)d2 * 8 + m] = DsaDecodeRow{sc.c, sc.kI, sc.gs, sc.pooled, (int)seqs[m]->pos + (verify_ ? vrow_off_[m] : 0), sc.c_fp8};
       }
     for (int m = 0; m < M; ++m) dsa_max_ctx_ = std::max<int>(dsa_max_ctx_, (int)seqs[m]->pos + 1 + (verify_ ? vrow_off_[m] : 0));
 
@@ -920,6 +1053,8 @@ void GlmEngine::forward(GlmSeq* const* seqs, int M, const int32_t* ids, int T, b
                                 c_.rms_eps, c_.hc_eps, c_.sinkhorn_iters, mixes_.as<float>(), rsq_.as<float>(), pre_.as<float>(), post_.as<float>(),
                                 comb_.as<float>(), x_.as<bf16>(), xn_.as<bf16>(), hc_sync_.as<int>(), stream_, l == 0 ? nullptr : attn_.as<bf16>());
     else hc_pre_norm(L.hc_attn, L.in_norm, rows);
+    // Fused hc_pre has just materialized the completed output of layer l - 1.
+    if (capture && fast && l > 0) dflash2_->capture_layer(*capture.data, l - 1, hb(), rows);
     prof_mark(&st_.ms_hc);
     if (L.kda) { kda_layer(l, seqs, M, T, prefill); prof_mark(&st_.ms_kda); }
     else { dsa_layer(l, seqs, M, T, prefill); prof_mark(&st_.ms_dsa); }
@@ -939,17 +1074,18 @@ void GlmEngine::forward(GlmSeq* const* seqs, int M, const int32_t* ids, int T, b
     else hc_post_apply(rows);
     prof_mark(&st_.ms_hc);
     if (sample_) CUDA_CHECK(cudaEventRecord(dh_[l].end, stream_));
+    if (capture && (!fast || l + 1 == n_run)) dflash2_->capture_layer(*capture.data, l, hb(), rows);
     if (stream && l >= n_gpu_) stream_end(l, *seqs[0], T);
     if (layer_hook) { CUDA_CHECK(cudaStreamSynchronize(stream_)); layer_hook(l, hb(), rows); }
     if (prefill && layer_boundary && l + 1 < n_run) layer_boundary(l);
   }
-  if (cpu_ && !stream) cpu_tail(seqs, M, T, prefill);
+  if (cpu_ && !stream) cpu_tail(seqs, M, T, prefill, capture.data.get());
   if (sample_) CUDA_CHECK(cudaEventRecord(dh_head_, stream_));
   // head: mean over streams → norm → lm_head (only the rows whose logits are needed)
   const int r0 = all_logits ? 0 : rows - 1, nr = all_logits ? rows : 1;
   HIVE_CHECK(nr <= 64, "logits rows");
   const bf16* head_in;
-  if (mtp_on()) {  // MTP needs the final normed hidden of every row (its entries pair h_j with the next token)
+  if (nextn_on()) {  // MTP needs the final normed hidden of every row (its entries pair h_j with the next token)
     hc_stream_mean(hb(), rows, c_.hc, H, fx_.as<bf16>(), stream_);
     rmsnorm(fx_.as<bf16>(), m_.final_norm().as<bf16>(), c_.rms_eps, rows, H, fh_.as<bf16>(), stream_);
     head_in = fh_.as<bf16>() + (size_t)r0 * H;
@@ -958,7 +1094,7 @@ void GlmEngine::forward(GlmSeq* const* seqs, int M, const int32_t* ids, int T, b
     rmsnorm(final_x_.as<bf16>(), m_.final_norm().as<bf16>(), c_.rms_eps, nr, H, final_xn_.as<bf16>(), stream_);
     head_in = final_xn_.as<bf16>();
   }
-  blas_.gemm_bf16_f32out(head_in, m_.lm_head().p(), logits_dev_.as<float>(), nr, c_.vocab, H);
+  head_logits(head_in, nr, logits_dev_.as<float>());
   if (logits_host) CUDA_CHECK(cudaMemcpyAsync(logits_host, logits_dev_.p, (size_t)nr * c_.vocab * 4, cudaMemcpyDeviceToHost, stream_));
   if (sample_) CUDA_CHECK(cudaEventRecord(dh_done_, stream_));
   CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -974,7 +1110,8 @@ void GlmEngine::forward(GlmSeq* const* seqs, int M, const int32_t* ids, int T, b
               probe_gpu_[0] / probe_n_[0], probe_host_[0] / probe_n_[0], probe_n_[0]);
   }
   if (!prefill) ++st_.steps;
-  if (mtp_on()) mtp_after_forward(seqs, M, ids, T, prefill, pos_before);
+  if (nextn_on()) mtp_after_forward(seqs, M, ids, T, prefill, pos_before);
+  if (capture) dflash2_after_forward(*capture.data, seqs, M, T, prefill);
   if (prefill) { seqs[0]->pos += T; seqs[0]->tokens.insert(seqs[0]->tokens.end(), ids, ids + T); }
   else for (int m = 0; m < M; ++m) { seqs[m]->pos += 1; seqs[m]->tokens.push_back(ids[m]); }
   st_.ms_total += now_ms() - t0;
@@ -984,7 +1121,7 @@ void GlmEngine::forward(GlmSeq* const* seqs, int M, const int32_t* ids, int T, b
 //   n_gpu_..n_layers−1 (KDA / DSA state in each sequence's CpuSeq, routed experts on the expert store's CPU pool) and the streams come back for
 //   the head. Rows: prefill = T consecutive positions of seqs[0]; decode = one per sequence; verify = the parts' rows (KDA snapshots per part,
 //   restored in rollback_batch).
-void GlmEngine::cpu_tail(GlmSeq* const* seqs, int M, int T, bool prefill) {
+void GlmEngine::cpu_tail(GlmSeq* const* seqs, int M, int T, bool prefill, DFlash2::Capture* capture) {
   const double t0 = now_ms();
   const int rows = prefill ? T : M;
   const size_t HC = (size_t)c_.hc * c_.hidden, n = (size_t)rows * HC;
@@ -1006,6 +1143,16 @@ void GlmEngine::cpu_tail(GlmSeq* const* seqs, int M, int T, bool prefill) {
     for (int m = 0; m < M; ++m) { cs[m] = seqs[m]->cpu.get(); pos[m] = seqs[m]->pos + (verify_ ? vrow_off_[m] : 0); }
     if (verify_) for (const VPart& vp : vparts_) parts.push_back(vp.M);
   }
+  auto previous_hook = std::move(cpu_->layer_hook);
+  struct RestoreHook {
+    cpu::GlmCpuEngine& cpu; std::function<void(int, const float*, int)> hook;
+    ~RestoreHook() { cpu.layer_hook = std::move(hook); }
+  } restore{*cpu_, std::move(previous_hook)};
+  if (capture) cpu_->layer_hook = [&, this](int layer, const float* h, int n) {
+    dflash2_->capture_cpu(*capture, layer, h, n);
+    if (restore.hook) restore.hook(layer, h, n);
+  };
+  else cpu_->layer_hook = restore.hook;
   cpu_->run_layers(cs.data(), pos.data(), rows, tail_h_.data(), prefill, parts.empty() ? nullptr : parts.data(), (int)parts.size());
   for (size_t i = 0; i < n; ++i) tail_pin_[i] = f2bf(tail_h_[i]);   // values are bf16 already: exact
   CUDA_CHECK(cudaMemcpyAsync(hb(), tail_pin_, n * 2, cudaMemcpyHostToDevice, stream_));
@@ -1036,6 +1183,7 @@ void GlmEngine::stream_begin(int l, GlmSeq& s, int T) {
     if (need) make_room(need);
     HIVE_CHECK(s_c_.ensure((size_t)P * c_.kv_lora * 2) && s_kI_.ensure((size_t)P * c_.index_dim * 2) && s_gs_.ensure((size_t)P * c_.index_dim * 2) &&
                    s_pool_.ensure((size_t)(P / c_.index_kpool + 1) * c_.index_dim * 2), "GLM stream: no VRAM for the streamed layer's DSA rows");
+    // CPU-owned caches and their transient GPU staging retain BF16, independent of kv_fp8_.
     const cpu::CpuSeq::Dsa& d = cs.dsa[di];
     auto up = [&](GrowBuf& g, const std::vector<uint16_t>& v, size_t n) {
       n = std::min(n, v.size());
@@ -1114,6 +1262,8 @@ void GlmEngine::prefill(GlmSeq& s, const int32_t* ids, int T, float* logits_last
     ~Scope() {
       e.pf_ = prev; e.ex_.set_prefill_moe(prev_moe);
       for (auto& v : fr.attn) for (auto& [a, b] : v) { e.pf_ev_free_.push_back(a); e.pf_ev_free_.push_back(b); }
+      for (auto& [a, b] : fr.mx_deq) { e.pf_ev_free_.push_back(a); e.pf_ev_free_.push_back(b); }
+      for (auto& [a, b] : fr.mx_gemm) e.pf_ev_free_.push_back(b);  // a is the matching dequant end event
     }
   } scope{*this, fr, pf_, ex_.prefill_moe()};
   pf_ = &fr; ex_.set_prefill_moe(&fr.moe);
@@ -1131,6 +1281,14 @@ void GlmEngine::prefill(GlmSeq& s, const int32_t* ids, int T, float* logits_last
                   "rows hit %ld cpu %ld · streamed %ld (%.2f GB · %.1f GB/s) · moe layers %ld · layer-major %d · est copy %.2f pass %.3f ms\n",
           T, (long long)pos0, wall, yield, m.prep, m.gpu, m.join, attn[0], attn[1], wall - yield - moe - attn[0] - attn[1], m.hit, m.cpu, m.streamed, gb,
           m.gpu > 0 ? gb / (m.gpu / 1000.0) : 0.0, m.layers, (int)fr.layer_major, ex_.prefill_copy_ms(), ex_.prefill_pass_ms());
+  auto elapsed = [](const auto& pairs) {
+    double sum = 0;
+    for (auto& [a, b] : pairs) { float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, a, b)); sum += ms; }
+    return sum;
+  };
+  fprintf(stderr, "[glm-prefill-mx T=%d pos=%lld] span %d chunk %d tiles %zu weights %.2f GB dequant %.2f gemm %.2f ms scratch %.0f MiB kv-fp8 %d\n",
+          T, (long long)pos0, fr.span, max_chunk_, fr.mx_deq.size(), fr.mx_bytes / 1e9, elapsed(fr.mx_deq), elapsed(fr.mx_gemm),
+          deq_.n / 1048576.0, int(kv_fp8_));
 }
 
 void GlmEngine::prefill_body(GlmSeq& s, const int32_t* ids, int T, float* logits_last) {
@@ -1138,6 +1296,7 @@ void GlmEngine::prefill_body(GlmSeq& s, const int32_t* ids, int T, float* logits
   HIVE_CHECK(s.pos + T <= s.cap, "GLM: sequence capacity exceeded");
   kv_reserve(s, std::min<int64_t>(s.cap, s.pos + T + kKvSlack));  // before any expert-cache slot is lent to the layer-major buffers
   const int span = tiles_ > 1 && T > max_chunk_ ? layer_major_span() : 0;
+  if (pf_) pf_->span = span;
   if (tiles_ > 1 && T > max_chunk_ && span < tiles_ * max_chunk_)
     fprintf(stderr, "[glm] layer-major span %d of %d rows (expert cache %d slots, the lent buffers must stay below that)%s\n", span,
             tiles_ * max_chunk_, ex_.n_slots(), span ? "" : " — chunked prefill for this prompt");

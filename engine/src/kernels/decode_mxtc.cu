@@ -6,6 +6,8 @@
 //   - Uses mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
 //   - Plain cp.async.cg 16B / cp.async.ca 4B (no cache hints: sm_120a driver 580 safe)
 //   - For QB, MMA output pair (d0, d1) in lane (r, q) is directly columns (n0+2q, n0+2q+1) = exact RoPE pair in registers.
+#include <cuda_fp8.h>
+
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -26,12 +28,14 @@ constexpr int MX_S = 4;              // cp.async pipeline stages (3 in flight)
 constexpr int MX_WSTAGE = 64;        // 8 rows x 128 B = 64 uint4 per matrix per stage
 constexpr int MX_SSTAGE = 8;         // 8 rows x 4 scale bytes = 8 uint32_t per matrix per stage
 
-enum MxEpi { MX_PLAIN = 0, MX_QA = 1, MX_QB = 2, MX_W13 = 3, MX_W2 = 4 };
+enum MxEpi { MX_PLAIN = 0, MX_QA = 1, MX_QB = 2, MX_W13 = 3, MX_W2 = 4, MX_WO = 5, MX_WO_F32 = 6 };
 
 struct MxArgs {
   const uint8_t *aq, *as;            // quantized activations [M, K] e4m3 + [M, K/32] ue8m0
   const uint8_t *B, *sb, *B2, *sb2;  // weights [N, K] e4m3 + [N, K/32] ue8m0 (W13: B=w1, B2=w3)
   int M, K, N;
+  const uint8_t *lo, *exact;
+  const bf16* input; int lda, ldc; const int32_t* weight_rows;  // weight-only input / output views
   bf16* out;                         // PLAIN: C, QA: qr, QB: q, W13: y
   float* out_f;                      // W2: acc
   bf16* out2; const bf16* norm_w; float eps; int* counter;              // QA tail
@@ -86,9 +90,72 @@ __device__ __forceinline__ void mx_rmsnorm_row_128(const bf16* __restrict__ x, c
   __syncthreads();
 }
 
+__device__ __forceinline__ float mx_e4m3(uint8_t b) { __nv_fp8_e4m3 v; v.__x = b; return float(v); }
+
+// Four adjacent lanes own eight values each of one activation row's 32-column block. Quantize the high part and its residual
+// with power-of-two scales; explicitly check reconstruction before using either part. No approximation escapes this check.
+__device__ __forceinline__ bool mx_split(const bf16* x, bool live, uint32_t (&hi)[2], uint32_t (&lo)[2], uint32_t& sh, uint32_t& sl) {
+  const int q = threadIdx.x & 3;
+  float v[8]; int exp = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    v[i] = live ? bf2f(x[q * 8 + i]) : 0.f;
+    exp = max(exp, int((__float_as_uint(v[i]) >> 23) & 255));
+  }
+  exp = max(exp, __shfl_xor_sync(0xffffffffu, exp, 1));
+  exp = max(exp, __shfl_xor_sync(0xffffffffu, exp, 2));
+  sh = max(4, min(254, exp - 7)); sl = sh - 4;
+  hi[0] = hi[1] = lo[0] = lo[1] = 0;
+  bool exact = true;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint8_t h = __nv_cvt_float_to_fp8(scalbnf(v[i], 127 - int(sh)), __NV_SATFINITE, __NV_E4M3);
+    const float hv = scalbnf(mx_e4m3(h), int(sh) - 127);
+    const uint8_t l = __nv_cvt_float_to_fp8(scalbnf(v[i] - hv, 127 - int(sl)), __NV_SATFINITE, __NV_E4M3);
+    const float lv = scalbnf(mx_e4m3(l), int(sl) - 127);
+    exact = exact && isfinite(v[i]) && (v[i] == hv + lv);
+    hi[i / 4] |= uint32_t(h) << (8 * (i % 4));
+    lo[i / 4] |= uint32_t(l) << (8 * (i % 4));
+  }
+  return exact;
+}
+
+// Split once per projection input, rather than repeating conversions for every output tile. Four lanes per block, like act_quant_fp8_vec4.
+__global__ void mx_pack_bf16(const bf16* x, int lda, int M, int K, uint8_t* hi, uint8_t* lo, uint8_t* scale, uint8_t* exact) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x, block = t / 4, q = t & 3, nb = K / 32;
+  const bool live = block < M * nb;
+  const int m = live ? block / nb : 0, k = live ? (block % nb) * 32 : 0;
+  uint32_t h[2], l[2], sh, sl;
+  int ok = mx_split(x + size_t(m) * lda + k, live, h, l, sh, sl);
+  ok &= __shfl_xor_sync(0xffffffffu, ok, 1);
+  ok &= __shfl_xor_sync(0xffffffffu, ok, 2);
+  if (!live) return;
+  *reinterpret_cast<uint2*>(hi + size_t(m) * K + k + q * 8) = make_uint2(h[0], h[1]);
+  *reinterpret_cast<uint2*>(lo + size_t(m) * K + k + q * 8) = make_uint2(l[0], l[1]);
+  if (q == 0) { scale[block] = uint8_t(sh); exact[block] = uint8_t(ok); }
+}
+
+__device__ __forceinline__ uint32_t mx_bf_pair(bf16 a, bf16 b) {
+  return uint32_t(__bfloat16_as_ushort(a)) | (uint32_t(__bfloat16_as_ushort(b)) << 16);
+}
+__device__ __forceinline__ uint32_t mx_act_pair(const bf16* x, int k, bool live) {
+  return live ? mx_bf_pair(x[k], x[k + 1]) : 0u;
+}
+__device__ __forceinline__ uint32_t mx_weight_pair(const uint8_t* x, int k, int scale) {
+  const float a = scale == 255 ? nanf("") : scalbnf(mx_e4m3(x[k]), scale - 127);
+  const float b = scale == 255 ? nanf("") : scalbnf(mx_e4m3(x[k + 1]), scale - 127);
+  return mx_bf_pair(f2bf(a), f2bf(b));
+}
+__device__ __forceinline__ void mx_mma_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
 template <int EPI, bool M_GT8>
 __global__ void __launch_bounds__(MX_THREADS, 2) mxtc_gemv_kernel(const MxArgs a) {
   constexpr int NM = (EPI == MX_W13) ? 2 : 1;
+  constexpr bool WO = EPI == MX_WO || EPI == MX_WO_F32;
   extern __shared__ __align__(16) uint4 mx_sm[];
   __shared__ float red[MX_WARPS];
   __shared__ int flag;
@@ -123,8 +190,10 @@ __global__ void __launch_bounds__(MX_THREADS, 2) mxtc_gemv_kernel(const MxArgs a
     if (is < total_st) {
       const int slot = is & (MX_S - 1);
       const int n0 = ic * 8;
-      const size_t row_off = (size_t)(n0 + r) * K + (size_t)ist * 128;
-      const size_t sc_off = (size_t)(n0 + lane) * nb + (size_t)ist * 4;
+      const int wr = WO && a.weight_rows ? a.weight_rows[n0 + r] : n0 + r;
+      const int sr = WO && a.weight_rows ? a.weight_rows[n0 + (lane & 7)] : n0 + (lane & 7);
+      const size_t row_off = (size_t)wr * K + (size_t)ist * 128;
+      const size_t sc_off = (size_t)sr * nb + (size_t)ist * 4;
 #pragma unroll
       for (int j = 0; j < NM; ++j) {
         uint4* const dst_w = wb + ((size_t)slot * NM + j) * MX_WSTAGE;
@@ -190,7 +259,34 @@ __global__ void __launch_bounds__(MX_THREADS, 2) mxtc_gemv_kernel(const MxArgs a
           const uint32_t breg[2] = {bv.x, bv.y};
           const uint32_t sfa = (sfa4 >> (8 * u)) & 0xFFu;
           const uint32_t sfb = (sfb4 >> (8 * u)) & 0xFFu;
-          mma_mxtc_e4m3(acc[j], av[u], breg, sfa, sfb);
+          if constexpr (!WO) {
+            mma_mxtc_e4m3(acc[j], av[u], breg, sfa, sfb);
+          } else {
+            const int col = st * 128 + u * 32;
+            const bf16* x0 = a.input + size_t(ha0 ? r : 0) * a.lda + col;
+            const bf16* x1 = a.input + size_t(ha1 ? r + 8 : 0) * a.lda + col;
+            const bool ok0 = !ha0 || a.exact[size_t(r) * nb + col / 32];
+            const bool ok1 = !ha1 || a.exact[size_t(r + 8) * nb + col / 32];
+            // In this range every finite E4M3 weight times its scale is an exact, normal BF16 value (zero also allowed).
+            const bool exact = __all_sync(0xffffffffu, ok0 && ok1 && sfb >= 10 && sfb <= 246);
+            if (exact) {
+              const uint2 l0 = ha0 ? __ldg(reinterpret_cast<const uint2*>(a.lo + size_t(r) * K + col + q * 8)) : make_uint2(0, 0);
+              const uint2 l1 = ha1 ? __ldg(reinterpret_cast<const uint2*>(a.lo + size_t(r + 8) * K + col + q * 8)) : make_uint2(0, 0);
+              const uint32_t al[4] = {l0.x, l1.x, l0.y, l1.y};
+              mma_mxtc_e4m3(acc[j], av[u], breg, sfa, sfb);
+              mma_mxtc_e4m3(acc[j], al, breg, sfa - 4, sfb);
+            } else {
+              // Unusually wide activation exponent ranges (or extreme weight scales) retain exact W8A16 operands.
+#pragma unroll
+              for (int half = 0; half < 2; ++half) {
+                const uint8_t* bw = reinterpret_cast<const uint8_t*>(slot_w + r * 8 + ((2 * u + half) ^ sw_mask));
+                const int k = half * 16 + 2 * q;
+                const uint32_t ab[4] = {mx_act_pair(x0, k, ha0), mx_act_pair(x1, k, ha1),
+                                        mx_act_pair(x0, k + 8, ha0), mx_act_pair(x1, k + 8, ha1)};
+                mx_mma_bf16(acc[j], ab, mx_weight_pair(bw, 2 * q, sfb), mx_weight_pair(bw, 2 * q + 8, sfb));
+              }
+            }
+          }
         }
       }
     }
@@ -199,7 +295,15 @@ __global__ void __launch_bounds__(MX_THREADS, 2) mxtc_gemv_kernel(const MxArgs a
     const int n0 = ti * 8;
     const int c0 = n0 + 2 * q;
     auto store_row = [&](int m, int d_off) {
-      if constexpr (EPI == MX_PLAIN || EPI == MX_QA) {
+      if constexpr (WO) {
+        if constexpr (EPI == MX_WO_F32) {
+          a.out_f[size_t(m) * a.ldc + c0] = acc[0][d_off];
+          a.out_f[size_t(m) * a.ldc + c0 + 1] = acc[0][d_off + 1];
+        } else {
+          a.out[size_t(m) * a.ldc + c0] = f2bf(acc[0][d_off]);
+          a.out[size_t(m) * a.ldc + c0 + 1] = f2bf(acc[0][d_off + 1]);
+        }
+      } else if constexpr (EPI == MX_PLAIN || EPI == MX_QA) {
         a.out[(size_t)m * N + c0] = f2bf(acc[0][d_off]);
         a.out[(size_t)m * N + c0 + 1] = f2bf(acc[0][d_off + 1]);
       } else if constexpr (EPI == MX_W2) {
@@ -315,6 +419,31 @@ bool mxtc_gemv_quantin(const bf16* A, int K, const uint8_t* B, const uint8_t* sb
   if (!decode_mxtc_on() || !mxtc_ok(aq_tmp, as_tmp, B, sb, M, K, N)) return false;
   act_quant_fp8(A, M, K, aq_tmp, as_tmp, st);
   return mxtc_gemv(aq_tmp, as_tmp, B, sb, M, N, K, C, st);
+}
+
+size_t mxtc_w8a16_workspace_bytes(int M, int K) {
+  return size_t(M) * K * 2 + size_t(M) * (K / 32) * 2;
+}
+
+bool mxtc_gemv_bf16in(const bf16* A, int lda, const uint8_t* B, const uint8_t* sb, int M, int N, int K,
+                       bf16* C, float* Cf, int ldc, void* scratch, size_t scratch_bytes, cudaStream_t st, const int32_t* weight_rows) {
+  if (M < 1 || M > 16 || K < 128 || K % 128 || N < 8 || N % 8 || lda < K || ldc < N ||
+      !mxtc_al(A, 2) || !mxtc_al(B, 16) || !mxtc_al(sb, 4) || !mxtc_al(scratch, 8) ||
+      scratch_bytes < mxtc_w8a16_workspace_bytes(M, K) || (bool(C) == bool(Cf)) ||
+      (C && !mxtc_al(C, 2)) || (Cf && !mxtc_al(Cf, 4)) || (weight_rows && !mxtc_al(weight_rows, 4))) return false;
+  MxArgs a{};
+  a.input = A; a.lda = lda; a.ldc = ldc; a.weight_rows = weight_rows;
+  uint8_t* hi = static_cast<uint8_t*>(scratch);
+  uint8_t* lo = hi + size_t(M) * K;
+  uint8_t* scale = lo + size_t(M) * K;
+  uint8_t* exact = scale + size_t(M) * (K / 32);
+  mx_pack_bf16<<<(M * (K / 32) * 4 + 127) / 128, 128, 0, st>>>(A, lda, M, K, hi, lo, scale, exact);
+  CUDA_CHECK(cudaGetLastError());
+  a.aq = hi; a.lo = lo; a.as = scale; a.exact = exact;
+  a.B = B; a.sb = sb; a.M = M; a.K = K; a.N = N; a.out = C; a.out_f = Cf;
+  if (Cf) mxtc_launch<MX_WO_F32>(a, st, "weight-only fp32");
+  else mxtc_launch<MX_WO>(a, st, "weight-only bf16");
+  return true;
 }
 
 bool mxtc_qb(const bf16* qrn, int K, const uint8_t* B, const uint8_t* sb, int M, int N, int D, int rd, const float2* freqs, const int32_t* pos,

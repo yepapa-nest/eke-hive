@@ -9,6 +9,8 @@
 #include <numa.h>
 #include <sys/mman.h>
 
+#include <immintrin.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -123,7 +125,7 @@ GlmExperts::GlmExperts(const ExpertSpec& spec, size_t cache_bytes, int cpu_threa
           const auto t0 = std::chrono::steady_clock::now();
           while ((g = gen_.load(std::memory_order_acquire)) == seen && !stop_ &&
                  std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() < spin_us_)
-            __builtin_ia32_pause();
+            _mm_pause();
           if (g == seen) {
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait(lk, [&] { return stop_ || gen_.load() != seen; });
@@ -140,7 +142,7 @@ GlmExperts::GlmExperts(const ExpertSpec& spec, size_t cache_bytes, int cpu_threa
           if ((v >> 32) != gtag) break;                                   // a newer batch has started: not ours
           const int i = (int)(v & 0xffffull), n = (int)((v >> 16) & 0xffffull);
           if (i >= n) break;
-          if (!next_[q].compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) continue;
+          if (!next_[q].compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) { _mm_pause(); continue; }
           task_(q, i);
           pending_tasks_.fetch_sub(1, std::memory_order_acq_rel);
         }
@@ -153,6 +155,8 @@ GlmExperts::~GlmExperts() {
   { std::lock_guard<std::mutex> lk(mu_); stop_ = true; gen_.fetch_add(1); }
   cv_.notify_all();
   for (auto& t : workers_) t.join();
+  if (pf_copy_start_) cudaEventDestroy(pf_copy_start_);
+  if (pf_copy_end_) cudaEventDestroy(pf_copy_end_);
   delete static_cast<Blas*>(blas_);
   if (host_) {
     cudaHostUnregister(host_);
@@ -173,7 +177,7 @@ void GlmExperts::run_tasks(int n0, int n1, const std::function<void(int, int)>& 
   next_[1].store(((ng & 0xffffffffull) << 32) | ((uint64_t)n1 << 16), std::memory_order_release);
   { std::lock_guard<std::mutex> lk(mu_); gen_.store(ng, std::memory_order_release); }
   cv_.notify_all();
-  while (pending_tasks_.load(std::memory_order_acquire) > 0) __builtin_ia32_pause();
+  while (pending_tasks_.load(std::memory_order_acquire) > 0) _mm_pause();
 }
 
 // Half records per NUMA node (copies of the interleaved records; the GPU keeps using the full records): node k gets rows
@@ -218,7 +222,7 @@ void GlmExperts::load_all(int threads) {
   const double t0 = now_ms();
   // csf: the projection's block scales are stored compressed (NVIDIA FP4-Local, hive/ckpt_quant.h) — decoded straight into the record;
   //   the decoded matrix is the same [rows, K/16] E4M3 bytes a plain `weight_scale` tensor holds, so the record format is unchanged
-  struct Src { const uint8_t* p[9]; size_t n[9]; const TensorInfo* cf[3]; const TensorInfo* ce[3]; int rows[3]; };
+  struct Src { const uint8_t* p[9]; size_t n[9]; const TensorInfo* cf[3]; const TensorInfo* ce[3]; const TensorInfo* c32[3][5]{}; int rows[3]; };
   std::vector<Src> src(n_keys());
   const char* proj[3] = {"gate_proj", "up_proj", "down_proj"};
   int n_csf = 0;
@@ -230,15 +234,24 @@ void GlmExperts::load_all(int threads) {
         const std::string b = spec_.prefix + std::to_string(l) + ".mlp.experts." + std::to_string(e) + "." + proj[j] + ".";
         const TensorInfo& tw = ck.get(b + "weight");
         const TensorInfo& tg = ck.get(b + "weight_scale_2");
+        const int R = j == 2 ? H_ : I_, K = j == 2 ? I_ : H_;
+        HIVE_CHECK(tw.dtype == "U8" && tw.shape == std::vector<int64_t>({R, K / 2}) && tg.dtype == "F32" && tg.numel() == 1,
+                   "experts: NVFP4 shape / dtype: " + b);
         s.cf[j] = s.ce[j] = nullptr; s.rows[j] = tw.shape.empty() ? 0 : (int)tw.shape[0];
-        if (ckq::has_csf(ck, b)) {
+        if (ckq::has_csf32(ck, b) && !ck.has(b + "weight_scale")) {
+          const char* names[] = {"bases", "codes", "page_bases", "offsets", "exceptions"};
+          for (int k = 0; k < 5; ++k) s.c32[j][k] = &ck.get(b + "weight_scale.csf32_" + names[k]);
+          HIVE_CHECK(tw.dtype == "U8" && tg.dtype == "F32" && tg.numel() == 1, "experts: CSF32 expert must be NVFP4: " + b);
+          s.p[j * 3 + 1] = nullptr; s.n[j * 3 + 1] = tw.nbytes / 8;
+          ++n_csf;
+        } else if (ckq::has_csf(ck, b)) {
           s.cf[j] = &ck.get(b + "weight_scale.nvfp4_csf_fixed"); s.ce[j] = &ck.get(b + "weight_scale.nvfp4_csf_exceptions");
           HIVE_CHECK(tw.dtype == "U8" && tg.dtype == "F32" && s.cf[j]->dtype == "U8" && s.ce[j]->dtype == "U32", "experts: CSF expert must be NVFP4: " + b);
           s.p[j * 3 + 1] = nullptr; s.n[j * 3 + 1] = (size_t)tw.nbytes / 8;   // [rows, K/16] from the packed [rows, K/2] bytes
           ++n_csf;
         } else {
           const TensorInfo& ts = ck.get(b + "weight_scale");
-          HIVE_CHECK(tw.dtype == "U8" && ts.dtype == "F8_E4M3" && tg.dtype == "F32", "GLM: expert must be NVFP4: " + b);
+          HIVE_CHECK(ts.dtype == "F8_E4M3" && ts.numel() == int64_t(R) * (K / 16), "experts: NVFP4 scale shape / dtype: " + b);
           s.p[j * 3 + 1] = ts.data; s.n[j * 3 + 1] = ts.nbytes;
         }
         s.p[j * 3] = tw.data; s.n[j * 3] = tw.nbytes; s.p[j * 3 + 2] = tg.data; s.n[j * 3 + 2] = 4;
@@ -257,6 +270,14 @@ void GlmExperts::load_all(int threads) {
           const Src& s = src[k];
           const size_t so[3] = {L_.s1, L_.s3, L_.s2};
           for (int j = 0; j < 3; ++j) {
+            if (s.c32[j][0]) {
+              const auto* const* v = s.c32[j];
+              const int R = s.rows[j], C = R > 0 ? int(s.n[j * 3 + 1] / R) : 0;
+              std::string err;
+              if (!ckq::csf32_decode(*v[0], *v[1], *v[2], *v[3], *v[4], R, C, r + so[j], &err))
+                throw std::runtime_error(err + " (" + v[0]->name + ")");
+              continue;
+            }
             if (!s.cf[j]) { std::memcpy(r + so[j], s.p[j * 3 + 1], s.n[j * 3 + 1]); continue; }
             const TensorInfo& f = *s.cf[j];
             const TensorInfo& e = *s.ce[j];
@@ -787,7 +808,11 @@ void GlmExperts::prefill_layer(int li, int T, const int32_t* ids, const float* w
   // one upload of the whole table at the start of the layer (the previous layer's staging copies have finished — synchronized at its end;
   //   kernels reading the table from pinned host memory instead re-read every index per element over PCIe: 15K prefill 8.0 → 11.2 s)
   const double tp1 = pf_now_ms();
-  const uint64_t streamed0 = stats_.streamed;
+  bool copy_sample = false;
+  if (adapt && !pf_copy_start_) {
+    CUDA_CHECK(cudaEventCreate(&pf_copy_start_));
+    CUDA_CHECK(cudaEventCreate(&pf_copy_end_));
+  }
   CUDA_CHECK(cudaMemcpyAsync(pf_idx_d_, pf_idx_h_, total * 4, cudaMemcpyHostToDevice, st));
   CUDA_CHECK(cudaMemcpyAsync(pf_w_d_, pf_w_h_, total * 4, cudaMemcpyHostToDevice, st));
   int stage_next = 0;
@@ -803,7 +828,10 @@ void GlmExperts::prefill_layer(int li, int T, const int32_t* ids, const float* w
       si = stage_next++ % n_staging_;
       uint8_t* dst = staging_ + (size_t)si * L_.total;
       CUDA_CHECK(cudaStreamWaitEvent(side_, stage_ev_[si], 0));  // the compute that used this staging slot has finished
+      const bool sample = adapt && !copy_sample;
+      if (sample) CUDA_CHECK(cudaEventRecord(pf_copy_start_, side_));
       CUDA_CHECK(cudaMemcpyAsync(dst, host_rec(key), L_.total, cudaMemcpyHostToDevice, side_));
+      if (sample) { CUDA_CHECK(cudaEventRecord(pf_copy_end_, side_)); copy_sample = true; }
       if (copy_ev_.size() < (size_t)n_staging_) { copy_ev_.resize(n_staging_); for (auto& ev : copy_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)); }
       CUDA_CHECK(cudaEventRecord(copy_ev_[si], side_));
       CUDA_CHECK(cudaStreamWaitEvent(st, copy_ev_[si], 0));
@@ -830,11 +858,13 @@ void GlmExperts::prefill_layer(int li, int T, const int32_t* ids, const float* w
   }
   const double tp3 = pf_now_ms();
   CUDA_CHECK(cudaStreamSynchronize(st));  // the pinned index table is rewritten by the next layer
-  {  // HIVE_GLM_PREFILL_ADAPT samples: a record = GPU span / records streamed (enough records that copies dominate the span), a CPU pass =
-     //   the CPU share's host time / its 8-row passes; clamped so one odd layer cannot swing the split
-    const double gpu_ms = (tp2 - tp1) + (pf_now_ms() - tp3);
-    const uint64_t ns = stats_.streamed - streamed0;
-    if (ns >= 16) pf_copy_ms_ = 0.8 * pf_copy_ms_ + 0.2 * std::min(3.0, std::max(0.2, gpu_ms / ns));
+  {  // Measure DMA on its own stream, after the staging wait. Dividing the whole GPU span by misses also
+     // charged expert GEMMs and resident hits to PCIe, inflating the CPU budget after long prefills.
+    if (copy_sample) {
+      float ms = 0;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, pf_copy_start_, pf_copy_end_));
+      pf_copy_ms_ = 0.8 * pf_copy_ms_ + 0.2 * std::clamp(double(ms), 0.2, 3.0);
+    }
     if (pf_passes >= 16) pf_pass_ms_ = 0.8 * pf_pass_ms_ + 0.2 * std::min(2.0, std::max(0.02, pf_cpu_ms / pf_passes));
   }
   if (pm) {

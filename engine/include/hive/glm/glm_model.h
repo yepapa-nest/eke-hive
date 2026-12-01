@@ -45,11 +45,11 @@ struct GlmConfig {
   static GlmConfig load(const std::string& ckpt_dir);
 };
 
-// A BF16 matrix in VRAM ([out, in], row-major as stored).
+// A BF16, block-wise FP8 or MXFP8 matrix in VRAM ([out, in], row-major as stored).
 struct Mat {
-  DevBuf buf;                 // bf16 weight (empty when fp8)
-  DevBuf f8w, f8s;            // fp8 e4m3 [out, in] + fp32 128×128 block scales (Z.ai FP8 tensors, HIVE_GLM_FP8_DIR)
-  bool fp8 = false;
+  DevBuf buf;                 // BF16 weight (empty for quantized matrices)
+  DevBuf f8w, f8s;            // E4M3 [out, in] + F32 [ceil(out/128), ceil(in/128)] or UE8M0 [out, in/32]
+  bool fp8 = false, mxfp8 = false;
   int out = 0, in = 0;
   const bf16* p() const { return buf.as<bf16>(); }
   Fp8BMat f8() const { return Fp8BMat{f8w.as<uint8_t>(), f8s.as<float>(), out, in}; }
@@ -58,6 +58,7 @@ struct Mat {
 struct HcW { DevBuf fn; DevBuf base, scale; };  // fn fp32 [24, 4·hidden] · base fp32 [24] · scale fp32 [3]
 
 struct KdaW {
+  Mat qkv;                                // MXFP8 [3*W, H]; owns q/k/v storage when all three shapes match
   Mat q, k, v, f_a, f_b, g_a, g_b, b, o;   // projections
   DevBuf conv_w;                           // fp32 [3·8192, 4] (q, k, v stacked)
   DevBuf A_log, dt_bias;                   // fp32 [64], [8192]
@@ -69,7 +70,11 @@ struct DsaW {
   Mat idx_wq_b, idx_wk, idx_weights, idx_gate;  // indexer: [4096,1536] [128,4096] [32,4096] [128,4096]
   DevBuf idx_k_norm_w, idx_k_norm_b, idx_ape;    // bf16 [128] [128] [4,128]
 };
-struct DenseMlpW { DevBuf w[3], s[3]; float g[3] = {1, 1, 1}; };  // NVFP4 gate, up, down (device)
+struct DenseMlpW {
+  DevBuf w[3], s[3]; float g[3] = {1, 1, 1};  // legacy NVFP4 gate, up, down
+  bool nvfp4 = true;
+  Mat proj[3];                              // FP4-Local MXFP8 (also accepts BF16 / block FP8)
+};
 struct MoeW {
   Mat gate;                                // router [288, 4096]
   DevBuf bias;                             // fp32 [288]
@@ -86,7 +91,8 @@ struct MtpW {
   DevBuf enorm, hnorm, head_norm, in_norm, post_norm;
   Mat eh_proj;                             // [4096, 8192]: [enorm(embedding) | hnorm(hidden)] → hidden
   DsaW dsa_w; MoeW moe_w;
-  // routed experts of the NextN layer: Z.ai FP8 (128×128 block scales), all resident in VRAM (gate, up [I, H] · down [H, I])
+  // NextN routed experts, all resident in VRAM: native NVFP4 records or Z.ai FP8 with 128x128 block scales.
+  bool nvfp4 = false;                       // FP4-Local NextN experts use the main NVFP4 record layout
   DevBuf expert_arena;
   std::vector<std::array<Fp8BMat, 3>> experts;
 };
@@ -121,7 +127,7 @@ class GlmModel {
 
  private:
   Mat mat(const std::string& name);
-  Mat mat_fp8ok(const std::string& name);  // FP8 from the Z.ai checkpoint when present there, else BF16
+  Mat mat_fp8ok(const std::string& name);  // native quantized main weights take precedence over an optional Z.ai BF16 replacement
   DevBuf vec_bf16(const std::string& name);
   DevBuf vec_f32(const std::string& name);  // stored dtype F32 or BF16 → fp32 on device
   void load_kda(const std::string& p, KdaW& w);

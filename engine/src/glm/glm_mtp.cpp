@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Eke Hive Authors
 // GLM-5.3-Flash speculative decoding with the NextN (MTP) layer — see glm_engine.h for the contract.
 //   The NextN layer (layer 45 of the checkpoint) is one plain-residual decoder layer (no hyper-connections): DSA attention with its own
-//   cache, a MoE with its own 288 routed experts (Z.ai FP8, resident in VRAM) and a shared expert. Its input for entry j is
+//   cache, a MoE with its own 288 routed experts (native NVFP4 or Z.ai FP8, resident in VRAM) and a shared expert. Its input for entry j is
 //   eh_proj([enorm(embedding of x_{j+1}) | hnorm(h_j)]) where h_j is the main model's final normed hidden at position j; the embedding is
 //   zeroed at position 0. Output: shared_head.norm(mlp_out + residual) → the main lm_head (the checkpoint has no MTP head); that normed
 //   output is also the hidden fed to the next draft step.
@@ -46,13 +46,14 @@ void GlmEngine::mtp_kv(GlmSeq& s, int64_t pos0, int n, const bf16* h_rows, const
   lin(a.idx_wk, xn, H, n, kI_raw_.as<bf16>(), c_.index_dim);
   layernorm(kI_raw_.as<bf16>(), a.idx_k_norm_w.as<bf16>(), a.idx_k_norm_b.as<bf16>(), 1e-6f, n, c_.index_dim, kI_.as<bf16>(), stream_);
   lin(a.idx_gate, xn, H, n, gs_.as<bf16>(), c_.index_dim);
-  dsa_append(DsaLayerW{a.kv_b.p(), a.idx_ape.as<bf16>()}, s.mtp_cache, (int)pos0, n, cn_.as<bf16>(), kI_.as<bf16>(), gs_.as<bf16>(), stream_);
+  // Cache append only reads the positional bias; kv_b is consumed later by attention.
+  dsa_append(DsaLayerW{nullptr, a.idx_ape.as<bf16>()}, s.mtp_cache, (int)pos0, n, cn_.as<bf16>(), kI_.as<bf16>(), gs_.as<bf16>(), stream_);
   s.mtp_written = std::max(s.mtp_written, pos0 + n);
 }
 
 // One full draft step at entry `pos` (rows = 1), no host synchronization: step 0 embeds `tok` (host), later steps embed the previous step's
 //   draft straight from the device (pinned embedding table, UVA). Writes the draft id to mtp_ids_d_[step] and the softmax max / sum-exp of
-//   its logits to mtp_conf_d_[2·step, 2·step+1]; the routed experts run from device-side ids (glm_moe_fp8_decode).
+//   its logits to mtp_conf_d_[2·step, 2·step+1]; the NVFP4 / FP8 routed experts run from device-side ids.
 void GlmEngine::mtp_step(GlmSeq& s, int step, int32_t tok, const bf16* h_in, int64_t pos, bf16* h_out) {
   const MtpW& w = *m_.mtp();
   const int H = c_.hidden, E = c_.n_routed, K = c_.n_act, I = c_.moe_inter;
@@ -71,7 +72,9 @@ void GlmEngine::mtp_step(GlmSeq& s, int step, int32_t tok, const bf16* h_in, int
   rmsnorm(emb, w.enorm.as<bf16>(), c_.rms_eps, 1, H, en, stream_);
   rmsnorm(h_in, w.hnorm.as<bf16>(), c_.rms_eps, 1, H, hn, stream_);
   cat_rows(en, hn, 1, H, cat, stream_);
-  { GemvSeg e{w.eh_proj.p(), cat, x0, H, 2 * H, 2 * H, H}; glm_gemv_bf16_multi(&e, 1, 1, stream_); }
+  if (!w.eh_proj.fp8 && !w.eh_proj.mxfp8) {
+    GemvSeg e{w.eh_proj.p(), cat, x0, H, 2 * H, 2 * H, H}; glm_gemv_bf16_multi(&e, 1, 1, stream_);
+  } else lin(w.eh_proj, cat, 2 * H, 1, x0, H);
   rmsnorm(x0, w.in_norm.as<bf16>(), c_.rms_eps, 1, H, xn, stream_);
   // attention (DSA, own cache)
   const DsaW& a = w.dsa_w;
@@ -80,15 +83,20 @@ void GlmEngine::mtp_step(GlmSeq& s, int step, int32_t tok, const bf16* h_in, int
   lin(a.q_b, qres_.as<bf16>(), c_.q_lora, 1, q_.as<bf16>(), a.q_b.out);
   lin(a.kv_a, xn, H, 1, ckv_.as<bf16>(), c_.kv_lora);
   rmsnorm(ckv_.as<bf16>(), a.kv_a_norm.as<bf16>(), c_.rms_eps, 1, c_.kv_lora, cn_.as<bf16>(), stream_);
-  {
+  if (!a.idx_wq_b.mxfp8 && !a.idx_wk.mxfp8 && !a.idx_gate.mxfp8 &&
+      !a.idx_wq_b.fp8 && !a.idx_wk.fp8 && !a.idx_gate.fp8) {
     GemvSeg sg[3] = {{a.idx_wq_b.p(), qres_.as<bf16>(), qI_.as<bf16>(), a.idx_wq_b.out, c_.q_lora, c_.q_lora, a.idx_wq_b.out},
                      {a.idx_wk.p(), xn, kI_raw_.as<bf16>(), c_.index_dim, H, H, c_.index_dim},
                      {a.idx_gate.p(), xn, gs_.as<bf16>(), c_.index_dim, H, H, c_.index_dim}};
     glm_gemv_bf16_multi(sg, 3, 1, stream_);
+  } else {
+    lin(a.idx_wq_b, qres_.as<bf16>(), c_.q_lora, 1, qI_.as<bf16>(), a.idx_wq_b.out);
+    lin(a.idx_wk, xn, H, 1, kI_raw_.as<bf16>(), c_.index_dim);
+    lin(a.idx_gate, xn, H, 1, gs_.as<bf16>(), c_.index_dim);
   }
   layernorm(kI_raw_.as<bf16>(), a.idx_k_norm_w.as<bf16>(), a.idx_k_norm_b.as<bf16>(), 1e-6f, 1, c_.index_dim, kI_.as<bf16>(), stream_);
-  blas_.gemm_bf16_f32out(xn, a.idx_weights.p(), wI_.as<float>(), 1, c_.index_heads, H);
-  const DsaLayerW dw{a.kv_b.p(), a.idx_ape.as<bf16>()};
+  lin_f32(a.idx_weights, xn, H, 1, wI_.as<float>(), c_.index_heads);
+  const DsaLayerW dw = dsa_weights(a);
   dsa_append(dw, s.mtp_cache, (int)pos, 1, cn_.as<bf16>(), kI_.as<bf16>(), gs_.as<bf16>(), stream_);
   dsa_select(s.mtp_cache, (int)pos, 1, qI_.as<bf16>(), wI_.as<float>(), idx_.as<int32_t>(), ws_.p, ws_bytes_, stream_);
   dsa_attention(dw, s.mtp_cache, (int)pos, 1, q_.as<bf16>(), idx_.as<int32_t>(), dsa_out_.as<bf16>(), ws_.p, ws_bytes_, stream_);
@@ -101,7 +109,10 @@ void GlmEngine::mtp_step(GlmSeq& s, int step, int32_t tok, const bf16* h_in, int
                     router_w_.as<float>(), nullptr, nullptr, stream_);
   float* acc = mlp_out_f32_.as<float>();
   CUDA_CHECK(cudaMemsetAsync(acc, 0, (size_t)H * 4, stream_));
-  glm_moe_fp8_decode(mtp_moe_tab_, E, router_ids_.as<int32_t>(), router_w_.as<float>(), xn, 1, K, H, I, c_.swiglu_limit, acc, mtp_moe_ws_.p, stream_);
+  if (w.nvfp4)
+    moe_decode_routed(ExpertRecLayout::make(H, I), mtp_nv_arena_, E, router_ids_.as<int32_t>(), router_w_.as<float>(), 1, K, xn,
+                      H, I, c_.swiglu_limit, acc, mtp_nv_pairs_.as<MoePair>(), mtp_moe_ws_.p, stream_);
+  else glm_moe_fp8_decode(mtp_moe_tab_, E, router_ids_.as<int32_t>(), router_w_.as<float>(), xn, 1, K, H, I, c_.swiglu_limit, acc, mtp_moe_ws_.p, stream_);
   if (mw.sh_gate.fp8 && mw.sh_up.fp8 && mw.sh_down.fp8)
     glm_shared_fp8_decode(mw.sh_gate.f8(), mw.sh_up.f8(), mw.sh_down.f8(), xn, H, 1, c_.swiglu_limit, sh_y_.as<bf16>(), mlp_out_.as<bf16>(), H, stream_);
   else {
@@ -116,13 +127,15 @@ void GlmEngine::mtp_step(GlmSeq& s, int step, int32_t tok, const bf16* h_in, int
   rmsnorm(tmp, w.head_norm.as<bf16>(), c_.rms_eps, 1, H, h_out, stream_);
   // head (main lm_head) → greedy draft and its softmax statistics, left on the device
   if (draft_n_ > 0) {  // HIVE_GLM_DRAFT_VOCAB: only the listed rows (the confidence is the softmax over those rows)
-    gemv_rows_bf16(m_.lm_head().p(), draft_rows_.as<int32_t>(), draft_n_, h_out, H, logits_dev_.as<float>(), stream_);
+    if (m_.lm_head().mxfp8)
+      lin_mx(m_.lm_head(), h_out, H, 1, nullptr, logits_dev_.as<float>(), draft_n_, draft_rows_.as<int32_t>(), draft_n_);
+    else gemv_rows_bf16(m_.lm_head().p(), draft_rows_.as<int32_t>(), draft_n_, h_out, H, logits_dev_.as<float>(), stream_);
     argmax_rows(logits_dev_.as<float>(), 1, draft_n_, draft_idx_.as<int32_t>() + step, stream_);
     map_id_dev(draft_idx_.as<int32_t>() + step, draft_rows_.as<int32_t>(), mtp_ids_d_.as<int32_t>() + step, stream_);
     row_max_sumexp(logits_dev_.as<float>(), 1, draft_n_, one_f_.as<float>(), mtp_conf_d_.as<float>() + 2 * step, mtp_conf_d_.as<float>() + 2 * step + 1, stream_);
     return;
   }
-  blas_.gemm_bf16_f32out(h_out, m_.lm_head().p(), logits_dev_.as<float>(), 1, c_.vocab, H);
+  head_logits(h_out, 1, logits_dev_.as<float>());
   argmax_rows(logits_dev_.as<float>(), 1, c_.vocab, mtp_ids_d_.as<int32_t>() + step, stream_);
   row_max_sumexp(logits_dev_.as<float>(), 1, c_.vocab, one_f_.as<float>(), mtp_conf_d_.as<float>() + 2 * step, mtp_conf_d_.as<float>() + 2 * step + 1, stream_);
 }
@@ -144,7 +157,7 @@ void GlmEngine::mtp_lend() {
   MtpW& w = *m_.mtp_mut();
   if (lend_.own) { if (!devmem::free_if_owned(lend_.dev)) CUDA_CHECK(cudaFree(lend_.dev)); }
   else w.expert_arena.free();
-  lend_.dev = nullptr; lend_.own = false; lend_.lent = true;
+  lend_.dev = nullptr; mtp_nv_arena_ = nullptr; lend_.own = false; lend_.lent = true;
   const double t2 = hive::mono_ms();
   const int added = ex_.grow_extra(kv_headroom_);
   lend_.last_ms = hive::mono_ms(); ++lend_.switches;
@@ -171,6 +184,11 @@ void* GlmEngine::mtp_arena_alloc() {
 void GlmEngine::mtp_arena_load(void* p) {
   CUDA_CHECK(cudaMemcpyAsync(p, lend_.host, lend_.bytes, cudaMemcpyHostToDevice, stream_));
   const uint8_t* b = static_cast<const uint8_t*>(p);
+  if (m_.mtp()->nvfp4) {
+    mtp_nv_arena_ = b;
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return;
+  }
   std::vector<std::array<Fp8BMat, 3>> tab(lend_.rel.size());
   for (size_t e = 0; e < tab.size(); ++e)
     for (int j = 0; j < 3; ++j) {
@@ -206,6 +224,7 @@ bool GlmEngine::mtp_reclaim() {
 }
 
 int GlmEngine::mtp_draft(GlmSeq& s, int32_t tok, int k, int32_t* drafts, float* conf) {
+  if (dflash2_) return dflash2_draft(s, tok, k, drafts, conf);
   if (lend_.on) { mtp_note_steps(1); if (lend_.lent) return 0; }
   if (!mtp_on() || !s.h_last_valid || k <= 0) return 0;
   k = std::min(k, mtp_k_);
@@ -276,7 +295,8 @@ void GlmEngine::rollback_batch(const int* n_keep, int S) {
       }
     s.pos = vp.pos0 + nk;
     s.tokens.resize(s.tokens.size() - (size_t)(M - nk));
-    if (mtp_on()) {
+    if (s.dflash2) s.dflash2->truncate(s.pos);
+    if (nextn_on()) {
       if (nk >= 2) mtp_kv(s, vp.pos0, nk - 1, fh_.as<bf16>() + (size_t)vp.r0 * H, verify_ids_.data() + vp.r0 + 1);
       dcopy(s.h_last.p, fh_.as<bf16>() + (size_t)(vp.r0 + nk - 1) * H, (size_t)H * 2, stream_);
       s.h_last_valid = true;

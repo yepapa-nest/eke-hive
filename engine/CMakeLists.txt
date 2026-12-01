@@ -69,6 +69,7 @@ add_library(hive_glm STATIC
   src/cpu/expert_cpu_nvfp4.cpp
   src/glm/nvfp4.cu
   src/glm/fp8b.cu
+  src/glm/mxfp8.cu
   src/glm/glm_decode.cu
   src/glm/glm_moe_fp8.cu
   src/glm/glm_moe.cu
@@ -79,6 +80,8 @@ add_library(hive_glm STATIC
   src/glm/glm_model.cpp
   src/glm/glm_experts.cpp
   src/glm/glm_engine.cpp
+  src/glm/glm_dflash2.cpp
+  src/glm/glm_dflash2.cu
   src/glm/glm_mtp.cpp
   src/glm/glm_prefill.cpp
   src/glm/glm_runtime.cpp
@@ -88,7 +91,7 @@ foreach(t test_nvfp4_cpu)
   add_executable(${t} tests/${t}.cpp)
   target_link_libraries(${t} hive_glm)
 endforeach()
-foreach(t test_glm_nvfp4 test_glm_fp8b test_glm_decode test_glm_moe_fp8 test_glm_moe test_glm_kda test_glm_dsa)
+foreach(t test_glm_dflash2 test_glm_nvfp4 test_glm_fp8b test_glm_mxfp8 test_glm_decode test_glm_moe_fp8 test_glm_moe test_glm_kda test_glm_dsa test_glm_dsa_fp8_kv)
   add_executable(${t} tests/${t}.cu)
   target_link_libraries(${t} hive_glm)
 endforeach()
@@ -120,6 +123,10 @@ endforeach()
 # checkpoint formats (CSF block scales, MXFP8 / NVFP4 dense — hive/ckpt_quant.h); CPU only, also run by tools/test_cpu.sh
 add_executable(test_ckpt_quant_cpu tests/test_ckpt_quant_cpu.cpp src/ckpt_quant.cpp src/safetensors.cpp)
 target_include_directories(test_ckpt_quant_cpu PRIVATE include third_party)
+target_link_libraries(test_ckpt_quant_cpu PRIVATE Threads::Threads)
+add_executable(test_csf32_cpu tests/test_csf32_cpu.cpp src/ckpt_quant.cpp src/safetensors.cpp)
+target_include_directories(test_csf32_cpu PRIVATE include third_party)
+target_link_libraries(test_csf32_cpu PRIVATE Threads::Threads)
 add_executable(test_qwen_ple_cpu tests/test_qwen_ple_cpu.cpp)
 target_include_directories(test_qwen_ple_cpu PRIVATE include third_party)
 target_link_libraries(test_qwen_ple_cpu CUDA::cudart)

@@ -13,6 +13,7 @@
 #include "hive/glm/dsa.h"
 #include "hive/glm/glm_cpu.h"
 #include "hive/glm/glm_decode.h"
+#include "hive/glm/glm_dflash2.h"
 #include "hive/glm/glm_experts.h"
 #include "hive/glm/glm_model.h"
 #include "hive/glm/kda.h"
@@ -22,6 +23,7 @@ namespace hive::glm {
 // Per-sequence state: KDA conv + recurrent state per KDA layer, DSA latent/indexer caches per DSA layer.
 struct GlmSeq {
   int64_t pos = 0, cap = 0;
+  bool kv_fp8 = false;  // fixed at init_seq; applies to GPU DSA layers and MTP (CPU caches stay BF16)
   std::vector<int32_t> tokens;
   std::vector<DevBuf> conv, state;         // per KDA layer: fp32 [3·24576], fp32 [64·128·128]
   std::vector<GrowBuf> c, kI, gs, pooled;  // per DSA layer — address range for cap positions, memory mapped for kv_tokens (GlmEngine::kv_reserve)
@@ -40,6 +42,7 @@ struct GlmSeq {
   int64_t mtp_written = 0;
   // CPU-placed layers (GlmEngine hybrid path): their KDA states and DSA caches in host memory; nullptr when every layer is on the GPU
   std::unique_ptr<cpu::CpuSeq> cpu;
+  std::unique_ptr<DFlash2State> dflash2;
 };
 
 // HIVE_GLM_PREDICT_EVAL=1 (decode only, measurement — outputs unchanged): at each MoE layer l the routers of the next MoE layers (distance
@@ -95,7 +98,12 @@ class GlmEngine {
   //   mtp_draft: from token tok (not yet processed by the main model) and the sequence's last hidden, k greedy drafts (conf = MTP softmax
   //   probability of each draft). verify: the main model over [tok, drafts…] (M ≤ 8 rows of one sequence), logits of every row → host.
   //   rollback: keep the first n_keep rows (KDA states restored from the per-row snapshots, positions trimmed, MTP entries written).
-  bool mtp_on() const { return mtp_k_ > 0 && m_.mtp() != nullptr; }
+  bool mtp_on() const { return mtp_k_ > 0 && (dflash2_ || m_.mtp()); }
+  bool draft_ready(const GlmSeq& s) const {
+    return mtp_on() && (dflash2_ ? s.dflash2 && s.pos > 0 && s.dflash2->length == s.pos : s.h_last_valid);
+  }
+  // Shared output projection for target verification and either drafter.
+  void head_logits(const bf16* hidden, int rows, float* logits);
   bool hybrid() const { return cpu_ != nullptr; }
   int n_gpu_layers() const { return n_gpu_; }
   int mtp_k() const { return mtp_k_; }
@@ -152,8 +160,16 @@ class GlmEngine {
   bool elastic_ = true;   // HIVE_GLM_PREFILL_ELASTIC: layer-major buffers live in lent expert-cache slots only while a long prompt runs
   DevBuf hall_, xnall_, outall_, postall_, comball_, rlog_all_, rids_all_, rw_all_;
   std::vector<int32_t> h_ids_all_; std::vector<float> h_w_all_;
-  // C[rows, N] (row stride ldc) = A[rows, K] (row stride lda) · Wᵀ — BF16 cuBLAS, or FP8 (gemv for rows ≤ 8, dequantize + cuBLAS above)
+  // C[rows, N] (row stride ldc) = A[rows, K] (row stride lda) * W^T: BF16, block FP8 or MXFP8; quantized weights stay resident.
   void lin(const Mat& W, const bf16* A, int lda, int rows, bf16* C, int ldc);
+  void lin_f32(const Mat& W, const bf16* A, int lda, int rows, float* C, int ldc);
+  void lin_mx(const Mat& W, const bf16* A, int lda, int rows, bf16* C, float* Cf, int ldc,
+              const int32_t* weight_rows = nullptr, int selected = 0);
+  DsaLayerW dsa_weights(const DsaW& w);  // quantized kv_b is expanded into reusable scratch only while attention runs
+  std::unique_ptr<DFlash2> dflash2_;
+  bool nextn_on() const { return mtp_k_ > 0 && m_.mtp(); }
+  void dflash2_after_forward(DFlash2::Capture& capture, GlmSeq* const* seqs, int M, int T, bool prefill);
+  int dflash2_draft(GlmSeq& s, int32_t token, int k, int32_t* drafts, float* confidence);
   // MTP helpers (glm_mtp.cpp)
   void mtp_kv(GlmSeq& s, int64_t pos0, int n, const bf16* h_rows, const int32_t* next_ids);   // exact entries pos0..pos0+n-1
   void mtp_step(GlmSeq& s, int step, int32_t tok, const bf16* h_in, int64_t pos, bf16* h_out);
@@ -161,6 +177,9 @@ class GlmEngine {
   DevBuf draft_rows_, draft_idx_;          // HIVE_GLM_DRAFT_VOCAB: lm_head rows the draft head scores, argmax index per draft step
   int draft_n_ = 0;                        // 0 = the draft head scores the whole vocabulary
   Fp8BMat* mtp_moe_tab_ = nullptr;
+  const uint8_t* mtp_nv_arena_ = nullptr;
+  DevBuf mtp_nv_pairs_;
+  DevBuf mx_decode_ws_;
   // HIVE_GLM_MTP_LEND=1 (profiles of capped cards; off = unchanged): with HIVE_MTP_BATCH off the NextN layer drafts only for a single
   //   stream, so while several streams decode its routed experts (6.75 GiB FP8) sit idle. After lend_after_ consecutive multi-stream
   //   decode steps their VRAM is released and the expert cache grows into it (GlmExperts::grow_extra); after reclaim_after_ consecutive
@@ -201,7 +220,7 @@ class GlmEngine {
   std::unique_ptr<cpu::GlmCpuEngine> cpu_;
   bf16* tail_pin_ = nullptr; size_t tail_rows_ = 0;
   std::vector<float> tail_h_;
-  void cpu_tail(GlmSeq* const* seqs, int M, int T, bool prefill);
+  void cpu_tail(GlmSeq* const* seqs, int M, int T, bool prefill, DFlash2::Capture* capture = nullptr);
   // Prefill streaming of CPU-placed layers (GlmModel::streaming, prompts ≥ HIVE_GLM_STREAM_ROWS rows, default 32): the layer's weights are
   //   copied to the staging layer and its state (KDA conv / recurrent state, DSA rows below pos) from the sequence's CpuSeq to staging device
   //   buffers; after the layer the state (and the new DSA rows) goes back to the CpuSeq, which decode then continues on the CPU.
@@ -217,6 +236,7 @@ class GlmEngine {
   cudaStream_t stream_ = nullptr;
   Blas blas_;
   int max_chunk_;
+  bool kv_fp8_ = false;  // HIVE_GLM_KV_FP8 (config/glm.env enables it; unset keeps BF16)
   int64_t kv_base_ = 0, kv_step_ = 4096;   // HIVE_GLM_KV_BASE / HIVE_GLM_KV_STEP (positions)
   std::vector<EmbedOverride> emb_over_;
   int64_t emb_base_ = 0;                   // index (in the prefill call's ids) of the first row of the forward / block being embedded
@@ -306,7 +326,13 @@ class GlmEngine {
   //   each layer's start to the end of its attention (CUDA events per layer and block; no synchronization added) · other = the rest (router,
   //   shared expert, hyper-connections, head, host gaps; also the MoE of short prefills that take the decode expert path). A prefill admitted
   //   inside a layer yield prints its own line and counts as yield time of the outer call.
-  struct PfFrame { GlmExperts::PfMoe moe; std::vector<std::pair<cudaEvent_t, cudaEvent_t>> attn[2]; bool layer_major = false; };
+  struct PfFrame {
+    GlmExperts::PfMoe moe;
+    std::vector<std::pair<cudaEvent_t, cudaEvent_t>> attn[2], mx_deq, mx_gemm;
+    bool layer_major = false;
+    int span = 0;
+    size_t mx_bytes = 0;
+  };
   bool pf_prof_ = false;
   PfFrame* pf_ = nullptr;
   std::vector<cudaEvent_t> pf_ev_free_;

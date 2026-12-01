@@ -14,6 +14,7 @@
 
 #include "glm_cpu_internal.h"
 #include "hive/clock.h"
+#include "hive/ckpt_quant.h"
 #include "nlohmann/json.hpp"
 
 namespace hive::glm::cpu {
@@ -97,19 +98,24 @@ std::vector<float> load_vec(Checkpoint& ck, const std::string& name) {
 
 Mat load_bf16_mat(Checkpoint& ck, const std::vector<std::string>& names) {
   int N = 0, K = -1;
-  std::vector<const TensorInfo*> ts;
+  std::vector<uint16_t> joined;
   for (const auto& n : names) {
     const TensorInfo& t = ck.get(n);
-    if (t.dtype != "BF16" || t.shape.size() != 2) throw std::runtime_error("glm cpu: expected a BF16 matrix: " + n + " (" + t.dtype + ")");
-    if (K >= 0 && K != (int)t.shape[1]) throw std::runtime_error("glm cpu: stacked widths differ: " + n);
-    K = (int)t.shape[1]; N += (int)t.shape[0];
-    ts.push_back(&t);
+    if (t.shape.size() != 2) throw std::runtime_error("glm cpu: expected a matrix: " + n);
+    const std::string base = n.ends_with("weight") ? n.substr(0, n.size() - 6) : "";
+    int64_t rows = t.shape[0], cols = t.shape[1];
+    if (t.dtype != "BF16") ckq::dense_shape(ck, base, rows, cols);
+    if (K >= 0 && K != cols) throw std::runtime_error("glm cpu: stacked widths differ: " + n);
+    K = int(cols); N += int(rows);
+    if (names.size() == 1 && t.dtype == "BF16") return ::hive::cpu::make_mat(WType::BF16, N, K, t.data);
+    const size_t at = joined.size();
+    if (t.dtype == "BF16") { joined.resize(at + size_t(rows) * cols); std::memcpy(joined.data() + at, t.data, t.nbytes); }
+    else {
+      const auto expanded = ckq::expand_bf16(ck, base);
+      joined.insert(joined.end(), expanded.begin(), expanded.end());
+    }
   }
-  if (ts.size() == 1) return ::hive::cpu::make_mat(WType::BF16, N, K, ts[0]->data);
-  std::vector<uint8_t> tmp((size_t)N * K * 2);
-  size_t off = 0;
-  for (auto* t : ts) { std::memcpy(tmp.data() + off, t->data, t->nbytes); off += t->nbytes; }
-  return ::hive::cpu::make_mat(WType::BF16, N, K, tmp.data());
+  return ::hive::cpu::make_mat(WType::BF16, N, K, joined.data());
 }
 
 // ---- config -------------------------------------------------------------------------------------------------------------------------------
@@ -166,6 +172,7 @@ void load_hc(Checkpoint& ck, const std::string& p, const char* which, HcW& w) {
 }
 
 Mat load_nvfp4(Checkpoint& ck, const std::string& b) {
+  if (ckq::dense_format(ck, b + ".") != ckq::Dense::NVFP4) return load_bf16_mat(ck, {b + ".weight"});
   const TensorInfo& tw = ck.get(b + ".weight");
   const TensorInfo& ts = ck.get(b + ".weight_scale");
   const TensorInfo& tg = ck.get(b + ".weight_scale_2");
@@ -176,6 +183,14 @@ Mat load_nvfp4(Checkpoint& ck, const std::string& b) {
 }  // namespace
 
 Mat GlmCpuEngine::Impl::mat_fp8ok(const std::string& name) {
+  const std::string base = name.substr(0, name.size() - 6);
+  const auto fmt = ckq::dense_format(*ck, base);
+  if (fmt == ckq::Dense::FP8Block) {
+    const auto& t = ck->get(name);
+    const auto& sc = ckq::fp8_block_scales(*ck, base);
+    return ::hive::cpu::make_mat(WType::FP8, int(t.shape[0]), int(t.shape[1]), t.data, sc.data, SType::F32, 1.f, 128, 128);
+  }
+  if (fmt != ckq::Dense::BF16) return load_bf16_mat(*ck, {name});
   if (f8 && f8->has(name) && f8->has(name + "_scale_inv")) {
     const TensorInfo& t = f8->get(name);
     const TensorInfo& s = f8->get(name + "_scale_inv");
@@ -198,7 +213,8 @@ void GlmCpuEngine::Impl::load_dsa(Checkpoint& k, const std::string& a, DsaW& w) 
   const TensorInfo& t = k.get(a + "kv_b_proj.weight");
   const int NH = c.n_heads, L = c.kv_lora, D = c.qk_head, R = D + c.v_head;
   if ((int)t.shape[0] != NH * R || (int)t.shape[1] != L) throw std::runtime_error("glm cpu: kv_b_proj shape " + a);
-  const uint16_t* src = (const uint16_t*)t.data;
+  const auto kv = ckq::expand_bf16(k, a + "kv_b_proj.");
+  const uint16_t* src = kv.data();
   std::vector<uint16_t> tr((size_t)NH * L * D);
   par_for((size_t)NH, 1, [&](size_t h0, size_t h1) {
     for (size_t h = h0; h < h1; ++h)
@@ -219,28 +235,30 @@ void GlmCpuEngine::Impl::load_moe(const std::string& p, MoeW& w, bool mtp_layer)
   if (ext_experts && !mtp_layer) return;  // hybrid: the routed experts are computed by the caller's expert store
   const char* proj[3] = {"gate_proj", "up_proj", "down_proj"};
   auto name = [&](int e, int j) { return p + "experts." + std::to_string(e) + "." + proj[j] + ".weight"; };
-  if (!mtp_layer) {
+  if (!mtp_layer || ckq::dense_format(*ck, p + "experts.0.gate_proj.") == ckq::Dense::NVFP4) {
     const size_t gw = (size_t)I * H / 2, gs = (size_t)I * H / 16, dw = (size_t)H * I / 2, ds = (size_t)H * I / 16;
     std::vector<uint8_t> GW(2 * E * gw), GS(2 * E * gs), DW(E * dw), DS(E * ds);
     for (int e = 0; e < E; ++e) {
       for (int j = 0; j < 3; ++j) {
         const std::string b = name(e, j);
         const TensorInfo& tw = ck->get(b);
-        const TensorInfo& ts = ck->get(b.substr(0, b.size() - 7) + ".weight_scale");
+        const std::string base = b.substr(0, b.size() - 6);
+        std::vector<uint8_t> scales(j < 2 ? gs : ds);
+        ckq::nvfp4_scales(*ck, base, j < 2 ? I : H, (j < 2 ? H : I) / 16, scales.data());
         const TensorInfo& tg = ck->get(b.substr(0, b.size() - 7) + ".weight_scale_2");
-        if (tw.dtype != "U8" || ts.dtype != "F8_E4M3" || tw.nbytes != (j < 2 ? gw : dw) || ts.nbytes != (j < 2 ? gs : ds))
+        if (tw.dtype != "U8" || tw.nbytes != (j < 2 ? gw : dw) || tg.dtype != "F32" || tg.numel() != 1)
           throw std::runtime_error("glm cpu: expert must be NVFP4 " + b);
         float g; std::memcpy(&g, tg.data, 4);
         if (j < 2) {
           std::memcpy(GW.data() + ((size_t)j * E + e) * gw, tw.data, gw);
-          std::memcpy(GS.data() + ((size_t)j * E + e) * gs, ts.data, gs);
+          std::memcpy(GS.data() + ((size_t)j * E + e) * gs, scales.data(), gs);
           (j == 0 ? w.g_gate : w.g_up)[e] = g;
         } else {
           const size_t hw = dw / 2, hs = ds / 2;
           std::memcpy(DW.data() + (size_t)e * hw, tw.data, hw);
           std::memcpy(DW.data() + (size_t)E * hw + (size_t)e * hw, tw.data + hw, hw);
-          std::memcpy(DS.data() + (size_t)e * hs, ts.data, hs);
-          std::memcpy(DS.data() + (size_t)E * hs + (size_t)e * hs, ts.data + hs, hs);
+          std::memcpy(DS.data() + (size_t)e * hs, scales.data(), hs);
+          std::memcpy(DS.data() + (size_t)E * hs + (size_t)e * hs, scales.data() + hs, hs);
           w.g_down[e] = g;
         }
       }
@@ -332,7 +350,8 @@ void GlmCpuEngine::Impl::load(bool load_mtp) {
     const std::string p = P + "layers." + std::to_string(c.n_layers) + ".";
     if (load_mtp && c.n_mtp > 0 && ck->has(p + "eh_proj.weight")) {
       const std::string e0 = p + "mlp.experts.0.gate_proj.weight";
-      if (f8 && f8->has(e0) && f8->has(e0 + "_scale_inv")) {
+      if (ckq::dense_format(*ck, p + "mlp.experts.0.gate_proj.") == ckq::Dense::NVFP4 ||
+          (f8 && f8->has(e0) && f8->has(e0 + "_scale_inv"))) {
         mtp = std::make_unique<MtpW>();
         mtp->enorm = load_vec(*ck, p + "enorm.weight"); mtp->hnorm = load_vec(*ck, p + "hnorm.weight");
         mtp->head_norm = load_vec(*ck, p + "shared_head.norm.weight");
@@ -342,7 +361,7 @@ void GlmCpuEngine::Impl::load(bool load_mtp) {
         load_moe(p + "mlp.", mtp->mw, true);
         mtp_k = getenv("HIVE_GLM_MTP_K") ? std::max(0, std::min(7, atoi(getenv("HIVE_GLM_MTP_K")))) : 3;
       } else {
-        fprintf(stderr, "[glm-cpu] MTP off: the NextN layer's routed experts need the Z.ai FP8 copy (HIVE_GLM_FP8_DIR, scripts/glm-fetch-fp8.py --mtp-experts)\n");
+        fprintf(stderr, "[glm-cpu] MTP off: no native NVFP4 NextN experts or Z.ai FP8 copy (HIVE_GLM_FP8_DIR, scripts/glm-fetch-fp8.py --mtp-experts)\n");
       }
     }
     // HIVE_GLM_DRAFT_VOCAB (as the GPU family): the draft head scores only these rows of lm_head (a copy here); verify uses the full head
@@ -352,9 +371,9 @@ void GlmCpuEngine::Impl::load(bool load_mtp) {
       std::sort(rows.begin(), rows.end());
       rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
       if (!rows.empty() && (int)rows.size() < c.vocab) {
-        const TensorInfo& t = ck->get("lm_head.weight");
+        const auto head = ckq::expand_bf16(*ck, "lm_head.");
         std::vector<uint16_t> tmp(rows.size() * (size_t)c.hidden);
-        for (size_t i = 0; i < rows.size(); ++i) std::memcpy(tmp.data() + i * c.hidden, t.data + (size_t)rows[i] * c.hidden * 2, (size_t)c.hidden * 2);
+        for (size_t i = 0; i < rows.size(); ++i) std::memcpy(tmp.data() + i * c.hidden, head.data() + (size_t)rows[i] * c.hidden, (size_t)c.hidden * 2);
         draft_head = ::hive::cpu::make_mat(WType::BF16, (int)rows.size(), c.hidden, tmp.data());
         draft_rows = std::move(rows);
         fprintf(stderr, "[glm-cpu] MTP draft head: %zu of %d tokens (%s)\n", draft_rows.size(), c.vocab, dv);

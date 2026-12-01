@@ -24,6 +24,15 @@ bool mxtc_gemv(const uint8_t* aq, const uint8_t* as, const uint8_t* B, const uin
 bool mxtc_gemv_quantin(const bf16* A, int K, const uint8_t* B, const uint8_t* sb, int M, int N, bf16* C, uint8_t* aq_tmp, uint8_t* as_tmp,
                        cudaStream_t st);
 
+// Weight-only MXFP8 x BF16, without activation quantization loss. Each 32-column activation block is split into two exact E4M3
+// terms; blocks that cannot be represented exactly use BF16 MMA with weights expanded in registers. Only accumulation order changes.
+// C or Cf (exactly one non-null) selects BF16 / FP32 output. lda / ldc are element strides. Optional weight_rows[N] gathers rows
+// in place (e.g. a draft vocabulary). M=1..16, K%128=0, N%8=0. Caller-owned scratch; no allocation, host synchronization or global toggle.
+// The caller owns its family toggle. Returns false before launching for unsupported shapes / alignments.
+size_t mxtc_w8a16_workspace_bytes(int M, int K);
+bool mxtc_gemv_bf16in(const bf16* A, int lda, const uint8_t* B, const uint8_t* sb, int M, int N, int K,
+                       bf16* C, float* Cf, int ldc, void* scratch, size_t scratch_bytes, cudaStream_t st, const int32_t* weight_rows = nullptr);
+
 // q_b (+RoPE) + quantized qrn side output (side_q, side_s must be non-null; positions = pos[m * pos_stride]).
 bool mxtc_qb(const bf16* qrn, int K, const uint8_t* B, const uint8_t* sb, int M, int N, int D, int rd, const float2* freqs, const int32_t* pos,
              int pos_stride, bf16* q, uint8_t* side_q, uint8_t* side_s, cudaStream_t st);

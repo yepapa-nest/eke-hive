@@ -70,8 +70,79 @@ bool csf_decode(const uint8_t* fixed, int64_t fixed_rows, int64_t fixed_cols, co
   return true;
 }
 
+namespace {
+uint16_t read_u16(const uint8_t* p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
+uint32_t read_u32(const uint8_t* p) { return uint32_t(read_u16(p)) | (uint32_t(read_u16(p + 2)) << 16); }
+}
+
+bool csf32_decode(const TensorInfo& bases, const TensorInfo& codes, const TensorInfo& page_bases, const TensorInfo& offsets,
+                  const TensorInfo& exceptions, int R, int C, uint8_t* out, std::string* err) {
+  auto fail = [&](const char* m) { if (err) *err = m; return false; };
+  auto valid = [](const TensorInfo& t, const char* dtype, size_t bytes) {
+    return t.dtype == dtype && t.numel() >= 0 && size_t(t.numel()) == t.nbytes / bytes && t.nbytes % bytes == 0 &&
+           (t.nbytes == 0 || t.data != nullptr);
+  };
+  if (R <= 0 || R % 32 || C <= 0 || !out || !valid(bases, "U8", 1) || !valid(codes, "U8", 1) ||
+      !valid(page_bases, "U32", 4) || !valid(offsets, "U16", 2) || !valid(exceptions, "U16", 2) ||
+      bases.nbytes != size_t(R) || codes.nbytes != size_t(R) * C / 2)
+    return fail("CSF32: invalid streams or shape");
+  const size_t tile_cols = (size_t(C) + 3) / 4;
+  const size_t tiles = ((size_t(R) + 127) / 128) * tile_cols;
+  const size_t pages = (tiles + 31) / 32;
+  const size_t blocks = size_t(R / 32) * ((size_t(C) + 1) / 2);
+  if (page_bases.nbytes / 4 != pages || offsets.nbytes / 2 != blocks + pages)
+    return fail("CSF32: invalid index sizes");
+  for (int r = 0; r < R; ++r) if (bases.data[r] > 240) return fail("CSF32: row base outside 0..240");
+  size_t b = 0, nibble = 0, start = 0, prev_page = size_t(-1);
+  for (size_t tile = 0; tile < tiles; ++tile) {
+    const size_t page = tile / 32, tr = tile / tile_cols, tc = tile % tile_cols;
+    const size_t origin = read_u32(page_bases.data + 4 * page);
+    for (int pair = 0; pair < 2; ++pair) {
+      const size_t c0 = 4 * tc + 2 * pair;
+      if (c0 >= size_t(C)) continue;
+      const size_t width = std::min<size_t>(2, size_t(C) - c0);
+      for (int block = 0; block < 4; ++block) {
+        const size_t r0 = 128 * tr + 32 * block;
+        if (r0 >= size_t(R)) continue;
+        if (page != prev_page) {
+          if (read_u16(offsets.data + 2 * (b + page)) != 0 || origin != 2 * start)
+            return fail("CSF32: invalid page origin");
+          prev_page = page;
+        }
+        const size_t end = origin / 2 + read_u16(offsets.data + 2 * (b + page + 1));
+        if (end < start || end - start > 32 * width || end > exceptions.nbytes / 2)
+          return fail("CSF32: invalid exception index");
+        for (size_t r = 0; r < 32; ++r)
+          for (size_t c = 0; c < width; ++c, ++nibble) {
+            const unsigned code = (codes.data[nibble / 2] >> (4 * (nibble % 2))) & 15;
+            out[(r0 + r) * C + c0 + c] = uint8_t(bases.data[r0 + r] + code);
+          }
+        int last = -1;
+        for (size_t i = start; i < end; ++i) {
+          const uint16_t word = read_u16(exceptions.data + 2 * i);
+          const int pos = word & 255;
+          if (pos >= 64 || size_t(pos % 2) >= width || pos <= last)
+            return fail("CSF32: exception positions must increase and be in range");
+          out[(r0 + pos / 2) * C + c0 + pos % 2] = uint8_t(word >> 8);
+          last = pos;
+        }
+        start = end; ++b;
+      }
+    }
+  }
+  if (start != exceptions.nbytes / 2) return fail("CSF32: unused exception words");
+  return true;
+}
+
+bool has_csf32(Checkpoint& ck, const std::string& base) {
+  for (const char* n : {"bases", "codes", "page_bases", "offsets", "exceptions"})
+    if (!ck.has(base + "weight_scale.csf32_" + n)) return false;
+  return true;
+}
+
 bool has_csf(Checkpoint& ck, const std::string& base) {
-  return !ck.has(base + "weight_scale") && ck.has(base + "weight_scale.nvfp4_csf_fixed") && ck.has(base + "weight_scale.nvfp4_csf_exceptions");
+  return !ck.has(base + "weight_scale") && (has_csf32(ck, base) ||
+      (ck.has(base + "weight_scale.nvfp4_csf_fixed") && ck.has(base + "weight_scale.nvfp4_csf_exceptions")));
 }
 
 void nvfp4_scales(Checkpoint& ck, const std::string& base, int R, int C, uint8_t* out) {
@@ -79,6 +150,13 @@ void nvfp4_scales(Checkpoint& ck, const std::string& base, int R, int C, uint8_t
     const TensorInfo& t = ck.get(base + "weight_scale");
     if (t.dtype != "F8_E4M3" || t.numel() != (int64_t)R * C) throw std::runtime_error("NVFP4 scale shape / dtype: " + base);
     std::memcpy(out, t.data, t.nbytes);
+    return;
+  }
+  if (has_csf32(ck, base)) {
+    const std::string p = base + "weight_scale.csf32_";
+    std::string err;
+    if (!csf32_decode(ck.get(p + "bases"), ck.get(p + "codes"), ck.get(p + "page_bases"), ck.get(p + "offsets"),
+                       ck.get(p + "exceptions"), R, C, out, &err)) throw std::runtime_error(err + " (" + base + ")");
     return;
   }
   const TensorInfo& f = ck.get(base + "weight_scale.nvfp4_csf_fixed");
@@ -95,9 +173,24 @@ Dense dense_format(Checkpoint& ck, const std::string& base) {
   const TensorInfo& w = ck.get(base + "weight");
   if (w.dtype == "BF16") return Dense::BF16;
   if (w.dtype == "F8_E4M3" && ck.has(base + "weight_scale") && ck.get(base + "weight_scale").dtype == "U8") return Dense::MXFP8;
-  if (w.dtype == "U8" && ck.has(base + "weight_scale") && ck.get(base + "weight_scale").dtype == "F8_E4M3" && ck.has(base + "weight_scale_2"))
+  if (w.dtype == "U8" && ck.has(base + "weight_scale_2") &&
+      (has_csf(ck, base) || (ck.has(base + "weight_scale") && ck.get(base + "weight_scale").dtype == "F8_E4M3")))
     return Dense::NVFP4;
+  if (w.dtype == "F8_E4M3" &&
+      ((ck.has(base + "weight_scale") && ck.get(base + "weight_scale").dtype == "F32") ||
+       (ck.has(base + "weight_scale_inv") && ck.get(base + "weight_scale_inv").dtype == "F32"))) return Dense::FP8Block;
   return Dense::Other;
+}
+
+const TensorInfo& fp8_block_scales(Checkpoint& ck, const std::string& base) {
+  const TensorInfo& w = ck.get(base + "weight");
+  const TensorInfo& s = ck.get(base + (ck.has(base + "weight_scale") ? "weight_scale" : "weight_scale_inv"));
+  const int64_t sn = (w.shape[0] + 127) / 128, sk = (w.shape[1] + 127) / 128;
+  const bool shape_ok = (s.shape.size() == 2 && s.shape[0] == sn && s.shape[1] == sk) ||
+                        (s.shape.size() == 4 && s.shape[0] == sn && s.shape[1] == 1 && s.shape[2] == sk && s.shape[3] == 1);
+  if (w.dtype != "F8_E4M3" || w.shape.size() != 2 || s.dtype != "F32" || !shape_ok)
+    throw std::runtime_error("FP8 block scale shape / dtype: " + base);
+  return s;
 }
 
 void dense_shape(Checkpoint& ck, const std::string& base, int64_t& N, int64_t& K) {
@@ -126,25 +219,42 @@ std::vector<uint16_t> expand_bf16(Checkpoint& ck, const std::string& base, int t
   if (f == Dense::Other) throw std::runtime_error("unsupported weight format " + w.dtype + ": " + base);
   float lut8[256];
   for (int b = 0; b < 256; ++b) lut8[b] = e4m3_f32((uint8_t)b);
+  std::vector<uint8_t> nv_scales;
+  if (f == Dense::NVFP4) {
+    nv_scales.resize(size_t(N) * (K / 16));
+    nvfp4_scales(ck, base, int(N), int(K / 16), nv_scales.data());
+  }
+  const TensorInfo* bs = f == Dense::FP8Block ? &fp8_block_scales(ck, base) : nullptr;
+  const TensorInfo* mx = nullptr;
+  float gs = 1.f;
+  if (f == Dense::MXFP8) {
+    const uint8_t *q, *sc; int64_t n, k;
+    mxfp8_parts(ck, base, q, sc, n, k);
+    mx = &ck.get(base + "weight_scale");
+  } else if (f == Dense::NVFP4) {
+    const auto& g = ck.get(base + "weight_scale_2");
+    if (K % 16 || g.dtype != "F32" || g.numel() != 1) throw std::runtime_error("NVFP4 scale shape: " + base);
+    std::memcpy(&gs, g.data, 4);
+  }
   auto run = [&](int64_t r0, int64_t r1) {
     if (f == Dense::MXFP8) {
-      const TensorInfo& s = ck.get(base + "weight_scale");
-      if (s.shape.size() != 2 || s.shape[0] != N || s.shape[1] * 32 != K) throw std::runtime_error("MXFP8 scale shape: " + base);
+      const TensorInfo& s = *mx;
       for (int64_t r = r0; r < r1; ++r)
         for (int64_t k = 0; k < K; ++k)
           out[(size_t)r * K + k] = f32_bf16(lut8[w.data[(size_t)r * K + k]] * ue8m0_f32(s.data[(size_t)r * (K / 32) + k / 32]));
+    } else if (f == Dense::FP8Block) {
+      for (int64_t r = r0; r < r1; ++r)
+        for (int64_t k = 0; k < K; ++k) {
+          float scale;
+          std::memcpy(&scale, bs->data + 4 * ((r / 128) * bs->shape[1] + k / 128), 4);
+          out[size_t(r) * K + k] = f32_bf16(lut8[w.data[size_t(r) * K + k]] * scale);
+        }
     } else {
-      const TensorInfo& s = ck.get(base + "weight_scale");
-      const TensorInfo& g = ck.get(base + "weight_scale_2");
-      if (s.shape.size() != 2 || s.shape[0] != N || s.shape[1] * 16 != K || g.dtype != "F32" || g.numel() != 1)
-        throw std::runtime_error("NVFP4 scale shape: " + base);
-      float gs;
-      std::memcpy(&gs, g.data, 4);
       for (int64_t r = r0; r < r1; ++r)
         for (int64_t k = 0; k < K; ++k) {
           const uint8_t byte = w.data[(size_t)r * (K / 2) + k / 2];
           const float v = e2m1_f32((k & 1) ? byte >> 4 : byte & 15);
-          out[(size_t)r * K + k] = f32_bf16(v * (lut8[s.data[(size_t)r * (K / 16) + k / 16]] * gs));
+          out[(size_t)r * K + k] = f32_bf16(v * (lut8[nv_scales[(size_t)r * (K / 16) + k / 16]] * gs));
         }
     }
   };

@@ -37,6 +37,14 @@ constexpr int kDsaIdxHeads = 32, kDsaIdxDim = 128, kDsaPool = 4, kDsaTopk = 2048
 constexpr int kDsaTopPools = kDsaTopk / kDsaPool;          // 512
 constexpr int kDsaIdxWidth = kDsaTopk + kDsaPool - 1;      // 2051
 
+// Optional latent storage: 512 E4M3 bytes followed by 8 FP32 scales (one per 64 values).
+// Rows and scale offsets are 16-byte aligned; 544-byte rows intentionally avoid 128-byte padding.
+// GLM-5.3-Flash uses NoPE: there is no rotary key in this cache. Indexer buffers stay BF16.
+constexpr int kDsaFp8Group = 64, kDsaFp8Groups = kDsaLat / kDsaFp8Group;
+constexpr size_t kDsaFp8RowBytes = kDsaLat + kDsaFp8Groups * sizeof(float);
+constexpr size_t dsa_latent_row_bytes(bool kv_fp8) { return kv_fp8 ? kDsaFp8RowBytes : kDsaLat * sizeof(bf16); }
+static_assert(kDsaLat % kDsaFp8Group == 0 && kDsaLat % 16 == 0 && kDsaFp8RowBytes % 16 == 0);
+
 struct DsaLayerW {
   const bf16* kv_b;  // [32768, 512] (kv_b_proj.weight)
   const bf16* ape;   // [4, 128]    (index_kpool_compress_ape)
@@ -44,11 +52,12 @@ struct DsaLayerW {
 
 // Device buffers of one sequence for one DSA layer, sized for cap tokens (cap multiple of 4 recommended).
 struct DsaSeqCache {
-  bf16* c;       // [cap, 512]  latent (kv_a_layernorm output)
+  bf16* c;       // [cap, 512] latent (kv_a_layernorm output); null when c_fp8 is set
   bf16* kI;      // [cap, 128]  indexer key (LayerNorm(wk(x)))
   bf16* gs;      // [cap, 128]  pool gate scores (x @ index_kpool_compress_gate.T)
   bf16* pooled;  // [cap/4, 128] pooled keys, row p valid once tokens 4p..4p+3 are appended
   int cap;
+  uint8_t* c_fp8 = nullptr;  // [cap, kDsaFp8RowBytes]; null selects the original BF16 path
 };
 
 // One decode row (sequence) of a batched decode step. pos = absolute position of this step's token.
@@ -59,6 +68,7 @@ struct DsaDecodeRow {
   bf16* gs;
   bf16* pooled;
   int pos;
+  uint8_t* c_fp8 = nullptr;  // same packed layout as DsaSeqCache; may differ between rows
 };
 
 // ---------------- prefill / single-sequence path (T new tokens at positions [pos0, pos0+T)) ----------------
@@ -76,8 +86,10 @@ void dsa_select(const DsaSeqCache& cache, int pos0, int T, const bf16* qI, const
 // q [T, 64, 256] bf16 → out [T, 64·256] bf16. The workspace may be smaller than dsa_attention_ws_bytes(T) as long as it holds
 // dsa_attention_ws_bytes(1): queries are then processed in chunks.
 size_t dsa_attention_ws_bytes(int T);
+// Optional non-overlapping scratch reuses the exact FP16 expansion of packed latents across prefill queries.
+// Used only for T >= 32 when the entire visible context fits; otherwise the packed path remains available.
 void dsa_attention(const DsaLayerW& w, const DsaSeqCache& cache, int pos0, int T, const bf16* q, const int32_t* idx,
-                   bf16* out, void* ws, size_t ws_bytes, cudaStream_t st);
+                   bf16* out, void* ws, size_t ws_bytes, cudaStream_t st, void* latent_scratch = nullptr, size_t latent_bytes = 0);
 
 // ---------------- batched decode: M sequences, one token each ----------------
 // rows: device array [M]. c_new [M,512], kI_new [M,128], gs_new [M,128]; row r is written at rows[r].pos.

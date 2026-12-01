@@ -80,6 +80,10 @@ if [ "$HIVE_MODEL_FAMILY" = glm ]; then
     [ -f "$HIVE_GLM_FP8_DIR/model.safetensors.index.json" ] || { echo "HIVE_GLM_FP8_DIR=$HIVE_GLM_FP8_DIR has no model.safetensors.index.json" >&2; exit 1; }
     FAMILY_MOUNTS=(-v "$HIVE_GLM_FP8_DIR":"$HIVE_GLM_FP8_DIR":ro)
   fi
+  if [ -n "${HIVE_GLM_DFLASH2_DIR:-}" ] && [ "$HIVE_GLM_DFLASH2_DIR" != 0 ]; then
+    [ -f "$HIVE_GLM_DFLASH2_DIR/config.json" ] || { echo "HIVE_GLM_DFLASH2_DIR=$HIVE_GLM_DFLASH2_DIR has no config.json" >&2; exit 1; }
+    FAMILY_MOUNTS+=(-v "$HIVE_GLM_DFLASH2_DIR":"$HIVE_GLM_DFLASH2_DIR":ro)
+  fi
 fi
 if [ "${HIVE_MODEL_FAMILY:-}" = q27 ] && [ -n "${HIVE_Q27_DFLASH:-}" ] && [ "$HIVE_Q27_DFLASH" != 0 ]; then   # DFlash2 drafter, read-only at the same path
   [ -f "$HIVE_Q27_DFLASH/model.safetensors" ] || { echo "HIVE_Q27_DFLASH=$HIVE_Q27_DFLASH has no model.safetensors" >&2; exit 1; }

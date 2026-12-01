@@ -20,11 +20,23 @@ template <class T> T* pinned_mapped(size_t n, T** dev) {
   void* p = nullptr; CUDA_CHECK(cudaHostAlloc(&p, std::max<size_t>(n, 1) * sizeof(T), cudaHostAllocMapped));
   CUDA_CHECK(cudaHostGetDevicePointer((void**)dev, p, 0)); return (T*)p;
 }
+// A trailing format buffer changes the session-store shape key only for FP8 images, including empty sequences.
+// BF16 images retain their original serialized fields and buffer count. Scales travel inside each latent row.
+constexpr uint32_t kFp8ImageLayout[] = {0x38415344u, kDsaLat, kDsaFp8Group, (uint32_t)kDsaFp8RowBytes};
+bool fp8_image(const SeqImage& img) {
+  if (img.bufs.empty() || img.bufs.back().size() != sizeof(kFp8ImageLayout)) return false;
+  size_t off = 0;
+  for (const auto& sg : img.bufs.back().segments) {
+    if (sg.n && std::memcmp(sg.data.get(), reinterpret_cast<const uint8_t*>(kFp8ImageLayout) + off, sg.n) != 0) return false;
+    off += sg.n;
+  }
+  return true;
+}
 }  // namespace
 
 // ---- Model / ExpertStore ----------------------------------------------------------------------------------------------------
 Model::Model(const std::string& ckpt, int /*max_layer*/, int64_t /*max_ctx*/)
-    : m_(std::make_unique<GlmModel>(ckpt, !(getenv("HIVE_GLM_MTP_K") && strcmp(getenv("HIVE_GLM_MTP_K"), "0") == 0))) {
+    : m_(std::make_unique<GlmModel>(ckpt, !dflash2_dir() && !(getenv("HIVE_GLM_MTP_K") && strcmp(getenv("HIVE_GLM_MTP_K"), "0") == 0))) {
   const GlmConfig& g = m_->cfg();
   cfg_.vocab = g.vocab; cfg_.n_layers = g.n_layers; cfg_.glm = m_.get();
   // hived's image admission: at most vision_max_tokens · downsample² patches per image span (the processor's max_image_tokens 8000;
@@ -115,10 +127,11 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   const double t0 = hive::mono_ms();
   // hybrid (CPU-placed layers): their state follows as the CpuSeq's own byte buffers (always copied whole)
   const std::vector<std::vector<uint8_t>> cpu_bytes = s.cpu ? s.cpu->save_bytes() : std::vector<std::vector<uint8_t>>{};
-  const size_t n_bufs = s.conv.size() * 2 + s.c.size() * 4 + (s.h_last.p ? 5 : 0) + cpu_bytes.size();
+  const size_t n_bufs = s.conv.size() * 2 + s.c.size() * 4 + (s.h_last.p ? 5 : 0) + (s.dflash2 ? 10 : 0) + cpu_bytes.size() + (s.kv_fp8 ? 1 : 0);
   static const bool delta = [] { const char* v = getenv("HIVE_CKPT_DELTA"); return v && *v && strcmp(v, "0") != 0; }();  // env_on convention
   if (!delta || !base || base == &img || base->generation != s.generation || base->pos > s.pos || base->bufs.size() != n_bufs ||
-      base->tokens.size() > s.tokens.size() || !std::equal(base->tokens.begin(), base->tokens.end(), s.tokens.begin())) base = nullptr;
+      fp8_image(*base) != s.kv_fp8 || base->tokens.size() > s.tokens.size() ||
+      !std::equal(base->tokens.begin(), base->tokens.end(), s.tokens.begin())) base = nullptr;
   CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
   SeqImage out;
   out.pos = s.pos; out.generation = s.generation; out.tokens = s.tokens; out.mtp_hidden_valid = s.mtp_hidden_valid;
@@ -168,7 +181,7 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   };
   const size_t P = (size_t)s.pos, BP = base ? (size_t)base->pos : 0, pool = (size_t)c.index_kpool;
   const size_t BM = base ? (size_t)std::min<int64_t>(base->pos, base->mtp_written) : 0;
-  const size_t row_c = (size_t)c.kv_lora * 2, row_i = (size_t)c.index_dim * 2;
+  const size_t row_c = dsa_latent_row_bytes(s.kv_fp8), row_i = (size_t)c.index_dim * 2;
   for (size_t i = 0; i < s.conv.size(); ++i) { grab(s.conv[i], s.conv[i].n, 0); grab(s.state[i], s.state[i].n, 0); }
   for (size_t i = 0; i < s.c.size(); ++i) {
     grab(s.c[i], P * row_c, BP * row_c); grab(s.kI[i], P * row_i, BP * row_i); grab(s.gs[i], P * row_i, BP * row_i);
@@ -178,6 +191,13 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
     grab(s.mtp_c, P * row_c, BM * row_c); grab(s.mtp_kI, P * row_i, BM * row_i); grab(s.mtp_gs, P * row_i, BM * row_i);
     grab(s.mtp_pooled, (P / pool) * row_i, (BM / pool) * row_i); grab(s.h_last, s.h_last.n, 0);
   }
+  if (s.dflash2) {
+    HIVE_CHECK(s.dflash2->length == s.pos, "DFlash2 image during an incomplete forward");
+    const size_t bytes = s.dflash2->bytes_at(s.pos);
+    // Ring slots can be overwritten after wrapping, so only an unwrapped prefix is shareable.
+    const size_t keep = base && s.pos + DFlash2Config::block <= s.dflash2->capacity ? s.dflash2->bytes_at(base->pos) : 0;
+    for (int l = 0; l < DFlash2Config::layers; ++l) { grab(s.dflash2->key[l], bytes, keep); grab(s.dflash2->value[l], bytes, keep); }
+  }
   for (const auto& b : cpu_bytes) {
     HostImageBuffer dst;
     std::shared_ptr<uint8_t> p = hive::reaped_bytes(b.size());
@@ -185,6 +205,14 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
     dst.segments.push_back({std::move(p), b.size()});
     copied += b.size(); total += b.size();
     out.bufs.push_back(std::move(dst));
+  }
+  if (s.kv_fp8) {
+    HostImageBuffer tag;
+    auto p = hive::reaped_bytes(sizeof(kFp8ImageLayout));
+    std::memcpy(p.get(), kFp8ImageLayout, sizeof(kFp8ImageLayout));
+    tag.segments.push_back({std::move(p), sizeof(kFp8ImageLayout)});
+    out.bufs.push_back(std::move(tag));
+    copied += sizeof(kFp8ImageLayout); total += sizeof(kFp8ImageLayout);
   }
   img = std::move(out);
   static const bool trace = getenv("HIVE_PROFILE") && atoi(getenv("HIVE_PROFILE")) > 0;
@@ -197,11 +225,15 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
 }
 
 void Runtime::load_image(Seq& s, const SeqImage& img) const {
+  if (fp8_image(img) != s.kv_fp8) throw std::runtime_error("GLM image KV format mismatch (HIVE_GLM_KV_FP8)");
   HIVE_CHECK(img.pos <= s.cap, "GLM image longer than the sequence capacity");
   eng_->kv_reserve(s, std::min<int64_t>(s.cap, img.pos + GlmEngine::kKvSlack));
+  const GlmConfig& c = model_.glm().cfg();
+  const size_t P = (size_t)img.pos, row_c = dsa_latent_row_bytes(s.kv_fp8), row_i = (size_t)c.index_dim * 2;
+  const size_t n_bufs = img.bufs.size() - (s.kv_fp8 ? 1 : 0);
   size_t k = 0;
-  auto put = [&](auto& b) {
-    HIVE_CHECK(k < img.bufs.size() && img.bufs[k].size() <= b.n, "GLM image layout mismatch");
+  auto put = [&](auto& b, size_t bytes) {
+    HIVE_CHECK(k < n_bufs && img.bufs[k].size() == (b.p ? bytes : 0) && (!b.p || bytes <= b.n), "GLM image layout mismatch");
     if (!b.p) { ++k; return; }
     size_t off = 0;
     for (const auto& sg : img.bufs[k].segments) {
@@ -210,12 +242,22 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
     }
     ++k;
   };
-  for (size_t i = 0; i < s.conv.size(); ++i) { put(s.conv[i]); put(s.state[i]); }
-  for (size_t i = 0; i < s.c.size(); ++i) { put(s.c[i]); put(s.kI[i]); put(s.gs[i]); put(s.pooled[i]); }
-  if (s.h_last.p) { put(s.mtp_c); put(s.mtp_kI); put(s.mtp_gs); put(s.mtp_pooled); put(s.h_last); }
+  for (size_t i = 0; i < s.conv.size(); ++i) { put(s.conv[i], s.conv[i].n); put(s.state[i], s.state[i].n); }
+  for (size_t i = 0; i < s.c.size(); ++i) {
+    put(s.c[i], P * row_c); put(s.kI[i], P * row_i); put(s.gs[i], P * row_i); put(s.pooled[i], (P / c.index_kpool) * row_i);
+  }
+  if (s.h_last.p) {
+    put(s.mtp_c, P * row_c); put(s.mtp_kI, P * row_i); put(s.mtp_gs, P * row_i);
+    put(s.mtp_pooled, (P / c.index_kpool) * row_i); put(s.h_last, s.h_last.n);
+  }
+  if (s.dflash2) {
+    const size_t df_bytes = s.dflash2->bytes_at(img.pos);
+    for (int l = 0; l < DFlash2Config::layers; ++l) { put(s.dflash2->key[l], df_bytes); put(s.dflash2->value[l], df_bytes); }
+    s.dflash2->length = img.pos;
+  }
   if (s.cpu) {
     std::vector<std::vector<uint8_t>> b;
-    for (; k < img.bufs.size(); ++k) {
+    for (; k < n_bufs; ++k) {
       std::vector<uint8_t> v(img.bufs[k].size());
       size_t off = 0;
       for (const auto& sg : img.bufs[k].segments) { std::memcpy(v.data() + off, sg.data.get(), sg.n); off += sg.n; }
@@ -223,10 +265,10 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
     }
     s.cpu->load_bytes(b);
   }
-  HIVE_CHECK(k == img.bufs.size(), "GLM image layout mismatch (count)");
+  HIVE_CHECK(k == n_bufs, "GLM image layout mismatch (count)");
   s.pos = img.pos; s.tokens = img.tokens; s.generation = img.generation; s.broken = false;
   s.engram_history.clear();
-  s.h_last_valid = img.h_last_valid && s.h_last.p; s.mtp_written = img.mtp_written; s.mtp_hidden_valid = s.h_last_valid && eng_->mtp_on();
+  s.h_last_valid = img.h_last_valid && s.h_last.p; s.mtp_written = img.mtp_written; s.mtp_hidden_valid = eng_->draft_ready(s);
 }
 
 void Runtime::quiesce_after_host_error() { cudaStreamSynchronize(eng_->stream()); }
@@ -399,7 +441,7 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
   cand_it_h_[0] = 1.f;
   cands_dev(1);
   if (logits_out) *logits_out = prefill_logits_;
-  seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
+  seq.mtp_hidden_valid = eng_->draft_ready(seq);
   stats_delta(stats, before);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
   return next_h_[0];
@@ -425,7 +467,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   const double t_c0 = hive::mono_ms();
   cands_dev(M);
   const double t_c1 = hive::mono_ms();
-  for (Seq* q : seqs) q->mtp_hidden_valid = q->h_last_valid && eng_->mtp_on();
+  for (Seq* q : seqs) q->mtp_hidden_valid = eng_->draft_ready(*q);
   next.assign(next_h_, next_h_ + M);
   if (logits_out) {
     logits_out->assign(M, std::vector<float>());
@@ -443,7 +485,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
 
 void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats) {
   const GlmCacheStats before = store_.experts().stats();
-  const int k = eng_->mtp_k();
+  const int k = std::min(eng_->mtp_k(), draft_limit_);
   drafts.assign(k, 0); conf.assign(k, 0.f);
   const GlmForwardStats e0 = eng_->stats();
   const double t0 = hive::mono_ms();
@@ -482,7 +524,7 @@ void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<fl
 
 void Runtime::rollback(Seq& seq, int n_keep) {
   eng_->rollback(seq, n_keep);
-  seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
+  seq.mtp_hidden_valid = eng_->draft_ready(seq);
 }
 
 void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<float>& logits_rows, ForwardStats* stats) {
@@ -520,7 +562,7 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
 void Runtime::rollback_batch(const std::vector<int>& n_keep) {
   HIVE_CHECK(n_keep.size() == vb_seqs_.size(), "GLM batched rollback: parts");
   eng_->rollback_batch(n_keep.data(), (int)n_keep.size());
-  for (GlmSeq* s : vb_seqs_) static_cast<Seq*>(s)->mtp_hidden_valid = s->h_last_valid && eng_->mtp_on();
+  for (GlmSeq* s : vb_seqs_) static_cast<Seq*>(s)->mtp_hidden_valid = eng_->draft_ready(*s);
   vb_seqs_.clear();
 }
 

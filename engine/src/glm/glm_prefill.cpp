@@ -45,6 +45,7 @@ void GlmEngine::prefill_layer_major(GlmSeq& s, const int32_t* ids, int T, float*
   const int H = c_.hidden, HC = c_.hc * H, C = max_chunk_, E = c_.n_routed, K = c_.n_act, I = c_.moe_inter;
   HIVE_CHECK(T <= C * tiles_ && s.pos + T <= s.cap, "GLM layer-major prefill size");
   const int64_t pos0 = s.pos;
+  auto capture = dflash2_ ? dflash2_->capture(T, [this](size_t n) { make_room(n); }) : DFlash2::CaptureLease{};
   GlmSeq* sp[1] = {&s};
   static const bool dbg = getenv("HIVE_GLM_DEBUG") && atoi(getenv("HIVE_GLM_DEBUG")) > 0;
   auto D = [&](const char* what, int l) { if (dbg) { CUDA_CHECK(cudaStreamSynchronize(stream_)); fprintf(stderr, "[glm-dbg] %s layer %d\n", what, l); } };
@@ -106,6 +107,7 @@ void GlmEngine::prefill_layer_major(GlmSeq& s, const int32_t* ids, int T, float*
     }
     D("attention blocks", l);
     if (!L.moe) {
+      if (capture) dflash2_->capture_layer(*capture.data, l, hall, T);
       if (layer_hook) { CUDA_CHECK(cudaStreamSynchronize(stream_)); layer_hook(l, hall, T); }
       if (layer_boundary && l + 1 < c_.n_layers) layer_boundary(l);  // layer yield (see glm_engine.h — hcur_ still points into hall)
       continue;
@@ -144,12 +146,13 @@ void GlmEngine::prefill_layer_major(GlmSeq& s, const int32_t* ids, int T, float*
       dcopy(comb_.p, comball + (size_t)r0 * c_.hc * c_.hc, (size_t)n * c_.hc * c_.hc * 4, stream_);
       hc_post_apply(n);
     }
+    if (capture) dflash2_->capture_layer(*capture.data, l, hall, T);
     if (layer_hook) { CUDA_CHECK(cudaStreamSynchronize(stream_)); layer_hook(l, hall, T); }  // all T rows of the hc streams (validation)
     if (layer_boundary && l + 1 < c_.n_layers) layer_boundary(l);  // layer yield
   }
   // head of the last row; MTP entries for every row (final hidden per block)
   s.pos = pos0;
-  const bool mtp = mtp_on();
+  const bool mtp = nextn_on();
   if (mtp && s.h_last_valid && pos0 > 0 && s.mtp_written < pos0) mtp_kv(s, pos0 - 1, 1, s.h_last.as<bf16>(), ids);
   for (int b = 0; b < nblk; ++b) {
     int r0, n; blk(b, r0, n);
@@ -165,10 +168,11 @@ void GlmEngine::prefill_layer_major(GlmSeq& s, const int32_t* ids, int T, float*
       if (last) { dcopy(s.h_last.p, fh + (size_t)(n - 1) * H, (size_t)H * 2, stream_); s.h_last_valid = true; }
     }
     if (last) {
-      blas_.gemm_bf16_f32out(fh + (size_t)(rn - 1) * H, m_.lm_head().p(), logits_dev_.as<float>(), 1, c_.vocab, H);
+      head_logits(fh + (size_t)(rn - 1) * H, 1, logits_dev_.as<float>());
       if (logits_last) CUDA_CHECK(cudaMemcpyAsync(logits_last, logits_dev_.p, (size_t)c_.vocab * 4, cudaMemcpyDeviceToHost, stream_));
     }
   }
+  if (capture) dflash2_after_forward(*capture.data, sp, 1, T, true);
   CUDA_CHECK(cudaStreamSynchronize(stream_));
   if (elastic_) ex_.return_tail_slots();
   hcur_ = nullptr;

@@ -2,7 +2,8 @@
 # Copyright (c) 2026 The Eke Hive Authors
 # GLM-5.3-Flash on the CPU only (hive/glm/glm_cpu.h): the engine library, the daemon hived_glm_cpu (same hived.cpp, family types from
 #   hive/glm/hived_family_cpu.h, built against engine/cpu_shim like hived_qwen_cpu) and the validation tool glm_cpu_check.
-#   Every target is guarded by its sources so that a partial checkout still configures.
+#   Every target is guarded by its sources so that a partial checkout still configures. FP4-Local host decoding comes from
+#   ckpt_quant.cpp in hive_cpu; the hybrid library gets the same implementation from hive_core (no duplicate definitions).
 file(GLOB HIVE_GLM_CPU_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/cpu/*.cpp)
 if(HIVE_GLM_CPU_SRC AND TARGET hive_cpu)
   add_library(hive_glm_cpu STATIC ${HIVE_GLM_CPU_SRC})

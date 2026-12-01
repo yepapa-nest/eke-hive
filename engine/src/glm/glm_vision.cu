@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "hive/ckpt_quant.h"
 #include "hive/glm/glm_kernels.h"
 #include "hive/kernels.h"
 
@@ -110,6 +111,14 @@ __global__ void gelu_k(bf16* x, size_t n) {
 
 DevBuf GlmVision::load(GlmModel& m, const std::string& name, size_t expect_elems) {
   const TensorInfo& t = m.ckpt().get(name);
+  if (t.dtype != "BF16" && name.ends_with(".weight")) {
+    auto h = ckq::expand_bf16(m.ckpt(), name.substr(0, name.size() - 6));
+    HIVE_CHECK(h.size() == expect_elems, "GLM vision: quantized weight shape: " + name);
+    DevBuf b(h.size() * 2);
+    CUDA_CHECK(cudaMemcpy(b.p, h.data(), b.n, cudaMemcpyHostToDevice));
+    bytes_ += b.n;
+    return b;
+  }
   HIVE_CHECK(t.dtype == "BF16" && (size_t)t.numel() == expect_elems, "GLM vision: unexpected tensor " + name + " (" + t.dtype + ")");
   DevBuf b(t.nbytes);
   CUDA_CHECK(cudaMemcpy(b.p, t.data, t.nbytes, cudaMemcpyHostToDevice));

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -130,9 +131,29 @@ int main(int argc, char** argv) {
   sh.add("csf.weight_scale.nvfp4_csf_fixed", "U8", {RC / 16, 16 + 8 * CC}, fx.data(), fx.size());
   sh.add("csf.weight_scale.nvfp4_csf_exceptions", "U32", {(int64_t)ex.size()}, ex.data(), ex.size() * 4);
   sh.add("csf.weight_scale_2", "F32", {}, &g, 4);
+  // FP8_PB_WO in the main checkpoint and the legacy Z.ai scale suffix have identical 128x128 scale semantics.
+  const int PN = 129, PK = 160;
+  std::vector<uint8_t> pq(size_t(PN) * PK, 0x38);
+  const float ps[] = {0.5f, 2.f, 4.f, 8.f};
+  sh.add("pb.weight", "F8_E4M3", {PN, PK}, pq.data(), pq.size());
+  sh.add("pb.weight_scale", "F32", {2, 2}, ps, sizeof(ps));
+  sh.add("legacy.weight", "F8_E4M3", {PN, PK}, pq.data(), pq.size());
+  sh.add("legacy.weight_scale_inv", "F32", {2, 2}, ps, sizeof(ps));
+  sh.add("badpb.weight", "F8_E4M3", {PN, PK}, pq.data(), pq.size());
+  sh.add("badpb.weight_scale", "F32", {4}, ps, sizeof(ps));
   sh.write(dir);
   {
     Checkpoint ck(dir);
+    EXPECT(ckq::dense_format(ck, "pb.") == ckq::Dense::FP8Block, "FP8_PB_WO detection");
+    const auto bp = ckq::expand_bf16(ck, "pb.", 2), bl = ckq::expand_bf16(ck, "legacy.", 2);
+    EXPECT(bp == bl, "main / legacy FP8 scale suffix parity");
+    bool block_exact = true;
+    for (int n = 0; n < PN; ++n) for (int k = 0; k < PK; ++k)
+      block_exact = block_exact && bp[size_t(n) * PK + k] == ckq::f32_bf16(ps[(n / 128) * 2 + k / 128]);
+    EXPECT(block_exact, "FP8 128x128 scale indexing including partial blocks");
+    bool bad_block = false;
+    try { (void)ckq::expand_bf16(ck, "badpb."); } catch (const std::runtime_error&) { bad_block = true; }
+    EXPECT(bad_block, "FP8 scale rank rejected before workers start");
     EXPECT(ckq::dense_format(ck, "mx.") == ckq::Dense::MXFP8 && ckq::dense_format(ck, "nv.") == ckq::Dense::NVFP4, "format detection");
     const auto bm = ckq::expand_bf16(ck, "mx.", 3);
     bool exact = true;

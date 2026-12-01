@@ -627,4 +627,21 @@ void scatter_add_rows(const __nv_bfloat16* e, const int32_t* rows, const float* 
   CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+__global__ void routed_pairs(const uint8_t* arena, size_t stride, int E, const int32_t* ids, const float* weights, int count, int K, MoePair* pairs) {
+  const int i = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const int e = ids[i];
+  const bool valid = e >= 0 && e < E;
+  pairs[i] = MoePair{i / K, arena + size_t(valid ? e : 0) * stride, valid ? weights[i] : 0.f};
+}
+}
+void moe_decode_routed(const ExpertRecLayout& L, const uint8_t* arena, int E, const int32_t* ids, const float* weights,
+                        int M, int K, const bf16* x, int H, int I, float limit, float* out, MoePair* pairs, void* ws, cudaStream_t st) {
+  HIVE_CHECK(E > 0 && M > 0 && K > 0 && M * K <= 64, "GLM NVFP4 routed decode shape");
+  routed_pairs<<<(M * K + 127) / 128, 128, 0, st>>>(arena, L.total, E, ids, weights, M * K, K, pairs);
+  CUDA_CHECK(cudaGetLastError());
+  moe_decode(L, pairs, M * K, x, H, I, limit, out, ws, st);
+}
+
 }  // namespace hive::glm

@@ -5,6 +5,7 @@
 //   GLM-5 Next modules in float32) — computed with hive/cpu/cpu_backend.h: every weight in NUMA-split host memory (NVFP4 routed experts and
 //   dense MLP, BF16 KDA / indexer / router / lm_head, the Z.ai FP8 tensors where HIVE_GLM_FP8_DIR provides them: DSA q_a / q_b / kv_a / o,
 //   shared experts, the NextN layer's routed experts), activations fp32 with bf16 roundings where the GPU path keeps bf16.
+//   FP4-Local also loads directly: CSF32 routed scales, native NVFP4 NextN experts, main block FP8, and MXFP8 expanded in host RAM.
 // Contract towards fam::Runtime (hive/glm/hived_family_cpu.h): prefill one sequence, decode M ≤ 8 sequences (one token each), MTP draft /
 //   verify / rollback like GlmEngine; per-sequence state in host memory, saved / restored as byte buffers.
 #pragma once
