@@ -127,6 +127,7 @@ int main(int argc, char** argv) {
     emitted.resize(n_dec);
     printf("MTP k=%d: %d rounds · %d drafts accepted · %.2f tok/s · tokens %s greedy\n", mtp_k, rounds, acc, n_dec * 1000.0 / (mono_ms() - ts),
            emitted == dec ? "==" : "!=");
+    if (emitted != dec) return 1;
   }
   return 0;
 }

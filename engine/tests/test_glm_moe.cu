@@ -112,6 +112,41 @@ int main() {
     return std::sqrt(num / den);
   };
 
+  // NextN NVFP4 device routing: duplicate experts, invalid ids, nonzero accumulation and a relocated arena (lend/reclaim).
+  {
+    const int E = 8, M = 2, K = 4;
+    uint8_t* arena; CUDA_CHECK(cudaMalloc(&arena, E * L.total));
+    for (int e = 0; e < E; ++e) CUDA_CHECK(cudaMemcpy(arena + size_t(e) * L.total, recs[e].data(), L.total, cudaMemcpyHostToDevice));
+    const int32_t ids[] = {1, 2, 1, 7, 2, 4, 9, -1};
+    const float weights[] = {.1f, .2f, .3f, .4f, .5f, .6f, .7f, .8f};
+    int32_t* dids; float* dweights;
+    CUDA_CHECK(cudaMalloc(&dids, sizeof(ids))); CUDA_CHECK(cudaMalloc(&dweights, sizeof(weights)));
+    CUDA_CHECK(cudaMemcpy(dids, ids, sizeof(ids), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dweights, weights, sizeof(weights), cudaMemcpyHostToDevice));
+    std::vector<glm::MoePair> pairs(M * K);
+    for (int i = 0; i < M * K; ++i) {
+      const bool valid = ids[i] >= 0 && ids[i] < E;
+      pairs[i] = {i / K, arena + size_t(valid ? ids[i] : 0) * L.total, valid ? weights[i] : 0.f};
+    }
+    CUDA_CHECK(cudaMemcpy(dp, pairs.data(), pairs.size() * sizeof(glm::MoePair), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dout, out0.data(), size_t(M) * H * 4, cudaMemcpyHostToDevice));
+    glm::moe_decode(L, dp, M * K, dx, H, I, kLimit, dout, ws, 0);
+    std::vector<float> expected(size_t(M) * H), got(expected.size());
+    CUDA_CHECK(cudaMemcpy(expected.data(), dout, expected.size() * 4, cudaMemcpyDeviceToHost));
+    for (int move = 0; move < 2; ++move) {
+      if (move) {
+        uint8_t* relocated; CUDA_CHECK(cudaMalloc(&relocated, E * L.total));
+        CUDA_CHECK(cudaMemcpy(relocated, arena, E * L.total, cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaFree(arena)); arena = relocated;
+      }
+      CUDA_CHECK(cudaMemcpy(dout, out0.data(), expected.size() * 4, cudaMemcpyHostToDevice));
+      glm::moe_decode_routed(L, arena, E, dids, dweights, M, K, dx, H, I, kLimit, dout, dp, ws, 0);
+      CUDA_CHECK(cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost));
+      EXPECT(std::memcmp(got.data(), expected.data(), got.size() * 4) == 0, "NVFP4 device routing / arena relocation %d", move);
+    }
+    CUDA_CHECK(cudaFree(dids)); CUDA_CHECK(cudaFree(dweights)); CUDA_CHECK(cudaFree(arena));
+  }
+
   // ---- correctness cases ----
   std::vector<Case> cases;
   cases.push_back({"M=3 6 pairs (e1 on rows 0 and 2)", 3, {0, 0, 1, 2, 2, 2}, {0, 1, 2, 1, 3, 4}, {0.3f, 0.7f, 1.1f, 0.2f, 0.5f, 0.9f}});

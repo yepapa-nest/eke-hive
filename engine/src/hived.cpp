@@ -183,6 +183,9 @@ void rt_mtp_draft(R& r, S& q, int32_t tok, std::vector<int32_t>& d, std::vector<
     r.mtp_draft(q, tok, d, c, f);
   }
 }
+template <class R> void rt_draft_limit(R& r, int k) {
+  if constexpr (requires { r.set_draft_limit(k); }) r.set_draft_limit(k);
+}
 template <class R> concept RtHasVerifyLogits = requires(R& r) { r.set_verify_logits(true); };
 template <class R> void rt_set_verify_logits(R& r, bool on) { if constexpr (RtHasVerifyLogits<R>) r.set_verify_logits(on); }
 // Answer-span token filter (hive/token_mask.h): the runtime's token list (nullptr = none — the request is served unfiltered) and the row flags
@@ -811,6 +814,7 @@ int main(int argc, char** argv) {
   double last_state_save = now_ms();
   const int mtp_B = rt.mtp_enabled() ? rt.mtp_block() : 0;
   if (mtp_max <= 0 || mtp_max > mtp_B) mtp_max = mtp_B;
+  rt_draft_limit(rt, mtp_max);
   static const bool trace_mtp = getenv("HIVE_TRACE_MTP") && strcmp(getenv("HIVE_TRACE_MTP"), "0") != 0;
   // Tail-aware chunk split (optional, default off). With N = 16384 + r (small r) the last chunk cannot be in tail mode (<= decoder_tail), so
     //   the previous chunk loses C1, and if r < prefill_threshold that chunk takes the short path with a large CPU share -> move the boundary
@@ -1148,6 +1152,9 @@ int main(int argc, char** argv) {
     if (FILE* f = fopen((ckpt + "/config.json").c_str(), "rb")) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) cfg.append(b, n); fclose(f); }
     std::string daemon = argv[0];
     if (auto sl = daemon.rfind('/'); sl != std::string::npos) daemon = daemon.substr(sl + 1);
+#if defined(HIVE_FAMILY_GLM)
+    cfg += hive::glm::dflash2_cache_identity();
+#endif
     const std::string id = "store-format " + std::to_string(kStoreFormat) + "\n" + cfg + "\n" + shape.s;
     const std::string key = daemon + "-" + hive::store::hex16(hive::store::hash_bytes(reinterpret_cast<const uint8_t*>(id.data()), id.size()));
     try {

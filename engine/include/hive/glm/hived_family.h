@@ -284,6 +284,7 @@ class Runtime {
   int32_t row_argmax(int m) const { return next_h_[m]; }
   bool mtp_enabled() const { return eng_->mtp_on(); }
   int mtp_block() const { return eng_->mtp_on() ? eng_->mtp_k() : 0; }
+  void set_draft_limit(int k) { if (dflash2_dir()) draft_limit_ = std::max(0, k); }
   void mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats);
   void forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows, ForwardStats* stats);
   void rollback(Seq& seq, int n_keep);
@@ -305,6 +306,7 @@ class Runtime {
   long graph_eager_runs() const { return warm_samples_; }
 
  private:
+  int draft_limit_ = 7;
   void cands_dev(int M);
   void stats_delta(ForwardStats* st, const GlmCacheStats& before) const;
   void cache_line(int M, const GlmCacheStats& before, double t0);  // HIVE_TRACE_CACHE: the [cache] line of a decode / verify step

@@ -109,7 +109,7 @@ struct GlmCpuEngine::Impl {
   void load(bool load_mtp);
   void load_dsa(Checkpoint& ck, const std::string& a, DsaW& w);
   void load_moe(const std::string& p, MoeW& w, bool mtp_layer);
-  Mat mat_fp8ok(const std::string& name);  // Z.ai FP8 when HIVE_GLM_FP8_DIR has it, else BF16 from the checkpoint
+  Mat mat_fp8ok(const std::string& name);  // native main quantization first, then optional Z.ai FP8 replacement of BF16
 
   void forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill, float* logits, bool all_logits);
   void run_range(const std::vector<RowInfo>& rows, float* h, bool prefill);   // layers first..last on the hc streams h

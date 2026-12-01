@@ -15,7 +15,9 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include <cub/cub.cuh>
 
@@ -50,8 +52,11 @@ struct QSrc {
   const bf16* c;
   const bf16* pooled;
   int pos0;
+  const uint8_t* c_fp8 = nullptr;
+  const __half* c_half = nullptr;
   __device__ __forceinline__ int pos(int i) const { return rows ? rows[i].pos : pos0 + i; }
   __device__ __forceinline__ const bf16* cp(int i) const { return rows ? rows[i].c : c; }
+  __device__ __forceinline__ const uint8_t* cp8(int i) const { return rows ? rows[i].c_fp8 : c_fp8; }
   __device__ __forceinline__ const bf16* pl(int i) const { return rows ? rows[i].pooled : pooled; }
 };
 
@@ -78,13 +83,33 @@ __device__ __forceinline__ uint32_t ld32(const bf16* p) { return *reinterpret_ca
 // Copy row i of c/kI/gs to the cache at its position (one block per new token).
 __global__ void append_rows_kernel(QSrc dst, bf16* c, bf16* kI, bf16* gs, const bf16* __restrict__ c_new,
                                    const bf16* __restrict__ kI_new, const bf16* __restrict__ gs_new,
-                                   const DsaDecodeRow* rows) {
+                                   const DsaDecodeRow* rows, uint8_t* c_fp8) {
   const int i = blockIdx.x, t = threadIdx.x;  // 64 threads × 16 B = 1024 B (one latent row)
   const int p = dst.pos(i);
   bf16* cc = rows ? rows[i].c : c;
   bf16* kk = rows ? rows[i].kI : kI;
   bf16* gg = rows ? rows[i].gs : gs;
-  reinterpret_cast<uint4*>(cc + (size_t)p * kDsaLat)[t] = reinterpret_cast<const uint4*>(c_new + (size_t)i * kDsaLat)[t];
+  uint8_t* packed = rows ? rows[i].c_fp8 : c_fp8;
+  const uint4 v = reinterpret_cast<const uint4*>(c_new + (size_t)i * kDsaLat)[t];
+  if (packed) {
+    // Eight threads own a 64-value group; all lanes participate in each subgroup reduction.
+    const bf16* b = reinterpret_cast<const bf16*>(&v);
+    float x[8], amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { x[j] = bf(b[j]); amax = fmaxf(amax, fabsf(x[j])); }
+#pragma unroll
+    for (int d = 4; d > 0; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d, 8));
+    // FP32 scales preserve outliers without a half-scale range limit. The floor only protects division of tiny inputs.
+    const float scale = amax > 0.f ? fmaxf(amax / 448.f, 1e-30f) : 1.f;
+    uint32_t bits[2] = {};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) bits[j / 4] |= (uint32_t)__nv_fp8_e4m3(x[j] / scale).__x << (8 * (j % 4));
+    uint8_t* row = packed + (size_t)p * kDsaFp8RowBytes;
+    reinterpret_cast<uint2*>(row)[t] = make_uint2(bits[0], bits[1]);
+    if ((t & 7) == 0) reinterpret_cast<float*>(row + kDsaLat)[t / 8] = scale;
+  } else {
+    reinterpret_cast<uint4*>(cc + (size_t)p * kDsaLat)[t] = v;
+  }
   if (t < 16)
     reinterpret_cast<uint4*>(kk + (size_t)p * kDsaIdxDim)[t] = reinterpret_cast<const uint4*>(kI_new + (size_t)i * kDsaIdxDim)[t];
   else if (t < 32)
@@ -332,9 +357,30 @@ constexpr int kAtHeads = 16, kAtTile = 32, kAtLd = kDsaLat + 8, kAtThreads = 128
 constexpr int kAtSmem = kAtTile * kAtLd * 2 + 4 * kAtHeads * (kAtTile + 1) * 4 + kAtHeads * (kAtTile + 8) * 2 +
                         kAtHeads * 4 * 3 + kAtTile * 4;
 
+// Match the packed attention operand exactly: E4M3 -> FP32, multiply the stored FP32 scale, then round to FP16.
+// BF16 would introduce another rounding and would change the FP8-cache attention contract.
+__global__ void unpack_latents(const uint8_t* packed, int rows, __half* out) {
+  const size_t chunks = size_t(rows) * (kDsaLat / 16);
+  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < chunks; i += size_t(gridDim.x) * blockDim.x) {
+    const int r = int(i / (kDsaLat / 16)), c16 = int(i % (kDsaLat / 16));
+    const uint8_t* row = packed + size_t(r) * kDsaFp8RowBytes;
+    const uint4 q = __ldg(reinterpret_cast<const uint4*>(row) + c16);
+    const float scale = __ldg(reinterpret_cast<const float*>(row + kDsaLat) + c16 / (kDsaFp8Group / 16));
+    const uint32_t bits[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      __nv_fp8_e4m3 a, b;
+      a.__x = uint8_t(bits[z / 2] >> (16 * (z % 2)));
+      b.__x = uint8_t(bits[z / 2] >> (16 * (z % 2) + 8));
+      reinterpret_cast<__half2*>(out + i * 16)[z] = __floats2half2_rn(float(a) * scale, float(b) * scale);
+    }
+  }
+}
+
 // qlat: fp16 [nq, 64, 512] (pre-scaled). olat/olat_lo may alias qlat's storage (each block reads its own Q rows first).
 // Q lives in registers: warp w owns latent columns [128w, 128w+128) of the 16 head rows; S is reduced over the 4 warps
 // through shared memory.
+template <bool STAGED = false>
 __global__ void __launch_bounds__(kAtThreads, 2) attn_core_kernel(QSrc src, int q0, const __half* qlat,
                                                                  const int32_t* __restrict__ idx, bf16* olat,
                                                                  bf16* olat_lo, int nsplit, float* __restrict__ part_o,
@@ -353,6 +399,7 @@ __global__ void __launch_bounds__(kAtThreads, 2) attn_core_kernel(QSrc src, int 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int32_t* irow = idx + (size_t)ql * kDsaIdxWidth;
   const bf16* cbase = src.cp(q);
+  const uint8_t* cbase8 = src.cp8(q);
 
   // number of index slots to scan = last valid slot + 1
   if (tid == 0) s_cnt = 0;
@@ -389,27 +436,63 @@ __global__ void __launch_bounds__(kAtThreads, 2) attn_core_kernel(QSrc src, int 
   const int srow = tid >> 3, scol = (tid & 7) * 4;
 
   for (int t = t_beg; t < t_end; ++t) {
-    // gather 32 latent rows (16-byte chunks: e = tid + k·128 → row e/64, chunk e%64); widen own chunks bf16 → fp16
-    for (int e = tid; e < kAtTile * (kDsaLat / 8); e += kAtThreads) {
-      const int r = e >> 6, c8 = e & 63;
-      const int slot = t * kAtTile + r;
-      const int j = slot < kDsaIdxWidth ? irow[slot] : -1;
-      cp_async16(Cs + r * kAtLd + c8 * 8, cbase + (size_t)max(j, 0) * kDsaLat + c8 * 8, j >= 0 ? 16 : 0);
-      if (c8 == 0) tok[r] = j;
-    }
-    cp_commit();
-    cp_wait<0>();
-    for (int e = tid; e < kAtTile * (kDsaLat / 8); e += kAtThreads) {
-      uint4* p = reinterpret_cast<uint4*>(Cs + (e >> 6) * kAtLd + (e & 63) * 8);
-      uint4 v = *p;
-      uint32_t* w = reinterpret_cast<uint32_t*>(&v);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&w[i]);
-        const __half2 h = __floats2half2_rn(__low2float(b), __high2float(b));
-        w[i] = *reinterpret_cast<const uint32_t*>(&h);
+    if constexpr (STAGED) {
+      for (int e = tid; e < kAtTile * (kDsaLat / 8); e += kAtThreads) {
+        const int r = e >> 6, c8 = e & 63;
+        const int slot = t * kAtTile + r;
+        const int j = slot < kDsaIdxWidth ? irow[slot] : -1;
+        cp_async16(Cs + r * kAtLd + c8 * 8, src.c_half + size_t(max(j, 0)) * kDsaLat + c8 * 8, j >= 0 ? 16 : 0);
+        if (c8 == 0) tok[r] = j;
       }
-      *p = v;
+      cp_commit();
+      cp_wait<0>();
+    } else if (cbase8) {
+      // Load 16 E4M3 values at a time, dequantizing directly into the existing FP16 tensor-core tile.
+      // No context-sized unpack buffer: only the selected 32 rows are expanded, for both QK and PV.
+      for (int e = tid; e < kAtTile * (kDsaLat / 16); e += kAtThreads) {
+        const int r = e / (kDsaLat / 16), c16 = e % (kDsaLat / 16);
+        const int slot = t * kAtTile + r;
+        const int j = slot < kDsaIdxWidth ? irow[slot] : -1;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        float scale = 0.f;
+        if (j >= 0) {
+          const uint8_t* row = cbase8 + (size_t)j * kDsaFp8RowBytes;
+          v = reinterpret_cast<const uint4*>(row)[c16];
+          scale = reinterpret_cast<const float*>(row + kDsaLat)[c16 / (kDsaFp8Group / 16)];
+        }
+        const uint32_t bits[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int z = 0; z < 8; ++z) {
+          __nv_fp8_e4m3 a, b;
+          a.__x = (uint8_t)(bits[z / 2] >> (16 * (z % 2)));
+          b.__x = (uint8_t)(bits[z / 2] >> (16 * (z % 2) + 8));
+          reinterpret_cast<__half2*>(Cs + r * kAtLd + c16 * 16)[z] = __floats2half2_rn(float(a) * scale, float(b) * scale);
+        }
+        if (c16 == 0) tok[r] = j;
+      }
+    } else {
+      // gather 32 latent rows (16-byte chunks: e = tid + k·128 → row e/64, chunk e%64); widen own chunks bf16 → fp16
+      for (int e = tid; e < kAtTile * (kDsaLat / 8); e += kAtThreads) {
+        const int r = e >> 6, c8 = e & 63;
+        const int slot = t * kAtTile + r;
+        const int j = slot < kDsaIdxWidth ? irow[slot] : -1;
+        cp_async16(Cs + r * kAtLd + c8 * 8, cbase + (size_t)max(j, 0) * kDsaLat + c8 * 8, j >= 0 ? 16 : 0);
+        if (c8 == 0) tok[r] = j;
+      }
+      cp_commit();
+      cp_wait<0>();
+      for (int e = tid; e < kAtTile * (kDsaLat / 8); e += kAtThreads) {
+        uint4* p = reinterpret_cast<uint4*>(Cs + (e >> 6) * kAtLd + (e & 63) * 8);
+        uint4 v = *p;
+        uint32_t* w = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&w[i]);
+          const __half2 h = __floats2half2_rn(__low2float(b), __high2float(b));
+          w[i] = *reinterpret_cast<const uint32_t*>(&h);
+        }
+        *p = v;
+      }
     }
     __syncthreads();
     // ---- partial S = Q[:, 128w:128w+128]·C[:, 128w:128w+128]ᵀ for all 32 tokens (4 independent n8 chains)
@@ -592,7 +675,8 @@ inline int split_fit(int nq, size_t ws_bytes) {
 void attn_core_once() {
   static bool done = false;  // set the dynamic smem limit once per process (idempotent)
   if (!done) {
-    CUDA_CHECK(cudaFuncSetAttribute(attn_core_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kAtSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_core_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAtSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_core_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAtSmem));
     done = true;
   }
 }
@@ -662,8 +746,10 @@ void attention_chunk(const DsaLayerW& w, const QSrc& src, int q0, int nq, const 
                                        align256((size_t)nq * kDsaHeads * ns * kDsaLat * 4));
   }
   absorb_q(h, w.kv_b, q, f32buf, qlat, nq, st);
-  attn_core_kernel<<<dim3(kDsaHeads / kAtHeads, ns, nq), kAtThreads, kAtSmem, st>>>(src, q0, qlat, idx, lat, lat_lo, ns,
-                                                                                    part_o, part_ml);
+  if (src.c_half)
+    attn_core_kernel<true><<<dim3(kDsaHeads / kAtHeads, ns, nq), kAtThreads, kAtSmem, st>>>(src, q0, qlat, idx, lat, lat_lo, ns, part_o, part_ml);
+  else
+    attn_core_kernel<false><<<dim3(kDsaHeads / kAtHeads, ns, nq), kAtThreads, kAtSmem, st>>>(src, q0, qlat, idx, lat, lat_lo, ns, part_o, part_ml);
   CUDA_CHECK(cudaGetLastError());
   if (ns > 1) {
     attn_combine_kernel<<<dim3(kDsaHeads, nq), kDsaLat / 4, 0, st>>>(ns, part_o, part_ml, lat, lat_lo);
@@ -684,7 +770,7 @@ void dsa_append(const DsaLayerW& w, DsaSeqCache& cache, int pos0, int T, const b
   if (T <= 0) return;
   HIVE_CHECK(pos0 >= 0 && pos0 + T <= cache.cap, "dsa_append: cache overflow");
   QSrc dst{nullptr, nullptr, nullptr, pos0};
-  append_rows_kernel<<<T, 64, 0, st>>>(dst, cache.c, cache.kI, cache.gs, c_new, kI_new, gs_new, nullptr);
+  append_rows_kernel<<<T, 64, 0, st>>>(dst, cache.c, cache.kI, cache.gs, c_new, kI_new, gs_new, nullptr, cache.c_fp8);
   CUDA_CHECK(cudaGetLastError());
   const int p_beg = pos0 / kDsaPool, p_end = (pos0 + T) / kDsaPool;  // pools whose last token is in [pos0, pos0+T)
   if (p_end > p_beg) {
@@ -704,7 +790,7 @@ size_t dsa_select_ws_bytes(int T, int ctx) {
 void dsa_select(const DsaSeqCache& cache, int pos0, int T, const bf16* qI, const float* wI, int32_t* idx, void* ws,
                 size_t ws_bytes, cudaStream_t st) {
   if (T <= 0) return;
-  QSrc src{nullptr, cache.c, cache.pooled, pos0};
+  QSrc src{nullptr, cache.c, cache.pooled, pos0, cache.c_fp8};
   const int ld = (pos0 + T) / kDsaPool;
   // queries at pos ≥ 2051 have > 512 visible pools and need scores; earlier ones are dense
   const int i_sparse = std::min(T, std::max(0, kDsaIdxWidth - pos0));
@@ -730,9 +816,18 @@ void dsa_select(const DsaSeqCache& cache, int pos0, int T, const bf16* qI, const
 size_t dsa_attention_ws_bytes(int T) { return T <= 0 ? 0 : attn_chunk_bytes(std::min(T, kAttnChunk)); }
 
 void dsa_attention(const DsaLayerW& w, const DsaSeqCache& cache, int pos0, int T, const bf16* q, const int32_t* idx,
-                   bf16* out, void* ws, size_t ws_bytes, cudaStream_t st) {
+                   bf16* out, void* ws, size_t ws_bytes, cudaStream_t st, void* latent_scratch, size_t latent_bytes) {
   if (T <= 0) return;
-  QSrc src{nullptr, cache.c, cache.pooled, pos0};
+  QSrc src{nullptr, cache.c, cache.pooled, pos0, cache.c_fp8};
+  HIVE_CHECK(pos0 >= 0 && T <= cache.cap - pos0, "dsa_attention: cache bounds");
+  static const bool unpack = !(getenv("HIVE_GLM_PREFILL_KV_UNPACK") && strcmp(getenv("HIVE_GLM_PREFILL_KV_UNPACK"), "0") == 0);
+  if (unpack && cache.c_fp8 && T >= 32 && latent_scratch && (reinterpret_cast<uintptr_t>(latent_scratch) & 15) == 0 &&
+      size_t(pos0 + T) * kDsaLat * sizeof(__half) <= latent_bytes) {
+    const size_t chunks = size_t(pos0 + T) * (kDsaLat / 16);
+    unpack_latents<<<unsigned(std::min<size_t>((chunks + 255) / 256, 65535)), 256, 0, st>>>(cache.c_fp8, pos0 + T, static_cast<__half*>(latent_scratch));
+    CUDA_CHECK(cudaGetLastError());
+    src.c_half = static_cast<const __half*>(latent_scratch);
+  }
   int chunk = std::min(T, kAttnChunk);
   while (chunk > 1 && attn_bytes(chunk, 1) > ws_bytes) chunk /= 2;
   HIVE_CHECK(attn_bytes(chunk, 1) <= ws_bytes, "dsa_attention: workspace too small");
@@ -747,7 +842,7 @@ void dsa_append_decode(const DsaLayerW& w, const DsaDecodeRow* rows, int M, cons
                        const bf16* gs_new, cudaStream_t st) {
   if (M <= 0) return;
   QSrc dst{rows, nullptr, nullptr, 0};
-  append_rows_kernel<<<M, 64, 0, st>>>(dst, nullptr, nullptr, nullptr, c_new, kI_new, gs_new, rows);
+  append_rows_kernel<<<M, 64, 0, st>>>(dst, nullptr, nullptr, nullptr, c_new, kI_new, gs_new, rows, nullptr);
   CUDA_CHECK(cudaGetLastError());
   pool_decode_kernel<<<M, kDsaIdxDim, 0, st>>>(rows, w.ape);
   CUDA_CHECK(cudaGetLastError());

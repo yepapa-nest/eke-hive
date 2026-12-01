@@ -187,6 +187,7 @@ class GlmExperts {
   std::vector<cudaEvent_t> ev_pool_;
   cudaStream_t side_ = nullptr;
   cudaEvent_t pf_ev_ = nullptr;
+  cudaEvent_t pf_copy_start_ = nullptr, pf_copy_end_ = nullptr;
   std::vector<int> victims_; size_t vpos_ = 0;  // slots in ascending score order (rebuilt once per step in after_step) — prefetch victims
   int next_victim(int target_layer);
   int promote_per_step_ = 8, warm_left_ = 0, warm_per_step_ = 32;

@@ -29,6 +29,11 @@ struct MoePair { int row; const uint8_t* rec; float w; };
 size_t moe_decode_ws_bytes(int n_pairs, int H, int I);
 void moe_decode(const ExpertRecLayout& L, const MoePair* pairs, int n_pairs, const __nv_bfloat16* x, int H, int I, float limit,
                 float* out, void* ws, cudaStream_t st);
+// Device-side routing into a resident NVFP4 arena (NextN). pairs has M*K entries, ws has moe_decode_ws_bytes(M*K,H,I) bytes.
+// Builds the pair list on the stream, then reuses moe_decode; no host round trip or activation re-quantization.
+void moe_decode_routed(const ExpertRecLayout& L, const uint8_t* arena, int E, const int32_t* ids, const float* weights,
+                        int M, int K, const __nv_bfloat16* x, int H, int I, float limit, float* out,
+                        MoePair* pairs, void* ws, cudaStream_t st);
 // Prefill helper: dequantize one expert record to bf16 matrices gu [2I, H] (gate rows then up rows) and d [H, I].
 void expert_dequant(const ExpertRecLayout& L, const uint8_t* rec, int H, int I, __nv_bfloat16* gu, __nv_bfloat16* d, cudaStream_t st);
 // y[r, i] = bf16(silu(clamp(gate)) · clamp(up)) from gu_out [R, 2I] (gate cols then up cols)

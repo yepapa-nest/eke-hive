@@ -1,7 +1,8 @@
 # GLM-5.3-Flash in Eke Hive
 
 Eke Hive runs a second model family next to DeepSeek-V4.1-Flash: **GLM-5.3-Flash** (Z.ai, MIT license), from the NVIDIA ModelOpt
-NVFP4 checkpoint plus the FP8 tensors of the original Z.ai release. The daemon is the same source (`engine/src/hived.cpp`) built a
+NVFP4 checkpoint plus the FP8 tensors of the original Z.ai release, or the self-contained NVIDIA FP4-Local QAD checkpoint.
+The daemon is the same source (`engine/src/hived.cpp`) built a
 second time as `hived_glm`; the launcher picks it from the checkpoint's `config.json` (`model_type: glm5_next`), so the same scripts,
 API server, sessions, prompt-prefix reuse and sampling serve both families.
 
@@ -24,6 +25,8 @@ Cold start to ready: 95–97 s; resident host memory right after start ~385 GB (
 
 ## Model and what the engine does with it
 
+The original `nvidia/GLM-5.3-Flash-NVFP4` + `zai-org/GLM-5.3-Flash-zai-fp8` combination retains these paths:
+
 | Part | Format used | Where it lives |
 |---|---|---|
 | 42 MoE layers × 288 routed experts (top-8) | NVFP4 (checkpoint) | pinned RAM (159.5 GiB) + VRAM cache; misses computed by the CPU |
@@ -34,6 +37,91 @@ Cold start to ready: 95–97 s; resident host memory right after start ~385 GB (
 | vision encoder (24 blocks, 2×2 merge, merger to 4,096) | BF16 (checkpoint — not quantized there) | VRAM, ~1.1 GB, loaded on the first image and kept until the next sleep |
 
 Precision rule: where Z.ai ships FP8 the engine uses that FP8; what Z.ai keeps in BF16 stays BF16.
+
+### FP4-Local checkpoint
+
+`nvidia/GLM-5.3-Flash-FP4-Local` loads without a companion checkpoint. Set `HIVE_CKPT` to its local directory and
+`HIVE_GLM_FP8_DIR=0` when using `config/glm.env` (the config otherwise supplies the legacy companion path).
+Native quantized tensors in the main checkpoint take precedence over companion tensors.
+
+| Part | Stored format | Engine representation |
+|---|---|---|
+| Layers 3–44: 12,096 routed experts | NVFP4 with `csf_32x2_v1` scales | Decoded E4M3 scale bytes in the existing NVFP4 RAM/cache records |
+| Layers 3–44: shared experts; main DSA q_a/q_b/kv_a/o | `FP8_PB_WO`, F32 128×128 scales | Existing block FP8 path, loaded from the main checkpoint |
+| Dense MLPs 0–2; KDA q/k/v/o; `lm_head` | MXFP8, E4M3 weights + U8 UE8M0 scales per 32 values | Original quantized weights and scales in VRAM |
+| Main DSA kv_b/indexer; norms and small gates | BF16 | Existing BF16 paths |
+| Layer 45: 288 MTP routed experts | Plain NVFP4 scales + `weight_scale_2` | Resident NVFP4 records; device routing into the existing MoE kernel |
+| Layer 45: shared experts, DSA projections including kv_b, quantized indexer projections | MXFP8 | Quantized VRAM storage; MXFP8 kv_b expanded once to resident BF16 for DSA attention |
+| Vision attention / MLP and merger / remaining tensors | MXFP8 / NVFP4 / BF16 | Expanded to BF16 on first image, using the existing lazy encoder lifetime |
+
+The scale decoder reads U16/U32 words bytewise, including unaligned mmap views. It handles partial 128×4 tiles, odd scale columns,
+32-tile pages and exception words without changing the NVFP4 record format. `input_scale` is unused for weight-only inference.
+The CPU and hybrid placement loaders also accept these formats; CPU dense projections expand in host RAM.
+
+MXFP8 KDA q/k/v with matching `[W,H]` shapes are loaded directly into one `[3W,H]` matrix, including
+row-major scales. Separate q/k/v device allocations are omitted. Decode and prefill write `[rows,3W]` directly;
+BF16 and mixed-format layers retain their existing dispatch. The fused buffers participate in hybrid streaming and
+`DevBuf` sleep/wake ownership. Any MXFP8 `kv_b` (including NextN) expands once at load to the same BF16 operands
+previously produced on each attention call; its quantized device copy is omitted and placement accounting includes the expansion.
+The main DSA layers described by this checkpoint's format table already store BF16 `kv_b`.
+
+`HIVE_GLM_DECODE_MXTC=1` (default) enables the shared SM120 `decode_mxtc` pipeline from
+`HIVE_GLM_MXTC_MIN_M` input rows through 16 rows. The new minimum defaults to **2**; `1` restores the previous
+dispatch threshold, `3`/`4` are tuning candidates, and `17` disables this path. It preserves BF16 activation operands
+by splitting each 32-value block into two exactly reconstructing scaled E4M3 terms. Blocks failing reconstruction,
+or using extreme weight scales, use BF16 MMA with weights expanded in registers. Smaller batches and disabled/unsupported
+native cases use the single-launch vectorized W8A16 GEMV: cached 16-byte weight/activation reads, eight output rows
+per block, warp reduction, and M=1/2/3/4/8/16 specialization. Unaligned activation strides use scalar reads.
+Neither path introduces activation quantization loss; FP32 reduction order can differ from cuBLAS, so identical logits
+or identical generated sequences are not established without GPU validation.
+
+The MXFP8 head stays quantized for target, MTP and DFlash2. HEAD before this change had silently expanded it at load,
+despite the quantized dispatch already being present. Full and gathered 64K draft heads now produce FP32 logits from
+quantized rows in place. The 154,880x4,096 head plus scales occupies 623.91 MiB instead of 1,210 MiB.
+Prefill uses vectorized exact BF16 expansion plus cuBLAS, filling the available scratch instead of imposing an 8,192-row
+output tile. With fused QKV, scratch grows from 128 to 192 MiB, allowing one expansion and GEMM for the full QKV.
+For the documented format mix, the head saving minus this extra scratch and the NextN kv_b expansion saves about
+506.59 MiB overall. No persistent BF16 copy of QKV is retained.
+
+The existing `gemm_mx` and Qwen `fn_mx` prefill interfaces consume quantized activations; directly substituting them would
+change W8A16 operands. This change retains cuBLAS BF16 prefill rather than adding that precision change.
+
+Long-prefill fixes also cover FP8 latent-cache reuse and adaptive expert balancing:
+
+- `HIVE_GLM_PREFILL_KV_UNPACK=1` (default) expands the visible packed latent cache once to **FP16**, matching the
+  attention kernel's existing E4M3-to-FP32-times-scale-to-FP16 conversion exactly. The attention kernel then gathers
+  these operands with `cp.async` across all queries. It uses the existing projection scratch only when `kv_b` does not
+  occupy it, the full visible cache fits, and T>=32. The 192 MiB scratch covers 196,608 positions; larger contexts,
+  short calls, BF16 KV and disabled unpacking retain their existing paths. Persistent KV storage is unchanged.
+- `HIVE_GLM_PREFILL_ADAPT` now measures one actual DMA copy per layer with events on the copy stream, after its staging
+  wait. Previously the estimate divided all GPU work (including resident experts and GEMMs) by the number of misses,
+  overstating copy cost on long compute-heavy prefills and feeding that estimate into `HIVE_GLM_PREFILL_BALANCE`.
+- `HIVE_PROFILE=1` adds `[glm-prefill-mx]` with actual span, chunk size, expansion count/bytes, expansion/GEMM GPU times,
+  scratch size and KV mode. The existing `[glm-prefill]` line continues to separate KDA, DSA and MoE work.
+
+The November 28 decode changes are reused where applicable: SM120 MXFP8 MMA (`HIVE_GLM_DECODE_MXTC`, default threshold `HIVE_GLM_MXTC_MIN_M=9` because 16-byte vectorized `mxfp8_gemv` reaches 1.5–1.64 TB/s and outperforms MXTC at M=1–8 on fused KDA QKV and `o_proj`), `_mm_pause()` in the expert pool, and zero-copy verify sampling in shared `hived.cpp`. Existing GLM residual/norm, shared-expert and KDA row fusions remain in use.
+
+Validation suite for FP4-Local and DSA FP8 KV (all passed with 0 failures on RTX PRO 6000 Blackwell):
+
+```bash
+engine/build/test_ckpt_quant_cpu
+engine/build/test_csf32_cpu
+python3 tools/test_csf32_reference.py --reference /path/to/vllm_nvfp4_utils.py --binary engine/build/test_csf32_cpu
+python3 tools/test_mxfp8_split_cpu.py
+engine/build/test_glm_mxfp8 --full --bench
+engine/build/test_glm_dsa_fp8_kv 262147
+engine/build/test_glm_moe
+engine/build/test_decode_mxtc
+```
+
+Measured end-to-end on RTX PRO 6000 Blackwell 96 GB (`450 W, SM 1800-2400 MHz`, `HIVE_GLM_KV_FP8=1`, `HIVE_GLM_FP8_DIR=0`, `HIVE_GLM_MXTC_MIN_M=9`) comparing `NVFP4 + zai-fp8` (AS-IS) vs `nvidia/GLM-5.3-Flash-FP4-Local` (TO-BE):
+
+| Metric | Legacy `NVFP4 + zai-fp8` | `FP4-Local` + `FP8 KV` + tuned `MXFP8` |
+|---|---|---|
+| Non-expert VRAM / expert cache slots | 19.86 GiB / 4,330 (35.8%) | **12.42 GiB / 4,931 (40.8%)** |
+| `bench_chat` c1 / c2 / c4 / c8 / c16 (tok/s) | 71.8 / 86.6 / 104.2 / 129.3 / 131.8 | **75.2 / 92.9 / 116.3 / 142.7 / 140.8** (`c16` 142.5 at `min_m=2`) |
+| 1M context (`HIVE_MAX_CTX=1048576`, 1,044K tok) | 335 s / 10.0 tok/s (600 W FP16 KV) | **217.0 s / 33.9 tok/s** (3,782 cache slots remaining) |
+| `quality_eval.py` (177 items, `--effort low`) | 171/177 (96.6%, ruler 34/35, qa 75/80) | **174–177/177** (98.3–100%, ruler **35/35**, qa **78–80/80**, code/tool/ops 100%) |
 
 ## Images and video
 
@@ -306,7 +394,8 @@ because the default gate's fixed cost table is DeepSeek's; `HIVE_MTP_GATE3` also
 right after a prefill, while the expert cache is still warming. The engine side (`engine/src/glm/glm_mtp.cpp`):
 
 - **Draft**: the NextN layer takes `[enorm(embedding of the next token) | hnorm(main model's final hidden)]`, runs one DSA attention
-  layer with its own cache and a MoE whose 288 experts are the Z.ai FP8 copy held in VRAM (6.75 GiB), then the main `lm_head`.
+  layer with its own cache and a MoE whose 288 experts are held in VRAM as native FP4-Local NVFP4 records or the legacy Z.ai
+  FP8 copy (6.75 GiB), then the main `lm_head`.
 - **Verify**: the main model runs `[token, drafts…]` as one decode step of up to 8 rows of the same sequence. The KDA recurrence is
   processed row by row and its state after each row is kept, so a rejected tail is undone by restoring that snapshot; DSA caches are
   position-indexed and only the position moves back.
@@ -349,7 +438,10 @@ spend as little VRAM as possible on anything else (each file records its measure
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `HIVE_GLM_FP8_DIR` | unset | directory of the Z.ai FP8 tensors (`scripts/glm-fetch-fp8.py`); unset/`0` = BF16 attention projections and shared experts, no MTP |
+| `HIVE_GLM_FP8_DIR` | unset | optional Z.ai FP8 companion (`scripts/glm-fetch-fp8.py`); unset/`0` uses main-checkpoint formats. Legacy NVFP4 needs it for FP8 projections/MTP; FP4-Local does not |
+| `HIVE_GLM_DECODE_MXTC` | on | native SM120 MXFP8 W8A16 decode/verify from `HIVE_GLM_MXTC_MIN_M` through 16 rows; `0` = vectorized W8A16; independent of `HIVE_DECODE_MXTC` |
+| `HIVE_GLM_MXTC_MIN_M` | 2 | minimum activation rows for the two-launch MXTC path; clamped to 1–17, with 17 selecting vector GEMV throughout |
+| `HIVE_GLM_PREFILL_KV_UNPACK` | on | reuse exact FP16 operands of FP8 KV during prefill when the visible context fits projection scratch; `0` = packed gather |
 | `HIVE_GLM_MTP_K` | 3 | drafts per step for the NextN layer; `0` = do not load it |
 | `HIVE_GLM_PREFETCH` | 0 (`config/glm.env`: 1) | decode only: experts of the next MoE layer copied ahead per layer, predicted by applying that layer's router to the current FFN input |
 | `HIVE_GLM_NUMA_SPLIT` | on | CPU experts as NUMA-local half records with node-pinned workers; `0` = one interleaved copy |

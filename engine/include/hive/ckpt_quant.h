@@ -39,18 +39,27 @@ uint16_t f32_bf16(float v);
 bool csf_decode(const uint8_t* fixed, int64_t fixed_rows, int64_t fixed_cols, const uint32_t* exc, size_t n_exc, int R, int C, uint8_t* out,
                 std::string* err);
 
-// `<base>weight_scale` (F8_E4M3) or its CSF pair present? base ends with "." (e.g. "…experts.7.gate_proj.")
+// csf_32x2_v1: 32-row x 2-column blocks, ordered by 128x4 tile, column pair, then row block; 32 tiles per page.
+// Streams may be unaligned mmap views. U32 page origins are byte offsets; U16 offsets count exception words within a page.
+// Restores every code byte, including signed / special E4M3 values, exactly as the checkpoint decoder does.
+bool csf32_decode(const TensorInfo& bases, const TensorInfo& codes, const TensorInfo& page_bases, const TensorInfo& offsets,
+                  const TensorInfo& exceptions, int R, int C, uint8_t* out, std::string* err);
+bool has_csf32(Checkpoint& ck, const std::string& base);
+
+// Compressed scales present without a plain weight_scale? Accepts both CSF formats. base ends with ".".
 bool has_csf(Checkpoint& ck, const std::string& base);
 // The NVFP4 block-scale matrix [R, C] of `<base>weight` into out (plain F8_E4M3 tensor copied, CSF decoded). Throws on a violation.
 void nvfp4_scales(Checkpoint& ck, const std::string& base, int R, int C, uint8_t* out);
 
-enum class Dense { BF16, MXFP8, NVFP4, Other };
+enum class Dense { BF16, MXFP8, NVFP4, FP8Block, Other };
+// FP8_PB_WO uses weight_scale; the Z.ai checkpoint uses weight_scale_inv. Both multiply E4M3 by F32 128x128 block scales.
+const TensorInfo& fp8_block_scales(Checkpoint& ck, const std::string& base);
 // format of the projection `<base>weight` (base ends with ".")
 Dense dense_format(Checkpoint& ck, const std::string& base);
 // rows / columns (logical: NVFP4 K = 2 · stored bytes)
 void dense_shape(Checkpoint& ck, const std::string& base, int64_t& N, int64_t& K);
-// the projection as BF16 bits [N, K]: BF16 copied; MXFP8 expanded exactly (e4m3 · 2^k is a bf16 value); NVFP4 = bf16(e2m1 · e4m3 · g)
-//   (one rounding). threads > 1 splits the rows.
+// The projection as BF16 bits [N, K]: BF16 copied; MXFP8 = bf16(e4m3 * 2^k); NVFP4 = bf16(e2m1 * e4m3 * g);
+// FP8Block = bf16(e4m3 * f32 block scale). One final rounding; threads > 1 splits the rows.
 std::vector<uint16_t> expand_bf16(Checkpoint& ck, const std::string& base, int threads = 8);
 // MXFP8 pieces of `<base>`: e4m3 bytes [N, K] and the ue8m0 bytes [N, K / 32]
 void mxfp8_parts(Checkpoint& ck, const std::string& base, const uint8_t*& q, const uint8_t*& s, int64_t& N, int64_t& K);
