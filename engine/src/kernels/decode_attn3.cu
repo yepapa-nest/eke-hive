@@ -60,6 +60,7 @@
 #include "hive/kernels.h"
 #include "hive/kv_pack.h"
 #include "hive/model_kernels.h"
+#include "hive/sparse_fp4.cuh"
 #include "hive/warp_reduce.cuh"
 
 namespace hive::k {
@@ -673,7 +674,14 @@ __device__ __forceinline__ void s3_store_o_pair(bf16* __restrict__ orow_base, in
   orow_base[d0 + 1] = f2bf(b);
 }
 struct S3Raw { uint4 a, b; };  // bf16 key: 32B · compressed key: a.x/a.y = 8B of nibbles, a.z = scale byte
-template <int G, bool QUANT_OUT>
+__device__ __forceinline__ uint4 s3_unpack8(uint32_t bits, float scale) {
+  return make_uint4(kvp::unpack_fp4_pair_bf16(static_cast<uint8_t>(bits), scale),
+                    kvp::unpack_fp4_pair_bf16(static_cast<uint8_t>(bits >> 8), scale),
+                    kvp::unpack_fp4_pair_bf16(static_cast<uint8_t>(bits >> 16), scale),
+                    kvp::unpack_fp4_pair_bf16(static_cast<uint8_t>(bits >> 24), scale));
+}
+
+template <int G, bool QUANT_OUT, bool FP4_PAIRS>
 __global__ void __launch_bounds__(S3T, 2) dec_attn3_kernel(const bf16* __restrict__ q, int H, const DecRow* __restrict__ tab, const bf16* __restrict__ chunk,
                                                            int chunk_len, int win, const int32_t* __restrict__ idx, int idx_stride,
                                                            const float* __restrict__ sink, float scale, int S, int cmax, bf16* __restrict__ o,
@@ -740,14 +748,19 @@ __global__ void __launch_bounds__(S3T, 2) dec_attn3_kernel(const bf16* __restric
       uint4 A = r[rr].a, Bv = r[rr].b;
       if (ix >= ncomp0) {  // same values as kvp::comp_block16 → pack2bf of the previous load_key16
         const float sc = e4m3_to_f32((uint8_t)r[rr].a.z);
-        const uint32_t xw[2] = {r[rr].a.x, r[rr].a.y};
-        float v[16];
+        if constexpr (FP4_PAIRS) {
+          A = s3_unpack8(r[rr].a.x, sc);
+          Bv = s3_unpack8(r[rr].a.y, sc);
+        } else {
+          const uint32_t xw[2] = {r[rr].a.x, r[rr].a.y};
+          float v[16];
 #pragma unroll
-        for (int i = 0; i < 2; ++i)
+          for (int i = 0; i < 2; ++i)
 #pragma unroll
-          for (int jj = 0; jj < 8; ++jj) v[8 * i + jj] = kvp::e2m1_val((xw[i] >> (4 * jj)) & 0xF) * sc;
-        A = make_uint4(s3_pack2bf(v[0], v[1]), s3_pack2bf(v[2], v[3]), s3_pack2bf(v[4], v[5]), s3_pack2bf(v[6], v[7]));
-        Bv = make_uint4(s3_pack2bf(v[8], v[9]), s3_pack2bf(v[10], v[11]), s3_pack2bf(v[12], v[13]), s3_pack2bf(v[14], v[15]));
+            for (int jj = 0; jj < 8; ++jj) v[8 * i + jj] = kvp::e2m1_val((xw[i] >> (4 * jj)) & 0xF) * sc;
+          A = make_uint4(s3_pack2bf(v[0], v[1]), s3_pack2bf(v[2], v[3]), s3_pack2bf(v[4], v[5]), s3_pack2bf(v[6], v[7]));
+          Bv = make_uint4(s3_pack2bf(v[8], v[9]), s3_pack2bf(v[10], v[11]), s3_pack2bf(v[12], v[13]), s3_pack2bf(v[14], v[15]));
+        }
       }
       uint4* dst = reinterpret_cast<uint4*>(kt + ((size_t)buf * S3TK + j) * S3AD) + lane * 2;
       dst[0] = A; dst[1] = Bv;
@@ -1008,7 +1021,17 @@ int attn3_sparse_auto_g(int M, int H, int S) {
   return H % 8 == 0 ? 8 : (H % 4 == 0 ? 4 : (H % 2 == 0 ? 2 : 1));
 }
 
+template <int G> static auto sparse3_kernel(bool quant_out, bool fp4_pairs) {
+  if (fp4_pairs) return quant_out ? dec_attn3_kernel<G, true, true> : dec_attn3_kernel<G, false, true>;
+  return quant_out ? dec_attn3_kernel<G, true, false> : dec_attn3_kernel<G, false, false>;
+}
+
 bool attn3_sparse(const DecAttnArgs& a, int G, cudaStream_t st) {
+  static const bool fp4_pairs = a3_env_on("HIVE_DECODE_SPARSE3_FP4_PAIR");
+  return attn3_sparse(a, G, st, fp4_pairs);
+}
+
+bool attn3_sparse(const DecAttnArgs& a, int G, cudaStream_t st, bool fp4_pairs) {
   const int M = a.M, H = a.H, S = a.splits;
   if (!(M >= 1 && M <= 8 && a.D == S3AD && S >= 1 && S <= 16 && H >= 1)) return false;
   if (G <= 0) G = decode_sparse3_g();
@@ -1020,25 +1043,18 @@ bool attn3_sparse(const DecAttnArgs& a, int G, cudaStream_t st) {
   if (smem > kA3SmemMax) return false;
   const int grid = M * (H / G) * S;
   const float scale = 1.0f / sqrtf((float)a.D);
-#define A3_SPARSE(GG)                                                                                                                            \
-  do {                                                                                                                                           \
-    if (a.quant_out) {                                                                                                                           \
-      (void)a3_occupancy(dec_attn3_kernel<GG, true>, S3T, smem);                                                                                 \
-      dec_attn3_kernel<GG, true><<<grid, S3T, smem, st>>>(a.q, H, a.tab, a.kv, M, a.win, a.idx, a.idx_stride, a.sink, scale, S, cmax, a.o,       \
-                                                          a.pacc, a.pm, a.ps, a.freqs, a.rd, a.attn_cnt);                                        \
-    } else {                                                                                                                                     \
-      (void)a3_occupancy(dec_attn3_kernel<GG, false>, S3T, smem);                                                                                \
-      dec_attn3_kernel<GG, false><<<grid, S3T, smem, st>>>(a.q, H, a.tab, a.kv, M, a.win, a.idx, a.idx_stride, a.sink, scale, S, cmax, a.o,      \
-                                                           a.pacc, a.pm, a.ps, a.freqs, a.rd, a.attn_cnt);                                       \
-    }                                                                                                                                            \
-  } while (0)
+  // Sliding-window-only layers have no compressed values to unpack.
+  fp4_pairs = fp4_pairs && a.ratio != 0;
+  decltype(&dec_attn3_kernel<1, false, false>) kernel;
   switch (G) {
-    case 8: A3_SPARSE(8); break;
-    case 4: A3_SPARSE(4); break;
-    case 2: A3_SPARSE(2); break;
-    default: A3_SPARSE(1); break;
+    case 8: kernel = sparse3_kernel<8>(a.quant_out, fp4_pairs); break;
+    case 4: kernel = sparse3_kernel<4>(a.quant_out, fp4_pairs); break;
+    case 2: kernel = sparse3_kernel<2>(a.quant_out, fp4_pairs); break;
+    default: kernel = sparse3_kernel<1>(a.quant_out, fp4_pairs); break;
   }
-#undef A3_SPARSE
+  (void)a3_occupancy(kernel, S3T, smem);
+  kernel<<<grid, S3T, smem, st>>>(a.q, H, a.tab, a.kv, M, a.win, a.idx, a.idx_stride, a.sink, scale, S, cmax, a.o,
+                                  a.pacc, a.pm, a.ps, a.freqs, a.rd, a.attn_cnt);
   a3_check("sparse3");
   return true;
 }

@@ -18,6 +18,7 @@
 //                        at once (previously ~4 at a time -> 20 round trips become 2).
 //   HIVE_DECODE_SPARSE3_G  (number, optional) heads per block for SPARSE3: 1/2/4/8 — unset / 0 = auto (smallest G with
 //                        M*H*S/G <= number of SMs).
+//   HIVE_DECODE_SPARSE3_FP4_PAIR  unpack two compressed KV nibbles per SM120 conversion instruction (default off).
 // Numeric contract: all four are **bit-identical** to the current production kernels (attn2_router, dec_attn_kernel,
 //   dec_qkv_a_kernel, hc_mix_pre_norm_kernel) — every output element uses the same expression, the same fmaf chain and
 //   the same reduction tree (xor 16..1, warp partial sums summed in order); only the thread/block mapping, load timing
@@ -63,6 +64,7 @@ void hc_mix_pre_norm3(const bf16* h, const float* W, int M, int hcdim, int mix_h
 // Stage replacements for the D2 front end (dec_attention_front). false = shape not handled by this version (caller launches the previous kernel unchanged).
 bool attn3_qkv_a(const DecAttnArgs& a, bool xf_on, cudaStream_t st);
 bool attn3_sparse(const DecAttnArgs& a, int G, cudaStream_t st);  // G = 0 -> auto
+bool attn3_sparse(const DecAttnArgs& a, int G, cudaStream_t st, bool fp4_pairs);  // direct A/B for validation
 int attn3_sparse_auto_g(int M, int H, int S);                       // auto rule (for test output)
 
 }  // namespace hive::k

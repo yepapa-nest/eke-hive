@@ -100,7 +100,8 @@ constexpr int DF_MAX_CHUNKS = 1024;
 // Counter layout: [0] ticket · [1] exits · [2, 2+MAX_GROUPS) grp_done · then [MAX_CHUNKS) col_done
 constexpr int DF_CNT_INTS = 2 + DF_MAX_GROUPS + DF_MAX_CHUNKS;
 
-__device__ __forceinline__ void mma_e4m3_e2m1(float (&d)[4], uint32_t a0, uint32_t a2, uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+__device__ __forceinline__ void mma_e4m3_e2m1(float (&d)[4], uint32_t a0, uint32_t a2, uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb,
+                                              uint16_t scale_byte = 0) {
   // same instruction as gemm_mx.cu mma_mx_e4m3_e2m1 (rows 8..15 = a1/a3 = 0)
   const uint16_t zero = 0;
   const uint32_t z = 0u;
@@ -108,7 +109,7 @@ __device__ __forceinline__ void mma_e4m3_e2m1(float (&d)[4], uint32_t a0, uint32
       "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, {%10}, {%11, %12}, {%13}, {%14, %15};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(z), "r"(a2), "r"(z), "r"(b0), "r"(b1), "r"(sfa), "h"(zero), "h"(zero), "r"(sfb), "h"(zero), "h"(zero));
+      : "r"(a0), "r"(z), "r"(a2), "r"(z), "r"(b0), "r"(b1), "r"(sfa), "h"(scale_byte), "h"(zero), "r"(sfb), "h"(scale_byte), "h"(zero));
 }
 
 __device__ __forceinline__ uint32_t e2m1x4_bytes(uint32_t P) {  // same formula as gemm_mx.cu e2m1x4_to_bytes
@@ -632,7 +633,7 @@ constexpr int df3_smem_bytes(int S) { return DF3_WARPS * S * DF3_P * (DF3_WPIECE
 //   Loads: 64 slots per piece (8 rows × 8 blocks of 16 B) — lane l loads slot idx = it·32 + l (it = 0,1) → row idx>>3, block idx&7: one warp instruction = 4 rows × 128 B contiguous.
 //   smem slot = row·8 + (block ^ row) — the reader (lane (r,q) reads word q of block u) hits each of the 32 banks once per u (row r selects the 4-bank group (u^r)·4, q the bank within it).
 //   Scales: per piece 8 rows × 8 bytes = 16 u32 slots — lanes 0..15 load 4 B each (row l>>1, half l&1). Lane (r,q) reads word h of row r (blocks 4h..4h+3) as a broadcast.
-template <int NM, int T, bool A_CG, int S, int AD = HIVE_DF3_AD>
+template <int NM, int T, bool A_CG, int S, bool PACKED_SCALES, int AD = HIVE_DF3_AD>
 struct Df3Tile {
   static constexpr int P = NM * T;
   static_assert(P == DF3_P, "F3 stage size assumes 2 pieces");
@@ -729,8 +730,13 @@ struct Df3Tile {
             for (int u = 0; u < 4; ++u) {
               const int ub = 4 * h + u;  // block within the stage = 8st + ub
               const uint32_t wv = wb32[(size_t)(pc * DF3_WPIECE + r * 8 + (ub ^ r)) * 4 + q];
-              mma_e4m3_e2m1(acc[j][i], c0[0][h][u], c2[0][h][u], e2m1x4_bytes(wv & 0xFFFFu), e2m1x4_bytes(wv >> 16), (cs[0][h] >> (8 * u)) & 0xFFu,
-                            (sbw >> (8 * u)) & 0xFFu);
+              const uint32_t b0 = e2m1x4_bytes(wv & 0xFFFFu), b1 = e2m1x4_bytes(wv >> 16);
+              // Each word holds the four consecutive K32 exponents of the same scale-provider lane.
+              // The unrolled byte selector picks the original exponent without extracting it into another register.
+              if constexpr (PACKED_SCALES)
+                mma_e4m3_e2m1(acc[j][i], c0[0][h][u], c2[0][h][u], b0, b1, cs[0][h], sbw, static_cast<uint16_t>(u));
+              else
+                mma_e4m3_e2m1(acc[j][i], c0[0][h][u], c2[0][h][u], b0, b1, (cs[0][h] >> (8 * u)) & 0xFFu, (sbw >> (8 * u)) & 0xFFu);
             }
           }
       }
@@ -751,7 +757,7 @@ struct Df3Tile {
 //                   w2  (group, 16 columns) — eout / the last warp to arrive (all groups) at a 16-column slice accumulates it into acc.
 //   Ticket order = all w13 (group order) → w2 (group order). Only w2 waits, and what it waits for (w13 of the same group) all have smaller tickets = taken by warps
 //   already running (if the prefetched next ticket is w13, the current item is w13 too — it does not wait). No CTA synchronization (per-warp smem). Deadlock-free (same structure as the FUSED proof).
-template <bool DEV, int S>
+template <bool DEV, int S, bool PACKED_SCALES>
 __global__ void __launch_bounds__(DF3_WARPS * 32) moe_decode_fused3_kernel(const DfArgs a_in) {
   static_assert(S >= 2, "F3 ring stage count");
   extern __shared__ uint4 df3_sm[];  // [warp][S·P·64] uint4 weight slots, then [warp][S·P·16] u32 scale slots
@@ -786,7 +792,7 @@ __global__ void __launch_bounds__(DF3_WARPS * 32) moe_decode_fused3_kernel(const
       const uint8_t* const W[2] = {d.w1, d.w3};
       const uint8_t* const SW[2] = {d.s1, d.s3};
       float acc[2][1][4];
-      Df3Tile<2, 1, false, S> tl;
+      Df3Tile<2, 1, false, S, PACKED_SCALES> tl;
       tl.init(W, SW, n0, a.dim);
       tl.prologue(wb, sbm);
       tl.run(a.xq, a.xs, a.rows, d.row0, d.n, a.dim, acc, wb, sbm);
@@ -838,7 +844,7 @@ __global__ void __launch_bounds__(DF3_WARPS * 32) moe_decode_fused3_kernel(const
       const int n0 = cc * DF3_W2_COLS;
       const uint8_t* const W[1] = {d.w2};
       const uint8_t* const SW[1] = {d.s2};
-      Df3Tile<1, DF3_W2_T, true, S> tl;  // issue the first S−1 w2 weight stages before waiting (weights do not depend on the w13 results)
+      Df3Tile<1, DF3_W2_T, true, S, PACKED_SCALES> tl;  // issue the first S−1 w2 weight stages before waiting (weights do not depend on the w13 results)
       tl.init(W, SW, n0, a.I);
       tl.prologue(wb, sbm);
       if (lane == 0) {
@@ -971,15 +977,17 @@ template <bool DEV> void launch2(const DfArgs& a, int total, int v, cudaStream_t
   else launch2_v<DEV, 4>(a, total, st);
 }
 
-// ---- FUSED3 host side: variant number = 100 + S (3/4/5) · counters (separate per stream — different size) · resident CTAs · launch
+// FUSED3 variants: 100 + stage count for extracted scale bytes, 200 + stage count for packed scale words.
 constexpr int DF3_VARIANT = 100;
-int env_variant3() {  // 0 = off (→ env_variant: FUSED2 or FUSED) · 103/104/105 = FUSED3 with that S
+constexpr int DF3_PACKED_VARIANT = 200;
+int env_variant3() {  // 0 = off (fall back to env_variant: FUSED2 or FUSED)
   static const bool fused3 = md_env_on("HIVE_DECODE_FUSED3");
   static const int v = [] {
     if (!fused3) return 0;
     const char* t = getenv("HIVE_DECODE_FUSED3_STAGES");  // empty/0/negative/unparsable → 4 · ≤3 → 3 · 4 → 4 · ≥5 → 5
     const int n = t && *t ? atoi(t) : 0;
-    return DF3_VARIANT + (n <= 0 ? 4 : n <= 3 ? 3 : n <= 4 ? 4 : 5);
+    const bool packed = md_env_on("HIVE_DECODE_FUSED3_PACKED_SCALES");
+    return (packed ? DF3_PACKED_VARIANT : DF3_VARIANT) + (n <= 0 ? 4 : n <= 3 ? 3 : n <= 4 ? 4 : 5);
   }();
   return v;
 }
@@ -994,15 +1002,18 @@ int* counters3_for(cudaStream_t st) {
   }
   return p;
 }
-template <int S> int resident_ctas3() {  // also sets the dynamic-smem limit attribute (outside capture — preload calls this first)
+template <int S, bool PACKED_SCALES> int resident_ctas3() {  // also loads both launches and sets the dynamic-smem limit before capture
   static int n = [] {
     int dev = 0, sms = 0, occ = 0;
     const int smem = df3_smem_bytes(S);
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    CUDA_CHECK(cudaFuncSetAttribute(moe_decode_fused3_kernel<false, S>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    CUDA_CHECK(cudaFuncSetAttribute(moe_decode_fused3_kernel<true, S>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, moe_decode_fused3_kernel<false, S>, DF3_WARPS * 32, smem));
+    cudaFuncAttributes fa;
+    CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused3_kernel<false, S, PACKED_SCALES>));
+    CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused3_kernel<true, S, PACKED_SCALES>));
+    CUDA_CHECK(cudaFuncSetAttribute(moe_decode_fused3_kernel<false, S, PACKED_SCALES>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CUDA_CHECK(cudaFuncSetAttribute(moe_decode_fused3_kernel<true, S, PACKED_SCALES>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, moe_decode_fused3_kernel<false, S, PACKED_SCALES>, DF3_WARPS * 32, smem));
     return std::max(1, sms * std::max(1, occ));
   }();
   return n;
@@ -1011,21 +1022,25 @@ template <int S> int resident_ctas3() {  // also sets the dynamic-smem limit att
 bool f3_ok(int dim, int I, int ng) {
   return dim % 256 == 0 && I % 256 == 0 && ng <= DF3_MAX_GROUPS && I / 32 <= DF3_MAX_QB && dim / DF3_W2_COLS <= DF3_MAX_COLS;
 }
-template <bool DEV, int S> void launch3_v(DfArgs a, int ng, cudaStream_t st) {
+template <bool DEV, int S, bool PACKED_SCALES> void launch3_v(DfArgs a, int ng, cudaStream_t st) {
   a.cnt = counters3_for(st);
   const int total = ng * (a.I / 8 + a.dim / DF3_W2_COLS);  // number of warp work items
   // grid = min(items, resident CTAs) — not items/4: even in launches with fewer items than resident warps (DMA share, 1–3 groups) the first tickets then spread over
   //   all SMs instead of piling into one CTA (surplus warps get a first ticket ≥ total and exit immediately).
-  const int grid = std::min(total, resident_ctas3<S>());
-  moe_decode_fused3_kernel<DEV, S><<<grid, DF3_WARPS * 32, df3_smem_bytes(S), st>>>(a);
+  const int grid = std::min(total, resident_ctas3<S, PACKED_SCALES>());
+  moe_decode_fused3_kernel<DEV, S, PACKED_SCALES><<<grid, DF3_WARPS * 32, df3_smem_bytes(S), st>>>(a);
+}
+template <bool DEV, bool PACKED_SCALES> void launch3(const DfArgs& a, int ng, int stages, cudaStream_t st) {
+  if (stages == 3) launch3_v<DEV, 3, PACKED_SCALES>(a, ng, st);
+  else if (stages == 5) launch3_v<DEV, 5, PACKED_SCALES>(a, ng, st);
+  else launch3_v<DEV, 4, PACKED_SCALES>(a, ng, st);
 }
 // Launch variant v (variant()) — true if launched (false = use the FUSED kernel). If the FUSED3 conditions fail, the variant chosen without FUSED3 (FUSED when forced by a test, otherwise env FUSED2/FUSED).
 template <bool DEV> bool launch_variant(const DfArgs& a, int ng, int total2, int v, cudaStream_t st) {
   if (v > DF3_VARIANT) {
     if (f3_ok(a.dim, a.I, ng)) {
-      if (v == DF3_VARIANT + 3) launch3_v<DEV, 3>(a, ng, st);
-      else if (v == DF3_VARIANT + 5) launch3_v<DEV, 5>(a, ng, st);
-      else launch3_v<DEV, 4>(a, ng, st);
+      if (v >= DF3_PACKED_VARIANT) launch3<DEV, true>(a, ng, v - DF3_PACKED_VARIANT, st);
+      else launch3<DEV, false>(a, ng, v - DF3_VARIANT, st);
       return true;
     }
     v = g_force.load(std::memory_order_relaxed) >= 0 ? 0 : env_variant();
@@ -1077,17 +1092,23 @@ void moe_decode_fused_preload(cudaStream_t st) {
   (void)counters_for(st);
   (void)resident_ctas();
   // also load the FUSED2/FUSED3 variant (if enabled) outside capture + the dynamic-smem attribute (raised by resident_ctas2/3)
-  switch (variant()) {
+  const int v = variant();
+  switch (v) {
     case 3: CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused2_kernel<false, 3>)); CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused2_kernel<true, 3>)); (void)resident_ctas2<3>(); break;
     case 4: CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused2_kernel<false, 4>)); CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused2_kernel<true, 4>)); (void)resident_ctas2<4>(); break;
     case 6: CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused2_kernel<false, 6>)); CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused2_kernel<true, 6>)); (void)resident_ctas2<6>(); break;
-    case DF3_VARIANT + 3: CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused3_kernel<false, 3>)); CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused3_kernel<true, 3>)); (void)resident_ctas3<3>(); (void)counters3_for(st); break;
-    case DF3_VARIANT + 4: CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused3_kernel<false, 4>)); CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused3_kernel<true, 4>)); (void)resident_ctas3<4>(); (void)counters3_for(st); break;
-    case DF3_VARIANT + 5: CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused3_kernel<false, 5>)); CUDA_CHECK(cudaFuncGetAttributes(&fa, moe_decode_fused3_kernel<true, 5>)); (void)resident_ctas3<5>(); (void)counters3_for(st); break;
+    case DF3_VARIANT + 3: (void)resident_ctas3<3, false>(); break;
+    case DF3_VARIANT + 4: (void)resident_ctas3<4, false>(); break;
+    case DF3_VARIANT + 5: (void)resident_ctas3<5, false>(); break;
+    case DF3_PACKED_VARIANT + 3: (void)resident_ctas3<3, true>(); break;
+    case DF3_PACKED_VARIANT + 4: (void)resident_ctas3<4, true>(); break;
+    case DF3_PACKED_VARIANT + 5: (void)resident_ctas3<5, true>(); break;
     default: break;
   }
   // also preload the FUSED2 variant used when FUSED3 drops out on shape conditions (env_variant — if FUSED2 is enabled together with FUSED3)
-  if (variant() > DF3_VARIANT) switch (env_variant()) {
+  if (v <= DF3_VARIANT) return;
+  (void)counters3_for(st);
+  switch (env_variant()) {
     case 3: (void)resident_ctas2<3>(); break;
     case 4: (void)resident_ctas2<4>(); break;
     case 6: (void)resident_ctas2<6>(); break;
@@ -1100,7 +1121,11 @@ void moe_decode_fused_force(int stages) {
 }
 // FUSED3 forcing for tests: -1 = from the environment · otherwise FUSED3 with S (≤3 → 3 · 4 → 4 · ≥5 → 5). Shares the slot with moe_decode_fused_force (the last call wins).
 void moe_decode_fused_force3(int stages) {
-  g_force.store(stages < 0 ? -1 : DF3_VARIANT + (stages <= 3 ? 3 : stages == 4 ? 4 : 5), std::memory_order_relaxed);
+  moe_decode_fused_force3(stages, false);
+}
+void moe_decode_fused_force3(int stages, bool packed_scales) {
+  const int base = packed_scales ? DF3_PACKED_VARIANT : DF3_VARIANT;
+  g_force.store(stages < 0 ? -1 : base + (stages <= 3 ? 3 : stages == 4 ? 4 : 5), std::memory_order_relaxed);
 }
 int moe_decode_fused_variant() { return variant(); }
 

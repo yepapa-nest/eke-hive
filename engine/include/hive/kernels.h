@@ -80,8 +80,9 @@ void moe_decode_fused_preload(cudaStream_t st);  // performs lazy module loading
 void moe_decode_fused_force(int stages);
 // R4 HIVE_DECODE_FUSED3 (env_on — takes precedence over F2 when on): replaces the bodies of the same two versions with F3 (warp-level
 //   work items, 128B contiguous stages per row) — bit-identical values. Stage count HIVE_DECODE_FUSED3_STAGES (S in {3,4,5}, default 4).
-//   Test override force3: -1 = environment, anything else = F3 with S. variant() = 100 + S (F3), 3/4/6 (F2), 0 (D1).
+//   Test override force3: -1 = environment, anything else = F3 with S. variant() = 100 + S (F3), 200 + S (F3 packed), 3/4/6 (F2), 0 (D1).
 void moe_decode_fused_force3(int stages);
+void moe_decode_fused_force3(int stages, bool packed_scales);  // tests: select extracted (100+S) or packed (200+S) scale bytes
 int moe_decode_fused_variant();
 bool moe_decode_desc_aligned(const GroupDesc& d);
 void moe_decode_fused(const GroupDesc* g, int ngroups, const uint8_t* xq, const uint8_t* xs, const int32_t* rows, const float* rw, int r0, int n_rows,

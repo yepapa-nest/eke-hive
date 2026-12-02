@@ -143,8 +143,8 @@ def source_exprs(td):
     exprs['HIVE_DECODE_UBATCH'] = expression('engine/src/runtime.cpp', r'ubatch_ = (env_on\("HIVE_DECODE_UBATCH"\));')
     e, loc = expression('engine/src/kernels/decode_attn2.cu', r'static const bool on = (a2_env_on\("HIVE_DECODE_ATTN2"\));')
     exprs['HIVE_DECODE_ATTN2'] = (e.replace('a2_env_on', 'env_on'), loc)
-    for name in ('HIVE_DECODE_ROUTER3', 'HIVE_DECODE_SPARSE3', 'HIVE_DECODE_QKV3', 'HIVE_DECODE_HCMIX3'):
-        e, loc = expression('engine/src/kernels/decode_attn3.cu', r'static const bool on = (a3_env_on\("' + name + r'"\));')
+    for name in ('HIVE_DECODE_ROUTER3', 'HIVE_DECODE_SPARSE3', 'HIVE_DECODE_SPARSE3_FP4_PAIR', 'HIVE_DECODE_QKV3', 'HIVE_DECODE_HCMIX3'):
+        e, loc = expression('engine/src/kernels/decode_attn3.cu', r'static const bool \w+ = (a3_env_on\("' + name + r'"\));')
         exprs[name] = (e.replace('a3_env_on', 'env_on'), loc)
     exprs['HIVE_DECODE_SPARSE3_G'] = ('[] { const char* v = getenv("HIVE_DECODE_SPARSE3_G"); const int x = v && *v ? atoi(v) : 0; return (x == 1 || x == 2 || x == 4 || x == 8) ? x : 0; }()',
                                       expression('engine/src/kernels/decode_attn3.cu', r'(getenv\("HIVE_DECODE_SPARSE3_G"\))')[1])
@@ -164,7 +164,7 @@ def source_exprs(td):
                                    expression('engine/src/cpu/expert_cpu.cpp', r'(getenv\("HIVE_CPU_MULTIROW2"\))')[1])
     exprs['HIVE_CPU_UNPACK2'] = ('[] { const char* v = getenv("HIVE_CPU_UNPACK2"); return v && *v && strcmp(v, "0") != 0; }()',
                                  expression('engine/src/cpu/expert_cpu.cpp', r'(getenv\("HIVE_CPU_UNPACK2"\))')[1])
-    for name in ('HIVE_CPU_FINE', 'HIVE_STAGE_COPY2D'):
+    for name in ('HIVE_CPU_FINE', 'HIVE_STAGE_COPY2D', 'HIVE_PREFILL_BATCH_COPY', 'HIVE_PREFILL_PACK_SCALES'):
         e, loc = expression('engine/src/expert_store.cpp', r'(store_env_on\("' + name + r'"\))')
         exprs[name] = (e.replace('store_env_on', 'env_on'), loc)
     # round 11 (R1–R5)
@@ -182,8 +182,9 @@ def source_exprs(td):
         exprs[name] = (e.replace('lctx_env_on', 'env_on'), loc)
     exprs['HIVE_DECODE_IDXSCORE2_KPT'] = ('[] { const char* v = getenv("HIVE_DECODE_IDXSCORE2_KPT"); const int x = v && *v ? atoi(v) : 2; return (x == 1 || x == 2 || x == 4) ? x : 2; }()',
                                           expression('engine/src/kernels/decode_longctx.cu', r'(getenv\("HIVE_DECODE_IDXSCORE2_KPT"\))')[1])
-    e, loc = expression('engine/src/kernels/moe_decode.cu', r'static const bool fused3 = (md_env_on\("HIVE_DECODE_FUSED3"\));')
-    exprs['HIVE_DECODE_FUSED3'] = (e.replace('md_env_on', 'env_on'), loc)
+    for name in ('HIVE_DECODE_FUSED3', 'HIVE_DECODE_FUSED3_PACKED_SCALES'):
+        e, loc = expression('engine/src/kernels/moe_decode.cu', r'const bool \w+ = (md_env_on\("' + name + r'"\));')
+        exprs[name] = (e.replace('md_env_on', 'env_on'), loc)
     exprs['HIVE_DECODE_FUSED3_STAGES'] = ('[] { const char* t = getenv("HIVE_DECODE_FUSED3_STAGES"); const int n = t && *t ? atoi(t) : 0; return n <= 0 ? 4 : n <= 3 ? 3 : n <= 4 ? 4 : 5; }()',
                                           expression('engine/src/kernels/moe_decode.cu', r'(getenv\("HIVE_DECODE_FUSED3_STAGES"\))')[1])
     exprs['HIVE_PREFILL_MULTI_TAIL_SHORT'] = expression('engine/src/runtime.cpp', r'spo_\.multi_tail_short = (env_on\("HIVE_PREFILL_MULTI_TAIL_SHORT"\));')
@@ -298,7 +299,8 @@ def source_exprs(td):
         'HIVE_PREFILL_SHORT_ADAPT': {UNSET: 0, '': 0, '0': 0, '1': 4096, 'x': 4096, '-5': 4096, '256': 256},
         'HIVE_DECODE_TOPK2': SWITCH_NUM, 'HIVE_DECODE_IDXSCORE2': SWITCH_NUM,
         'HIVE_DECODE_IDXSCORE2_KPT': {UNSET: 2, '': 2, '0': 2, '1': 1, '3': 2, '4': 4},
-        'HIVE_DECODE_FUSED3': SWITCH_NUM, 'HIVE_DECODE_FUSED3_STAGES': {UNSET: 4, '': 4, '0': 4, '2': 3, '4': 4, '5': 5, '9': 5},
+        'HIVE_DECODE_FUSED3': SWITCH_NUM, 'HIVE_DECODE_FUSED3_PACKED_SCALES': SWITCH_NUM,
+        'HIVE_DECODE_FUSED3_STAGES': {UNSET: 4, '': 4, '0': 4, '2': 3, '4': 4, '5': 5, '9': 5},
         'HIVE_PREFILL_MULTI_TAIL_SHORT': SWITCH_NUM, 'HIVE_PREFILL_SMALL': {UNSET: 0, '': 0, '0': 0, '1': 9, 'x': 9, '4': 9, '64': 64},  # assuming max_batch 8
         'HIVE_TAIL_MIN_ROWS': {UNSET: 0, '': 0, '0': 0, '1': 256, 'x': 256, '-3': 256, '600': 600, '5000': 1024},  # SMALL 256 · tail 128 · threshold 1024
         'HIVE_MTP_VERIFY2_FUSED': SWITCH_NUM, 'HIVE_MTP_VERIFY_ROWIND': SWITCH_NUM,
@@ -320,8 +322,10 @@ def source_exprs(td):
         'HIVE_LAYER_YIELD_MAX': {UNSET: 0, '': 0, '0': 0, '-3': 0, 'x': 0, '300': 300},
         'HIVE_CACHE_RESERVE_MB': {UNSET: 2400, '': 2400, 'x': 2400, '12abc': 2400, '-1': 2400, '0': 0, '3000': 3000},
         'HIVE_DECODE_EARLY_ROUTE': SWITCH_NUM, 'HIVE_CPU_UNPACK2': SWITCH_NUM, 'HIVE_CPU_FINE': SWITCH_NUM, 'HIVE_STAGE_COPY2D': SWITCH_NUM,
+        'HIVE_PREFILL_BATCH_COPY': SWITCH_NUM, 'HIVE_PREFILL_PACK_SCALES': SWITCH_NUM,
         'HIVE_CPU_MULTIROW2': {UNSET: 0, '': 0, '0': 0, '1': 5, '3': 3, '9': 5, 'x': 5},
-        'HIVE_DECODE_ROUTER3': SWITCH_NUM, 'HIVE_DECODE_SPARSE3': SWITCH_NUM, 'HIVE_DECODE_QKV3': SWITCH_NUM, 'HIVE_DECODE_HCMIX3': SWITCH_NUM,
+        'HIVE_DECODE_ROUTER3': SWITCH_NUM, 'HIVE_DECODE_SPARSE3': SWITCH_NUM, 'HIVE_DECODE_SPARSE3_FP4_PAIR': SWITCH_NUM,
+        'HIVE_DECODE_QKV3': SWITCH_NUM, 'HIVE_DECODE_HCMIX3': SWITCH_NUM,
         'HIVE_DECODE_SPARSE3_G': {UNSET: 0, '': 0, '0': 0, '3': 0, '4': 4, '8': 8},
         'HIVE_DECODE_PREGATE': {UNSET: 0, '': 0, '0': 0, '1': 8, 'x': 8, '6': 6, '40': 16},  # P1 top K (1 or non-numeric = default 8)
         'HIVE_DECODE_PREGATE_SPIN_US': {UNSET: 1000, '': 1000, '0': 1000, 'x': 1000, '-5': 1000, '1': 1, '300': 300, '999999': 100000},
@@ -518,10 +522,10 @@ DOC_OPTIONS = (
     'HIVE_CPU_GEMV2', 'HIVE_CPU_MULTIROW2', 'HIVE_CPU_P2_PREFETCH', 'HIVE_CPU_SPLIT13', 'HIVE_CPU_UNPACK2',
     'HIVE_DECODE_ATTN2', 'HIVE_DECODE_ATTN_FUSED', 'HIVE_DECODE_BLOCKING_SYNC', 'HIVE_DECODE_COPY_PRIO',
     'HIVE_DECODE_CPU_FIRST', 'HIVE_DECODE_EARLY_ROUTE', 'HIVE_DECODE_FUSED', 'HIVE_DECODE_FUSED2',
-    'HIVE_DECODE_FUSED2_STAGES', 'HIVE_DECODE_FUSED3', 'HIVE_DECODE_GEMV2', 'HIVE_DECODE_HCMIX3',
+    'HIVE_DECODE_FUSED2_STAGES', 'HIVE_DECODE_FUSED3', 'HIVE_DECODE_FUSED3_PACKED_SCALES', 'HIVE_DECODE_GEMV2', 'HIVE_DECODE_HCMIX3',
     'HIVE_DECODE_HOST_FAST', 'HIVE_DECODE_IDXSCORE2', 'HIVE_DECODE_PDL', 'HIVE_DECODE_PREFETCH',
     'HIVE_DECODE_PREGATE', 'HIVE_DECODE_PREGATE_SPIN_US', 'HIVE_DECODE_QKV3', 'HIVE_DECODE_ROUTER3',
-    'HIVE_DECODE_SPARSE3', 'HIVE_DECODE_SPARSE3_G', 'HIVE_DECODE_SPLIT', 'HIVE_DECODE_STAGE_HIT',
+    'HIVE_DECODE_SPARSE3', 'HIVE_DECODE_SPARSE3_FP4_PAIR', 'HIVE_DECODE_SPARSE3_G', 'HIVE_DECODE_SPLIT', 'HIVE_DECODE_STAGE_HIT',
     'HIVE_DECODE_STEP_GRAPH', 'HIVE_DECODE_STEP_POLL_US', 'HIVE_DECODE_STEP_SPIN_US', 'HIVE_DECODE_STEP_TIMEOUT_MS',
     'HIVE_DECODE_SYNC_SPIN_US', 'HIVE_DECODE_TOPK2', 'HIVE_DECODE_UBATCH', 'HIVE_DEFER_CKPT',
     'HIVE_DMA_FRAC_PREFILL', 'HIVE_EARLY_STREAM', 'HIVE_ENGRAM_ALIAS', 'HIVE_ENGRAM_DIGEST', 'HIVE_ENGRAM_PAR',
@@ -530,9 +534,9 @@ DOC_OPTIONS = (
     'HIVE_IDX_MSUB_ACTUAL', 'HIVE_IDX_MSUB_MAX', 'HIVE_IDX_VIS_DEV', 'HIVE_IMAGE_CKPT', 'HIVE_LAYER_YIELD', 'HIVE_LOAD_BUFFERED', 'HIVE_LOAD_CHECKSUM',
     'HIVE_LOAD_CHUNK_MB', 'HIVE_LOAD_PAR', 'HIVE_LOAD_PREFAULT', 'HIVE_MTP_BATCH', 'HIVE_MTP_CACHE',
     'HIVE_MTP_GATE2', 'HIVE_MTP_GATE3', 'HIVE_MTP_VERIFY2', 'HIVE_MTP_VERIFY2_FUSED', 'HIVE_MTP_VERIFY_ROWIND',
-    'HIVE_PHASE_SCORE', 'HIVE_PREFETCH', 'HIVE_PREFETCH_BYTES', 'HIVE_PREFETCH_SCALE', 'HIVE_PREFILL_BUDGET_MS',
+    'HIVE_PHASE_SCORE', 'HIVE_PREFETCH', 'HIVE_PREFETCH_BYTES', 'HIVE_PREFETCH_SCALE', 'HIVE_PREFILL_BATCH_COPY', 'HIVE_PREFILL_BUDGET_MS',
     'HIVE_PREFILL_FAIR', 'HIVE_PREFILL_HOST_MB', 'HIVE_PREFILL_HOST_TILES', 'HIVE_PREFILL_MULTI_TAIL_SHORT',
-    'HIVE_PREFILL_PAUSE_PROMOTE', 'HIVE_PREFILL_PROF', 'HIVE_PREFILL_SHORT_ADAPT', 'HIVE_PREFILL_SMALL',
+    'HIVE_PREFILL_PACK_SCALES', 'HIVE_PREFILL_PAUSE_PROMOTE', 'HIVE_PREFILL_PROF', 'HIVE_PREFILL_SHORT_ADAPT', 'HIVE_PREFILL_SMALL',
     'HIVE_PREFILL_SPLIT', 'HIVE_PREFILL_TAIL_SHORT', 'HIVE_PREFILL_YIELD', 'HIVE_PREFILL_YIELD_MAX',
     'HIVE_PREFIX_EXTRA_CHUNKS', 'HIVE_PREFIX_INTERVAL', 'HIVE_PREFIX_SHARE', 'HIVE_PROMOTE_BYTES', 'HIVE_PROMOTE_SCORE',
     'HIVE_SHORT_DMA_CAP', 'HIVE_STAGE_COPY2D', 'HIVE_TAIL_MIN_ROWS', 'HIVE_TAIL_SPLIT', 'HIVE_TILE_GROUP_GEMM', 'HIVE_VIT_CACHE_MB',

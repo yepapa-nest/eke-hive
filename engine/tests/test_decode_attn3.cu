@@ -16,6 +16,7 @@
 //     the same production kernels), eager and CUDA-graph replay · output bit comparison + µs per layer.
 //   Every launch prints "[run] name variant M" first and synchronizes (on an abnormal exit the variant is on record).
 //   Verdict: all bit-identical = ALL PASS. Run: scripts/hive-run.sh "./build-dev/test_decode_attn3 [reps=20] [NL=4] [ctx list=4096,32768,131072]"
+//   A fourth argument of fp4-pair runs only the exhaustive conversion check and the compressed-KV kernel A/B.
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -34,6 +35,7 @@
 #include "hive/kernels.h"
 #include "hive/kv_pack.h"
 #include "hive/model_kernels.h"
+#include "hive/sparse_fp4.cuh"
 #include "hive/warp_reduce.cuh"
 
 using namespace hive;
@@ -308,6 +310,72 @@ k::DecAttnArgs front_args(const LayerW& L, Acts& a, const Rows& r, int M, int ra
   return d;
 }
 
+// Each byte contains two E2M1 values. Enumerate every order/sign/scale, including signed zero and the E4M3 NaN codes.
+__global__ void check_fp4_pairs(unsigned* mismatches) {
+  const unsigned bits = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint8_t byte = static_cast<uint8_t>(bits);
+  const float scale = e4m3_to_f32(static_cast<uint8_t>(bits >> 8));
+  const uint32_t lo = __bfloat16_as_ushort(f2bf(kvp::e2m1_val(byte & 15) * scale));
+  const uint32_t hi = __bfloat16_as_ushort(f2bf(kvp::e2m1_val(byte >> 4) * scale));
+  if (kvp::unpack_fp4_pair_bf16(byte, scale) != (lo | (hi << 16))) atomicAdd(mismatches, 1u);
+}
+
+bool test_sparse_fp4_pairs(const std::vector<int>& ctxs, int reps, cudaStream_t st, const float2* freqs, uint8_t* flush, size_t flush_n) {
+  unsigned* mismatches = dmalloc<unsigned>(1);
+  CUDA_CHECK(cudaMemsetAsync(mismatches, 0, sizeof(unsigned), st));
+  check_fp4_pairs<<<256, 256, 0, st>>>(mismatches);
+  CUDA_CHECK(cudaGetLastError());
+  unsigned errors = 0;
+  CUDA_CHECK(cudaMemcpyAsync(&errors, mismatches, sizeof(errors), cudaMemcpyDeviceToHost, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  CUDA_CHECK(cudaFree(mismatches));
+  printf("fp4-pair conversion: %u mismatches / 65536 pairs of byte and scale\n", errors);
+  bool ok = errors == 0;
+  LayerW weights{};
+  weights.sink = dmalloc<float>(H);
+  fill_f32(weights.sink, H, 357, -1.f, 0.4f);
+  for (const int ctx : ctxs) {
+    Rows rows;
+    make_rows(rows, ctx, 1, 8, 9000u + ctx);
+    Acts a = make_acts(rows);
+    for (int m = 1; m <= 8; ++m) {
+      seed_acts(a, rows, make_idx(rows, m, 40u + m), 3167u + m, 0xA5);
+      auto d = front_args(weights, a, rows, m, 1, false, freqs);
+      k::dec_stage_rows(d.src, m, a.tab, a.soa, st);
+      auto run = [&](bool pairs) {
+        HIVE_CHECK(k::attn3_sparse(d, 0, st, pairs), "sparse FP4 pair test shape");
+      };
+      const size_t bytes = size_t(m) * H * HD * sizeof(bf16);
+      for (bool quant_out : {false, true}) {
+        d.quant_out = quant_out;
+        run(false);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        const auto ref = host(a.o, bytes);
+        CUDA_CHECK(cudaMemsetAsync(a.o, 0x5A, bytes, st));
+        run(true);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        const bool identical = ref == host(a.o, bytes);
+        ok = ok && identical;
+        printf("fp4-pair ctx=%d M=%d quant_out=%d output=%s\n", ctx, m, int(quant_out), identical ? "identical" : "DIFF");
+      }
+      // The service enables quant_out. Flush outside the event interval and reverse the timing order for the second pair.
+      const auto scalar = [&] { run(false); };
+      const auto paired = [&] { run(true); };
+      const double a1 = time_us(scalar, reps, st, flush, flush_n);
+      const double b1 = time_us(paired, reps, st, flush, flush_n);
+      const double b2 = time_us(paired, reps, st, flush, flush_n);
+      const double a2 = time_us(scalar, reps, st, flush, flush_n);
+      printf("fp4-pair ctx=%d M=%d quant_out=1 scalar_us=%.2f pair_us=%.2f speedup=%.3f\n",
+             ctx, m, (a1 + a2) / 2, (b1 + b2) / 2, (a1 + a2) / (b1 + b2));
+      fflush(stdout);
+    }
+    free_acts(a);
+    free_rows(rows);
+  }
+  CUDA_CHECK(cudaFree(weights.sink));
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -325,7 +393,14 @@ int main(int argc, char** argv) {
   const int npos = max_ctx + 16;
   float2* freqs = dmalloc<float2>((size_t)npos * (RD / 2));
   { const auto fr = rope_host(npos, 10000.f); CUDA_CHECK(cudaMemcpy(freqs, fr.data(), fr.size() * sizeof(float2), cudaMemcpyHostToDevice)); }
-  bool all_ok = true;
+  bool all_ok = test_sparse_fp4_pairs(ctxs, reps, st, freqs, flush, flush_n);
+  if (argc > 4 && strcmp(argv[4], "fp4-pair") == 0) {
+    CUDA_CHECK(cudaFree(freqs));
+    CUDA_CHECK(cudaFree(flush));
+    CUDA_CHECK(cudaStreamDestroy(st));
+    puts(all_ok ? "ALL PASS" : "SOME FAIL");
+    return all_ok ? 0 : 1;
+  }
   const int Ms[] = {1, 4, 8};
   LayerW L0 = make_layer(20260930u);
   CUDA_CHECK(cudaDeviceSynchronize());

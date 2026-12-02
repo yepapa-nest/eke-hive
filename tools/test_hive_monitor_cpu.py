@@ -419,6 +419,25 @@ class Report(unittest.TestCase):
 
 class ReportTrafficFilter(unittest.TestCase):
     """--clients keeps only engine requests whose server record (joined by daemon request id) came from the given user-agent prefixes and is not test-tagged."""
+    def test_received_http_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            midnight = time.mktime((2026, 10, 2, 0, 0, 0, 0, 0, -1)) * 1000
+            request = {"rid": "http", "daemon_rid": "engine", "endpoint": "/v1/messages",
+                       "t_recv": midnight - 100, "t_done": midnight + 100, "status": 200,
+                       "outcome": "done", "done": {"n": 1}, "client": {"user-agent": "unfiltered-client"}}
+            failed = dict(request, rid="closed", daemon_rid=None, outcome="closed", done=None)
+            internal = dict(request, rid="read-ahead", daemon_rid=None, endpoint="turn-prerender")
+            (root / "requests-server.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [request, failed, internal, request]))
+            before, after = "2026-10-01", "2026-10-02"
+            finished, received, index = hr.server_windows(root, (before, after), {"engine"})
+            self.assertEqual(received[before], {"total": 2, "completed": 1})
+            self.assertEqual(received[after], {"total": 0, "completed": 0})
+            self.assertEqual((len(finished[before]), len(finished[after])), (0, 3))
+            self.assertEqual(index, {"engine": request})
+            hr.main(["--root", tmp, "--day", before, "--clients", "AsyncOpenAI"])
+            self.assertEqual(json.loads((root / "reports" / (before + ".json")).read_text())["summary"]["http_received"], received[before])
+
     def test_clients_filter(self):
         tmp = tempfile.mkdtemp(prefix="hivetf-")
         try:
