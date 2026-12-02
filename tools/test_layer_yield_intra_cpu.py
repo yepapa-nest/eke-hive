@@ -136,9 +136,10 @@ def staging_contract(rt, store):
         bad.append('layer_forward: pre-copy no longer gated to prefill (not verify)')
     if '  if (prefill) moe_experts(seq, L, l, M, stats);' not in rt or '    in_prefill_ = false; score_prefill_ = false; small_fwd_ = false;' not in rt:
         bad.append('moe(): streaming experts no longer gated to prefill, or the park no longer clears in_prefill_')
-    cs = store[store.index('void ExpertStore::copy_to_staging(int slot, int l, int e, cudaStream_t st) {'):]
+    cs = store[store.index('void ExpertStore::copy_to_staging('):]
     cs = cs[:cs.index('\n}\n')]
-    if STORE_GUARD not in cs or cs.index(STORE_GUARD) > cs.index('copy_rec_async('):
+    writes = ('copy_rec_async(', 'prefill_transport_->copy(')
+    if STORE_GUARD not in cs or any(cs.index(STORE_GUARD) > cs.index(write) for write in writes):
         bad.append('ExpertStore::copy_to_staging: hold abort missing or after the copy')
     return bad
 

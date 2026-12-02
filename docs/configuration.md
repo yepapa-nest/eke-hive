@@ -241,6 +241,8 @@ read by `hived_glm` too; `config/glm.env` sets `HIVE_CACHE_FIT`, `HIVE_CACHE_RES
 | `HIVE_PREFILL_HOST_MB` | 2 tiles | `1920` | Pinned budget for host tiles (1920 MiB = 3 tiles at chunk 16384 → 98,304 rows per pass) | adopted (step 6): 100K 19.65 → 17.77 s; 4 tiles left too little VRAM for vision |
 | `HIVE_BATCH_PREFILL` | off | `1` | Prefill several waiting requests in one forward, layer-first, sharing the expert transfers; reuse, cancellation and errors stay per request | adopted (step 2): 3 × 16K concurrent 17.7 → 14.9 s |
 | `HIVE_DMA_FRAC_PREFILL` | adaptive | `0.7` | Fixed share of streaming-prefill misses copied to the GPU (0 < F ≤ 1); decode is not affected | adopted (step 2): 42K −24 %. 0.9 within noise |
+| `HIVE_PREFILL_BATCH_COPY` | off | — | Submit one expert record's host-to-device weight and scale copies as a batch during prefill staging. Requires CUDA 13 or later and driver support for `cudaMemcpyBatchAsync`. Other configurations use individual copies. | rejected (2026-12-02): GPU stream −0.7 % on top of scale packing, but service cold TTFT +1.97 % median (4/14 faster) and c8 128.6 → 105.0 tok/s |
+| `HIVE_PREFILL_PACK_SCALES` | off | — | At model load, pack each backbone expert's UE8M0 scale bytes in blocks of 256 into pinned host memory. Prefill staging sends smaller packets and restores the original scale bytes on the GPU. Records that do not shrink use their original scales. Can be combined with `HIVE_PREFILL_BATCH_COPY`. | rejected (2026-12-02): lossless (46,080 backbone scales exact), H2D −4.96 % and GPU stream −5.4 %, but +2.47 GiB pinned RAM, cold TTFT −1.64 % median over 28 prompts (1K/4K −4.28/−3.43 %, 16K/32K +2.08/+0.76 %), and 66-case vision click/read 34 → 31 (p = 0.58) — kept off |
 | `HIVE_DMA_FRAC` | adaptive | — | Fixed DMA share for **all** phases including decode | rejected: 0.9 gave decode −28 to −41 % |
 | `HIVE_PREFILL_SPLIT` | fixed 0.7 | — | `balance` = per-layer-type cost model for the prefill CPU/DMA split | rejected: prefill 13–37 % slower |
 | `HIVE_PREFETCH` | 0 | `96` | Records copied ahead of use during streaming prefill (bounded by the staging slots) | adopted (step 1) |
@@ -284,6 +286,7 @@ read by `hived_glm` too; `config/glm.env` sets `HIVE_CACHE_FIT`, `HIVE_CACHE_RES
 | `HIVE_DECODE_FUSED2_STAGES` | 4 | `4` | Pipeline depth 3, 4 or 6 | — |
 | `HIVE_DECODE_FUSED3` | off | `1` | Third expert kernel (warp-level work, 128-byte contiguous stages per row); takes precedence over F2 | adopted (step 10): kernel ×1.1–1.2, bit-identical |
 | `HIVE_DECODE_FUSED3_STAGES` | 4 | — | 3, 4 or 5 stages | 3 rejected |
+| `HIVE_DECODE_FUSED3_PACKED_SCALES` | off | — | With `HIVE_DECODE_FUSED=1` and `HIVE_DECODE_FUSED3=1`, use the SM120 matrix instruction's byte selector to read each UE8M0 scale from a packed register. Applies to FUSED3 at 3, 4 or 5 stages with host or device group counts. | rejected (2026-12-02): microbench +0.42–2.82 % on 4-stage host path (72/72 cases identical), no reproducible service gain combined (cold TTFT +1.07 % median, warm c1/c4/c8 unchanged) |
 | `HIVE_HEAD_ROWS` | on | — | Head kernel reads each vocabulary row once for all rows of the step (≤ 8; verify rows, MTP draft block); `0` = one pass per row. Bit-identical | adopted (step 22): 4 rows 1,169 → 911 µs, 8 rows 2,170 → 950 µs |
 | `HIVE_DECODE_ATTN_FUSED` | off | `1` | Fused decode attention front (q, kv, compressor, indexer, top-k, sparse attention) with fewer launches; same top-k set | adopted (step 3): ×1.12–1.94 |
 | `HIVE_DECODE_ATTN2` | off | `1` | Router, shared experts, q_a/q_b and wo_b GEMVs in one wave with a `cp.async` ring and warp-parallel top-k (bit-identical) | adopted (step 7): layer chain ×1.14–1.50; c1 +4 %, c4 +7 %, c8 +12 % |
@@ -291,6 +294,7 @@ read by `hived_glm` too; `config/glm.env` sets `HIVE_CACHE_FIT`, `HIVE_CACHE_RES
 | `HIVE_DECODE_ROUTER3` | off | `1` | Router v3 (`cp.async` input, parallel tail) | adopted (step 8) |
 | `HIVE_DECODE_SPARSE3` | off | `1` | Sparse attention where G heads share key tiles (split order kept) | adopted (step 8) |
 | `HIVE_DECODE_SPARSE3_G` | auto | — | G = 1, 2, 4 or 8; other values = automatic | 2 rejected |
+| `HIVE_DECODE_SPARSE3_FP4_PAIR` | off | — | With `HIVE_DECODE_SPARSE3=1`, unpack both E2M1 values in each compressed KV byte together on SM120. Applies to compressed sparse attention in decode and verification at 1–8 rows. The scale multiplication uses FP32 and the result rounds to BF16. | rejected (2026-12-02): kernel −5.64 to −14.21 % across 24 cells (65,536 pairs and 48/48 buffers byte-identical), no reproducible service gain combined (cold TTFT +1.07 % median, warm c1/c4/c8 unchanged) |
 | `HIVE_DECODE_QKV3` | off | `1` | q_a/kv weights issued early, per-row warp tail | adopted (step 8) |
 | `HIVE_DECODE_HCMIX3` | off | `1` | HC-mix loads issued early | adopted (step 8) — the four v3 kernels together: layer chain ×1.05–1.14, bit-identical |
 | `HIVE_HC_FUSE2` | off (*integer*) | `1` | `hc_mix` + `hc_pre_norm` in one launch (bit-identical) | adopted, no separate A/B |
@@ -311,6 +315,14 @@ read by `hived_glm` too; `config/glm.env` sets `HIVE_CACHE_FIT`, `HIVE_CACHE_RES
 | `HIVE_DECODE_STEP_TIMEOUT_MS` | 10000 | — | Upper bound for the GPU waiting on CPU results (safety value) | (with step graph) |
 | `HIVE_DECODE_BLOCKING_SYNC` | off (spin) | — | Blocking wait instead of spinning on the per-layer routing sync | rejected: −7 W but c4 −6 % |
 | `HIVE_DECODE_SYNC_SPIN_US` | 0 | — | Polling before the blocking wait | (with blocking sync) |
+
+These GPU tests compare prefill transport modes, FUSED3 scale selectors and sparse-attention unpack kernels, respectively. The prefill test accepts a DeepSeek checkpoint directory or `-` for synthetic records.
+
+```bash
+scripts/hive-run.sh '"./$HIVE_BUILD/test_prefill_transport" "$HIVE_CKPT_MOUNT" 120'
+scripts/hive-run.sh '"./$HIVE_BUILD/test_decode_moe" 24 96'
+scripts/hive-run.sh '"./$HIVE_BUILD/test_decode_attn3" 12 1 4096,32768,131072 fp4-pair'
+```
 
 ### CPU experts and the CPU/DMA split
 

@@ -5,6 +5,9 @@
 #include "hive/clock.h"
 #include "hive/engram_ssd.h"
 #include "hive/pregate.h"
+#ifndef HIVE_FAKE_CUDA
+#include "hive/prefill_transport.h"
+#endif
 
 #include <numa.h>
 #include <pthread.h>
@@ -572,6 +575,12 @@ ExpertStore::ExpertStore(const Config& cfg, int n_layers, size_t vram_cache_byte
   split13_ = store_env_on("HIVE_CPU_SPLIT13");          // split phase 1 into w1 items and w3 items (the second of the pair quantizes)
   p2_prefetch_ = store_env_on("HIVE_CPU_P2_PREFETCH");  // phase-2 items prefetch their own w2 rows while waiting at the barrier
   copy2d_ = store_env_on("HIVE_STAGE_COPY2D");          // B3: copy_rec_async as 8 calls including 2D copies (same bytes)
+#ifndef HIVE_FAKE_CUDA
+  const bool batch_copy = store_env_on("HIVE_PREFILL_BATCH_COPY");
+  const bool pack_scales = store_env_on("HIVE_PREFILL_PACK_SCALES");
+  if (batch_copy || pack_scales)
+    prefill_transport_ = std::make_shared<PrefillTransport>(lay_, hlay_, n_backbone_, batch_copy, pack_scales);
+#endif
   //   The stride identity lay_.s3 - lay_.s1 = lay_.w3 - lay_.w1 (also for hlay_) follows directly from both layout formulas (ExpertLayout/HalfLayout::make) — used without a check.
   // P1 HIVE_DECODE_PREGATE (hive/pregate.h): value = number of top predicted experts (0 / "" / unset = off — pg::parse_k). When off, pf_ is nullptr and the pool is unchanged.
   owned_ = pg::parse_k(getenv("HIVE_DECODE_PREGATE")) > 0;
@@ -596,6 +605,7 @@ ExpertStore::ExpertStore(const Config& cfg, int n_layers, size_t vram_cache_byte
 }
 
 ExpertStore::~ExpertStore() {
+  prefill_transport_.reset();  // finish caller and unpack streams while both the staging ring and pinned arenas are alive
   delete essd_;  // HIVE_ENGRAM_SSD: stop the read workers first (the RAM copy of the scales lives in the engram_ arena, freed later)
   essd_ = nullptr;
   if(event_trace_) fclose(event_trace_);
@@ -934,7 +944,7 @@ void ExpertStore::defer_rec(uint8_t* dst, int l, int e) {
   });
 }
 
-void ExpertStore::copy_to_staging(int slot, int l, int e, cudaStream_t st) {
+void ExpertStore::copy_to_staging(int slot, int l, int e, cudaStream_t st, bool prefill) {
   // HIVE_LAYER_YIELD_INTRA staging hold — data-corruption guard (fail-closed on purpose; the only abort on this path). While an intra-layer
   //   yield runs decode steps, the paused prefill's pre-copies (runtime pf_) sit in staging slots whose stage_freed_ event is recorded only
   //   when the prefill consumes them, so a writer advancing stage_next_ would wait on an older event and overwrite a record the prefill then
@@ -951,7 +961,13 @@ void ExpertStore::copy_to_staging(int slot, int l, int e, cudaStream_t st) {
     CUDA_CHECK(cudaStreamWaitEvent(st, staging_reused_[slot], 0));
     staging_reuse_pending_[slot] = 0;
   }
-  copy_rec_async(staging_rec(slot), l, e, st);
+  bool copied = false;
+#ifndef HIVE_FAKE_CUDA
+  if (prefill && prefill_transport_)
+    copied = prefill_transport_->copy(staging_rec(slot), l, e, host_half(l, e, 0), host_half(l, e, 1), st);
+#endif
+  if (copied) ++h2d_records_;
+  else copy_rec_async(staging_rec(slot), l, e, st);
   if (reuse_staging_) {
     staging_key_[slot] = l * E_ + e;
     CUDA_CHECK(cudaEventRecord(staging_ready_[slot], st));
@@ -991,6 +1007,9 @@ void ExpertStore::join_reuse(cudaStream_t side) {
 }
 
 void ExpertStore::load_layer_experts(Checkpoint& ck, int l, int copy_threads) {
+#ifndef HIVE_FAKE_CUDA
+  if (prefill_transport_ && loaded_[l]) prefill_transport_->quiesce();  // raw halves may still feed caller-stream weight copies
+#endif
   auto t0 = hive::SteadyClock::now();
   // Layers >= n_backbone are DSpark draft stages (mtp.{s}.ffn.experts.*) — same record format as the backbone
   const std::string p = (l < n_backbone_ ? "layers." + std::to_string(l) : "mtp." + std::to_string(l - n_backbone_)) + ".ffn.experts.";
@@ -1027,8 +1046,19 @@ void ExpertStore::load_layer_experts(Checkpoint& ck, int l, int copy_threads) {
     });
   for (auto& t : th) t.join();
   loaded_[l] = 1;
+  prepare_prefill_layer(l);
   double s = hive::sec_since(t0);
   fprintf(stderr, "[store] layer %d experts(%d) → RAM %.1fs (%.1f GB/s)\n", l, E_l, s, (double)E_l * lay_.total / s / 1e9);
+}
+
+void ExpertStore::prepare_prefill_layer(int l) {
+#ifndef HIVE_FAKE_CUDA
+  if (prefill_transport_ && l < n_backbone_) {
+    prefill_transport_->prepare(l, E_of(l), host_half(l, 0, 0), host_half(l, 0, 1));
+    prefill_host_bytes_ = prefill_transport_->host_bytes();
+    prefill_device_bytes_ = prefill_transport_->device_bytes();
+  }
+#endif
 }
 
 void ExpertStore::alloc_engram(Checkpoint& ck, int layer, int hash_index) {
@@ -1190,6 +1220,10 @@ bool ExpertStore::load_bulk(Checkpoint& ck, int n_layers_total, const std::vecto
   const size_t at[6] = {hlay_.w1, hlay_.s1, hlay_.w3, hlay_.s3, hlay_.w2, hlay_.s2};
   size_t expert_bytes = 0, engram_bytes = 0;
   const int n_total = std::min(n_layers_total, n_layers_);
+#ifndef HIVE_FAKE_CUDA
+  if (prefill_transport_ && n_total > 0 && std::find(loaded_.begin(), loaded_.begin() + n_total, char{1}) != loaded_.begin() + n_total)
+    prefill_transport_->quiesce();  // before bulk_load writes a previously published layer's raw halves
+#endif
   for (int l = 0; l < n_total; ++l) {
     const std::string p = (l < n_backbone_ ? "layers." + std::to_string(l) : "mtp." + std::to_string(l - n_backbone_)) + ".ffn.experts.";
     const int E_l = E_of(l);
@@ -1229,7 +1263,10 @@ bool ExpertStore::load_bulk(Checkpoint& ck, int n_layers_total, const std::vecto
   if (pin_th.joinable()) pin_th.join();
   const double sec = hive::sec_since(t0);
   if (ok) {
-    for (int l = 0; l < n_total; ++l) loaded_[l] = 1;
+    for (int l = 0; l < n_total; ++l) {
+      loaded_[l] = 1;
+      prepare_prefill_layer(l);
+    }
     for (const auto& [layer, hi] : engram_tables)
       if (engram_[hi].ssd)
         fprintf(stderr, "[store] engram layer %d (%lld rows) → SSD (values stay on disk%s) · scales %s\n", layer, (long long)engram_[hi].rows,

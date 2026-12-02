@@ -534,8 +534,6 @@ int main(int argc, char** argv) {
   // HIVE_LOAD_PREFAULT (unset/""/"0" = off): claim the expert arena and engram table memory now so first touch (including THP compaction) overlaps the dense load — see HostPrefault in expert_store.h
   const int load_prefault = load_prefault_threads();
   if (load_prefault > 0) HostPrefault::start(HostPrefault::predict(ckpt, max_layer, no_mtp), load_prefault);
-  // Logging: steady now_ms -> epoch ms offset (computed once) — wall t0/t1/t2 in the request's final log line
-  const double wall_off = hive::Millis(std::chrono::system_clock::now().time_since_epoch()).count() - now_ms();
   if (start_asleep) {  // VMM is needed to restore dense weights at the same addresses — without it, absorb into a normal startup (ready and awake)
     devmem::force_on();
     if (!devmem::on()) { start_asleep = false; fprintf(stderr, "[hived] ⚠️--start-asleep needs CUDA VMM — starting awake\n"); }
@@ -1963,6 +1961,8 @@ int main(int argc, char** argv) {
   auto finish_active = [&](Active& A) {
     if (A.defer_ckpt || A.defer_warm) run_deferred(A);  // HIVE_DEFER_CKPT: paths that finish before the first step (e.g. cleaning up a busy session) still keep the checkpoint
     const double t2 = now_ms();
+    // Anchor this request's monotonic timestamps to wall time after any clock correction since startup.
+    const double wall_off = hive::Millis(std::chrono::system_clock::now().time_since_epoch()).count() - t2;
     json done = {{"done", true}, {"n", A.n}, {"finish", A.finish}, {"prefill_ms", A.t1 - A.t0}, {"decode_ms", t2 - A.t1},
                  {"cached_prefix", (int)A.common}, {"prefill_tokens", (int)(A.prompt_len - A.common)},
                  {"decode_hit", A.ds.n_hit}, {"decode_cpu", A.ds.n_cpu}, {"cpu_wait_ms", A.ds.ms_cpu_wait}, {"batch_rows", (int)active.size()}, {"held_steps", A.held_steps},
@@ -1982,7 +1982,7 @@ int main(int argc, char** argv) {
     else send_json(A.r.fd, done);
     finish_socket(A.r.fd);
     // Logging: the request line ends with " · wall t0= t1= t2= queue_ms= rid=" — t0 admission (prefill start), t1 prefill end, t2 finish, in
-        //   epoch ms (wall_off taken at startup = system clock - now_ms) · queue_ms = time queued by the receiver thread -> t0 (before any restore) ·
+        //   epoch ms at request completion · queue_ms = time queued by the receiver thread -> t0 (before any restore) ·
         //   restore_ms = host image restores inside prefill_ms · "-" without rid
     const std::string rid_s = A.r.req.value("rid", "");
     fprintf(stderr, "[hived] %s: prefill %zu tok %.0f ms · decode %d tok %.0f ms (%.1f tok/s, batch %zu) · hit %d cpu %d · resident %d/%d · mtp %ld/%ld in %ld steps · %s"

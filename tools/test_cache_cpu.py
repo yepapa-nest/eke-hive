@@ -9,6 +9,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 src = (ROOT / 'engine/src/expert_store.cpp').read_text()
 code = r'''
+#define HIVE_FAKE_CUDA 1
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -69,7 +70,7 @@ struct ExpertStore {
  int reuse_st_=9,reuse_done_=105;bool reuse_join_pending_=false;
  uint8_t* staging_rec(int){return nullptr;}
  bool staging_held() const{return false;}  // T11b staging hold (never set here — tools/test_layer_yield_intra_cpu.py tests it on the real store)
- void copy_for_promotion(uint8_t*,int,int,int,int=0);void copy_to_staging(int,int,int,int);void join_reuse(int);
+ void copy_for_promotion(uint8_t*,int,int,int,int=0);void copy_to_staging(int,int,int,int,bool=false);void join_reuse(int);
  int place(int,int,int);int promote(int,float,int,int=0);
  int promote_keys(const std::vector<int>&,int,int,int,bool=false,int=0);
  void commit_pending();void commit_all();

@@ -34,7 +34,7 @@ import argparse
 import json
 import os
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 sys.path[:0] = [os.path.dirname(os.path.abspath(__file__))]
 from hive_monitor import hist_merge, hist_quantile  # noqa: E402
@@ -122,16 +122,33 @@ def iter_server(root):
             pass
 
 
-def load_server_day(root, day):
-    """Server request records of that day (local date of t_done, else t_recv) — the file is neither split by date nor rotated, so it is read in full and filtered
-    (measured: 3,476 records, 2.9 MB per day)."""
-    from datetime import datetime
-    out = []
+def server_windows(root, days, request_ids):
+    """Read the log once for arrival counts, completion-day records and cross-day daemon ID joins."""
+    finished = {d: [] for d in days}
+    received = {d: {"total": 0, "completed": 0} for d in days}
+    index = {}
     for r in iter_server(root):
-        t = _ms(r.get("t_done")) or _ms(r.get("t_recv"))
-        if t is not None and datetime.fromtimestamp(t / 1000.0).date().isoformat() == day:
-            out.append(r)
-    return out
+        rid = r.get("daemon_rid")
+        if rid in request_ids:
+            index[rid] = r
+        start = _ms(r.get("t_recv"))
+        end = _ms(r.get("t_done")) or start
+        if end is not None:
+            day = datetime.fromtimestamp(end / 1000).date().isoformat()
+            if day in finished:
+                finished[day].append(r)
+        if start is not None and (r.get("endpoint") or "").startswith("/"):
+            counts = received.get(datetime.fromtimestamp(start / 1000).date().isoformat())
+            if counts is not None:
+                counts["total"] += 1
+                if r.get("status") == 200 and r.get("outcome") == "done" and (r.get("done") or {}).get("n") is not None:
+                    counts["completed"] += 1
+    return finished, received, index
+
+
+def load_server_day(root, day):
+    """Server records by local completion date, falling back to the arrival time."""
+    return server_windows(root, (day,), set())[0][day]
 
 
 def client_kept(rec, prefixes):
@@ -489,8 +506,11 @@ def f(x, nd=1):
 
 def render_md(day, S, cmp_, prev_day):
     L = [f"# hive daily report — {day}", ""]
+    if "http_received" in S:
+        counts = S["http_received"]
+        L.append(f"- all HTTP requests received on {day}: {counts['total']} · completed with HTTP 200: {counts['completed']}")
     q = S["requests"]
-    L += [f"- requests {q['total']} (completed {q['completed']}) · finish {q['finish']} · timestamp quality {q['ts_quality']}",
+    L += [f"- engine requests {q['total']} (completed {q['completed']}) · finish {q['finish']} · timestamp quality {q['ts_quality']}",
           f"- prompt tokens total {f(q['prompt_tokens_sum'])} · decode tokens total {f(q['decode_tokens_sum'])} · builds {', '.join(q['builds']) or '–'}",
           f"- restarts {S['errors']['restarts']} · engine errors {sum(e['n'] for e in S['errors']['engine'])} · warnings {S['errors']['warnings']}", ""]
     tr = S.get("traffic")
@@ -658,11 +678,14 @@ def main(argv=None):
     prev_day = a.prev or (date.fromisoformat(day) - timedelta(days=1)).isoformat()
     raw = a.clients if a.clients is not None else os.environ.get("HIVE_REPORT_CLIENTS", "")
     prefixes = [p.strip() for p in raw.split(",") if p.strip()]
-    index = {r.get("daemon_rid"): r for r in iter_server(a.root) if r.get("daemon_rid")} if prefixes else {}
+    days = {day, prev_day}
+    engine_days = {d: load_day(a.root, d) for d in days}
+    ids = {r["rid"] for reqs, _ in engine_days.values() for r in reqs if r.get("rid")} if prefixes else set()
+    finished, received, index = server_windows(a.root, days, ids)
 
     def one(d):
-        reqs, mets = load_day(a.root, d)
-        server = load_server_day(a.root, d)
+        reqs, mets = engine_days[d]
+        server = finished[d]
         info = None
         if prefixes:
             reqs, server, info = filter_traffic(reqs, server, index, prefixes)
@@ -670,6 +693,7 @@ def main(argv=None):
 
     reqs, mets, server, info = one(day)
     S = summarize(reqs, mets, a.top, server)
+    S["http_received"] = received[day]
     if info:
         S["traffic"] = info
     preqs, pmets, pserver, _ = one(prev_day)

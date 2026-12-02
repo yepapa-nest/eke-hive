@@ -11,7 +11,7 @@
 //   (B) runs per variant — D1 = HIVE_DECODE_FUSED · F2 = HIVE_DECODE_FUSED2 with S2 = 3/4/6 stages × the host-table variant (moe_decode_fused) and the DEV variant (moe_decode_fused_dev,
 //   device-side counts plus spare grid capacity, as in the step graph) — selected with k::moe_decode_fused_force (independent of the environment). Each line shows µs · GB/s · ratio vs the unfused chain ·
 //   ratio vs D1 with the same launch mode · bit verdict. The fastest F2 S2 is the basis for the HIVE_DECODE_FUSED2_STAGES default.
-//   F3 = HIVE_DECODE_FUSED3 (S = 3/4/5 stages — k::moe_decode_fused_force3), 6 variants (host, DEV). Besides the bit verdict against the unfused chain, F3 lines are also compared byte for byte
+//   F3 = HIVE_DECODE_FUSED3 (S = 3/4/5 stages — k::moe_decode_fused_force3), both extracted and packed scales with host and DEV counts. Besides the bit verdict against the unfused chain, F3 lines are compared byte for byte
 //   against the D1 and F2s4 results of the same case (all of acc; "==D1 ==F2s4" columns) · the "vs F2s4" column = ratio vs F2s4 with the same launch mode. A summary of the fastest variant per M follows at the end.
 //   GB/s = expert record bytes used in this layer (w1·w3·w2 + scales, once per expert) / (time of the two launches, resident + DMA) — L2 flushed.
 //   Each variant prints "launching <variant>" before synchronizing — if a launch crashes (e.g. illegal instruction), the variant on the last line is the culprit.
@@ -68,11 +68,13 @@ struct Bufs {  // decode buffers of the runtime Work (rows = M·k)
 
 // variant = (S2, dev) — S2 0 = D1 · 3/4/6 = F2 (HIVE_DECODE_FUSED2, stage count) · dev = moe_decode_fused_dev (step-graph variant, device-side counts)
 // f3 > 0 = F3 variant (stage count f3 — moe_decode_fused_force3); otherwise moe_decode_fused_force with s2
-struct Variant { const char* name; int s2; bool dev; int f3 = 0; };
+struct Variant { const char* name; int s2; bool dev; int f3 = 0; bool packed_scales = false; };
 const Variant kVariants[] = {{"D1", 0, false}, {"D1-dev", 0, true}, {"F2s3", 3, false}, {"F2s4", 4, false}, {"F2s6", 6, false},
                              {"F2s3-dev", 3, true}, {"F2s4-dev", 4, true}, {"F2s6-dev", 6, true},
                              {"F3s3", 0, false, 3}, {"F3s4", 0, false, 4}, {"F3s5", 0, false, 5},
-                             {"F3s3-dev", 0, true, 3}, {"F3s4-dev", 0, true, 4}, {"F3s5-dev", 0, true, 5}};
+                             {"F3s3-dev", 0, true, 3}, {"F3s4-dev", 0, true, 4}, {"F3s5-dev", 0, true, 5},
+                             {"F3s3-packed", 0, false, 3, true}, {"F3s4-packed", 0, false, 4, true}, {"F3s5-packed", 0, false, 5, true},
+                             {"F3s3-dev-packed", 0, true, 3, true}, {"F3s4-dev-packed", 0, true, 4, true}, {"F3s5-dev-packed", 0, true, 5, true}};
 constexpr int NV = sizeof(kVariants) / sizeof(kVariants[0]);
 struct VRes { bool exact = true; size_t mism_acc = 0, mism_q = 0; double us = 0; int eq_d1 = -1, eq_f2 = -1; };  // eq_*: F3 only (-1 = not compared)
 int vidx(const char* name) { for (int i = 0; i < NV; ++i) if (!strcmp(kVariants[i].name, name)) return i; return -1; }
@@ -214,7 +216,7 @@ Result run_case(const std::vector<uint8_t*>& rec, const ExpertLayout& lay, int M
   for (int vi = 0; vi < NV; ++vi) {
     const Variant& V = kVariants[vi];
     VRes& vr = res.v[vi];
-    if (V.f3 > 0) k::moe_decode_fused_force3(V.f3);
+    if (V.f3 > 0) k::moe_decode_fused_force3(V.f3, V.packed_scales);
     else k::moe_decode_fused_force(V.s2);
     // print which variant is launched before synchronizing (if it crashes, the last line names it — errors are sticky and could surface in the next variant, so synchronize after each variant)
     printf("  [M=%d groups %d] launching %s (variant %d, %s)\n", M, ng, V.name, k::moe_decode_fused_variant(), V.dev ? "dev" : "host");

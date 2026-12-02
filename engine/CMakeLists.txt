@@ -38,6 +38,7 @@ add_library(hive_core STATIC
   src/kernels/gemm_tc.cu
   src/kernels/gemm_mx.cu
   src/kernels/moe_grouped.cu
+  src/kernels/prefill_transport.cu
   src/kernels/moe_decode.cu
   src/kernels/decode_handshake.cu
   src/kernels/fused.cu
@@ -205,6 +206,16 @@ target_link_libraries(test_idx_f32 hive_core)
 # HIVE_GROUPED_PREFILL: grouped prefill experts vs the per-expert loop (real layer shapes, bit comparison + timing) and the grouping-plan CPU test
 add_executable(test_grouped_prefill tests/test_grouped_prefill.cu)
 target_link_libraries(test_grouped_prefill hive_core)
+add_executable(test_prefill_transport tests/test_prefill_transport.cpp)
+target_link_libraries(test_prefill_transport hive_core)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
+  add_executable(test_prefill_transport_faults tests/test_prefill_transport_faults.cpp)
+  target_link_libraries(test_prefill_transport_faults hive_core)
+  foreach(api IN ITEMS cudaMalloc cudaFree cudaHostAlloc cudaFreeHost cudaMemGetInfo cudaGetLastError cudaDeviceSynchronize
+                       cudaStreamCreateWithFlags cudaStreamDestroy cudaEventCreateWithFlags cudaEventDestroy cudaMemcpyAsync cudaMemcpyBatchAsync)
+    target_link_options(test_prefill_transport_faults PRIVATE "LINKER:--wrap=${api}")
+  endforeach()
+endif()
 # HIVE_DECODE_FUSED: fused decode experts vs the unfused chain (real layer shapes, M 1..8, bit comparison + µs and GB/s) — test_decode_moe below
 add_executable(test_grow_buf tests/test_grow_buf.cu)  # GrowBuf: one address range, memory mapped and trimmed in steps (GLM sequence KV)
 target_link_libraries(test_grow_buf hive_core)
@@ -285,7 +296,7 @@ add_executable(hived src/hived.cpp)
 target_link_libraries(hived hive_core)
 
 # Content identity: the source tree may not be a git checkout (or its HEAD may not match the files), so the id is a hash of the sources.
-file(GLOB_RECURSE HIVE_ID_FILES CONFIGURE_DEPENDS "src/*.cpp" "src/*.cu" "src/*.cuh" "include/*.h")
+file(GLOB_RECURSE HIVE_ID_FILES CONFIGURE_DEPENDS "src/*.cpp" "src/*.cu" "src/*.cuh" "include/*.h" "include/*.cuh")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${HIVE_ID_FILES})
 set(HIVE_SOURCE_INPUT "")
 foreach(path IN LISTS HIVE_ID_FILES)

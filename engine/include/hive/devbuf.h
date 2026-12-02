@@ -16,7 +16,11 @@ namespace hive {
 
 // A device allocation the driver refused. Thrown instead of abort() (2026-10-18: one 2 MiB buffer refused at 26 MiB free took the whole
 //   daemon and every open conversation down); the request paths catch std::exception and fail only that request.
-struct DeviceOutOfMemory : std::runtime_error { using std::runtime_error::runtime_error; };
+struct DeviceOutOfMemory : std::runtime_error {
+  using std::runtime_error::runtime_error;
+  DeviceOutOfMemory(const char* message, cudaError_t error) : std::runtime_error(message), cause(error) {}
+  cudaError_t cause = cudaErrorMemoryAllocation;
+};
 
 // RAII device memory
 struct DevBuf {
@@ -41,7 +45,7 @@ struct DevBuf {
       const bool within = vram_reserve::before_alloc(bytes, &counted_);
       cudaError_t e = within ? try_alloc(bytes) : cudaErrorMemoryAllocation;
       // Serving only: the reserve is ours, so use it before failing (during startup a refusal must stay a refusal — the limit decides what fits).
-      if (within && e != cudaSuccess && vram_reserve::cap_on() && vram_reserve::give(bytes + vram_reserve::kChunk) > 0) e = try_alloc(bytes);
+      if (within && e == cudaErrorMemoryAllocation && vram_reserve::cap_on() && vram_reserve::give(bytes + vram_reserve::kChunk) > 0) e = try_alloc(bytes);
       if (e != cudaSuccess) {
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
@@ -53,7 +57,7 @@ struct DevBuf {
         p = nullptr;
         counted_ = false;
         if (within) vram_reserve::alloc_refused(bytes);  // the room given for it goes back to the reserve (cap on, up to its target), not to the neighbour
-        throw DeviceOutOfMemory(msg);
+        throw DeviceOutOfMemory(msg, e);
       }
     }
     n = bytes;

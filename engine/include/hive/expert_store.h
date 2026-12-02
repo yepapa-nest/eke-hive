@@ -32,6 +32,7 @@ namespace hive {
 // (test_runtime_host_cpu.cpp) includes this header after '#define private public', so no new standard headers may be added.
 struct BulkLoadOpts;
 struct BulkLoadStats;
+class PrefillTransport;
 
 // Expert record layout (byte offsets). Format E2M1_B32; reference sizes dim 5120, inter 2304.
 struct ExpertLayout {
@@ -186,9 +187,9 @@ class ExpertStore {
   int restore_keys(const std::vector<int32_t>& keys, cudaStream_t side, const std::function<void(int, int)>& progress = {});
   bool asleep() const { return asleep_; }
   int sleep_phys_slots() const { return sleep_phys_; }  // physical slot count before sleeping (for comparison while asleep / after waking)
-  size_t device_bytes() const { return slots_.n + staging_.n + elastic_own_.n; }  // device bytes held by the store (slots + staging + separate elastic range)
+  size_t device_bytes() const { return slots_.n + staging_.n + elastic_own_.n + prefill_device_bytes_; }
   // Z1 host memory report (unchanged while asleep): expert arenas (two nodes · cudaHostRegister pinned) · engram tables (host RAM — read only by the CPU)
-  size_t experts_host_bytes() const { return arena_[0].bytes + arena_[1].bytes; }
+  size_t experts_host_bytes() const { return arena_[0].bytes + arena_[1].bytes + prefill_host_bytes_; }
   size_t engram_host_bytes() const {
     size_t n = engram_ssd_cache_host_bytes();  // HIVE_ENGRAM_SSD row cache (off = 0)
     for (const auto& t : engram_) n += t.vals.bytes + t.scales.bytes;
@@ -231,7 +232,7 @@ class ExpertStore {
   const uint8_t* host_half(int l, int e, int node) const;
   // H2D one expert into a GPU record (ExpertLayout format) dst — 12 pieces from the two nodes' half-records (6 matrices × 2 halves)
   void copy_rec_async(uint8_t* dst_dev, int l, int e, cudaStream_t st) const;
-  void copy_to_staging(int slot, int l, int e, cudaStream_t st);
+  void copy_to_staging(int slot, int l, int e, cudaStream_t st, bool prefill = false);
   // HIVE_LAYER_YIELD_INTRA staging hold (runtime.cpp "T11b"): set while decode steps run inside an intra-layer yield and the paused prefill
   //   still owns pre-copied staging records (pf_). Decode writers check staging_held() and send their misses to the CPU; copy_to_staging
   //   itself aborts while held (data-corruption guard — comment in expert_store.cpp).
@@ -362,6 +363,9 @@ class ExpertStore {
   int n_layers_, E_, n_backbone_;
   std::vector<size_t> rec_off_;  // [n_layers+1] index of a layer's first half-record within the node arena (E_of per layer — every expert is split across both nodes)
   PinnedArena arena_[2];
+  std::shared_ptr<PrefillTransport> prefill_transport_;
+  size_t prefill_device_bytes_ = 0, prefill_host_bytes_ = 0;
+  void prepare_prefill_layer(int l);
   std::vector<std::atomic<int>> p1_left_;  // remaining phase-1 chunks per job (both nodes) — phase 2 starts only when this is 0
   // B2 HIVE_CPU_SPLIT13 (off = empty and never read): when phase 1 is split into w1 items and w3 items, count of finished halves per
   //   (job, node, 32-row block) — the item that finishes second does that block's swiglu and fp8 quantization (expert_store.cpp

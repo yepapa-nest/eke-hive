@@ -3000,7 +3000,7 @@ void Runtime::prefetch_layer_experts(int l, int rows_now) {
     const int e = cand[i].second;
     const int si = stage_next_++ % store_.staging_slots();
     if (stage_used_[si]) CUDA_CHECK(cudaStreamWaitEvent(side_, stage_freed_[si], 0));
-    store_.copy_to_staging(si, l, e, side_);
+    store_.copy_to_staging(si, l, e, side_, true);
     ++prefetch_issued_;
     CUDA_CHECK(cudaEventRecord(stage_copied_[si], side_));
     stage_used_[si] = 1;
@@ -5487,7 +5487,7 @@ void Runtime::moe_experts_multi(const LayerWeights& L, int l, const std::vector<
     if (stage_used_[si]) CUDA_CHECK(cudaStreamWaitEvent(side_, stage_freed_[si], 0));
     const bool tm = split_time && split_nd < kSplitDmaSamples;
     if (tm) CUDA_CHECK(cudaEventRecord(split_d_[split_nd][0], side_));
-    store_.copy_to_staging(si, l, e, side_);
+    store_.copy_to_staging(si, l, e, side_, true);
     if (tm) CUDA_CHECK(cudaEventRecord(split_d_[split_nd++][1], side_));
     CUDA_CHECK(cudaEventRecord(stage_copied_[si], side_));
   };
