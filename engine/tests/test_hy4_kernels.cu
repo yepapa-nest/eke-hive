@@ -8,12 +8,14 @@
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <memory>
 #include <string>
@@ -1332,6 +1334,137 @@ bool test_indexer_tiled(cudaStream_t st) {
   return true;
 }
 
+#ifdef __CUDACC__
+// Tensor-core indexer scores against the reference kernel: identical causal masks, scores equal to FP32 rounding, and the
+// selection built from them. `bench` times both score kernels at a long-context shape (prints only).
+bool test_indexer_tc(cudaStream_t st, bool bench) {
+  std::mt19937 rng(20261203);
+  bool ok = true;
+  for (auto fmt : {Hy4KvFmt::BF16, Hy4KvFmt::FP8, Hy4KvFmt::FP4}) {
+    double worst_rel = 0;
+    for (int M : {1, 7, 8, 9, 37, 64}) for (int G : {1, 7, 127, 128, 129, 300, 2049}) {
+      DevBuf q, w, raw, keys((size_t)G * hy4_idx_grp_row_bytes(fmt)), slots((size_t)M * 4), ref((size_t)M * G * 4), out(ref.n);
+      random_bf16(q, (size_t)M * 16 * 128, rng); random_bf16(w, (size_t)M * 16, rng); random_bf16(raw, (size_t)G * 128, rng);
+      kv_upload(keys.p, kv_oracle_pack(kv_download<bf16>(raw.p, (size_t)G * 128), true, fmt));
+      std::vector<int32_t> positions(M);
+      for (int m = 0; m < M; ++m) positions[m] = m % 5 == 0 ? -1 : m % 5 == 1 ? 4 * G + 3 : m % 5 == 2 ? 0 : (m * 131) % (4 * G);
+      kv_upload(slots.p, positions);
+      CUDA_CHECK(cudaMemset(out.p, 0x5a, out.n));
+      hy4_indexer_scores(q.as<bf16>(), w.as<bf16>(), keys.p, slots.as<int32_t>(), M, G, ref.as<float>(), false, st, fmt);
+      hy4_indexer_scores_tc(q.as<bf16>(), w.as<bf16>(), keys.p, slots.as<int32_t>(), M, G, out.as<float>(), st, fmt);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      const auto a = kv_download<float>(ref.p, (size_t)M * G), b = kv_download<float>(out.p, (size_t)M * G);
+      double signal = 0; size_t finite = 0;
+      for (float x : a) if (x != -INFINITY) { signal += (double)x * x; ++finite; }
+      const double rms = finite ? std::sqrt(signal / finite) : 1.;
+      for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] == -INFINITY || b[i] == -INFINITY) { if (a[i] != b[i]) { printf("test_indexer_tc %s: M=%d G=%d mask differs at %zu\n", hy4_kv_fmt_name(fmt), M, G, i); return false; } continue; }
+        if (!std::isfinite(b[i])) { printf("test_indexer_tc %s: M=%d G=%d non-finite score\n", hy4_kv_fmt_name(fmt), M, G); return false; }
+        worst_rel = std::max(worst_rel, std::fabs((double)a[i] - b[i]) / std::max(rms, 1e-20));
+      }
+    }
+    // Selection: 4,096 groups, 127-group budget. Rows must be valid and sorted; nearly all picks must match the reference.
+    constexpr int M = 96, G = 4096, K = 512;
+    DevBuf q, w, raw, keys((size_t)G * hy4_idx_grp_row_bytes(fmt)), slots(M * 4), sa((size_t)M * G * 4), sb(sa.n);
+    DevBuf ta((size_t)M * K * 4), tb(ta.n), ca(M * 4), cb(ca.n);
+    random_bf16(q, (size_t)M * 16 * 128, rng); random_bf16(w, (size_t)M * 16, rng); random_bf16(raw, (size_t)G * 128, rng);
+    kv_upload(keys.p, kv_oracle_pack(kv_download<bf16>(raw.p, (size_t)G * 128), true, fmt));
+    std::vector<int32_t> positions(M);
+    for (int m = 0; m < M; ++m) positions[m] = 4 * G - 1 - m * 61;
+    kv_upload(slots.p, positions);
+    hy4_indexer_scores(q.as<bf16>(), w.as<bf16>(), keys.p, slots.as<int32_t>(), M, G, sa.as<float>(), false, st, fmt);
+    hy4_indexer_scores_tc(q.as<bf16>(), w.as<bf16>(), keys.p, slots.as<int32_t>(), M, G, sb.as<float>(), st, fmt);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    auto select = [&](DevBuf& scores, DevBuf& top, DevBuf& cnt) {
+      hy4_indexer_select_only(scores.as<float>(), slots.as<int32_t>(), M, G, K / 4, K, top.as<int32_t>(), cnt.as<int32_t>(), st);
+    };
+    select(sa, ta, ca); select(sb, tb, cb);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    const auto ia = kv_download<int32_t>(ta.p, (size_t)M * K), ib = kv_download<int32_t>(tb.p, (size_t)M * K);
+    const auto na = kv_download<int32_t>(ca.p, M), nb = kv_download<int32_t>(cb.p, M);
+    size_t same = 0, total = 0;
+    for (int m = 0; m < M; ++m) {
+      ok &= na[m] == nb[m] && nb[m] > 0 && nb[m] <= K;
+      std::vector<int32_t> ra(ia.begin() + (size_t)m * K, ia.begin() + (size_t)m * K + na[m]);
+      std::vector<int32_t> rb(ib.begin() + (size_t)m * K, ib.begin() + (size_t)m * K + nb[m]);
+      for (size_t k = 1; k < rb.size(); ++k) ok &= rb[k] > rb[k - 1];
+      for (int32_t t : rb) ok &= t >= 0 && t <= positions[m];
+      std::vector<int32_t> both;
+      std::set_intersection(ra.begin(), ra.end(), rb.begin(), rb.end(), std::back_inserter(both));
+      same += both.size(); total += ra.size();
+    }
+    const double overlap = total ? (double)same / total : 0.;
+    ok &= worst_rel <= 1e-4 && overlap >= 0.999;
+    printf("test_indexer_tc %s: worst |diff| / rms = %.3g · selection overlap %.5f%% (%zu / %zu) %s\n", hy4_kv_fmt_name(fmt),
+           worst_rel, overlap * 100., same, total, ok ? "PASS" : "FAIL");
+  }
+  if (bench) {
+    for (auto fmt : {Hy4KvFmt::BF16, Hy4KvFmt::FP4}) for (int G : {8192, 32768, 131072}) {
+      const int M = (int)std::min<size_t>(2048, (64ull << 20) / G);
+      DevBuf q, w, raw, keys((size_t)G * hy4_idx_grp_row_bytes(fmt)), slots((size_t)M * 4), sa((size_t)M * G * 4), sb(sa.n);
+      DevBuf top((size_t)M * 2048 * 4), cnt((size_t)M * 4);
+      random_bf16(q, (size_t)M * 16 * 128, rng); random_bf16(w, (size_t)M * 16, rng); random_bf16(raw, (size_t)G * 128, rng);
+      kv_upload(keys.p, kv_oracle_pack(kv_download<bf16>(raw.p, (size_t)G * 128), true, fmt));
+      kv_upload(slots.p, std::vector<int32_t>(M, 4 * G - 1));
+      auto timed = [&](auto&& f) {
+        f(); CUDA_CHECK(cudaStreamSynchronize(st));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 3; ++i) f();
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 3.;
+      };
+      const double t_ref = timed([&] { hy4_indexer_scores(q.as<bf16>(), w.as<bf16>(), keys.p, slots.as<int32_t>(), M, G, sa.as<float>(), false, st, fmt); });
+      const double t_tc = timed([&] { hy4_indexer_scores_tc(q.as<bf16>(), w.as<bf16>(), keys.p, slots.as<int32_t>(), M, G, sb.as<float>(), st, fmt); });
+      const double t_sel = timed([&] { hy4_indexer_select_only(sb.as<float>(), slots.as<int32_t>(), M, G, 512, 2048, top.as<int32_t>(), cnt.as<int32_t>(), st); });
+      printf("bench_indexer %s: M=%d G=%d (context %dK) · reference %.2f ms · tensor-core %.2f ms (x%.1f) · select %.2f ms\n",
+             hy4_kv_fmt_name(fmt), M, G, G * 4 / 1024, t_ref, t_tc, t_ref / t_tc, t_sel);
+    }
+  }
+  return ok;
+}
+#endif  // __CUDACC__
+
+#ifdef __CUDACC__
+// The pipelined iHC pre-combine must write the bytes of the one-iteration-at-a-time kernel (post gates and combined row).
+bool test_ihc_pre_pipelined(cudaStream_t st, bool bench) {
+  std::mt19937 rng(771);
+  std::uniform_real_distribution<float> dist(-0.05f, 0.05f);
+  bool ok = true;
+  for (int H : {256, 1028, 3072}) for (int M : {1, 3, 8, 37}) {
+    Hy4HcWeights hc;
+    std::vector<float> fn((size_t)8 * 4 * H), base(8), scale(2);
+    for (auto& v : fn) v = dist(rng);
+    for (auto& v : base) v = dist(rng) * 20.f;
+    scale[0] = 0.7f; scale[1] = 1.3f;
+    hc.fn.alloc(fn.size() * 4); hc.base.alloc(32); hc.scale.alloc(8);
+    kv_upload(hc.fn.p, fn); kv_upload(hc.base.p, base); kv_upload(hc.scale.p, scale);
+    DevBuf streams, post_a((size_t)M * 16), post_b(post_a.n), out_a((size_t)M * H * 2), out_b(out_a.n);
+    random_bf16(streams, (size_t)M * 4 * H, rng);
+    CUDA_CHECK(cudaMemset(post_b.p, 0x5a, post_b.n)); CUDA_CHECK(cudaMemset(out_b.p, 0x5a, out_b.n));
+    hy4_ihc_pre_fused(streams.as<bf16>(), hc, M, H, 1e-6f, 1e-2f, 2.f, post_a.as<float>(), out_a.as<bf16>(), false, st);
+    hy4_ihc_pre_fused(streams.as<bf16>(), hc, M, H, 1e-6f, 1e-2f, 2.f, post_b.as<float>(), out_b.as<bf16>(), true, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    if (!kv_same(post_a.p, post_b.p, post_a.n) || !kv_same(out_a.p, out_b.p, out_a.n)) {
+      printf("test_ihc_pre_pipelined: H=%d M=%d FAIL\n", H, M);
+      ok = false;
+    }
+    if (bench && H == 3072 && M == 1) {
+      for (bool pipe : {false, true}) {
+        for (int i = 0; i < 50; ++i) hy4_ihc_pre_fused(streams.as<bf16>(), hc, M, H, 1e-6f, 1e-2f, 2.f, post_a.as<float>(), out_a.as<bf16>(), pipe, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 2000; ++i) hy4_ihc_pre_fused(streams.as<bf16>(), hc, M, H, 1e-6f, 1e-2f, 2.f, post_a.as<float>(), out_a.as<bf16>(), pipe, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        printf("bench_ihc_pre %s: %.2f us per call (one row, back-to-back launches)\n", pipe ? "pipelined" : "reference",
+               std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 2000.);
+      }
+    }
+  }
+  printf("test_ihc_pre_pipelined: %s\n", ok ? "identical bytes PASS" : "FAIL");
+  return ok;
+}
+#endif  // __CUDACC__
+
 bool test_answer_mask(cudaStream_t st) {
   constexpr int R = 3, V = 8;
   std::vector<float> input(R * V), output(input.size());
@@ -1856,7 +1989,21 @@ int main() {
 int main(int argc, char** argv) {
   const bool mx_only = argc == 2 && std::strcmp(argv[1], "--mxfp4") == 0;
   const bool kv_only = argc == 2 && std::strcmp(argv[1], "--kv") == 0;
-  if (argc > 1 && !mx_only && !kv_only) { fprintf(stderr, "Usage: test_hy4_kernels [--mxfp4|--kv]\n"); return 1; }
+  const bool idx_only = argc == 2 && (std::strcmp(argv[1], "--indexer") == 0 || std::strcmp(argv[1], "--bench-indexer") == 0);
+  if (argc > 1 && !mx_only && !kv_only && !idx_only) { fprintf(stderr, "Usage: test_hy4_kernels [--mxfp4|--kv|--indexer|--bench-indexer]\n"); return 1; }
+#ifndef HIVE_FAKE_CUDA
+  if (idx_only) {
+    cudaStream_t ist = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&ist));
+    const bool bench = std::strcmp(argv[1], "--bench-indexer") == 0;
+    const bool iok = test_indexer_tiled(ist) && test_indexer_tc(ist, bench) && test_ihc_pre_pipelined(ist, bench);
+    CUDA_CHECK(cudaStreamDestroy(ist));
+    printf("test_hy4_kernels --indexer: %s\n", iok ? "ALL PASS" : "FAILED");
+    return iok ? 0 : 1;
+  }
+#else
+  if (idx_only) { fprintf(stderr, "--indexer requires a CUDA build and a GPU\n"); return 1; }
+#endif
 #ifdef HIVE_FAKE_CUDA
   if (kv_only) { fprintf(stderr, "--kv requires a CUDA build and a GPU\n"); return 1; }
 #endif
@@ -1883,6 +2030,8 @@ int main(int argc, char** argv) {
   ok &= test_tail_slots(st);
   ok &= test_mla_flash(st);
   ok &= test_indexer_tiled(st);
+  ok &= test_indexer_tc(st, false);
+  ok &= test_ihc_pre_pipelined(st, false);
   ok &= test_answer_mask(st);
   }
   if (!kv_only) {

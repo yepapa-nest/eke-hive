@@ -530,6 +530,7 @@ void Hy4Engine::reset_seq(Hy4Seq& seq) {
   seq.rope_delta = 0;
   seq.tokens.clear();
   seq.pos_3d_h.clear();
+  seq.image_stamps.clear();
   std::fill(seq.sp_grp_done.begin(), seq.sp_grp_done.end(), 0);
   seq.h_last_valid = false;
   seq.dfly_topk_pos = -1;
@@ -1897,6 +1898,7 @@ void Hy4Engine::rollback(Hy4Seq& seq, int n_keep) {
   seq.rope_delta = seq.pre_verify_rope_delta;
   seq.tokens.resize((size_t)seq.pos);
   seq.pos_3d_h.resize((size_t)seq.pos);
+  seq.forget_images_above(seq.pos);
   // Zero-copy rollback: 32 slots retain the old partial group plus <=8
   // speculative rows. Rejected complete groups are simply pooled again.
   for (int si = 0; si < c.n_sparse; ++si) {
@@ -2042,6 +2044,7 @@ void Hy4Engine::rollback_batch(const std::vector<int>& n_keep) {
     seq.rope_delta = seq.pre_verify_rope_delta;
     seq.tokens.resize((size_t)seq.pos);
     seq.pos_3d_h.resize((size_t)seq.pos);
+    seq.forget_images_above(seq.pos);
     for (int si = 0; si < c.n_sparse; ++si) {
       seq.sp_grp_done[si] = std::min<int64_t>(seq.sp_grp_done[si], seq.pos / c.index_kpool);
     }

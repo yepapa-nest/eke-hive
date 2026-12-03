@@ -254,6 +254,85 @@ __global__ void __launch_bounds__(256) indexer_score_tiled_k(
   }
 }
 
+// Tensor-core scores. One warp owns one query: its 16 heads are the 16 rows of an m16n8k16 MMA and eight groups are the
+// columns, so the 128-dimension dot products of 16 x 8 (head, group) pairs take eight MMAs. Eight queries share one decoded
+// 128-group key tile. The keys are the same BF16 values the reference kernel decodes and the BF16 products are exact in FP32;
+// only the FP32 accumulation order differs (tensor-core dot products, then a fixed tree over the heads), so scores agree to
+// rounding and the selected set can differ only between groups whose scores tie to that rounding.
+// Reference cost at depth: one warp per (query, group) pair with 16 shuffle reductions and a key decode per pair. Production log
+// 2026-12-03, 134K-token prefill, same 32,768-row chunk at increasing depth: 6.09 s (0-32K) / 7.79 s (32-64K) / 9.46 s (64-98K).
+constexpr int kTcQueries = 8, kTcGroups = 128;
+static_assert(kIdxHeads == 16 && kIdxDim == 128, "tensor-core indexer scores: one MMA row per head, eight k16 steps");
+template <Hy4KvFmt FMT>
+__global__ void __launch_bounds__(256) indexer_score_tc_k(
+    const bf16* __restrict__ q_rot, const bf16* __restrict__ head_w, const uint8_t* __restrict__ keys,
+    const int32_t* __restrict__ slots, int M, int num_groups, float* __restrict__ scores) {
+  __shared__ __align__(16) bf16 sk[kTcGroups][kIdxDim];  // 32 KiB
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int m = blockIdx.x * kTcQueries + warp;
+  const int g0 = blockIdx.y * kTcGroups;
+  const int qg = m < M ? slots[m] / kIdxPool : 0;
+  // The tile is decoded only if some query of this block sees it (uniform per block: the barrier below is unconditional).
+  int qg_max = 0;
+#pragma unroll
+  for (int w = 0; w < kTcQueries; ++w) {
+    const int mw = blockIdx.x * kTcQueries + w;
+    if (mw < M) qg_max = max(qg_max, slots[mw] / kIdxPool);
+  }
+  const bool tile_visible = g0 < qg_max;
+  if (tile_visible) {
+    for (int i = tid; i < kTcGroups * (kIdxDim / 4); i += 256) {
+      const int g = g0 + i / (kIdxDim / 4);
+      reinterpret_cast<uint2*>(sk)[i] = g < num_groups ? load_idx_u2<FMT>(keys, (size_t)g, i % (kIdxDim / 4)) : make_uint2(0u, 0u);
+    }
+  }
+  __syncthreads();
+  if (m >= M) return;  // no block barriers below this point
+  float* out_row = scores + (size_t)m * num_groups;
+  if (!tile_visible || g0 >= qg) {
+    for (int i = lane; i < kTcGroups; i += 32)
+      if (g0 + i < num_groups) out_row[g0 + i] = -INFINITY;
+    return;
+  }
+  const int r = lane >> 2, c = lane & 3;  // MMA fragment coordinates: head rows r and r + 8, column / k pair c
+  const bf16* qm = q_rot + (size_t)m * (kIdxHeads * kIdxDim);
+  uint32_t a[kIdxDim / 16][4];
+#pragma unroll
+  for (int s = 0; s < kIdxDim / 16; ++s) {
+    a[s][0] = tc::pair(qm + r * kIdxDim + s * 16 + 2 * c);
+    a[s][1] = tc::pair(qm + (r + 8) * kIdxDim + s * 16 + 2 * c);
+    a[s][2] = tc::pair(qm + r * kIdxDim + s * 16 + 8 + 2 * c);
+    a[s][3] = tc::pair(qm + (r + 8) * kIdxDim + s * 16 + 8 + 2 * c);
+  }
+  constexpr float kWeightScale = 0.02209708691207961f;  // 1 / sqrt(16 * 128)
+  const float w_lo = bf2f(head_w[(size_t)m * kIdxHeads + r]) * kWeightScale;
+  const float w_hi = bf2f(head_w[(size_t)m * kIdxHeads + r + 8]) * kWeightScale;
+  for (int o = 0; o < kTcGroups / 8; ++o) {
+    const int gb = g0 + o * 8;
+    if (gb >= num_groups) break;
+    const bf16* key = sk[o * 8 + r];  // column r of this MMA = group gb + r
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < kIdxDim / 16; ++s) {
+      const uint32_t b[2] = {tc::pair(key + s * 16 + 2 * c), tc::pair(key + s * 16 + 8 + 2 * c)};
+      tc::mma(acc, a[s], b);
+    }
+    // acc = dots of heads (r, r, r + 8, r + 8) with groups (gb + 2c, gb + 2c + 1, gb + 2c, gb + 2c + 1)
+    float p0 = fmaf(w_hi, fmaxf(0.f, acc[2]), w_lo * fmaxf(0.f, acc[0]));
+    float p1 = fmaf(w_hi, fmaxf(0.f, acc[3]), w_lo * fmaxf(0.f, acc[1]));
+#pragma unroll
+    for (int x = 4; x < 32; x <<= 1) {
+      p0 += __shfl_xor_sync(0xffffffffu, p0, x);
+      p1 += __shfl_xor_sync(0xffffffffu, p1, x);
+    }
+    if (r == 0) {
+      const int g = gb + 2 * c;
+      if (g < num_groups) out_row[g] = g < qg ? p0 : -INFINITY;
+      if (g + 1 < num_groups) out_row[g + 1] = g + 1 < qg ? p1 : -INFINITY;
+    }
+  }
+}
+
 __device__ __forceinline__ uint32_t float_order_key(float f) {
   if (isnan(f)) f = -INFINITY;
   if (f == 0.0f) f = 0.0f;
@@ -1289,15 +1368,45 @@ void hy4_indexer_scores(const bf16* q_rot, const bf16* head_w, const void* grp_k
   CUDA_CHECK(cudaGetLastError());
 }
 
+void hy4_indexer_scores_tc(const bf16* q_rot, const bf16* head_w, const void* grp_k_cache,
+                           const int32_t* q_slots_d, int M, int num_groups, float* scores_scratch_d,
+                           cudaStream_t st, Hy4KvFmt kv_fmt) {
+  if (M <= 0 || num_groups <= 0) return;
+  hy4_dispatch_kv_fmt(kv_fmt, [&](auto tag) {
+    constexpr Hy4KvFmt FMT = decltype(tag)::value;
+    indexer_score_tc_k<FMT><<<dim3((M + kTcQueries - 1) / kTcQueries, (num_groups + kTcGroups - 1) / kTcGroups), 256, 0, st>>>(
+        q_rot, head_w, static_cast<const uint8_t*>(grp_k_cache), q_slots_d, M, num_groups, scores_scratch_d);
+  });
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void hy4_indexer_score_select(const bf16* q_rot, const bf16* head_w, const void* grp_k_cache,
                               const int32_t* q_slots_d, int M, int num_groups, int group_topk, int index_topk,
                               float* scores_scratch_d, int32_t* topk_idx_d, int32_t* topk_cnt_d, cudaStream_t st, Hy4KvFmt kv_fmt) {
   if (M <= 0 || index_topk <= 0) return;
   // Opt-in 8-query tiled indexer (default off: slower than indexer_score_k at 16K on SM120).
   static const bool opt = getenv("HIVE_HY4_INDEXER_OPT") && strcmp(getenv("HIVE_HY4_INDEXER_OPT"), "0") != 0;
-  hy4_indexer_scores(q_rot, head_w, grp_k_cache, q_slots_d, M, num_groups, scores_scratch_d, opt, st, kv_fmt);
+  // HIVE_HY4_INDEXER_TC=1: tensor-core scores (indexer_score_tc_k). Not bitwise against the reference (accumulation order).
+  static const bool tc = getenv("HIVE_HY4_INDEXER_TC") && strcmp(getenv("HIVE_HY4_INDEXER_TC"), "0") != 0;
+  // While every complete group fits the budget, the selection below takes all of them and reads no score (its fast path:
+  // n_avail = min(own group, num_groups) <= group_topk - 1 for every row), so the score launch is skipped. Same output bytes.
+  // HIVE_HY4_INDEXER_SKIP=0 keeps the launch.
+  static const bool skip = !(getenv("HIVE_HY4_INDEXER_SKIP") && strcmp(getenv("HIVE_HY4_INDEXER_SKIP"), "0") == 0);
+  const bool unread = group_topk <= 1 || num_groups <= group_topk - 1;
+  if (skip && unread) {
+  } else if (tc) {
+    hy4_indexer_scores_tc(q_rot, head_w, grp_k_cache, q_slots_d, M, num_groups, scores_scratch_d, st, kv_fmt);
+  } else {
+    hy4_indexer_scores(q_rot, head_w, grp_k_cache, q_slots_d, M, num_groups, scores_scratch_d, opt, st, kv_fmt);
+  }
+  hy4_indexer_select_only(scores_scratch_d, q_slots_d, M, num_groups, group_topk, index_topk, topk_idx_d, topk_cnt_d, st);
+}
+
+void hy4_indexer_select_only(const float* scores_d, const int32_t* q_slots_d, int M, int num_groups, int group_topk,
+                             int index_topk, int32_t* topk_idx_d, int32_t* topk_cnt_d, cudaStream_t st) {
+  if (M <= 0 || index_topk <= 0) return;
   indexer_select_expand_k<<<M, kSelThreads, 0, st>>>(
-      scores_scratch_d, q_slots_d, num_groups, group_topk, index_topk, topk_idx_d, topk_cnt_d);
+      scores_d, q_slots_d, num_groups, group_topk, index_topk, topk_idx_d, topk_cnt_d);
   CUDA_CHECK(cudaGetLastError());
 }
 

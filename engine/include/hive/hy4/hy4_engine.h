@@ -4,12 +4,14 @@
 //   3D M-RoPE position history, Engram token history, DFly2 target top-k snapshot + last hidden state),
 //   prefill (chunked with images, 3D M-RoPE, Engram, and layer-boundary yields), batched decode, DFly2 draft, verify & rollback.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -46,6 +48,14 @@ struct Hy4Seq {
   int64_t rope_delta = 0;      // 3D M-RoPE offset for text tokens after images (`next_rope_pos - pos`)
   std::vector<int32_t> tokens; // full token history for Engram lookback & session reuse
   std::vector<std::array<int32_t, 3>> pos_3d_h;  // host copy of 3D positions (for session images & group RoPE)
+  // Session images whose rows this sequence still holds byte for byte, as (image stamp, position): recorded when an image is
+  // saved from or fully loaded into the sequence, forgotten once the position moves back below them (the rows above the new
+  // position are written again, possibly from other tokens or another picture with the same placeholder tokens).
+  mutable std::vector<std::pair<uint64_t, int64_t>> image_stamps;
+  void forget_images_above(int64_t p) {
+    image_stamps.erase(std::remove_if(image_stamps.begin(), image_stamps.end(), [p](const auto& e) { return e.second > p; }),
+                       image_stamps.end());
+  }
 
   // Device 3D positions [cap, 3] int32 (growable)
   GrowBuf pos_3d_d;

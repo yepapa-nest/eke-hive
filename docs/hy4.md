@@ -80,11 +80,17 @@ All measurements below were run on one **RTX PRO 6000 Blackwell (96 GB) capped a
 
 ### Greedy chat benchmark (`tools/bench_chat.py`, `effort=none`, `temperature=0`)
 
+Measured 2026-12-03, GPU capped at 450 W, no other requests on the server. `c1`–`c8` = total decode tok/s with that many
+concurrent requests (per-request tok/s after the slash).
+
 | VRAM Tier | VRAM Used | MXFP4 Cache Slots (%) | Decode Cache Hit | Host RAM (`VmRSS`) | c1 (TTFT) | c2 | c4 (total / req) | c8 (total / req) | 4K / 8K / 17K / 42K TTFT | Context & DFly2 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **96 GB** | 89.5 GiB | **20,992 / 20,992 (100.0%)** | **100.0%** (`0` evict) | 192–208 GiB | **95.2 tok/s** (Code 115.7 · **0.09 s**) | **129.4** | **175.1** / 45.6 | **247.6** / 31.3 | **0.72 / 1.39 / 2.60 / 8.23 s** | **1M (1,048,576)** · DFly2 ON · Vision ON |
-| **32 GB** | 31.2 GiB | **5,047 / 20,992 (24.0%)** | **84.8%** | 192.8 GiB | **40.9 tok/s** (Korean 43.8 · **0.78 s**) | — | **48.5** / 12.9 | — | **2.85 / — / 6.86 / — s** | **128K (131,072)** · DFly2 ON · Vision ON |
-| **16 GB** | 15.7 GiB | **1,089 / 20,992 (5.2%)** | **60.9%** | 192.8 GiB | **20.8 tok/s** (Korean 22.0 · **1.03 s**) | — | `max_batch=1` | — | **3.48 / — / 10.71 / — s** | **32K (32,768)** · DFly2 OFF · `--no-vision` |
+| **96 GB** | 89.9 GiB | **20,992 / 20,992 (100.0%)** | **100.0%** (`0` evict) | 193–216 GiB | **103.1 tok/s** (Code 130.9 · **0.09 s**) | **139.4** | **183.8** / 48.7 | **238.0** / 31.2 | **0.71 / 1.37 / 2.45 / 7.11 s** | **1M (1,048,576)** · DFly2 ON · Vision ON |
+| **32 GB** | 31.2 GiB | **5,007 / 20,992 (23.9%)** | **85.5%** | 193.1 GiB | **43.6 tok/s** (Korean 46.9 · **0.80 s**) | 47.1 | **50.8** / 13.5 | 52.9 / 13.6 *(4 at a time, the rest queue)* | **2.85 / 5.52 / 4.37 / — s** | **128K (131,072)** · DFly2 ON · Vision ON |
+| **16 GB** | 15.7 GiB | **1,089 / 20,992 (5.2%)** | **62.0%** | 192.9 GiB | **21.7 tok/s** (Korean 23.1 · **1.04 s**) | — | `max_batch=1` | — | **3.52 / 6.76 / 7.73 / — s** | **32K (32,768)** · DFly2 OFF · `--no-vision` |
+
+At 32 GB and 16 GB the first long prompt after a start is the slowest: the experts it needs are promoted into the VRAM cache
+as they are used (the 17K prompt came back sooner than the 8K prompt before it).
 
 ### Thinking mode on 96 GB (`tools/bench_chat.py`, `effort=high`, `temperature=0.9`, 450 W)
 
@@ -106,13 +112,51 @@ All 4 arms produce **128/128 bit-identical tokens**:
 
 ---
 
+### Long prompts and multi-turn reuse (96 GB, 450 W)
+
+Engine-level reads of real text (`hy4_check`, production switches, DFly2 off), before and after the tensor-core indexer
+(`HIVE_HY4_INDEXER_TC`):
+
+| Prompt | Reference indexer | Tensor-core indexer | |
+| --- | ---: | ---: | ---: |
+| 32,768 tokens | 6.36 s (5,152 tok/s) | **5.45 s (6,017 tok/s)** | −14% |
+| 131,072 tokens | 34.80 s (3,766 tok/s) | **22.78 s (5,754 tok/s)** | −35% |
+
+The reference kernel scored one (query, group) pair per warp, so the cost of a chunk grew with the depth it was read at; the
+tensor-core kernel alone is 10.5× faster (2,048 queries × 32,768 groups, FP4 keys: 30.7 → 2.87 ms). Logits are not bitwise
+against the reference kernel (cosine 0.9935 at 32,768 tokens); the same reference kernel moves further when only the prefill
+chunk size changes (cosine 0.9919), and an unchanged rerun is bit-identical.
+
+Warm follow-up turns on an existing conversation (`hy4_check --append`, about 8K–45K tokens deep; the times do not depend on
+the depth in that range):
+
+| New tokens in the turn | 64 | 256 | 512 | 1,024 | 2,048 | 4,096 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prefill time | 116 ms | 175 ms | 222 ms | 292 ms | 426 ms | 727 ms |
+
+A turn of 64 rows already routes to most of a layer's 512 experts, so it reads nearly every expert's weights once: the routed
+experts take 71% of a 64-row turn and 49% of a 2,048-row turn (bucket timers), and that part runs at memory bandwidth.
+
+Returning to a saved state:
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Follow-up turn of a conversation with pictures, 10K tokens (`tools/image_reuse_check.py`, median) | 2.52 s (whole conversation read again) | **0.33 s** |
+| Restoring the prompt-end checkpoint of a reasoning turn at 32,775 tokens (`hy4_check --restore-check 600`) | 73.2 ms (full copy) | **8.3 ms** (rings only) |
+
+Decode without drafts is mostly bound by reading weights (a kernel trace of one 13.0 ms step: FP8 and BF16 projections 37%,
+routed experts 16%, attention 7%, iHC mixing 11%). The iHC pre-combine now issues its loads
+together: 69.7 → 72.4 tok/s at 8K, same output bytes.
+
+---
+
 ## Quality & Correctness Verification (96 GB MXFP4 + 1M FP4 KV + CUDA Graph)
 
 - **Kernel & memory safety**: `test_hy4_kernels` (FP8 + KV codecs + MXFP4 + `test_hy4_mxfp4_direct_graph` bitwise GPU grouping & CUDA graph replay) **ALL PASS**; 4× `compute-sanitizer` (`memcheck`, `racecheck`, `synccheck`, `initcheck`) **0 errors / 0 hazards**.
 - **Logit parity**: 16K prefill MXFP4 vs FP8 cosine **0.9936** (`top1_match=True`); FP4 KV vs BF16 KV cosine **0.9945** (8/8 greedy tokens identical).
 - **Bundled `tools/quality_eval.py --suite all` (165 items, 1M context, FP4 KV + Graph + `FUSED3`)**:
-  - **RULER 4K–100K**: **33 / 35 (94.3%)** (`4K: 7/7`, `16K: 6/7`, `32K: 7/7`, `65K: 7/7`, `100K: 6/7`, 100K TTFT 24.3 s)
-  - **QA**: 73 / 80 (91.2%) · **Code**: **20 / 20 (100.0%)** · **Tool**: **22 / 22 (100.0%)** · **Ops**: **18 / 18** (`long->short` overlap 0.108 s)
+  - **RULER 4K–100K**: **33 / 35 (94.3%)** (`4K: 6/7`, `16K: 6/7`, `32K: 7/7`, `65K: 7/7`, `100K: 7/7`, 100K TTFT 17.8–22.7 s; with the reference indexer `4K: 7/7`, `100K: 6/7`, 100K TTFT 24.3 s)
+  - **QA**: 74 / 80 (92.5%) · **Code**: **20 / 20 (100.0%)** · **Tool**: **22 / 22 (100.0%)** · **Ops**: **18 / 18** · whole suite 398 s (473 s with the reference indexer)
   - **220K Needle test** (219,507 tokens): **PASS** (75.9 s wall, `evictions=0`, `4.58 GiB` VRAM free after test)
 - **Standard benchmarks (MXFP4 Thinking, `budget=3072`)**:
   - **HumanEval / HumanEval+ (164)**: **97.6% / 92.1%** (`null=0`, matches FP8)
@@ -128,18 +172,25 @@ All 4 arms produce **128/128 bit-identical tokens**:
 
 ## Comparison with DeepSeek-V4.1-Flash (96 GB, 450 W)
 
+Both on one RTX PRO 6000 Blackwell 96 GB capped at 450 W, measured with `tools/bench_chat.py`. The DeepSeek-V4.1-Flash speed
+figures are the best of its 450 W runs between 2026-11-29 and 2026-12-03.
+
 | Metric | **Hy4 Flash 96 GB (MXFP4 + FP4 KV + Graph)** | **DeepSeek-V4.1-Flash (MXFP4 + RAM offload)** |
 | --- | ---: | ---: |
-| Expert VRAM residency | **20,992 / 20,992 (100.0%)** · CPU 0% | 4,118 / 15,360 (~26.8%) · CPU AVX2 active |
-| Host RAM (`VmRSS`) | **192–208 GiB** | 479 GiB |
+| Expert VRAM residency | **20,992 / 20,992 (100.0%)** · CPU 0% | 4,061 / 15,360 (~26%) · CPU AVX2 active |
+| Host RAM (`VmRSS`) | **193–216 GiB** | 480 GiB |
 | Native context / 1M KV per session | 1,048,576 / 5.11 GiB (FP4 KV) | 1,048,576 / **0.94 GiB** |
-| Greedy decode `c1 / c4 / c8` (450 W) | **95.2 / 175.1 / 247.6 tok/s** (TTFT **0.09 s**) | 64.6 / 121.2 / 163.2 tok/s (TTFT 0.22 s) |
+| Greedy decode `c1 / c2 / c4 / c8` (450 W) | **103.1 / 139.4 / 183.8 / 238.0 tok/s** (TTFT **0.09 s**) | 85.7 / 107.9 / 123.0 / 172.2 tok/s (TTFT 0.22 s) |
 | Thinking decode `c1 / c2 / c4` (450 W) | **90.5 / 126.6 / 174.7 tok/s** (TTFT **0.08 s**) | 64.6 / 91.8 / 106.9 tok/s |
-| 17K cold prefill TTFT | **2.60 s** (6,438 tok/s) | 4.96 s (3,475 tok/s) |
+| 8K / 17K prompt, time to first token | **1.37 / 2.45 s** (6,840 tok/s at 17K) | 2.89 / 4.16 s (4,133 tok/s at 17K) |
+| 130K+ prompt read with nothing reused | 22.8 s (131,072 tokens, 5,754 tok/s) | **21.2 s** (145K tokens, 6,839 tok/s) |
 | Multimodal assistant 6-feature (154) | **92.37%** (140/154) | 81.7% |
 | LiveCodeBench v6 / GSM8K:100 | **84.9%** / **98.0%** | 75.8% / 96.0% |
 | HumanEval+ / IFEval (prompt strict) | 92.1% / 92.05% | **93.3%** / **93.53%** |
 | License | Tencent Hy License | **MIT** |
+
+The Hy4 thinking figures and the benchmark scores other than `quality_eval` were measured earlier the same day with the same
+weights, before the indexer, restore and iHC changes described above.
 
 ---
 
@@ -155,6 +206,13 @@ All 4 arms produce **128/128 bit-identical tokens**:
 | `HIVE_HY4_DECODE_GRAPH` | `1` | 13-segment main decode/verify CUDA graphs (`decode_batch`, `verify`, `verify_batch` for `R <= 8`). |
 | `HIVE_DECODE_FUSED3` | `1` | SM120 warp-level MXFP4 fused MoE decode kernel (`H = I = 1,536`). |
 | `HIVE_HY4_FLASH_ATTN` | `1` | SM120 dual-MMA FlashAttention for prefill. |
+| `HIVE_HY4_INDEXER_TC` | `1` | Tensor-core scores of the compressed indexer (long-context prefill and decode). Scores equal the reference kernel to FP32 rounding; `0` = the reference kernel. |
+| `HIVE_HY4_INDEXER_SKIP` | on | Skip the score launch while every complete group fits the selection budget (same output bytes); `0` keeps it. |
+| `HIVE_HY4_RESTORE_RINGS` | on | Restore a session image the sequence still holds by copying only the rings and `h_last`; `0` always copies the whole image. |
+| `HIVE_HY4_IHC_PIPE` | on | iHC pre-combine issues four iterations' loads together (same output bytes); `0` = one load round trip per iteration. |
+| `HIVE_HY4_SAMPLING` | *(unset)* | Sampling defaults for fields a request leaves out are temperature 0.6, top_p 0.95, top_k 20; `model` restores `generation_config.json` (0.9, 1.0, no top_k). |
+| `HIVE_IMAGE_CKPT` | `1` | Conversations with pictures reuse their prefix (prompt-end checkpoints and boundary snapshots are taken for image requests too). |
+| `HIVE_CKPT_HISTORY` / `HIVE_FIRST_TAIL` | `4` / `1` | Prompt checkpoints kept per session; first-turn boundaries learned for request kinds that resend a long prompt (docs/configuration.md). |
 | `HIVE_HY4_PREFILL_TILES` | `4` | Layer-major multi-chunk prefill tiling. |
 | `HIVE_HY4_MTP_K` | `5` | DFly2 speculative draft depth (`0` disables DFly2, saving ~1.8 GiB VRAM for 16 GB cards). |
 | `HIVE_HY4_TOKEN_MASK` | *(unset)* | Optional binary CJK token mask; activates `HIVE_HANJA_FILTER_DEFAULT=1` (`penalty=5`). |

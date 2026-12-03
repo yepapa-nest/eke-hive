@@ -37,6 +37,8 @@ bool check_graph_telemetry(const R& rt, long regions) {
 int main(int argc, char** argv) {
   std::string ckpt, ids_str = "120000", ref_bin, dump_bin, ids_file;
   double max_abs = 0.05, min_cos = 0.99999;
+  std::vector<int> append_rows;
+  int restore_steps = 0;  // --restore-check N: save a session image, decode N tokens, restore it three ways and decode again
   bool bitwise = false;
   int chunk_size = 2048, dfly_batch = 1;
   int decode_steps = 8;
@@ -64,13 +66,19 @@ int main(int argc, char** argv) {
     }
     else if (a == "--bitwise") bitwise = true;
     else if (a == "--decode" && i + 1 < argc) decode_steps = atoi(argv[++i]);
+    else if (a == "--restore-check" && i + 1 < argc) restore_steps = atoi(argv[++i]);
+    else if (a == "--append" && i + 1 < argc) {  // "64,512,2048": warm follow-up prefills of these sizes on the same sequence
+      std::stringstream as(argv[++i]);
+      std::string part;
+      while (std::getline(as, part, ',')) if (atoi(part.c_str()) > 0) append_rows.push_back(atoi(part.c_str()));
+    }
     else if (a == "--cache-mb" && i + 1 < argc) cache_mb = atoi(argv[++i]);
     else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = atoi(argv[++i]);
     else if (a == "--dfly") use_dfly = true;
     else { fprintf(stderr, "unknown or incomplete option: %s\n", a.c_str()); return 1; }
   }
   if (ckpt.empty()) {
-    fprintf(stderr, "Usage: hy4_check --ckpt <dir> [--ids id1,id2,... | --ids-file file.csv] [--max-chunk 2048] [--decode N] [--cache-mb MB] [--dfly] [--dfly-batch 1..8] [--ref file.f32] [--dump file.f32] [--max-abs 0.05] [--min-cos 0.99999] [--bitwise]\n");
+    fprintf(stderr, "Usage: hy4_check --ckpt <dir> [--ids id1,id2,... | --ids-file file.csv] [--max-chunk 2048] [--decode N] [--restore-check N] [--append n1,n2,...] [--cache-mb MB] [--dfly] [--dfly-batch 1..8] [--ref file.f32] [--dump file.f32] [--max-abs 0.05] [--min-cos 0.99999] [--bitwise]\n");
     return 1;
   }
 
@@ -101,7 +109,9 @@ int main(int argc, char** argv) {
   RuntimeOptions opt;
   opt.max_chunk = chunk_size;
   opt.max_batch = 8;
-  opt.max_ctx = std::max<int64_t>(16384, (int64_t)ids.size() + std::max(0, decode_steps) + 64);
+  int64_t append_total = 0;
+  for (int n : append_rows) append_total += n;
+  opt.max_ctx = std::max<int64_t>(16384, (int64_t)ids.size() + std::max(0, decode_steps) + std::max(0, restore_steps) + append_total + 64);
   opt.vision = true;
   opt.mtp = use_dfly;
   Runtime rt(model, store, nullptr, opt);
@@ -180,6 +190,52 @@ int main(int argc, char** argv) {
          decode_steps > 1 ? (decode_steps - 1) * 1000.0 / std::max(0.1, td) : 0.0);
   for (int32_t id : gen) printf(" %d", id);
   printf("\n");
+
+  if (restore_steps > 0) {
+    // The image is taken here; N greedy tokens later (more than the 528-slot ring when N > 528) the sequence returns to it
+    // by the rings-only restore, by the full copy, and by the rings-only restore of an image recorded by that full load.
+    // All three must continue with exactly the tokens the sequence produced the first time.
+    SeqImage img;
+    rt.save_image(*seq, img, nullptr);
+    const int32_t anchor = next;
+    auto run = [&](int n) {
+      std::vector<int32_t> out;
+      int32_t t = anchor;
+      for (int i = 0; i < n; ++i) {
+        std::vector<Seq*> batch = {seq.get()};
+        std::vector<int32_t> out_next;
+        rt.forward_batch(batch, &t, out_next, nullptr, &st);
+        t = out_next[0];
+        out.push_back(t);
+      }
+      return out;
+    };
+    const std::vector<int32_t> first = run(restore_steps);
+    bool same = true;
+    for (const char* mode : {"1", "0", "1"}) {
+      setenv("HIVE_HY4_RESTORE_RINGS", mode, 1);
+      const double tr = hive::mono_ms();
+      rt.load_image(*seq, img);
+      const double ms = hive::mono_ms() - tr;
+      const bool ok = run(restore_steps) == first;
+      same &= ok;
+      printf("[hy4_check] restore at %lld (%s): %.1f ms · %d tokens after it %s\n", (long long)img.pos,
+             mode[0] == '1' ? "rings only" : "full copy", ms, restore_steps, ok ? "identical" : "DIFFERENT");
+    }
+    unsetenv("HIVE_HY4_RESTORE_RINGS");
+    if (!same) { fprintf(stderr, "restore check FAILED\n"); return 2; }
+  }
+
+  // Warm follow-up prefills: what a conversation's next turns cost once the process is warm (the first prefill above also
+  // pays one-time initialization). The rows are taken from the start of the prompt again.
+  for (int n : append_rows) {
+    std::vector<int32_t> more((size_t)n);
+    for (int i = 0; i < n; ++i) more[(size_t)i] = ids[(size_t)i % ids.size()];
+    const int64_t at = seq->pos;
+    std::vector<float> lg;
+    rt.forward(*seq, more.data(), n, &lg, &st);
+    printf("[hy4_check] append %d rows at %lld: %.1f ms (%.0f tok/s)\n", n, (long long)at, st.ms_total, n * 1000.0 / std::max(0.1, st.ms_total));
+  }
 
   if (use_dfly && rt.mtp_enabled()) {
     std::vector<int32_t> drafts;

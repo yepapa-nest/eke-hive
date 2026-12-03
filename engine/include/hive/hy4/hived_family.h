@@ -175,6 +175,7 @@ struct SeqImage {
   std::vector<int64_t> engram_history;
   bool mtp_hidden_valid = false;
   std::vector<HostImageBuffer> bufs;
+  uint64_t stamp = 0;  // identity of this in-memory image for Hy4Seq::image_stamps; not serialized (0 after a load from disk)
 
   template <class A>
   void fields(A& a) {

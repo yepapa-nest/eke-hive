@@ -3,6 +3,8 @@
 // Hy4 Flash CUDA FP8 PTX linear/dequant, elementwise, RMSNorm, iHC, Engram, M-RoPE, Router, layout, and DFly2 kernels.
 #include "hive/hy4/hy4_kernels.h"
 
+#include <cstring>
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
@@ -419,6 +421,10 @@ __global__ void ihc_expand_k(const bf16* __restrict__ emb, bf16* __restrict__ st
 
 // Fused FP32 iHC pre-combine: reads streams[m] BF16 ONCE, computes RMS + 8 dot products against hc.fn
 // directly in FP32, writes post_f32 and combined out_bf16 (eliminates bf16_to_f32 + cuBLAS FP32 GEMM!).
+// PRE = iterations whose loads are issued together before any of their arithmetic. One block serves a row, so a decode
+// step (one row) ran 12 + 3 load round trips one after another on a single SM: 17.2 us per call, 84 calls per token
+// (1.44 ms of a 13.0 ms step, profiled 2026-12-03). The arithmetic and its order are those of PRE = 1: same bytes.
+template <int PRE>
 __global__ void __launch_bounds__(256)
 ihc_pre_fused_k(const bf16* __restrict__ streams, const float* __restrict__ fn_f32,
                 const float* __restrict__ base_f32, const float* __restrict__ scale_f32,
@@ -436,16 +442,29 @@ ihc_pre_fused_k(const bf16* __restrict__ streams, const float* __restrict__ fn_f
   float sq = 0.0f;
   float dot[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-  for (int c = tid; c < flat4; c += 256) {
-    const uint2 raw = __ldg(sr2 + c);
-    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-    const float2 a = __bfloat1622float2(b2[0]);
-    const float2 b = __bfloat1622float2(b2[1]);
-    sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(b.x, b.x, fmaf(b.y, b.y, sq))));
+  for (int c0 = tid; c0 < flat4; c0 += 256 * PRE) {
+    uint2 raw[PRE];
+    float4 w[PRE][8];
 #pragma unroll
-    for (int o = 0; o < 8; ++o) {
-      const float4 w = __ldg(fn4 + static_cast<size_t>(o) * flat4 + c);
-      dot[o] = fmaf(a.x, w.x, fmaf(a.y, w.y, fmaf(b.x, w.z, fmaf(b.y, w.w, dot[o]))));
+    for (int j = 0; j < PRE; ++j) {
+      const int c = c0 + 256 * j;
+      if (c < flat4) {
+        raw[j] = __ldg(sr2 + c);
+#pragma unroll
+        for (int o = 0; o < 8; ++o) w[j][o] = __ldg(fn4 + static_cast<size_t>(o) * flat4 + c);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < PRE; ++j) {
+      if (c0 + 256 * j >= flat4) continue;
+      const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw[j]);
+      const float2 a = __bfloat1622float2(b2[0]);
+      const float2 b = __bfloat1622float2(b2[1]);
+      sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(b.x, b.x, fmaf(b.y, b.y, sq))));
+#pragma unroll
+      for (int o = 0; o < 8; ++o) {
+        dot[o] = fmaf(a.x, w[j][o].x, fmaf(a.y, w[j][o].y, fmaf(b.x, w[j][o].z, fmaf(b.y, w[j][o].w, dot[o]))));
+      }
     }
   }
 
@@ -482,27 +501,39 @@ ihc_pre_fused_k(const bf16* __restrict__ streams, const float* __restrict__ fn_f
   const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
   const int H4 = H >> 2;
   uint2* dst2 = reinterpret_cast<uint2*>(out_bf16 + m * H);
-  for (int c = tid; c < H4; c += 256) {
-    const uint2 r0 = __ldg(sr2 + c);
-    const uint2 r1 = __ldg(sr2 + H4 + c);
-    const uint2 r2 = __ldg(sr2 + 2 * H4 + c);
-    const uint2 r3 = __ldg(sr2 + 3 * H4 + c);
-    const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
-    const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
-    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&r2);
-    const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&r3);
-    const float2 f00 = __bfloat1622float2(b0[0]), f01 = __bfloat1622float2(b0[1]);
-    const float2 f10 = __bfloat1622float2(b1[0]), f11 = __bfloat1622float2(b1[1]);
-    const float2 f20 = __bfloat1622float2(b2[0]), f21 = __bfloat1622float2(b2[1]);
-    const float2 f30 = __bfloat1622float2(b3[0]), f31 = __bfloat1622float2(b3[1]);
-    __nv_bfloat162 o[2];
-    o[0] = __floats2bfloat162_rn(
-        fmaf(p3, f30.x, fmaf(p2, f20.x, fmaf(p1, f10.x, p0 * f00.x))),
-        fmaf(p3, f30.y, fmaf(p2, f20.y, fmaf(p1, f10.y, p0 * f00.y))));
-    o[1] = __floats2bfloat162_rn(
-        fmaf(p3, f31.x, fmaf(p2, f21.x, fmaf(p1, f11.x, p0 * f01.x))),
-        fmaf(p3, f31.y, fmaf(p2, f21.y, fmaf(p1, f11.y, p0 * f01.y))));
-    dst2[c] = *reinterpret_cast<const uint2*>(o);
+  for (int c0 = tid; c0 < H4; c0 += 256 * PRE) {
+    uint2 r[PRE][4];
+#pragma unroll
+    for (int j = 0; j < PRE; ++j) {
+      const int c = c0 + 256 * j;
+      if (c < H4) {
+        r[j][0] = __ldg(sr2 + c);
+        r[j][1] = __ldg(sr2 + H4 + c);
+        r[j][2] = __ldg(sr2 + 2 * H4 + c);
+        r[j][3] = __ldg(sr2 + 3 * H4 + c);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < PRE; ++j) {
+      const int c = c0 + 256 * j;
+      if (c >= H4) continue;
+      const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&r[j][0]);
+      const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&r[j][1]);
+      const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&r[j][2]);
+      const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&r[j][3]);
+      const float2 f00 = __bfloat1622float2(b0[0]), f01 = __bfloat1622float2(b0[1]);
+      const float2 f10 = __bfloat1622float2(b1[0]), f11 = __bfloat1622float2(b1[1]);
+      const float2 f20 = __bfloat1622float2(b2[0]), f21 = __bfloat1622float2(b2[1]);
+      const float2 f30 = __bfloat1622float2(b3[0]), f31 = __bfloat1622float2(b3[1]);
+      __nv_bfloat162 o[2];
+      o[0] = __floats2bfloat162_rn(
+          fmaf(p3, f30.x, fmaf(p2, f20.x, fmaf(p1, f10.x, p0 * f00.x))),
+          fmaf(p3, f30.y, fmaf(p2, f20.y, fmaf(p1, f10.y, p0 * f00.y))));
+      o[1] = __floats2bfloat162_rn(
+          fmaf(p3, f31.x, fmaf(p2, f21.x, fmaf(p1, f11.x, p0 * f01.x))),
+          fmaf(p3, f31.y, fmaf(p2, f21.y, fmaf(p1, f11.y, p0 * f01.y))));
+      dst2[c] = *reinterpret_cast<const uint2*>(o);
+    }
   }
 }
 
@@ -1461,6 +1492,15 @@ void hy4_ihc_expand(const bf16* emb, bf16* streams, int M, int H, cudaStream_t s
   CUDA_CHECK(cudaGetLastError());
 }
 
+void hy4_ihc_pre_fused(const bf16* streams, const Hy4HcWeights& hc, int M, int H, float rms_eps, float hc_eps, float magnitude,
+                       float* post_f32, bf16* out_bf16, bool pipelined, cudaStream_t st) {
+  if (pipelined) ihc_pre_fused_k<4><<<M, 256, 0, st>>>(streams, hc.fn.as<float>(), hc.base.as<float>(), hc.scale.as<float>(),
+                                                      H, rms_eps, hc_eps, magnitude, post_f32, out_bf16);
+  else ihc_pre_fused_k<1><<<M, 256, 0, st>>>(streams, hc.fn.as<float>(), hc.base.as<float>(), hc.scale.as<float>(),
+                                            H, rms_eps, hc_eps, magnitude, post_f32, out_bf16);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void hy4_ihc_pre(const bf16* streams, const Hy4HcWeights& hc, int M, int H, float rms_eps, float hc_eps, float magnitude,
                  float* flat_f32, float* mixes_f32, float* post_f32, bf16* out_bf16, Blas& blas, cudaStream_t st) {
   if (M <= 0 || H <= 0) return;
@@ -1468,9 +1508,9 @@ void hy4_ihc_pre(const bf16* streams, const Hy4HcWeights& hc, int M, int H, floa
       (reinterpret_cast<uintptr_t>(streams) & 7u) == 0 &&
       (reinterpret_cast<uintptr_t>(hc.fn.p) & 15u) == 0 &&
       (reinterpret_cast<uintptr_t>(out_bf16) & 7u) == 0) {
-    ihc_pre_fused_k<<<M, 256, 0, st>>>(streams, hc.fn.as<float>(), hc.base.as<float>(), hc.scale.as<float>(),
-                                       H, rms_eps, hc_eps, magnitude, post_f32, out_bf16);
-    CUDA_CHECK(cudaGetLastError());
+    // HIVE_HY4_IHC_PIPE=0: one load round trip per iteration (the previous kernel shape). Same output bytes either way.
+    static const bool pipe = !(getenv("HIVE_HY4_IHC_PIPE") && strcmp(getenv("HIVE_HY4_IHC_PIPE"), "0") == 0);
+    hy4_ihc_pre_fused(streams, hc, M, H, rms_eps, hc_eps, magnitude, post_f32, out_bf16, pipe, st);
     return;
   }
   const size_t flat_n = static_cast<size_t>(M) * 4 * H;

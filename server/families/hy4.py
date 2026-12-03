@@ -214,14 +214,24 @@ def init(tok, cfg: dict, ckpt: str | None = None) -> None:
             pass
 
 
+# Sampling defaults for fields a request leaves out. The checkpoint's generation_config.json (temperature 0.9, top_p 1, top_k -1)
+#   samples the whole vocabulary; measured 2026-12-03 on 120 Korean free-form prompts (tools/hanja_eval.py, no token mask):
+#   0.9 / 0.95 / top_k 20 leaked foreign-script words in 13.3% of the answers, 0.6 / 0.95 / top_k 20 in 2.5% with Japanese and
+#   bilingual prompts intact; at 0.6 without top_k (top_p 0.9, min_p 0.05) 6.7%. top_k matters most for clients that send
+#   temperature 1.0 and top_p 1.0 but no top_k (the Qwen family's 2026-11-16 note in hive_server.py).
+_DEFAULTS = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+
+
 def defaults() -> dict:
-    """Sampling defaults of the model (generation_config.json) for fields a request leaves out."""
-    temp = _GEN.get("temperature", 0.9)
-    top_p = _GEN.get("top_p", 1.0)
-    return {
-        "temperature": float(temp) if isinstance(temp, (int, float)) and not isinstance(temp, bool) else 0.9,
-        "top_p": float(top_p) if isinstance(top_p, (int, float)) and not isinstance(top_p, bool) else 1.0,
-    }
+    """Sampling defaults for fields a request leaves out (HIVE_HY4_SAMPLING=model restores generation_config.json's values)."""
+    if os.environ.get("HIVE_HY4_SAMPLING", "").strip().lower() == "model":
+        temp = _GEN.get("temperature", 0.9)
+        top_p = _GEN.get("top_p", 1.0)
+        return {
+            "temperature": float(temp) if isinstance(temp, (int, float)) and not isinstance(temp, bool) else 0.9,
+            "top_p": float(top_p) if isinstance(top_p, (int, float)) and not isinstance(top_p, bool) else 1.0,
+        }
+    return dict(_DEFAULTS)
 
 
 def nothink_mode() -> str:
