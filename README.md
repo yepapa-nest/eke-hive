@@ -50,9 +50,9 @@ context 262,144, vision on, Threadripper PRO 3975WX + 8-channel DDR4-2667 + PCIe
 
 | Model | VRAM | RAM | c1 | TTFT | c4 | c8 | c16 | 8K / 32K / 64K |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Tencent Hy4 Flash *(MXFP4 + FP4 KV, 450 W)* | 96 (90) | 192 | **95.2** | **0.09** | **175.1 / 45.6** | **247.6 / 31.3** | — | 1.39 / 2.60 (17K) / 8.23 (42K) |
-| | 32 (31) | 193 | 40.9 | 0.78 | 48.5 / 12.9 | — | — | 2.85 (4K) / 6.86 (17K) / — |
-| | 16 (16) | 193 | 20.8 | 1.03 | — *(batch 1)* | — | — | 3.48 (4K) / 10.71 (17K) / — |
+| Tencent Hy4 Flash *(MXFP4 + FP4 KV, 450 W)* | 96 (90) | 193–216 | **103.1** | **0.09** | **183.8 / 48.7** | **238.0 / 31.2** | — | 1.37 / 2.45 (17K) / 7.11 (42K) |
+| | 32 (31) | 193 | 43.6 | 0.80 | 50.8 / 13.5 | 52.9 / 13.6 *(4 at a time)* | — | 5.52 / 4.37 (17K) / — |
+| | 16 (16) | 193 | 21.7 | 1.04 | — *(batch 1)* | — | — | 6.76 / 7.73 (17K) / — |
 | DeepSeek-V4.1-Flash | 96 (92) | 479 | 85.3 | 0.22 | 123.4 / 33.6 | 175.3 / 23.8 | 176.2 / 23.6 | 3.8 / 6.4 / 11.7 |
 | | 72 (69) | 479 | 78.7 | 0.26 | 108.8 / 29.3 | 149.2 / 19.7 | 153.8 / 19.7 | 4.1 / 6.9 / 12.0 |
 | | 48 (45) | 479 | 67.3 | 0.31 | 87.7 / 22.5 | 105.5 / 14.3 | 111.2 / 14.3 | 4.4 / 7.2 / 12.8 |
@@ -72,10 +72,16 @@ context 262,144, vision on, Threadripper PRO 3975WX + 8-channel DDR4-2667 + PCIe
 
 DeepSeek's 72 / 48 / 32 GB rows were measured with a 1-stream warm pass (the other rows: 1 + 4 + 8 streams).
 
+The Tencent Hy4 Flash rows were measured on 2026-12-03 with the GPU capped at **450 W** (`nvidia-smi -pl 450`, clocks locked to
+1,800–2,600 MHz), no other requests on the server, contexts of 1,048,576 / 131,072 / 32,768 tokens at 96 / 32 / 16 GB, and
+8K / 17K / 42K-token prompts. At 32 GB four requests run at a time and the rest queue; at 16 GB one request runs at a time with
+the drafter and the vision encoder off. Host RAM at 96 GB grows from 193 GB after the start to 216 GB with session caches.
+DeepSeek-V4.1-Flash at the same 450 W cap: 85.7 / 123.0 / 172.2 tok/s at c1 / c4 / c8 (2026-11-29), 17K prompt 4.16 s.
+
 How speed falls with VRAM depends on the model. For the three MoE models the speed is set by how many of the needed experts are
 in the VRAM cache; the misses are computed by the CPU from RAM.
 
-- **Tencent Hy4 Flash** quantizes all 20,992 routed experts to MSE MXFP4 (`73.5 GiB`, 100.0% VRAM resident on 96 GB alongside a 1M FP4 KV pool and vision encoder), running zero-sync GPU-direct decode inside 13-segment CUDA graphs with SM120 `FUSED3` (`c1 95.2` / `c8 247.6 tok/s`, 17K TTFT `2.60 s` at 450 W — 1.44–1.91× faster than DeepSeek-V4.1-Flash at 450 W with 2.5× less host RAM). Under `HIVE_VRAM_GB=32` (24.0% VRAM cache, 84.8% hit, DFly2 on) it sustains `40.9 tok/s` (`c4 48.5`), and at `HIVE_VRAM_GB=16` (5.2% VRAM cache, 60.9% hit, DFly2 off) it still delivers `20.8 tok/s` via PCIe streaming — full details and quality tables in [docs/hy4.md](docs/hy4.md).
+- **Tencent Hy4 Flash** quantizes all 20,992 routed experts to MSE MXFP4 (`73.5 GiB`, 100.0% VRAM resident on 96 GB alongside a 1M FP4 KV pool and vision encoder), running zero-sync GPU-direct decode inside 13-segment CUDA graphs with SM120 `FUSED3` and tensor-core indexer scores for long contexts (`c1 103.1` / `c8 238.0 tok/s`, 17K TTFT `2.45 s`, a 131K-token prompt read in `22.8 s`, all at 450 W — 1.2–1.5× the decode throughput of DeepSeek-V4.1-Flash at the same power cap with less than half the host RAM). Under `HIVE_VRAM_GB=32` (24% VRAM cache, 85.5% hit, DFly2 on) it sustains `43.6 tok/s` (`c4 50.8`), and at `HIVE_VRAM_GB=16` (5.2% VRAM cache, 62.0% hit, DFly2 off) it still delivers `21.7 tok/s` via PCIe streaming — full details and quality tables in [docs/hy4.md](docs/hy4.md).
 - **DeepSeek-V4.1-Flash** falls gently: one stream 85.3 → 56.6 tok/s from 96 to 32 GB, long prompts within 2 s of the whole card.
 - **GLM-5.3-Flash** keeps three quarters of its single-stream speed at 48 GB and the 64K prompt at ~16 s down to 48 GB: the profiles
   give the expert cache everything else, run each long prompt in one layer-major pass sized to the free cache tail, and lend the

@@ -43,6 +43,16 @@ void hy4_indexer_scores(const bf16* q_rot, const bf16* head_w, const void* grp_k
                         const int32_t* q_slots_d, int M, int num_groups, float* scores_scratch_d,
                         bool optimized, cudaStream_t st, Hy4KvFmt kv_fmt = Hy4KvFmt::BF16);
 
+// Tensor-core scores (HIVE_HY4_INDEXER_TC): the same keys and products, FP32 accumulation in tensor-core order — scores agree
+// with hy4_indexer_scores to rounding, not bitwise.
+void hy4_indexer_scores_tc(const bf16* q_rot, const bf16* head_w, const void* grp_k_cache,
+                           const int32_t* q_slots_d, int M, int num_groups, float* scores_scratch_d,
+                           cudaStream_t st, Hy4KvFmt kv_fmt = Hy4KvFmt::BF16);
+
+// The selection half of hy4_indexer_score_select on a prepared score matrix [M, num_groups].
+void hy4_indexer_select_only(const float* scores_d, const int32_t* q_slots_d, int M, int num_groups, int group_topk,
+                             int index_topk, int32_t* topk_idx_d, int32_t* topk_cnt_d, cudaStream_t st);
+
 // ---- Absorbed Gated MLA with Learnable Sinks ----
 // Single-sequence prefill or decode/verify (contiguous rows `m = 0..M-1` at sequence slots `pos0 + m`):
 //   `q_abs`: BF16 [M, n_heads, 512]   (computed as `q_nope @ w_uk` per head)

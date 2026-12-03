@@ -41,6 +41,10 @@ void hy4_ihc_expand(const bf16* emb, bf16* streams, int M, int H, cudaStream_t s
 // `post = magnitude * sigmoid(mixes[4..7] * scale[1] + base[4..7]) + hc_eps`,
 // `out = bf16(sum_s pre[s] * streams[s])`.
 // `flat_f32` [M, 4*H] and `mixes_f32` [M, 8] are caller-provided scratch buffers.
+// The fused kernel behind hy4_ihc_pre (aligned inputs, H % 4 == 0). `pipelined` issues four iterations' loads together;
+// the output bytes do not depend on it.
+void hy4_ihc_pre_fused(const bf16* streams, const Hy4HcWeights& hc, int M, int H, float rms_eps, float hc_eps, float magnitude,
+                       float* post_f32, bf16* out_bf16, bool pipelined, cudaStream_t st);
 void hy4_ihc_pre(const bf16* streams, const Hy4HcWeights& hc, int M, int H, float rms_eps, float hc_eps, float magnitude,
                  float* flat_f32, float* mixes_f32, float* post_f32, bf16* out_bf16, Blas& blas, cudaStream_t st);
 

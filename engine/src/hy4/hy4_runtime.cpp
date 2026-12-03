@@ -89,8 +89,9 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   }
   // Hy4 DFly2 confidence logits span a tighter range than DeepSeek DSpark; seed a realistic prior
   // (weight = 4 samples in mtp_gate.h, so online measurements override it rapidly) unless caller overrides.
-  if (eng_->mtp_on() && getenv("HIVE_MTP_PRIOR") == nullptr) {
-    setenv("HIVE_MTP_PRIOR", "0.35,0.55,0.72,0.85,0.92,0.96,0.98,0.99", 0);
+  const char* mtp_prior = getenv("HIVE_MTP_PRIOR");  // unset or "" = this family's prior; any other value is the caller's table
+  if (eng_->mtp_on() && !(mtp_prior && *mtp_prior)) {
+    setenv("HIVE_MTP_PRIOR", "0.35,0.55,0.72,0.85,0.92,0.96,0.98,0.99", 1);
   }
   if (const char* k = getenv("HIVE_HY4_MTP_K")) {
     const int kv = atoi(k);
@@ -223,6 +224,10 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   out.engram_history = s.engram_history;
   out.mtp_hidden_valid = s.mtp_hidden_valid;
   out.bufs.reserve(n_bufs);
+  static uint64_t next_stamp = 0;  // engine thread only
+  out.stamp = ++next_stamp;
+  if (s.image_stamps.size() >= 256) s.image_stamps.erase(s.image_stamps.begin(), s.image_stamps.begin() + 128);
+  s.image_stamps.emplace_back(out.stamp, s.pos);
 
   auto grab = [&](const auto& b, size_t bytes, size_t keep) {
     HostImageBuffer dst;
@@ -288,9 +293,24 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   for (size_t i = 0; i < sizes.size(); ++i)
     HIVE_CHECK(img.bufs[i].size() == sizes[i], "Hy4 image layout mismatch");
   eng_->kv_reserve(s, std::min<int64_t>(s.cap, img.pos + Hy4Engine::kKvSlack));
+  // Rings-only restore: the sequence still holds every row of this very image (Hy4Seq::image_stamps — it was saved from or
+  // loaded into this sequence and the position never moved back below it since; rows are written once per position and KV
+  // is unmapped only by reset_seq). Since then only the rings (sliding-window KV, token keys) and h_last were overwritten,
+  // so only those are copied; the append-only rows (3D positions, sparse latents and rotary keys, pooled group keys) stay.
+  // The stamp, not the token sequence, is the identity: another picture with the same placeholder tokens rewrites rows
+  // without changing a token. Production log 2026-12-03, reasoning turns restoring the prompt-end checkpoint with the full
+  // copy: 98 ms at 45K tokens, 153 ms at 75K, 183 ms at 86K (about 5.2 KB per token from pageable memory).
+  // HIVE_HY4_RESTORE_RINGS=0 always copies everything (read per call: hy4_check --restore-check toggles it).
+  const char* rings_env = getenv("HIVE_HY4_RESTORE_RINGS");
+  const bool held = img.stamp != 0 && std::find(s.image_stamps.begin(), s.image_stamps.end(),
+                                                std::make_pair(img.stamp, (int64_t)img.pos)) != s.image_stamps.end();
+  const bool rings_only = !(rings_env && strcmp(rings_env, "0") == 0) && held && !s.broken && s.generation == img.generation &&
+                          s.pos >= img.pos && s.kv_mapped >= img.pos && s.tokens.size() >= img.tokens.size() &&
+                          s.pos_3d_h.size() >= P && std::equal(img.tokens.begin(), img.tokens.end(), s.tokens.begin());
   size_t k = 0;
-  auto put = [&](auto& b, size_t bytes) {
+  auto put = [&](auto& b, size_t bytes, bool append_only = false) {
     HIVE_CHECK(k < img.bufs.size() && img.bufs[k].size() == bytes && bytes <= b.n, "Hy4 image layout mismatch");
+    if (append_only && rings_only) { ++k; return; }
     size_t off = 0;
     for (const auto& sg : img.bufs[k].segments) {
       if (sg.n) CUDA_CHECK(cudaMemcpy(static_cast<uint8_t*>(b.p) + off, sg.data.get(), sg.n, cudaMemcpyHostToDevice));
@@ -299,12 +319,12 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
     ++k;
   };
 
-  put(s.pos_3d_d, P * 3 * sizeof(int32_t));
+  put(s.pos_3d_d, P * 3 * sizeof(int32_t), true);
   for (int si = 0; si < c.n_sparse; ++si) {
-    put(s.sp_kv_c[si], P * hy4_kv_c_row_bytes(s.kv_fmt));
-    put(s.sp_k_pe[si], P * c.qk_rope * 2);
+    put(s.sp_kv_c[si], P * hy4_kv_c_row_bytes(s.kv_fmt), true);
+    put(s.sp_k_pe[si], P * c.qk_rope * 2, true);
     put(s.sp_idx_tok[si], s.sp_idx_tok[si].n);
-    put(s.sp_idx_grp[si], (P / pool) * hy4_idx_grp_row_bytes(s.kv_fmt));
+    put(s.sp_idx_grp[si], (P / pool) * hy4_idx_grp_row_bytes(s.kv_fmt), true);
     s.sp_grp_done[si] = img.pos / c.index_kpool;
   }
   for (int wi = 0; wi < c.n_swa; ++wi) {
@@ -315,6 +335,12 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
     put(s.h_last, s.h_last.n);
   }
 
+  if (rings_only) {
+    s.forget_images_above(img.pos);
+  } else {
+    s.image_stamps.clear();
+    if (img.stamp) s.image_stamps.emplace_back(img.stamp, (int64_t)img.pos);
+  }
   s.pos = img.pos;
   s.rope_delta = img.rope_delta;
   s.h_last_valid = img.h_last_valid;
@@ -325,7 +351,7 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   s.mtp_hidden_valid = img.mtp_hidden_valid;
   s.broken = false;
   s.pos_3d_h.resize(P);
-  if (P > 0) {
+  if (P > 0 && !rings_only) {
     CUDA_CHECK(cudaMemcpy(s.pos_3d_h.data(), s.pos_3d_d.p, P * 3 * sizeof(int32_t), cudaMemcpyDeviceToHost));
   }
   std::fill(std::begin(s.dfly_last_topk_n), std::end(s.dfly_last_topk_n), 0);

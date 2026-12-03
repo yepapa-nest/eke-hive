@@ -1,6 +1,46 @@
 # Changelog
 
 
+## 2026-12-03 — Hy4 Flash: image conversations reuse their prefix, tensor-core indexer scores, rings-only restores, narrower sampling defaults
+
+- **Conversations with pictures reuse their prefix (`HIVE_IMAGE_CKPT=1` in `config/hy4.env`).** DeepSeek and Qwen had it; the Hy4
+  profile did not, so a turn that appended a picture re-read the conversation and a reasoning conversation with pictures re-read
+  it on every turn (production log: a 135K-token conversation, 36.7–37.5 s per turn; an agent step that attached a screenshot,
+  6.0 s and 6.8 s against 0.25–0.5 s for its other steps). The session image already carried the 3D position history and the
+  M-RoPE offset. `tools/image_reuse_check.py` (pictures of four coloured quadrants appended turn by turn, fresh single-turn
+  controls): follow-up turns 2.52 s → 0.33 s median at 10K tokens; quadrant answers on reused turns match the fresh controls
+  apart from "white" named "gray" in one conversation (also seen in a control).
+- **Tensor-core indexer scores (`HIVE_HY4_INDEXER_TC=1`, on in `config/hy4.env`).** The reference kernel spent one warp and 16
+  shuffle reductions per (query, group) pair and decoded the group key once per pair, so prefill slowed with depth (production log,
+  the same 32,768-row chunk: 6.09 s at 0–32K, 7.79 s at 32–64K, 9.46 s at 64–98K). The new kernel makes one query's 16 heads the
+  16 rows of an `m16n8k16` MMA, eight groups its columns, and shares one decoded 128-group key tile between eight queries.
+  Scores equal the reference to FP32 rounding (`test_indexer_tc`: worst difference 1e-6 of the score RMS in BF16 / FP8 / FP4,
+  identical causal masks, identical selections on 96 × 4,096 random groups). Kernel alone ×10.5 (FP4, 2,048 × 32,768: 30.7 →
+  2.87 ms). `hy4_check`, production configuration, real text: 32,768 tokens 6.36 → 5.45 s, 131,072 tokens 34.80 → 22.78 s.
+  Logits are not bitwise: cosine 0.9935 against the reference at 32K — less than the same reference kernel moves when only the
+  prefill chunk size changes (8,192 → 4,096: cosine 0.9919), while an unchanged rerun is bit-identical.
+- **The score launch is skipped while every complete group fits the selection budget** (contexts up to about 2K tokens): the
+  selection takes all groups and reads no score. Same output bytes; `HIVE_HY4_INDEXER_SKIP=0` keeps the launch.
+- **Rings-only restore of a session image the sequence still holds (`HIVE_HY4_RESTORE_RINGS`, default on).** A reasoning turn
+  returns to its prompt-end checkpoint; the full copy cost 98 ms at 45K tokens and 183 ms at 86K (about 5.2 KB per token from
+  pageable memory). When the image was saved from or loaded into this very sequence and the position never moved back below it
+  (`Hy4Seq::image_stamps` — a stamp, not the token sequence, because another picture can keep the same placeholder tokens), the
+  append-only rows are still on the device and only the sliding-window rings, the token-key rings and `h_last` are copied.
+  `hy4_check --restore-check N` compares the continuation after a rings-only restore, a full copy and a second rings-only restore:
+  at 32,775 tokens 8.3 ms against 73.2 ms, the 600 tokens after each restore identical.
+- **Sampling defaults for fields a request leaves out: temperature 0.6, top_p 0.95, top_k 20** (`HIVE_HY4_SAMPLING=model` restores
+  the checkpoint's `generation_config.json`: 0.9, 1.0, no top_k). Measured on 120 Korean free-form prompts without the token
+  mask: foreign-script words in 13.3 % of the answers at 0.9 / 0.95 / 20, 2.5 % at 0.6 / 0.95 / 20. A client that sends
+  temperature 1.0 and top_p 1.0 without `top_k` no longer samples the whole vocabulary.
+- **iHC pre-combine issues four iterations' loads together (`HIVE_HY4_IHC_PIPE`, default on).** One block serves a row, so a
+  decode step ran its 12 + 3 load round trips one after another: 17 µs per call, 84 calls per token (1.44 ms of a 13.0 ms
+  step in a kernel trace). The arithmetic and its order are unchanged: `test_ihc_pre_pipelined` and `hy4_check --ref --bitwise`
+  (8,192-token prompt, 128 greedy tokens) give the same bytes; decode without drafts 69.7 → 72.4 tok/s.
+- `HIVE_MTP_PRIOR` set to an empty string now means the family's prior, like unset (the options audit rejects switches that
+  only test for presence).
+- `config/hy4.env` also takes the DeepSeek profile's `HIVE_CKPT_HISTORY=4` and `HIVE_FIRST_TAIL=1`.
+- `hy4_check --append n1,n2,...` times warm follow-up prefills on the same sequence; `test_hy4_kernels --indexer | --bench-indexer`.
+
 ## 2026-11-28 — SM120 native MXFP8 tensor-core decode GEMV and lossless decode/verify fusions
 
 - **SM120 native MXFP8 tensor-core decode GEMV (`HIVE_DECODE_MXTC`, default on; `0` = off).** Replaces scalar FP8 decode GEMVs on Blackwell (`sm_120a`) with a warp-persistent 4-stage `cp.async` pipeline with bank-conflict-free swizzle (constant 16.5 / 33 KB shared memory, zero register spills) issuing native `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0` (`QMMA.SF.16832`) for `M <= 16`. Covers `q_b` (with in-register RoPE) and Engram `E.wkv` for `M >= 1`, and `wo_b`, shared experts (`w1`/`w3`+SwiGLU+`w2`), and MTP `M0.main_proj` for `M >= 2` (keeping existing kernels at `M = 1` where microbenchmarks showed them faster). Measured on RTX PRO 6000 Blackwell (600 W, `test_decode_mxtc`): at `M = 8`, `q_b` 51.2 → 14.4 µs (3.56×), `E.wkv` 49.2 → 16.4 µs (2.99×), shared experts 62.6 → 24.7 µs (2.54×), `wo_b` 50.2 → 20.5 µs (2.45×; `M = 16` 651.9 → 22.6 µs, 28.85×), `M0.main_proj` 56.5 → 30.8 µs (1.84×); `rel_l2` 0.00000–0.00024.

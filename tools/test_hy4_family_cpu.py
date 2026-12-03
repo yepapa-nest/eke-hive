@@ -302,7 +302,10 @@ ok(hy4.IMAGE_PAD == "<\uff5chy_image\u2581pad:opensource\uff5c>", f"IMAGE_PAD={h
 ok(hy4.IMAGE_START == "<\uff5chy_image\u2581start:opensource\uff5c>" and hy4.IMAGE_END == "<\uff5chy_image\u2581end:opensource\uff5c>", "IMAGE_START/END")
 ok(hy4.VIDEO_PAD == "<\uff5chy_video\u2581pad:opensource\uff5c>", f"VIDEO_PAD={hy4.VIDEO_PAD!r}")
 ok(hy4.STOP_IDS == [120025] and hy4.EOS_TEXTS == ["<\uff5chy_end:opensource\uff5c>"], f"stop ids {hy4.STOP_IDS} eos {hy4.EOS_TEXTS}")
-ok(hy4.defaults() == {"temperature": 0.9, "top_p": 1.0}, f"defaults {hy4.defaults()}")
+ok(hy4.defaults() == {"temperature": 0.6, "top_p": 0.95, "top_k": 20}, f"defaults {hy4.defaults()}")
+os.environ["HIVE_HY4_SAMPLING"] = "model"
+ok(hy4.defaults() == {"temperature": 0.9, "top_p": 1.0}, f"model defaults {hy4.defaults()}")
+del os.environ["HIVE_HY4_SAMPLING"]
 ok(hy4.nothink_mode() == "no_think", f"nothink_mode {hy4.nothink_mode()!r}")
 
 # Unsuffixed vocab + fallback image pad when tokenizer lacks id mapping.
@@ -674,8 +677,8 @@ try:
 
     ok(srv.adapter_family() is True, "srv.adapter_family() True for hy_v4_flash")
     ok(srv.think_end() == "</think:opensource>", f"srv.think_end() == {srv.think_end()!r}")
-    ok(srv.family_default("temperature", 1.0, "thinking") == 0.9 and srv.family_default("top_p", 0.95, "chat") == 1.0,
-       "srv.family_default uses hy4.defaults()")
+    ok(srv.family_default("temperature", 1.0, "thinking") == 0.6 and srv.family_default("top_p", 1.0, "chat") == 0.95 and
+       srv.family_default("top_k", 0, "chat") == 20, "srv.family_default uses hy4.defaults()")
 
     t_start, t_end = srv.think_token_ids()
     ok((t_start, t_end) == (120026, 120027), f"srv.think_token_ids() for :opensource -> {(t_start, t_end)}")
@@ -864,9 +867,9 @@ with tempfile.TemporaryDirectory() as td:
         lines.get("HIVE_CACHE_FIT") == "1"
         and lines.get("HIVE_CACHE_MB") == "70000"
         and lines.get("HIVE_MAX_CHUNK") == "8192"
-        and lines.get("HIVE_MAX_CTX") == "262144"
+        and lines.get("HIVE_MAX_CTX") == "1048576"
         and lines.get("HIVE_MAX_BATCH") == "8"
-        and lines.get("HIVE_RAM_WAIT_GB") == "280",
+        and lines.get("HIVE_RAM_WAIT_GB") == "210",
         "launcher loaded config/hy4.env defaults",
     )
     ok("daemon: engine/build/hived_hy4" in res.stdout, "launcher dry-run targets engine/build/hived_hy4")
