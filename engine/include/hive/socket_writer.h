@@ -75,7 +75,8 @@ class SocketWriter {
   // blocking write_all at 4MiB. Bound queued output, not generation time;
   // after terminal finish allow 30s to drain, then reclaim the abandoned fd.
   explicit SocketWriter(size_t max_bytes=8u<<20,int drain_ms=30000):max_bytes_(max_bytes),drain_ms_(drain_ms) {
-    if(wake_<0) throw std::runtime_error("eventfd unavailable"); worker_=std::thread([this]{loop();});
+    if(wake_<0) throw std::runtime_error("eventfd unavailable");
+    worker_=std::thread([this]{loop();});
   }
   ~SocketWriter() {
     { std::lock_guard<std::mutex> lock(mu_); stop_=true; }

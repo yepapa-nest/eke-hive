@@ -58,6 +58,7 @@
 #include <set>
 #include <mutex>
 #include <random>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -99,6 +100,8 @@
 #include "hive/q27/hived_family_cpu.h"
 #elif defined(HIVE_FAMILY_GEMMA)
 #include "hive/gemma/hived_family.h"
+#elif defined(HIVE_FAMILY_HY4)
+#include "hive/hy4/hived_family.h"
 #else
 #include "hive/bulk_load.h"
 #include "hive/expert_store.h"
@@ -125,6 +128,8 @@ using namespace hive::q27::fam;
 using namespace hive::q27::cpufam;
 #elif defined(HIVE_FAMILY_GEMMA)
 using namespace hive::gemma::fam;
+#elif defined(HIVE_FAMILY_HY4)
+using namespace hive::hy4::fam;
 #endif
 // HIVE_VRAM_LIMIT_MB (hive/vram_limit.h): only the GPU families take part; the CPU-only families have no device memory to limit.
 #if defined(HIVE_FAMILY_QWEN_CPU) || defined(HIVE_FAMILY_GLM_CPU) || defined(HIVE_FAMILY_DS_CPU) || defined(HIVE_FAMILY_Q27_CPU) || defined(HIVE_CPU_ONLY)
@@ -136,7 +141,7 @@ constexpr bool kVramReserve = false;
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::Glm;
 #elif defined(HIVE_FAMILY_QWEN)
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::Qwen;
-#elif defined(HIVE_FAMILY_Q27) || defined(HIVE_FAMILY_GEMMA)
+#elif defined(HIVE_FAMILY_Q27) || defined(HIVE_FAMILY_GEMMA) || defined(HIVE_FAMILY_HY4)
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::None;  // no cost table yet: ballast only, no startup plan
 #else
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::DeepSeek;
@@ -395,7 +400,29 @@ bool send_json(int fd, const json& j) { return output->send(fd, j.dump() + "\n")
 void finish_socket(int fd) { output->finish(fd); }
 
 // The sampler (sample, Cands, sample_cands) lives in hive/sampler.h (unchanged code — the CPU distribution test tests/test_sampler_cpu.cpp calls the same functions).
+template <class R, class P, class F>
+std::span<float> rt_verify_batch_rows(R& r, P& parts, std::vector<float>& storage, F* stats) {
+  if constexpr (requires { r.forward_verify_batch_view(parts, stats); }) {
+    return r.forward_verify_batch_view(parts, stats);
+  } else {
+    r.forward_verify_batch(parts, storage, stats);
+    return storage;
+  }
+}
+template <class R> long rt_warmup_samples(const R& r) {
+  if constexpr (requires { r.timing_warmup_samples(); }) return r.timing_warmup_samples();
+  return 0;
+}
+template <class R> bool rt_argmax_only(const R& r) {
+  if constexpr (requires { r.cands_argmax_only(); }) return r.cands_argmax_only();
+  return false;
+}
 void snapshot_cands(Runtime& rt, int row, Cands& c) {
+  if (rt_argmax_only(rt)) {
+    c.idx.clear(); c.val.clear(); c.mx = 0.f; c.sum = 1.f;
+    c.argmax = rt.row_argmax(row); c.valid = true;
+    return;
+  }
   const int NC = rt.n_cands();
   if (NC <= 0) { c.valid = false; return; }
   c.idx.assign(rt.cand_idx(row), rt.cand_idx(row) + NC);
@@ -605,6 +632,9 @@ int main(int argc, char** argv) {
 #elif defined(HIVE_FAMILY_QWEN)
     const bool mtp_on = !(getenv("HIVE_QWEN_MTP_K") && strcmp(getenv("HIVE_QWEN_MTP_K"), "0") == 0);
     const char* mtp_knob = "HIVE_QWEN_MTP_K=0";
+#elif defined(HIVE_FAMILY_HY4)
+    const bool mtp_on = !(getenv("HIVE_HY4_MTP_K") && strcmp(getenv("HIVE_HY4_MTP_K"), "0") == 0);
+    const char* mtp_knob = "HIVE_HY4_MTP_K=0";
 #else
     const bool mtp_on = n_mtp > 0;
     const char* mtp_knob = "--no-mtp";
@@ -616,7 +646,7 @@ int main(int argc, char** argv) {
 #elif defined(HIVE_FAMILY_GLM)
       // GLM places layers on the CPU itself (GlmModel, HIVE_GLM_GPU_LAYERS / the limit)
       const char* placement = " — set a lower HIVE_GLM_GPU_LAYERS (or unset it to let the family choose from the limit)";
-#elif !defined(HIVE_FAMILY_Q27) && !defined(HIVE_FAMILY_GEMMA)
+#elif !defined(HIVE_FAMILY_Q27) && !defined(HIVE_FAMILY_GEMMA) && !defined(HIVE_FAMILY_HY4)
       // DeepSeek places layers on the CPU itself (Model::plan_gpu_layers: HIVE_DS_GPU_LAYERS / the limit)
       const char* placement = " — set a lower HIVE_DS_GPU_LAYERS (or unset it to let the model choose from the limit; docs/vram-footprint.md §3.2)";
 #else
@@ -1152,6 +1182,8 @@ int main(int argc, char** argv) {
     if (auto sl = daemon.rfind('/'); sl != std::string::npos) daemon = daemon.substr(sl + 1);
 #if defined(HIVE_FAMILY_GLM)
     cfg += hive::glm::dflash2_cache_identity();
+#elif defined(HIVE_FAMILY_HY4)
+    cfg += "\nhy4-kv-ring32-format=" + std::to_string((unsigned)rt.kv_fmt());
 #endif
     const std::string id = "store-format " + std::to_string(kStoreFormat) + "\n" + cfg + "\n" + shape.s;
     const std::string key = daemon + "-" + hive::store::hex16(hive::store::hash_bytes(reinterpret_cast<const uint8_t*>(id.data()), id.size()));
@@ -2228,7 +2260,7 @@ int main(int argc, char** argv) {
     //   (The actual cap can change with whether decoders exist, so this is an estimate — if wrong, the result is the same, only the cost differs.)
   auto plan_cost_j = [&](PJob& J, size_t first, size_t from, size_t cap) {
     auto& ids = J.ids; auto& all_images = J.all_images;
-    auto plan_chunk = [&](size_t at, size_t c) { return plan_chunk_j(J, at, c); };
+    [[maybe_unused]] auto plan_chunk = [&](size_t at, size_t c) { return plan_chunk_j(J, at, c); };
     std::vector<size_t> p{first};
     for (size_t x = from; x < ids.size();) { const size_t m = chunk_rows_j(J, x, cap); p.push_back(m); x += m; }
     std::array<size_t, 3> r{p.size(), 0, 0};  // chunks · streaming chunks · C1 skips
@@ -2748,7 +2780,7 @@ int main(int argc, char** argv) {
     size_t& busy_cap = J.busy_cap;
     busy_cap = busy_chunk <= 0 ? chunk_cap : std::min<size_t>(chunk_cap, (size_t)busy_chunk);
     // One chunk-size rule: the chunk to cut from at within cap. This chunk and the "next chunk" used for the C1 decision share the same function.
-    auto plan_chunk = [&](size_t at, size_t cap) { return plan_chunk_j(J, at, cap); };
+    [[maybe_unused]] auto plan_chunk = [&](size_t at, size_t cap) { return plan_chunk_j(J, at, cap); };
     auto cap_now = [&]() { return cap_now_j(J); };
     // Boundary snapshots: the longest shared boundary snapshot exactly matching this request's token prefix (image signatures included) — only
         //   if longer than the session's own state (pick above). It holds no logits, so at least one token must remain to prefill. C1: a snapshot
@@ -2947,7 +2979,7 @@ int main(int argc, char** argv) {
     const size_t chunk_cap = J.chunk_cap, busy_cap = J.busy_cap;
     auto fail = [&](const char* msg) { send_json(A->r.fd, {{"error", msg}}); finish_socket(A->r.fd); };
     auto cap_now = [&]() { return cap_now_j(J); };
-    auto plan_chunk = [&](size_t at, size_t cap) { return plan_chunk_j(J, at, cap); };
+    [[maybe_unused]] auto plan_chunk = [&](size_t at, size_t cap) { return plan_chunk_j(J, at, cap); };
     auto hint_cut = [&](size_t at, int m, size_t cap) { return hint_cut_j(J, at, m, cap); };
     const size_t chunk_now = std::min(cap_now(), lim);  // lim = this round's slots x max_chunk (unlimited on the single path)
     int M = (int)chunk_rows_j(J, i, chunk_now);
@@ -3698,7 +3730,7 @@ int main(int argc, char** argv) {
         static thread_local std::vector<float> rows;  // reused: a fresh vector per verify step page-faulted while the runtime copied rows × vocab logits into it
         ForwardStats ds{};
         for (int i = 0; i <= k; ++i) rt.row_inv_temp()[i] = A.temperature > 0.f ? 1.f / A.temperature : 1.f;
-        const long cap_v = rt.graph_captures();  // HIVE_MTP_GATE3
+        const long cap_v = rt.graph_captures(), warm_v = rt_warmup_samples(rt);  // HIVE_MTP_GATE3
         sh_f0 = now_ms();
         // greedy request: the device candidates carry the argmax — the runtime skips the rows × vocab logit copy (Qwen: ~0.5 ms per step with
         //   the per-row copies below); the full rows are only a fallback of the sampled path
@@ -3749,7 +3781,7 @@ int main(int argc, char** argv) {
         rt.rollback(seq, n_keep);
         if (mtp_gate2) {  // verify step cost = forward_verify + row samples + rollback (regular step T(1) is forward_batch only — its sample is one row at the start of the next step)
           const double tvr = now_ms() - tv;
-          if (!mtp_gate3 || rt.graph_captures() == cap_v) gate2.observe_step(k + 1, tvr);  // HIVE_MTP_GATE3: drop samples that included a capture
+          if (!mtp_gate3 || (rt.graph_captures() == cap_v && rt_warmup_samples(rt) == warm_v)) gate2.observe_step(k + 1, tvr);  // HIVE_MTP_GATE3: drop samples that included a capture
           gate2.observe_accept(A.temperature > 0.f, conf.data(), n_cmp, n_keep - 1);
           A.g2.on_spec(g2_e, g2_ms, tv - td, gate2.cost(1));
           if (trace_mtp) fprintf(stderr, "[mtp] gate2 k %d · expect %.2f tok / %.1f ms (T1 %.1f) · got %d tok / %.1f ms · net %.1f ms\n", k, g2_e, g2_ms, gate2.cost(1), n_keep, tvr, A.g2.net);
@@ -3897,9 +3929,9 @@ int main(int argc, char** argv) {
           brow0[s] = row;
           for (int i = 0; i <= ch.k[s]; ++i) rt.row_inv_temp()[row++] = stepping[s]->temperature > 0.f ? 1.f / stepping[s]->temperature : 1.f;
         }
-        std::vector<float> brows;
+        static thread_local std::vector<float> brows_storage;  // retain full-logit storage across verification cycles
         ForwardStats ds{};
-        const long cap_v = rt.graph_captures(), eag_v = rt.graph_eager_runs();  // filter captures and first uses
+        const long cap_v = rt.graph_captures(), eag_v = rt.graph_eager_runs(), warm_v = rt_warmup_samples(rt);  // filter captures and first uses
         sh_f0 = now_ms();
         {
           bool any_sampled_v = false;
@@ -3911,7 +3943,7 @@ int main(int argc, char** argv) {
           for (int s2 = 0; s2 < S; ++s2) hive::tmask::verify_flags(stepping[s2]->mstate, bids[s2].data(), (int)bids[s2].size(), mf);
           rt_set_row_mask(rt, mf);
         }
-        rt.forward_verify_batch(parts, brows, &ds);
+        const auto brows = rt_verify_batch_rows(rt, parts, brows_storage, &ds);
         rt_set_verify_logits(rt, true);
         sh_f1 = now_ms(); sh_kind = 1;
         const int V = c.vocab;
@@ -3954,7 +3986,7 @@ int main(int argc, char** argv) {
         }
         rt.rollback_batch(bkeep);
         const double tvr = now_ms() - tv;
-        if (rt.graph_captures() == cap_v && rt.graph_eager_runs() == eag_v) gate_b.observe_step(row, tvr);  // cell for the total row count (samples that included a capture or first use are dropped)
+        if (rt.graph_captures() == cap_v && rt.graph_eager_runs() == eag_v && rt_warmup_samples(rt) == warm_v) gate_b.observe_step(row, tvr);  // cell for the total row count (samples that included a capture or first use are dropped)
         int got = 0;
         for (int s = 0; s < S; ++s) { gate_b.observe_accept(smp[s], cfp[s], bcmp[s], bkeep[s] - 1); got += bkeep[s]; }
         back_b.on_spec(ch.e, ch.ms, tv - td, gate_b.cost(S) / S);

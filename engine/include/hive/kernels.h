@@ -130,7 +130,10 @@ struct GroupedSeg { const uint8_t *w1, *s1, *w3, *s3, *w2, *s2; int i0, n; bool 
 struct GroupedBufs { bf16 *gate, *up, *y, *eout; uint8_t *yq, *ys, *gxq, *gxs; };
 class GroupedMoe {
  public:
-  GroupedMoe(int max_rows, int max_subs);  // one batch <= max_rows rows (must not exceed the row capacity of buffers gate/up/y/yq/eout/gxq); sub-chunks <= max_subs
+  // native_mx opts this executor into SM120 MX GEMMs/GEMVs independently of
+  // process-wide routing flags. The default preserves the existing DS path.
+  // The caller must split batches at max_rows; run() does not split them.
+  GroupedMoe(int max_rows, int max_subs, bool native_mx = false);
   ~GroupedMoe();
   GroupedMoe(const GroupedMoe&) = delete;
   GroupedMoe& operator=(const GroupedMoe&) = delete;
@@ -139,12 +142,13 @@ class GroupedMoe {
   void run(const GroupedSeg* segs, int nseg, const GroupedRef* refs, const uint8_t* const* xq_sub, const uint8_t* const* xs_sub, float* const* acc_sub,
            int n_sub, const int* sub_rows, int dim, int I, float limit, const GroupedBufs& b, cudaStream_t st, const std::function<void()>& before_late);
   // Whether, for this shape, the path of an n > 8 expert GEMM (gemm_bs_route) has a grouped version (kGemmMxTiled, kGemmTc) — otherwise (e.g. the HIVE_MX_PREFILL version) the caller uses the previous loop.
-  static bool supported(int dim, int I);
+  static bool supported(int dim, int I, bool native_mx = false);
   int batches() const { return n_batches_; }
 
  private:
   static constexpr int kRing = 4;  // table ring (the host may run up to 4 batches ahead of the GPU — so side-stream copy issue is never blocked)
   int max_rows_, max_subs_;
+  bool native_mx_ = false;
   size_t region_ = 0;
   uint8_t* host_[kRing] = {};
   uint8_t* dev_[kRing] = {};

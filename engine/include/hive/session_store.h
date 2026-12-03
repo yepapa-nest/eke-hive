@@ -170,8 +170,8 @@ struct WriteAr {
 // Reads the fields back. Byte ranges come from the packs (opened once each), verified by length and hash.
 struct ReadAr {
   const json& in; size_t i = 0; bool ok = true;
-  std::function<bool(const Ref&, uint8_t*)> read;
-  std::vector<std::pair<std::shared_ptr<uint8_t>, Ref>> loaded;  // allocations made (registered as known so a later save does not rewrite them)
+  std::function<bool(const Ref&, uint8_t*)> read{};
+  std::vector<std::pair<std::shared_ptr<uint8_t>, Ref>> loaded{};  // allocations made (registered as known so a later save does not rewrite them)
   size_t bytes_read = 0;
   const json& next() { static const json null; if (i >= in.size()) { ok = false; return null; } return in[i++]; }
   template <class T> void vec(std::vector<T>& v) {
