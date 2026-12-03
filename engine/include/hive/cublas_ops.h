@@ -28,6 +28,10 @@ class Blas {
   // C[M,N] (row-major) = A[M,K] · B[N,K]ᵀ   (same shape as torch F.linear)
   void gemm_f32(const float* A, const float* B, float* C, int M, int N, int K);
   void gemm_bf16(const bf16* A, const bf16* B, bf16* C, int M, int N, int K);
+  // C_i[M_i,N] = A_i[M_i,K] * B_i[N,K]^T. Pointer arrays are DEVICE
+  // arrays of device pointers; M_arr is a HOST array, one matrix per group.
+  void gemm_bf16_grouped(const void* const* A_dev, const void* const* B_dev, void* const* C_dev,
+                         const int* M_arr, int N, int K, int group_count);
   // C = A·Bᵀ + C (beta=1, added in fp32 and rounded once) — a Linear with bias in one call, like torch
   void gemm_bf16_acc(const bf16* A, const bf16* B, bf16* C, int M, int N, int K);
   void gemm_bf16_f32out(const bf16* A, const bf16* B, float* C, int M, int N, int K);

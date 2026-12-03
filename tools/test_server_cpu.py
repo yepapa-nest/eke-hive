@@ -3559,4 +3559,40 @@ class HeldImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d.plan(im, b'xxyyy', ['b', 'c'], None)[1:], (b'xxyyy', 0))
 
 
+class HanjaDefaultTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = (s.FAMILY, s.HANJA_FILTER_DEFAULT, s.HANJA_PENALTY_DEFAULT)
+        s.FAMILY = 'hy_v4_flash'
+        s.HANJA_FILTER_DEFAULT = False
+        s.HANJA_PENALTY_DEFAULT = 5.0
+
+    def tearDown(self):
+        s.FAMILY, s.HANJA_FILTER_DEFAULT, s.HANJA_PENALTY_DEFAULT = self.saved
+
+    def test_default_off_and_legacy_enable(self):
+        self.assertEqual(s.hanja_filter_mode({}, None), ('off', 'default'))
+        self.assertEqual(s.hanja_filter_mode({'hanja_penalty': 3}, {}), ('off', 'default'))
+        self.assertEqual(s.hanja_filter_mode({'hanja_filter': True}, {}), ('on', float('inf')))
+
+    def test_soft_default_and_penalty_overrides(self):
+        s.HANJA_FILTER_DEFAULT = True
+        self.assertEqual(s.hanja_filter_mode({}, None), ('on', 5.0))
+        self.assertEqual(s.hanja_filter_mode({'hanja_penalty': 2.5}, {}), ('on', 2.5))
+        self.assertEqual(s.hanja_filter_mode({'chat_template_kwargs': {'hanja_penalty': 7}}, {}), ('on', 7.0))
+        s.HANJA_PENALTY_DEFAULT = 4.0
+        for value in (None, False, -1, 0, 'bad', float('nan')):
+            self.assertEqual(s.hanja_filter_mode({'hanja_penalty': value}, {}), ('on', 4.0))
+
+    def test_explicit_flags_override_default(self):
+        s.HANJA_FILTER_DEFAULT = True
+        for body, headers in (({'hanja_filter': False}, {}),
+                              ({'chat_template_kwargs': {'hanja_filter': False}}, {}),
+                              ({}, {'x-hanja-filter': '0'})):
+            self.assertEqual(s.hanja_filter_mode(body, headers), ('off', 'request'))
+        self.assertEqual(s.hanja_filter_mode({'hanja_filter': False}, {'x-hanja-filter': '1'}), ('off', 'request'))
+        self.assertEqual(s.hanja_filter_mode({'hanja_filter': True}, {}), ('on', float('inf')))
+        s.FAMILY = 'deepseek_v4'
+        self.assertEqual(s.hanja_filter_mode({}, {}), ('off', 'family'))
+
+
 if __name__=='__main__': unittest.main()

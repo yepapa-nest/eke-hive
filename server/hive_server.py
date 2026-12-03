@@ -151,7 +151,7 @@ class ClosingStreamingResponse(StreamingResponse):
 FAMILY = "deepseek_v4"   # model family of the checkpoint (config.json model_type); adapter families: ADAPTER_FAMILIES
 STOP_IDS: list = []      # stop token ids (DeepSeek: the tokenizer's eos; GLM: config eos_token_id list; Qwen: generation_config eos list)
 # model_type → adapter module in server/families (the checkpoint's chat template through transformers + the module's parsing / media)
-ADAPTER_FAMILIES = {"glm5_next": "glm", "qwen4_exp": "qwen", "qwen3_5": "q27", "gemma4_unified": "gemma"}
+ADAPTER_FAMILIES = {"glm5_next": "glm", "qwen4_exp": "qwen", "qwen3_5": "q27", "gemma4_unified": "gemma", "hy_v4_flash": "hy4"}
 
 
 def adapter_family() -> bool:
@@ -190,7 +190,7 @@ def _load_modules(ckpt: str):
         fam = importlib.import_module("families." + ADAPTER_FAMILIES[cfg["model_type"]])
 
         TOK = AutoTokenizer.from_pretrained(ckpt)
-        if fam.FAMILY in ("qwen4_exp", "qwen3_5", "gemma4_unified"):
+        if fam.FAMILY in ("qwen4_exp", "qwen3_5", "gemma4_unified", "hy_v4_flash"):
             fam.init(TOK, cfg, ckpt)  # stop ids from generation_config.json
         else:
             fam.init(TOK, cfg)
@@ -230,6 +230,28 @@ def family_default(key: str, fallback, thinking_mode: str | None = None):
 def think_end() -> str:
     """The text that closes the reasoning of a thinking response (adapter families: their THINK_END)."""
     return getattr(ENC, "THINK_END", "</think>") if adapter_family() else "</think>"
+
+
+def tool_starts() -> tuple[str, ...]:
+    """Markers that open a tool block in streaming and stop-string filtering (adapter families may also emit a bare call tag)."""
+    if adapter_family():
+        alt = getattr(ENC, "TOOL_CALL_START", None)
+        if isinstance(alt, str) and alt and alt != DSML_START:
+            return (DSML_START, alt)
+    return (DSML_START,)
+
+
+def _find_tool_start(text: str, start: int = 0) -> tuple[int, str]:
+    best, tag = -1, ""
+    for m in tool_starts():
+        j = text.find(m, start)
+        if j >= 0 and (best < 0 or j < best):
+            best, tag = j, m
+    return best, tag
+
+
+def _tool_tag_hold(buf: str) -> int:
+    return max((_tag_hold(buf, m) for m in tool_starts()), default=0)
 
 
 def eos_texts() -> list:
@@ -343,9 +365,10 @@ _THINK_IDS = None
 def think_token_ids():
     """(<think> id, </think> id) — only when the tokenizer has each as a single token (DS V4.1: 128821, 128822). Otherwise None, which disables the cap (absorbed, not rejected)."""
     global _THINK_IDS
-    if _THINK_IDS is None or _THINK_IDS[0] is not TOK:
+    tags = (getattr(ENC, "THINK_START", "<think>"), think_end()) if adapter_family() else ("<think>", "</think>")
+    if _THINK_IDS is None or _THINK_IDS[0] is not TOK or _THINK_IDS[1] != tags:
         ids = []
-        for tok in ("<think>", "</think>"):
+        for tok in tags:
             i = None
             try:
                 c = TOK.convert_tokens_to_ids(tok)
@@ -354,15 +377,16 @@ def think_token_ids():
             except Exception:  # noqa: BLE001 — tokenizers differ: if the id cannot be obtained, disable
                 i = None
             ids.append(i)
-        _THINK_IDS = (TOK, ids[0], ids[1])
-    return _THINK_IDS[1], _THINK_IDS[2]
+        _THINK_IDS = (TOK, tags, ids[0], ids[1])
+    return _THINK_IDS[2], _THINK_IDS[3]
 
 
-# Answer-span Han / kana filter — an opt-in option (Qwen3.8-Flash-Next only — engine/include/hive/token_mask.h, docs/qwen.md): with
+# Answer-span Han / kana filter for Qwen3.8-Flash-Next and Hy4 Flash (engine/include/hive/token_mask.h): with
 #   "hanja_filter": true in the body (also inside chat_template_kwargs) or the header x-hanja-filter: 1 the daemon lowers the logits of its
-#   token list (multi-ideograph and kana tokens, tools/build_cjk_mask.py → HIVE_QWEN_TOKEN_MASK) in the answer span by "hanja_penalty"
-#   (a positive number; absent = ∞, never sampled). Off unless asked — measured 2026-10-31, the default behaviour is left to the sampling
-#   settings (docs/qwen.md "Han / kana in Korean answers"). Values that are not booleans, 0 / 1 or "true" / "false" count as absent.
+#   token list (multi-ideograph and kana tokens, tools/build_cjk_mask.py → HIVE_QWEN_TOKEN_MASK or HIVE_HY4_TOKEN_MASK) in the answer span by "hanja_penalty"
+#   (a positive number; explicit filter enable without a penalty retains the hard mask).
+#   HIVE_HANJA_FILTER_DEFAULT enables a server default with a finite penalty;
+#   explicit request flags take precedence. Invalid flags count as absent.
 
 
 def _penalty(v, default):
@@ -387,15 +411,21 @@ def _flag(v):
     return None
 
 
+HANJA_FILTER_DEFAULT = _flag(os.environ.get("HIVE_HANJA_FILTER_DEFAULT", "0")) is True
+HANJA_PENALTY_DEFAULT = _penalty(os.environ.get("HIVE_HANJA_PENALTY_DEFAULT"), 5.0)
+
+
 def hanja_filter_mode(body: dict, headers) -> tuple:
-    """("on", Δ) when the request asks for the filter, else ("off", why)"""
-    if FAMILY != "qwen4_exp":
+    """Return the request override, then the configured family filter default."""
+    if FAMILY not in ("qwen4_exp", "hy_v4_flash"):
         return ("off", "family")
     kw = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
     for v in (body.get("hanja_filter"), kw.get("hanja_filter"), headers.get("x-hanja-filter") if headers is not None else None):
         f = _flag(v)
         if f is not None:
             return ("on", _penalty(body.get("hanja_penalty", kw.get("hanja_penalty")), float("inf"))) if f else ("off", "request")
+    if HANJA_FILTER_DEFAULT:
+        return ("on", _penalty(body.get("hanja_penalty", kw.get("hanja_penalty")), HANJA_PENALTY_DEFAULT))
     return ("off", "default")
 
 
@@ -657,11 +687,12 @@ CUT_LEAKS = CutLeaks()
 def content_before_tools(text: str, thinking_mode: str) -> str:
     """The content part of a generated text: after </think> (thinking mode) and before the first DSML tool block."""
     if thinking_mode == "thinking":
-        j = text.find("</think>")
+        te = think_end()
+        j = text.find(te)
         if j < 0:
             return ""
-        text = text[j + len("</think>"):]
-    k = text.find(DSML_START)
+        text = text[j + len(te):]
+    k, _ = _find_tool_start(text)
     return text if k < 0 else text[:k]
 
 
@@ -1588,7 +1619,8 @@ class MediaTokens:
                 e = self.images.get(k)
             if e is None:
                 raw, gh, gw = ENC.image_part_patches(data)
-                e = [raw, gh, gw, [1] * (gh * gw // 4), 0]
+                n = ENC.image_token_count(gh, gw) if hasattr(ENC, "image_token_count") else (gh * gw // 4)
+                e = [raw, gh, gw, [1] * n, 0]
             ids += text_ids[prev:i]
             ends.extend(text_ends[prev:i])
             n = len(e[3])
@@ -3273,19 +3305,20 @@ class VisibleStop:
         out = ""
         while self.pend:
             if self.mode == "think":
-                j = self.pend.find(THINK_END)
+                te = think_end()
+                j = self.pend.find(te)
                 if j < 0:
-                    h = _tag_hold(self.pend, THINK_END)
+                    h = _tag_hold(self.pend, te)
                     out += self.pend[: len(self.pend) - h]; self.pend = self.pend[len(self.pend) - h:]
                     break
-                out += self.pend[: j + len(THINK_END)]; self.pend = self.pend[j + len(THINK_END):]
+                out += self.pend[: j + len(te)]; self.pend = self.pend[j + len(te):]
                 self.mode = "content"
                 continue
             if self.mode == "tool":
                 out += self.pend; self.pend = ""
                 break
-            j = self.pend.find(DSML_START)
-            h = 0 if j >= 0 else _tag_hold(self.pend, DSML_START)
+            j, _ = _find_tool_start(self.pend)
+            h = 0 if j >= 0 else _tool_tag_hold(self.pend)
             seg = self.pend[:j] if j >= 0 else self.pend[: len(self.pend) - h]
             self.pend = self.pend[j:] if j >= 0 else self.pend[len(self.pend) - h:]
             out += self.sb.push(seg)
@@ -3660,6 +3693,7 @@ class StageText:
 
     _DS_NAME = re.compile(r'invoke name="([^"]+)"')
     _GLM_NAME = re.compile(r"^\s*([^<\s]+)\s*<")
+    _HY4_NAME = re.compile(r"^\s*<tool_call(?::[^\s>]+)?>(?:\s*)([^<\s]+)\s*<")
     _QWEN_NAME = re.compile(r"^\s*<function=([^>\n]+)>")
 
     def __init__(self, thinking: bool):
@@ -3673,16 +3707,17 @@ class StageText:
         before = (self.stage, self.tool)
         self.buf = (self.buf + text)[-8192:]
         if self.stage == "thinking":
-            j = self.buf.find("</think>")
+            te = think_end()
+            j = self.buf.find(te)
             if j < 0:
                 return False
-            self.stage, self.buf = "answer", self.buf[j + len("</think>"):]
+            self.stage, self.buf = "answer", self.buf[j + len(te):]
         if self.stage == "answer":
-            j = self.buf.find(DSML_START)
+            j, tag = _find_tool_start(self.buf)
             if j >= 0:
-                self.stage, self.buf = "tool_call", self.buf[j + len(DSML_START):]
+                self.stage, self.buf = "tool_call", self.buf[j + len(tag):]
         if self.stage == "tool_call" and not self.tool:
-            m = self._DS_NAME.search(self.buf) or self._QWEN_NAME.match(self.buf) or self._GLM_NAME.match(self.buf)
+            m = self._DS_NAME.search(self.buf) or self._QWEN_NAME.match(self.buf) or self._HY4_NAME.match(self.buf) or self._GLM_NAME.match(self.buf)
             if m:
                 self.tool = m.group(1)[:80]
         return (self.stage, self.tool) != before
@@ -4310,7 +4345,7 @@ async def chat(request: Request):
                # thinking cap as received (null if none) — whether it was forced is done.think_forced (daemon), also lifted to the top level below
                "think_cap": think_cap,
                # requested mode — whether the daemon actually served the filter is done.token_mask, lifted to "hanja_filter_served" where the
-               #   done message is read (a request asking for the filter on a daemon without HIVE_QWEN_TOKEN_MASK is served unfiltered; 2026-10-31 review)
+               #   done message is read (a request asking for the filter on a daemon without its family token mask is served unfiltered; 2026-10-31 review)
                **({"hanja_filter": f"on:{hanja_mode[1]:g}"} if hanja_mode[0] == "on" else {}),
                **({"prefix_extra": 1} if prefix_extra else {}),
                # allowed tool names: how many apply · mask_applied = the daemon constrained a tool-name span · allowed_violation = a returned call outside the list
@@ -4555,8 +4590,9 @@ async def chat(request: Request):
         except Exception:
             # If the reference parser rejects the text (e.g. cut at max_tokens): thinking mode without </think> = all thinking; with it, split before/after
             if thinking_mode == "thinking":
-                j = text.find("</think>")
-                parsed = {"reasoning_content": text, "content": ""} if j < 0 else {"reasoning_content": text[:j], "content": text[j + len("</think>"):]}
+                te = think_end()
+                j = text.find(te)
+                parsed = {"reasoning_content": text, "content": ""} if j < 0 else {"reasoning_content": text[:j], "content": text[j + len(te):]}
             else:
                 parsed = {"content": text}
             # 2026-11-11: content that writes DSML itself and then a real tool block — the reference parser rejects the whole text
@@ -4581,6 +4617,7 @@ async def chat(request: Request):
                 req_rec["tool_args_invalid"] = bad
         return {
             "id": rid, "object": "chat.completion", "created": created, "model": "hive",
+            **({"hanja_filter_served": bool(done.get("token_mask"))} if hanja_mode[0] == "on" else {}),
             "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if message.get("tool_calls") else ("stop" if done.get("finish") == "stop" else "length"),
                          # D11: the matched stop string (vLLM's choices[].stop_reason convention) — only when one matched (default response shape unchanged)
                          **({"stop_reason": done["stop_sequence"]} if done.get("stop_sequence") else {})}],
@@ -4687,12 +4724,15 @@ async def chat(request: Request):
                                         tstream = DsmlToolStream(ENC)
                                     continue
                             break
-                        j = buf.find(DSML_START)
-                        while j >= 0 and narrow:
-                            q = len(gen_text) - len(buf) + j
-                            if q >= not_before and tool_block_head_at(gen_text, body_at, q):
-                                break
-                            j = buf.find(DSML_START, j + 1)  # DSML that does not start a block: content
+                        if narrow:
+                            j = buf.find(DSML_START)
+                            while j >= 0:
+                                q = len(gen_text) - len(buf) + j
+                                if q >= not_before and tool_block_head_at(gen_text, body_at, q):
+                                    break
+                                j = buf.find(DSML_START, j + 1)  # DSML that does not start a block: content
+                        else:
+                            j, _ = _find_tool_start(buf)
                         if j >= 0:
                             # the reference format puts "\n\n" before the tool block ("{content}\n\n<｜DSML｜ calls>...") — those newlines are not content
                             pre = buf[:j].rstrip("\n")
@@ -4700,7 +4740,8 @@ async def chat(request: Request):
                                 yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'content': pre}, 'finish_reason': None}]})}\n\n"
                             held_nl, buf, in_tool = buf[len(pre):j], buf[j:], True
                             continue  # the block's text goes through the in_tool branch above (tool_call deltas, the block-end check)
-                        safe = buf if not any(buf.endswith(DSML_START[:k]) for k in range(1, len(DSML_START))) else buf[: len(buf) - max(k for k in range(1, len(DSML_START)) if buf.endswith(DSML_START[:k]))]
+                        h = _tag_hold(buf, DSML_START) if narrow else _tool_tag_hold(buf)
+                        safe = buf if not h else buf[:-h]
                         safe = safe[: len(safe.rstrip("\n"))]  # hold trailing newlines — they may start a "\n\n<｜DSML｜" tool block (emitted with the next piece or the final flush)
                         if safe:
                             yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'content': safe}, 'finish_reason': None}]})}\n\n"
@@ -4753,7 +4794,7 @@ async def chat(request: Request):
         if finish == "stop" and not tool_buf:
             schedule_prerender(messages, tools, thinking_mode, effort, session, strip_eos(gen_text), prerender_client(request))  # HIVE_TURN_PRERENDER (off = nothing)
         last = {'index': 0, 'delta': {}, 'finish_reason': finish, **({'stop_reason': done['stop_sequence']} if done.get('stop_sequence') and finish == 'stop' else {})}  # D11
-        yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [last], 'usage': openai_usage(len(ids), done)})}\n\n"
+        yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [last], 'usage': openai_usage(len(ids), done), **({'hanja_filter_served': bool(done.get('token_mask'))} if hanja_mode[0] == 'on' else {})})}\n\n"
         yield "data: [DONE]\n\n"
 
     response = ClosingStreamingResponse(sse(), media_type="text/event-stream", on_close=release_session)

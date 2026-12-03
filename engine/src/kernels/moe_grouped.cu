@@ -112,13 +112,15 @@ void accum_ordered_rows(const AccDest* dests, int ndest, const int32_t* contrib,
 }
 
 // ---- Batch executor ----------------------------------------------------------------------------------------------------------
-bool GroupedMoe::supported(int dim, int I) {
+bool GroupedMoe::supported(int dim, int I, bool native_mx) {
+  if (native_mx) return dim > 0 && I > 0 && dim % 64 == 0 && I % 64 == 0;
   if (I % 32 != 0 || dim % 32 != 0) return false;
   auto ok = [](int r) { return r == kGemmMxTiled || r == kGemmTc; };
   return ok(gemm_bs_route(true, 9, dim)) && ok(gemm_bs_route(true, 9, I));  // the path for n > 8 does not depend on the row count (the selection only tests M > 8)
 }
 
-GroupedMoe::GroupedMoe(int max_rows, int max_subs) : max_rows_(std::max(1, max_rows)), max_subs_(std::max(1, max_subs)) {
+GroupedMoe::GroupedMoe(int max_rows, int max_subs, bool native_mx)
+    : max_rows_(std::max(1, max_rows)), max_subs_(std::max(1, max_subs)), native_mx_(native_mx) {
   // Table bounds (one batch): row tiles + gemv groups <= rows/128 + seg count <= rows/128 + rows, destinations <= rows, rref/rw/contrib = rows
   const size_t R = (size_t)max_rows_;
   region_ = align16(2 * (size_t)max_subs_ * sizeof(void*)) + align16((R + R / 128 + 4) * sizeof(GroupDesc)) + align16(R * sizeof(AccDest)) +
@@ -143,7 +145,9 @@ void GroupedMoe::run(const GroupedSeg* segs, int nseg, const GroupedRef* refs, c
                      const std::function<void()>& before_late) {
   if (nseg <= 0) return;
   HIVE_CHECK(n_sub >= 1 && n_sub <= max_subs_ && n_sub < 128, "grouped moe subs");
-  const int route13 = gemm_bs_route(true, 9, dim), route2 = gemm_bs_route(true, 9, I);
+  const int route13 = native_mx_ ? kGemmMxTiled : gemm_bs_route(true, 9, dim);
+  const int route2 = native_mx_ ? kGemmMxTiled : gemm_bs_route(true, 9, I);
+  if (native_mx_) HIVE_CHECK(supported(dim, I, true), "grouped moe native MX shape");
   HIVE_CHECK((route13 == kGemmMxTiled || route13 == kGemmTc) && (route2 == kGemmMxTiled || route2 == kGemmTc), "grouped moe route");
   // 1) Gathered row layout: part 0 (resident — computed immediately), part 1 (late — after the copy completes). Each part is [row-tile segs | gemv segs].
   int R = 0;
@@ -160,7 +164,8 @@ void GroupedMoe::run(const GroupedSeg* segs, int nseg, const GroupedRef* refs, c
   }
   HIVE_CHECK(R <= max_rows_, "grouped moe batch rows");  // prevents overflowing the work buffers (gate/up/y/yq/eout/gxq) — the planner (moe_grouped_plan.h) cuts batches at rows <= capacity
   if (R == 0) return;
-  for (int i = 0; i < nseg; ++i) HIVE_CHECK(gemm_bs_route(true, segs[i].n, dim) == (segs[i].n > 8 ? route13 : kGemmGemv), "grouped moe seg route");
+  if (!native_mx_) for (int i = 0; i < nseg; ++i)
+    HIVE_CHECK(gemm_bs_route(true, segs[i].n, dim) == (segs[i].n > 8 ? route13 : kGemmGemv), "grouped moe seg route");
   // 2) Contribution list per destination (sub-chunk row) — in seg order (= the per-expert path's expert order)
   sub_off_.assign(n_sub + 1, 0);
   for (int s = 0; s < n_sub; ++s) sub_off_[s + 1] = sub_off_[s] + std::max(0, sub_rows[s]);
@@ -238,12 +243,16 @@ void GroupedMoe::run(const GroupedSeg* segs, int nseg, const GroupedRef* refs, c
     if (p == 1 && before_late) before_late();
     if (ng[p] > 0) {
       gather_rows_ref(xq_d, xs_d, rref_d, part_b[p], part_c[p] - part_b[p], dim, b.gxq, b.gxs, st);
-      gemv_grouped_w13(gemv_d + g_off, ng[p], b.gxq, b.gxs, I, dim, rw_d, limit, b.y, st);
+      if (native_mx_) mx_grouped_w13(gemv_d + g_off, ng[p], b.gxq, b.gxs, I, dim, rw_d, limit, b.y, st);
+      else gemv_grouped_w13(gemv_d + g_off, ng[p], b.gxq, b.gxs, I, dim, rw_d, limit, b.y, st);
     }
     if (nt[p] > 0) gemm_fp4_grouped(route13, tiles_d + t_off, nt[p], 0, xq_d, xs_d, rref_d, nullptr, nullptr, I, dim, b.gate, b.up, st);
     swiglu_quant_rows(b.gate, b.up, b.y, rw_d, part_a[p], part_b[p], part_c[p], I, limit, b.yq, b.ys, st);
     if (nt[p] > 0) gemm_fp4_grouped(route2, tiles_d + t_off, nt[p], 1, nullptr, nullptr, nullptr, b.yq, b.ys, dim, I, b.eout, nullptr, st);
-    if (ng[p] > 0) gemv_grouped_w2(gemv_d + g_off, ng[p], b.yq, b.ys, dim, I, b.eout, st);
+    if (ng[p] > 0) {
+      if (native_mx_) mx_grouped_w2(gemv_d + g_off, ng[p], b.yq, b.ys, dim, I, b.eout, st);
+      else gemv_grouped_w2(gemv_d + g_off, ng[p], b.yq, b.ys, dim, I, b.eout, st);
+    }
     t_off += nt[p]; g_off += ng[p];
   }
   // 5) Fixed-order accumulation (whole batch — seg order = the per-expert path's expert order)

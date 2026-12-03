@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The Eke Hive Authors
-"""Token list of the FN answer-span CJK filter (HIVE_QWEN_TOKEN_MASK, docs/qwen.md "Han / kana filter"): every vocabulary token whose text
-(a) is two or more Han ideographs and nothing else (spaces aside) — Chinese words such as 您的 · 贵公司 — or (b) contains a kana character.
-Single-ideograph tokens stay allowed (Korean writes Sino-Korean words with their Han characters in parentheses: 개항(開港)). Tokens whose bytes
-do not decode to whole characters on their own (byte-level pieces of a multi-byte character) are left alone.
+"""Build an answer-span CJK token mask from the exact serving tokenizer.
 
-    python3 tools/build_cjk_mask.py /models/nvidia-Qwen3.8-Flash-Next-FP4-Local config/fn-cjk-mask.bin
+Mask pure multi-ideograph tokens (spaces allowed) and tokens containing kana.
+Single ideographs and incomplete UTF-8 pieces stay allowed; this is not a strict
+Unicode ban. The filter changes the distribution only on opted-in requests.
 
-Output: little-endian int32 token ids, ascending (the format of the draft-vocabulary files). Prints the counts per rule.
+    python3 tools/build_cjk_mask.py /models/Hy4-Flash config/hy4-cjk-mask.bin --family hy4
+    HIVE_HY4_TOKEN_MASK=config/hy4-cjk-mask.bin  # hived_hy4 only
+
+Qwen uses HIVE_QWEN_TOKEN_MASK and a separately generated file. Never share mask
+IDs between tokenizers. Output is ascending little-endian int32 IDs.
 """
+import argparse
+import hashlib
+import json
+from pathlib import Path
 import struct
-import sys
 import unicodedata
 
 HAN = [(0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0x20000, 0x2FA1F)]
@@ -36,11 +42,18 @@ def classify(text: str):
 
 
 def main():
-    if len(sys.argv) != 3:
-        print(__doc__)
-        sys.exit(2)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--family", choices=("hy4", "qwen"), help="reject a checkpoint from another model family")
+    args = parser.parse_args()
+    config = json.loads((args.checkpoint / "config.json").read_text())
+    family = config.get("model_type", "unknown")
+    expected = {"hy4": "hy_v4_flash", "qwen": "qwen4_exp"}
+    if args.family and family != expected[args.family]:
+        parser.error(f"--family {args.family} requires model_type {expected[args.family]}, got {family}")
     from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(sys.argv[1])
+    tok = AutoTokenizer.from_pretrained(str(args.checkpoint))
     n = len(tok)
     ids, cnt = [], {"han": 0, "kana": 0}
     for i in range(n):
@@ -49,9 +62,14 @@ def main():
         if k:
             ids.append(i)
             cnt[k] += 1
-    with open(sys.argv[2], "wb") as f:
-        f.write(struct.pack(f"<{len(ids)}i", *ids))
-    print(f"vocabulary {n}: {len(ids)} masked — multi-ideograph {cnt['han']}, with kana {cnt['kana']} → {sys.argv[2]}")
+    data = struct.pack(f"<{len(ids)}i", *ids)
+    args.output.write_bytes(data)
+    tokenizer_file = args.checkpoint / "tokenizer.json"
+    manifest = {"model_type": family, "vocab_size": n, "rules": cnt,
+                "mask_sha256": hashlib.sha256(data).hexdigest(),
+                "tokenizer_sha256": hashlib.sha256(tokenizer_file.read_bytes()).hexdigest() if tokenizer_file.is_file() else None}
+    args.output.with_suffix(args.output.suffix + ".json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"vocabulary {n}: {len(ids)} masked — multi-ideograph {cnt['han']}, with kana {cnt['kana']} → {args.output}")
 
 
 if __name__ == "__main__":

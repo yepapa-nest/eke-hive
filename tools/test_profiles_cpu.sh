@@ -14,6 +14,7 @@ mk DeepSeek-V4.1-Flash deepseek_v41
 mk GLM-5.3-Flash-NVFP4 glm5_next
 mk Qwen3.8-Flash-Next-NVFP4 qwen4_exp
 mk Qwen3.8-27B-NVFP4 qwen3_5
+mk Hy4-flash-FP8 hy_v4_flash
 fails=0 n=0
 # run a dry-run with a clean HIVE_* environment plus the given assignments; output in $OUT, status in $RC
 run() {
@@ -136,6 +137,27 @@ run HIVE_MODEL=ds HIVE_VRAM_GB=40
 check "bad size rc" "$RC" 1
 run HIVE_MODEL=fn
 check "default size" "$(val HIVE_PROFILE_NAME)" fn-96
+# 8. hy4 GPU profiles (96 / 72 / 48 / 32 / 24 / 16 GB)
+for gb in 96 72 48 32 24 16; do
+  c=hy4-$gb
+  run HIVE_MODEL=hy4 HIVE_VRAM_GB=$gb
+  check "$c rc" "$RC" 0
+  check "$c profile" "$(val HIVE_PROFILE_NAME)" "$c"
+  check "$c family" "$(val HIVE_MODEL_FAMILY)" hy4
+  check "$c ckpt" "$(val HIVE_CKPT)" "$T/models/Hy4-flash-FP8"
+  check "$c gpu" "$(val HIVE_GPU)" 0
+  if [ "$gb" = 96 ]; then check "$c limit" "$(val HIVE_VRAM_LIMIT_MB)" ""
+  else check "$c limit" "$(val HIVE_VRAM_LIMIT_MB)" $((gb * 1024)); fi
+  has "$c daemon" "daemon: engine/build/hived_hy4( |$)"
+done
+run HIVE_MODEL=hy4 HIVE_VRAM_GB=96
+check "hy4-96 mxfp4" "$(val HIVE_HY4_EXPERTS_MXFP4)" 1
+check "hy4-96 kv" "$(val HIVE_HY4_KV_COMPRESS)" fp4
+check "hy4-96 ctx" "$(val HIVE_MAX_CTX)" 1048576
+check "hy4-96 fused3" "$(val HIVE_DECODE_FUSED3)" 1
+run HIVE_MODEL=hy4 HIVE_VRAM_GB=16
+check "hy4-16 mtp off" "$(val HIVE_HY4_MTP_K)" 0
+check "hy4-16 batch" "$(val HIVE_MAX_BATCH)" 1
 
 echo "test_profiles_cpu: $((n - fails))/$n passed"
 [ "$fails" = 0 ]

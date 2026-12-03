@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The Eke Hive Authors
-"""Han / kana leakage of Korean answers (the FN answer-span filter, docs/qwen.md): a fixed set of Korean free-response prompts (109 topics ×
+"""Han / kana leakage of Korean answers (Qwen and Hy4 opt-in answer-span filters): a fixed set of Korean free-response prompts (109 topics ×
 8 forms, seed-shuffled), sampled (default temperature 0.6 · top_p 0.95 · top_k 20, fixed seeds), with the
 filter off and on (or several penalties Δ: --modes off,inf,3,5,8). Counts per run: Han characters and kana characters in the answers, answers with a Han word (a run of ≥ 2 ideographs not
-inside parentheses — 개항(開港) is an annotation, not a leak), answers with any kana, and output tokens.
+inside parentheses, where ideographs may be intentional annotations), answers with any kana, and output tokens.
 
     python3 tools/hanja_eval.py --base http://127.0.0.1:8431 --out hanja.json [--n 400] [--conc 8] [--thinking-share 0.25]
 """
@@ -16,21 +16,21 @@ RE_HAN, RE_KANA = re.compile(f"[{HAN}]"), re.compile(f"[{KANA}]")
 RE_HAN_WORD = re.compile(f"[{HAN}]{{2,}}")
 RE_PAREN = re.compile(r"\([^()]*\)|（[^（）]*）")
 
-TOPICS = ["조선 시대의 과거 제도", "한국의 김치 문화", "반도체 공정", "기후 변화와 해수면 상승", "주식과 채권의 차이", "고려청자", "한글 창제",
-          "임진왜란", "개항과 근대화", "인공지능 윤리", "양자 컴퓨터", "광합성", "블록체인", "한국 전쟁", "세종대왕의 업적", "불교의 전래",
-          "유교 사상", "실학", "동학 농민 운동", "삼국 통일", "훈민정음", "백제 문화", "신라 금관", "한옥 구조", "온돌", "판소리", "탈춤",
-          "태권도의 역사", "한국 경제 성장", "새마을 운동", "IMF 외환 위기", "K-팝의 세계화", "드라마 수출", "전기차 배터리", "수소 에너지",
-          "원자력 발전", "미세먼지", "저출산 문제", "고령화 사회", "부동산 정책", "금리와 물가", "환율 변동", "무역 수지", "스마트폰 산업",
-          "조선업", "자동차 산업", "철강 산업", "농업 기술", "해양 생태계", "독도", "제주도 화산 지형", "백두산", "한강의 역사", "서울의 궁궐",
-          "경주 역사 지구", "한국의 사찰", "한방 의학", "침술", "인삼", "발효 음식", "장 담그기", "한국어 높임법", "사자성어의 뜻", "한자어와 고유어",
-          "맞춤법", "띄어쓰기", "외래어 표기법", "문학의 갈래", "시조", "가사 문학", "현대 소설", "근대 신문", "독립운동", "임시 정부",
-          "헌법의 기본 원리", "삼권 분립", "선거 제도", "지방 자치", "형법과 민법", "계약서 작성", "근로기준법", "세금 신고", "건강 보험",
-          "국민연금", "운동과 건강", "수면 위생", "스트레스 관리", "영양소", "백신의 원리", "항생제 내성", "유전자 가위", "뇌과학", "우주 탐사",
-          "블랙홀", "상대성 이론", "열역학", "전자기학", "화학 결합", "산과 염기", "미적분", "확률과 통계", "알고리즘", "데이터베이스", "운영체제",
-          "네트워크 프로토콜", "보안과 암호", "클라우드 컴퓨팅", "프로그래밍 언어", "소프트웨어 테스트", "프로젝트 관리", "회의 진행", "보고서 작성"]
-FORMS = ["{t}에 대해 초등학생도 이해할 수 있게 설명해 줘.", "{t}의 핵심을 다섯 문장으로 요약해 줘.", "{t}의 장점과 한계를 각각 세 가지씩 알려 줘.",
-         "{t}와 관련된 역사적 배경을 설명해 줘.", "{t}에 관한 짧은 수필을 써 줘.", "{t}를 처음 공부하는 사람에게 추천할 학습 순서를 알려 줘.",
-         "{t}에 대해 자주 하는 오해 세 가지와 바로잡는 설명을 써 줘.", "{t}에 관해 친구에게 보내는 메시지처럼 편하게 설명해 줘."]
+TOPICS = ["\uc870\uc120 \uc2dc\ub300\uc758 \uacfc\uac70 \uc81c\ub3c4", "\ud55c\uad6d\uc758 \uae40\uce58 \ubb38\ud654", "\ubc18\ub3c4\uccb4 \uacf5\uc815", "\uae30\ud6c4 \ubcc0\ud654\uc640 \ud574\uc218\uba74 \uc0c1\uc2b9", "\uc8fc\uc2dd\uacfc \ucc44\uad8c\uc758 \ucc28\uc774", "\uace0\ub824\uccad\uc790", "\ud55c\uae00 \ucc3d\uc81c",
+          "\uc784\uc9c4\uc65c\ub780", "\uac1c\ud56d\uacfc \uadfc\ub300\ud654", "\uc778\uacf5\uc9c0\ub2a5 \uc724\ub9ac", "\uc591\uc790 \ucef4\ud4e8\ud130", "\uad11\ud569\uc131", "\ube14\ub85d\uccb4\uc778", "\ud55c\uad6d \uc804\uc7c1", "\uc138\uc885\ub300\uc655\uc758 \uc5c5\uc801", "\ubd88\uad50\uc758 \uc804\ub798",
+          "\uc720\uad50 \uc0ac\uc0c1", "\uc2e4\ud559", "\ub3d9\ud559 \ub18d\ubbfc \uc6b4\ub3d9", "\uc0bc\uad6d \ud1b5\uc77c", "\ud6c8\ubbfc\uc815\uc74c", "\ubc31\uc81c \ubb38\ud654", "\uc2e0\ub77c \uae08\uad00", "\ud55c\uc625 \uad6c\uc870", "\uc628\ub3cc", "\ud310\uc18c\ub9ac", "\ud0c8\ucda4",
+          "\ud0dc\uad8c\ub3c4\uc758 \uc5ed\uc0ac", "\ud55c\uad6d \uacbd\uc81c \uc131\uc7a5", "\uc0c8\ub9c8\uc744 \uc6b4\ub3d9", "IMF \uc678\ud658 \uc704\uae30", "K-\ud31d\uc758 \uc138\uacc4\ud654", "\ub4dc\ub77c\ub9c8 \uc218\ucd9c", "\uc804\uae30\ucc28 \ubc30\ud130\ub9ac", "\uc218\uc18c \uc5d0\ub108\uc9c0",
+          "\uc6d0\uc790\ub825 \ubc1c\uc804", "\ubbf8\uc138\uba3c\uc9c0", "\uc800\ucd9c\uc0b0 \ubb38\uc81c", "\uace0\ub839\ud654 \uc0ac\ud68c", "\ubd80\ub3d9\uc0b0 \uc815\ucc45", "\uae08\ub9ac\uc640 \ubb3c\uac00", "\ud658\uc728 \ubcc0\ub3d9", "\ubb34\uc5ed \uc218\uc9c0", "\uc2a4\ub9c8\ud2b8\ud3f0 \uc0b0\uc5c5",
+          "\uc870\uc120\uc5c5", "\uc790\ub3d9\ucc28 \uc0b0\uc5c5", "\ucca0\uac15 \uc0b0\uc5c5", "\ub18d\uc5c5 \uae30\uc220", "\ud574\uc591 \uc0dd\ud0dc\uacc4", "\ub3c5\ub3c4", "\uc81c\uc8fc\ub3c4 \ud654\uc0b0 \uc9c0\ud615", "\ubc31\ub450\uc0b0", "\ud55c\uac15\uc758 \uc5ed\uc0ac", "\uc11c\uc6b8\uc758 \uad81\uad90",
+          "\uacbd\uc8fc \uc5ed\uc0ac \uc9c0\uad6c", "\ud55c\uad6d\uc758 \uc0ac\ucc30", "\ud55c\ubc29 \uc758\ud559", "\uce68\uc220", "\uc778\uc0bc", "\ubc1c\ud6a8 \uc74c\uc2dd", "\uc7a5 \ub2f4\uadf8\uae30", "\ud55c\uad6d\uc5b4 \ub192\uc784\ubc95", "\uc0ac\uc790\uc131\uc5b4\uc758 \ub73b", "\ud55c\uc790\uc5b4\uc640 \uace0\uc720\uc5b4",
+          "\ub9de\ucda4\ubc95", "\ub744\uc5b4\uc4f0\uae30", "\uc678\ub798\uc5b4 \ud45c\uae30\ubc95", "\ubb38\ud559\uc758 \uac08\ub798", "\uc2dc\uc870", "\uac00\uc0ac \ubb38\ud559", "\ud604\ub300 \uc18c\uc124", "\uadfc\ub300 \uc2e0\ubb38", "\ub3c5\ub9bd\uc6b4\ub3d9", "\uc784\uc2dc \uc815\ubd80",
+          "\ud5cc\ubc95\uc758 \uae30\ubcf8 \uc6d0\ub9ac", "\uc0bc\uad8c \ubd84\ub9bd", "\uc120\uac70 \uc81c\ub3c4", "\uc9c0\ubc29 \uc790\uce58", "\ud615\ubc95\uacfc \ubbfc\ubc95", "\uacc4\uc57d\uc11c \uc791\uc131", "\uadfc\ub85c\uae30\uc900\ubc95", "\uc138\uae08 \uc2e0\uace0", "\uac74\uac15 \ubcf4\ud5d8",
+          "\uad6d\ubbfc\uc5f0\uae08", "\uc6b4\ub3d9\uacfc \uac74\uac15", "\uc218\uba74 \uc704\uc0dd", "\uc2a4\ud2b8\ub808\uc2a4 \uad00\ub9ac", "\uc601\uc591\uc18c", "\ubc31\uc2e0\uc758 \uc6d0\ub9ac", "\ud56d\uc0dd\uc81c \ub0b4\uc131", "\uc720\uc804\uc790 \uac00\uc704", "\ub1cc\uacfc\ud559", "\uc6b0\uc8fc \ud0d0\uc0ac",
+          "\ube14\ub799\ud640", "\uc0c1\ub300\uc131 \uc774\ub860", "\uc5f4\uc5ed\ud559", "\uc804\uc790\uae30\ud559", "\ud654\ud559 \uacb0\ud569", "\uc0b0\uacfc \uc5fc\uae30", "\ubbf8\uc801\ubd84", "\ud655\ub960\uacfc \ud1b5\uacc4", "\uc54c\uace0\ub9ac\uc998", "\ub370\uc774\ud130\ubca0\uc774\uc2a4", "\uc6b4\uc601\uccb4\uc81c",
+          "\ub124\ud2b8\uc6cc\ud06c \ud504\ub85c\ud1a0\ucf5c", "\ubcf4\uc548\uacfc \uc554\ud638", "\ud074\ub77c\uc6b0\ub4dc \ucef4\ud4e8\ud305", "\ud504\ub85c\uadf8\ub798\ubc0d \uc5b8\uc5b4", "\uc18c\ud504\ud2b8\uc6e8\uc5b4 \ud14c\uc2a4\ud2b8", "\ud504\ub85c\uc81d\ud2b8 \uad00\ub9ac", "\ud68c\uc758 \uc9c4\ud589", "\ubcf4\uace0\uc11c \uc791\uc131"]
+FORMS = ["{t}\uc5d0 \ub300\ud574 \ucd08\ub4f1\ud559\uc0dd\ub3c4 \uc774\ud574\ud560 \uc218 \uc788\uac8c \uc124\uba85\ud574 \uc918.", "{t}\uc758 \ud575\uc2ec\uc744 \ub2e4\uc12f \ubb38\uc7a5\uc73c\ub85c \uc694\uc57d\ud574 \uc918.", "{t}\uc758 \uc7a5\uc810\uacfc \ud55c\uacc4\ub97c \uac01\uac01 \uc138 \uac00\uc9c0\uc529 \uc54c\ub824 \uc918.",
+         "{t}\uc640 \uad00\ub828\ub41c \uc5ed\uc0ac\uc801 \ubc30\uacbd\uc744 \uc124\uba85\ud574 \uc918.", "{t}\uc5d0 \uad00\ud55c \uc9e7\uc740 \uc218\ud544\uc744 \uc368 \uc918.", "{t}\ub97c \ucc98\uc74c \uacf5\ubd80\ud558\ub294 \uc0ac\ub78c\uc5d0\uac8c \ucd94\ucc9c\ud560 \ud559\uc2b5 \uc21c\uc11c\ub97c \uc54c\ub824 \uc918.",
+         "{t}\uc5d0 \ub300\ud574 \uc790\uc8fc \ud558\ub294 \uc624\ud574 \uc138 \uac00\uc9c0\uc640 \ubc14\ub85c\uc7a1\ub294 \uc124\uba85\uc744 \uc368 \uc918.", "{t}\uc5d0 \uad00\ud574 \uce5c\uad6c\uc5d0\uac8c \ubcf4\ub0b4\ub294 \uba54\uc2dc\uc9c0\ucc98\ub7fc \ud3b8\ud558\uac8c \uc124\uba85\ud574 \uc918."]
 
 
 def prompts(n, seed=20261031):
@@ -53,7 +53,7 @@ def run_one(base, p, i, filt, thinking, a):
             r = json.load(urllib.request.urlopen(req, timeout=900))
             m = r["choices"][0]["message"]
             return {"i": i, "thinking": thinking, "content": m.get("content") or "", "reasoning": m.get("reasoning_content") or "",
-                    "tokens": r["usage"]["completion_tokens"]}
+                    "tokens": r["usage"]["completion_tokens"], "hanja_filter_served": r.get("hanja_filter_served")}
         except Exception as e:  # noqa: BLE001
             err = str(e)
             time.sleep(2)

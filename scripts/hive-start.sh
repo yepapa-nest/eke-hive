@@ -62,7 +62,7 @@ case "${HIVE_DRY_RUN:-}" in ""|0) ;; *) dry_run=1 ;; esac
 if [ "$dry_run" = 1 ]; then  # resolved settings and the command line only (HIVE_DRY_RUN — tools/test_profiles_cpu.sh)
   bin=$HIVE_DAEMON_BIN
   [ "${HIVE_GPU:-0}" = none ] && bin=$(hive_cpu_daemon "$HIVE_DAEMON_BIN")
-  [ "$HIVE_MODEL_FAMILY" = glm ] && { : "${HIVE_CACHE_FIT:=1}"; export HIVE_CACHE_FIT; }
+  case "$HIVE_MODEL_FAMILY" in glm|hy4) : "${HIVE_CACHE_FIT:=1}"; export HIVE_CACHE_FIT ;; esac
   echo "[dry-run] resolved environment:"
   compgen -e | grep '^HIVE_' | sort | while read -r v; do echo "  $v=${!v}"; done
   echo "[dry-run] daemon: engine/$BUILD/${bin:-?}$([ -x "$HIVE_ROOT/engine/$BUILD/$bin" ] || echo " (not built)") · gpu ${HIVE_GPU:-0}"
@@ -84,6 +84,9 @@ if [ "$HIVE_MODEL_FAMILY" = glm ]; then
     [ -f "$HIVE_GLM_DFLASH2_DIR/config.json" ] || { echo "HIVE_GLM_DFLASH2_DIR=$HIVE_GLM_DFLASH2_DIR has no config.json" >&2; exit 1; }
     FAMILY_MOUNTS+=(-v "$HIVE_GLM_DFLASH2_DIR":"$HIVE_GLM_DFLASH2_DIR":ro)
   fi
+fi
+if [ "$HIVE_MODEL_FAMILY" = hy4 ]; then
+  : "${HIVE_CACHE_FIT:=1}"; export HIVE_CACHE_FIT
 fi
 if [ "${HIVE_MODEL_FAMILY:-}" = q27 ] && [ -n "${HIVE_Q27_DFLASH:-}" ] && [ "$HIVE_Q27_DFLASH" != 0 ]; then   # DFlash2 drafter, read-only at the same path
   [ -f "$HIVE_Q27_DFLASH/model.safetensors" ] || { echo "HIVE_Q27_DFLASH=$HIVE_Q27_DFLASH has no model.safetensors" >&2; exit 1; }
@@ -119,6 +122,7 @@ if [ "${free_mb:-0}" -lt "$need_mb" ]; then
 fi
 
 mkdir -p "$HIVE_STATE_DIR/logs"
+# Only DeepSeek needs a prebuilt /out/engram directory; Hy4 loads its Engram tables directly from checkpoint safetensors.
 [ "$HIVE_MODEL_FAMILY" != deepseek ] || [ -d "$HIVE_STATE_DIR/engram" ] || { echo "$HIVE_STATE_DIR/engram missing — run scripts/prepare.sh first" >&2; exit 1; }
 docker rm -f "$HIVE_CONTAINER" >/dev/null 2>&1
 # HIVE_START_WAIT_OTHERS=0: other families' daemons may stay alive beside this one (e.g. one asleep, or two models sharing the card
@@ -137,7 +141,7 @@ for i in $(seq 1 120); do
   # CPU only: another family's GPU daemon may keep running beside this one — wait only for a previous CPU daemon and for the RAM.
   if [ "${HIVE_GPU:-0}" = none ]; then
     if ! pgrep -x hived_qwen_cpu >/dev/null && ! pgrep -x hived_q27_cpu >/dev/null && ! pgrep -x hived_glm_cpu >/dev/null && ! pgrep -x hived_ds_cpu >/dev/null && [ "$avail_kb" -ge "$need_kb" ]; then break; fi
-  elif { [ "${HIVE_START_WAIT_OTHERS:-1}" = 0 ] || { ! pgrep -x hived >/dev/null && ! pgrep -x hived_glm >/dev/null && ! pgrep -x hived_qwen >/dev/null && ! pgrep -x hived_qwen_cpu >/dev/null && ! pgrep -x hived_q27 >/dev/null && ! pgrep -x hived_q27_cpu >/dev/null; }; } && [ "$avail_kb" -ge "$need_kb" ]; then break; fi
+  elif { [ "${HIVE_START_WAIT_OTHERS:-1}" = 0 ] || { ! pgrep -x hived >/dev/null && ! pgrep -x hived_glm >/dev/null && ! pgrep -x hived_qwen >/dev/null && ! pgrep -x hived_qwen_cpu >/dev/null && ! pgrep -x hived_q27 >/dev/null && ! pgrep -x hived_q27_cpu >/dev/null && ! pgrep -x hived_hy4 >/dev/null; }; } && [ "$avail_kb" -ge "$need_kb" ]; then break; fi
   [ "$i" -eq 1 ] && echo "waiting for the previous hived to exit and free RAM (MemAvailable $((avail_kb / 1024 / 1024)) GiB)..."
   sleep 5
 done

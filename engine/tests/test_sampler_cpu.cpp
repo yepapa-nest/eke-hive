@@ -160,6 +160,13 @@ static void test_sample_paths() {
     const Cands c = make_cands(l, 1024, 0.f);
     const int am = (int)(std::max_element(l.begin(), l.end()) - l.begin());
     EXPECT(sample(l, 0.f, 0.95f, 0, 0.f, rng) == am && sample_cands(c, l, 0.f, 0.95f, 0, 0.f, rng) == am, "temperature 0 must be argmax");
+    // Hy4's greedy extraction has no candidate arrays or full-logit row.
+    Cands only_argmax;
+    only_argmax.valid = true; only_argmax.argmax = am;
+    const auto before = rng;
+    EXPECT(sample_cands(only_argmax, nullptr, 0, 0.f, 0.95f, 20, 0.1f, rng) == am,
+           "argmax-only candidates must work without logits or top-k arrays");
+    EXPECT(rng == before, "greedy candidate sampling must not consume random numbers");
   }
 }
 
