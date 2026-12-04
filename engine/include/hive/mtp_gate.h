@@ -246,6 +246,35 @@ struct Gate {
     }
     return k;
   }
+  // Staged drafting (hived asks after each stage of the draft chain; no state is written): with the first nd drafts made, can a further
+  //   draft change what choose_k returns? Yes when a longer prefix could still win — its rate bounded from above by taking every later
+  //   draft as accepted for sure, E ≤ e(nd) + chain·(j − nd) for j drafts, against the best rate among the prefixes already made (choose_k
+  //   takes the best of all prefixes, and the measured cost table need not rise evenly) — or when the rule takes all nd drafts and the
+  //   next larger verify slot is due for its re-measurement (choose_k's last rule needs draft nd for it; without this a slot measured once
+  //   too high would never be measured again and k would stay ≤ nd). A draft below conf_min ends the chain as in choose_k. The drafts are
+  //   the same tokens as in one chain of max_k steps; stopping here only saves steps choose_k would not have verified.
+  bool wants_more(bool sampled, const float* conf, int nd, int max_k, float conf_min, int remaining) const {
+    if (nd < 1 || nd >= max_k || nd >= remaining || nd + 2 > kMaxRows) return false;
+    const double t1 = cost(1);
+    if (!(t1 > 0)) return false;
+    double best = 1.0 / t1, chain = 1.0, e = 1.0;
+    int k = 0;
+    for (int i = 0; i < nd; ++i) {
+      if (conf[i] < conf_min) return false;
+      chain *= p_accept(sampled, conf[i]);
+      e += chain;
+      const double tv = vcost(i + 2);
+      if (!(tv > 0)) return false;
+      if (e / tv > best) { best = e / tv; k = i + 1; }
+    }
+    if (k == nd && n[nd + 2] > 0 && !fresh(nd + 2) && clock - reprobe_at > kStale) return true;   // choose_k's re-measurement of slot nd + 2
+    for (int j = nd + 1; j <= max_k && j <= remaining && j + 1 <= kMaxRows; ++j) {
+      const double tv = vcost(j + 1);
+      if (!(tv > 0)) break;
+      if ((e + chain * (j - nd)) / tv > best) return true;
+    }
+    return false;
+  }
   // Is drafting worth anything at all: even if the best learned bucket's acceptance applied to every draft, E(k)/T(k+1) ≤ 1/T(1) means no (→ long pause).
   bool can_profit(bool sampled, int max_k) const {
     const double t1 = cost(1);

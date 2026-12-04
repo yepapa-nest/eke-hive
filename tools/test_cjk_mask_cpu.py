@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 The Eke Hive Authors
+"""tools/build_cjk_mask.py token classes (no tokenizer, no GPU): the unconditional list, the two context lists and the class byte the
+engine follows (engine/include/hive/token_mask.h). Walks sample sentences piece by piece the way the engine does."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from build_cjk_mask import byte_table, classify, context_class, eng_word, glue_piece, han_lead_at, other_script  # noqa: E402
+
+fails = 0
+
+
+def expect(ok, what):
+    global fails
+    if not ok:
+        fails += 1
+        print("FAIL:", what)
+
+
+def kor_listed(t):   # the "kor" list: a single-ideograph token (not on the unconditional list) or a letter of another script
+    return classify(t, single=True) == "han1" or (classify(t, single=True) is None and any(other_script(c) for c in t))
+
+
+def walk(pieces, foreign0=False):
+    """the engine's state (hive/token_mask.h State::feed and the row shifts), piece by piece: which pieces would be shifted —
+    'A' unconditional list, 'K' Korean context, 'G' right after Hangul, 'E' English word after Korean text, '.' none"""
+    kor = kor_eng = prev_h = False
+    foreign, depth, saved = foreign0, 0, (False, False, False)
+    out = []
+    for p in pieces:
+        if classify(p):
+            tag = "." if foreign else "A"
+        elif kor and kor_listed(p):
+            tag = "K"
+        elif kor_eng and eng_word(p):
+            tag = "E"
+        elif kor_eng and glue_piece(p):
+            tag = "G"
+        else:
+            tag = "."
+        out.append(tag)
+        c = context_class(p)
+        e = c & 3
+        if c & 128:
+            depth = 0
+        if c & 64 and depth > 0:
+            depth -= 1
+            if depth == 0:
+                kor, kor_eng, foreign = saved
+        if c & 32:
+            if depth == 0:
+                saved = (kor, kor_eng, foreign)
+            depth += 1
+        if e == 1:
+            kor, foreign, kor_eng = True, False, not (c & 16)
+        else:
+            if e == 2:
+                kor = kor_eng = False
+            elif e == 3:
+                kor = kor_eng = False
+                foreign = True
+            elif (c & 8) and not kor:
+                foreign = True
+            if c & 16:
+                kor_eng = False
+        prev_h = bool(c & 4)
+    return "".join(out)
+
+
+# class byte
+for t, want in (("한글", 5), ("한 ", 1), (" ", 0), (",", 0), (".", 0), ("abc", 16), ("123", 16), ("而", 8), ("漢字", 8), ("(", 34), ("\n", 130), (":", 2),
+                ("|", 2), ("→", 2), ("`", 2), ("5", 16), ("한5", 17), ("é", 16), ("に", 3), ("при", 3), ("ทำ", 3), ("다(", 34), ("(가", 37), ("(漢", 35), ("한a", 17), ("a한", 5), ("\ufffd", 0),
+                ("", 0), ("ℝ", 0), ("α", 0), ("ₙ", 0), (")", 64), (")의", 69), ("字)", 64), ("학)", 64), ("()", 2), (")(", 98), ("”", 64), ("“", 34),
+                ("'", 2), ('"', 2), ("’", 0), ("한\n", 130)):
+    expect(context_class(t) == want, f"context_class({t!r}) = {context_class(t)}, want {want}")
+expect(context_class("", han_lead=True) == 8 and context_class("다", han_lead=True) == 1 and context_class("(", han_lead=True) == 35, "context_class: ideograph lead byte")
+# incomplete pieces: E4–E9 lead bytes begin an ideograph; Hangul lead bytes, complete characters and continuation bytes do not
+expect(han_lead_at("漢".encode()[:1]) == 0 and han_lead_at("漢".encode()[:2]) == 0 and han_lead_at("다".encode() + "漢".encode()[:1]) == 3, "han_lead_at: ideograph lead")
+expect(han_lead_at("한".encode()[:2]) == -1 and han_lead_at("漢".encode()) == -1 and han_lead_at("漢".encode()[1:]) == -1 and han_lead_at(b"a") == -1 and han_lead_at("あ".encode()[:1]) == -1, "han_lead_at: others")
+tb = byte_table()
+expect(len(tb) == 256 and tb["a"] == 0x61 and tb["Ġ"] == 0x20 and sorted(tb.values()) == list(range(256)), "byte_table: the byte-level BPE alphabet")
+# letters of formulas, units, Greek, jamo, full-width forms are not another script; Cyrillic, Thai, Arabic, Devanagari, Hebrew are
+expect(not any(other_script(c) for c in "ℝℕℤℚℂℓₙᵢⁿ𝑥αβπΩㄱㅏＡa1é한漢あ"), "other_script: formula / Greek / jamo / Latin letters")
+expect(all(other_script(c) for c in "пЖทअعש"), "other_script: Cyrillic, Thai, Devanagari, Arabic, Hebrew")
+# glue pieces: Latin word pieces; single letters, capitals, digits, pieces with a leading space are not
+expect(all(glue_piece(t) for t in ("staging", "didn", "report", "Within", "https", "-simple", ".help", "_special", "/weather", ",museum", "/qu", "_ne", "período")), "glue_piece: word pieces")
+expect(not any(glue_piece(t) for t in ("C", "SE", "S24", "n", "k", " staging", "i", "GB", "24", "한", "é", "pdf", "txt", "com", ".pdf", ".com", ".kr", ".py", "-x", ".Help", "..help", "- simple", "한글", "漢字")), "glue_piece: left alone")
+# English words after Korean text: lowercase, leading space, three letters or more
+expect(all(eng_word(t) for t in (" basically", " later", " yesterday", " while", " git", " yester", " período", " política", " nguyên", " café")), "eng_word: words")
+expect(all(eng_word(t) for t in (" However", " Nobody", " Perhaps", " Basically", " Interesting", " Information", " Beautiful", " Technically", " Movement")), "eng_word: capitals that are not names")
+expect(not any(eng_word(t) for t in ("later", " Python", " Galaxy", " Apple", " Google", " Samsung", " Tesla", " Korea", " Montesquieu", " Beijing", " Hawking", " Will", " May",
+                                     " I", " API", " iPhone", " kg", " cm", " ls", " kcal", " rpm", " v2", " e-mail", " 한", " ", " Dream", " Music")), "eng_word: left alone")
+# sentences, piece by piece
+for pieces, want in ((["체", "계를", "习", "得", "하기"], "..KK."),                       # an ideograph inside a Korean word, and the one after it
+                     (["손", "놀림을", " continued", "而", "而", "而"], "..EKKK"),          # an English word, then a run of ideographs: all shifted
+                     (["선포", "되었다", ".", "崔", "泓"], "...KK"),                        # a sentence end keeps the context
+                     (["무명", "(", "無", "名", ")", "으로"], "......"),                   # a reading in parentheses: single ideographs
+                     (["유교", "(", "儒敎", ")", "의", " 儒敎"], "..A..A"),                 # a reading pays where it begins; back in Korean text again
+                     (["노비", "(", "贱民", ")", "制度", "的", " 유지"], "..A.AK."),          # after the closing bracket: the Korean sentence again
+                     (["學", "(", "배울", " 학", ")", " 校", "(", "학교", ")"], "........."),  # … or the passage the bracket was opened in
+                     (["선조", "(", "宣祖", ")", "**", ":", "战时"], "..A...A"),             # a colon after the reading: outside the Korean context
+                     (["조운", "(", "\n", "漕", ")", "制"], "......"),                    # a line break drops the bracket
+                     (["번역", ":", "\n", "我是", "韩国", "人", "。"], "...A..."),          # a translated passage pays once
+                     (["답", ":", " ", "こんにちは", "、", "元気", "ですか"], "...A..."),      # a Japanese answer pays once
+                     (["こんにちは", "、", "元気", "ですか", "\n", "はい"], "A....."),        # … from its first token
+                     (["엔지니어", "として", "勤", "めて"], ".A.."),                         # kana after Hangul: pays, then the passage goes on
+                     (["|", " 정말", " |", " 本", " |"], "....."),                        # a table cell
+                     (["좋네요", " →", " 今", "日"], "...."),                              # after an arrow
+                     (["시간", "staging", "이"], ".G."),                                  # a Latin word glued to Hangul
+                     (["생각보다", "-simple", "한"], ".G."),                               # … with a hyphen, a period, an underscore, a slash between
+                     (["아마", ".", "help", "가"], "..G."),
+                     (["왜", "_", "special", "한지"], "..G."),
+                     (["제주도는", "/weather", "가"], ".G."),
+                     (["보고서", ".pdf", " 파일"], "..."),                                 # a file extension
+                     (["보고서", ".", "pdf", " 파일"], "...."),
+                     (["무게는", " 5", "kg", ",", " 길이", " 30", "cm"], "......."),        # a unit after a number
+                     (["전문가도", " Nobody", " 모른다"], ".E."),                           # a capital that is not a name
+                     (["했습니다", ".", " However", " 이것은"], "..E."),
+                     (["저는", " Python", " 과", " Galaxy", " 를"], "....."),              # names
+                     (["준항성", "/qu", "asar", "의"], ".G.."),
+                     (["표현한", " nguyên", "형"], ".E."),
+                     (["총", " 3", " items"], "..."),                                     # (a number ends the context: the word after it is not shifted)
+                     (["명령은", " `", "git", " status", "`", " 입니다"], "......"),        # a code span is not Korean prose
+                     (["핵심은", " **", "attention", "**", " 입니다"], "..G.."),            # emphasis marks keep the context
+                     (["남아", " didn", "'t", " 네요"], ".E.."),                          # an English word after Korean text
+                     (["정책이", " later", " 부동산"], ".E."),
+                     (["명령은", " git", " status", " 입니다"], ".E.."),                   # the first word pays, the words after it do not
+                     (["영어로", " I", " am", " a", " student"], "....."),                # a capital begins the passage: nothing pays
+                     (["무게는", " 300", " kcal", ",", " 5", " kg"], "......"),            # units
+                     (["비타민", "C", "와", " 갤럭시", "S", "24"], "......"),               # product names
+                     (["러시아어로", " ", "При", "вет"], "..K."),                          # a foreign word: its first piece only
+                     (["실수", " ", "ℝ", "에서"], "....")):                               # a formula letter
+    got = walk(pieces)
+    expect(got == want, f"walk({''.join(pieces)!r}) = {got}, want {want}")
+# a request that begins in a foreign passage ("mask_foreign_start"): nothing pays until the first Hangul syllable
+expect(walk(["我是", "韩国", "人", "。", "\n", "你好"], foreign0=True) == "......", "walk: a Chinese answer from its first token")
+expect(walk(["こんにちは", "、", "元気", "ですか"], foreign0=True) == "....", "walk: a Japanese answer from its first token")
+expect(walk(["我是", "\n", "번역", ":", " 我是"], foreign0=True) == "....A", "walk: Hangul ends the passage the answer began in")
+if fails:
+    print(f"test_cjk_mask_cpu: {fails} failure(s)")
+    sys.exit(1)
+print("test_cjk_mask_cpu: passed")

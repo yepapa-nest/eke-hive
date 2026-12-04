@@ -436,6 +436,22 @@ def hanja_filter_mode(body: dict, headers) -> tuple:
     return ("off", "default")
 
 
+_HANJA_CJK = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_HANJA_HANGUL = re.compile("[\uac00-\ud7a3]")
+
+
+def hanja_foreign_start(messages) -> bool:
+    """The last user message holds ideographs or kana and no Hangul syllable: the answer is expected in that language, so the filter's
+    state starts inside a foreign passage (engine/include/hive/token_mask.h) — the first Chinese / Japanese token does not pay the shift.
+    A message with Hangul, or with Latin text only, starts as before."""
+    for m in reversed(messages if isinstance(messages, list) else []):
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            text = c if isinstance(c, str) else " ".join(p.get("text", "") for p in c if isinstance(p, dict) and isinstance(p.get("text"), str)) if isinstance(c, list) else ""
+            return bool(_HANJA_CJK.search(text)) and not _HANJA_HANGUL.search(text)
+    return False
+
+
 def hanja_filter_wanted(body: dict, headers) -> bool:
     return hanja_filter_mode(body, headers)[0] == "on"
 
@@ -4288,7 +4304,10 @@ async def chat(request: Request):
     hanja_mode = hanja_filter_mode(body, getattr(request, "headers", None))
     if hanja_mode[0] == "on":
         t_start, t_end = think_token_ids()
+        kw_h = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
+        ctx_off = _flag(body.get("hanja_context", kw_h.get("hanja_context"))) is False   # "hanja_context": false = the unconditional list only
         sampling.update({"token_mask": True, **({"mask_penalty": hanja_mode[1]} if math.isfinite(hanja_mode[1]) else {}),
+                         **({"mask_context": False} if ctx_off else {}), **({"mask_foreign_start": True} if hanja_foreign_start(messages) else {}),
                          **({"mask_think_end": t_end, "mask_in_think": think_open_at_end(ids, t_start)} if t_end is not None else {}),
                          **({"mask_think_start": t_start} if t_start is not None else {})})
     allowed_names = allowed_tool_names(body, tools, messages)

@@ -618,6 +618,55 @@ int main() {
     EXPECT(parse_prior("0.34,0.49,0.69,0.87,0.95,0.97,0.98,0.98", b.prior) && b.choose_k(true, mid, 1, 5, -1.f, 100) == 1, "DeepSeek prior: mid-confidence draft verified");
     fprintf(stderr, "[R5 HIVE_MTP_PRIOR] parse rule + mid-confidence decision: built-in 0 · DeepSeek prior 1\n");
   }
+  // (R6) staged drafting (wants_more): drafts made in stages — the first `stage` at once, then one more while wants_more — against the whole
+  //   block, on two gates with the same history (measured cells on a line or scattered, some gone stale, acceptance learned). The staged
+  //   chain is a prefix of the same drafts; choose_k must return the same k on it, including its re-measurement of a stale larger slot
+  //   (a slot measured too high once: without that rule in wants_more the chain stops below it and the slot is never measured again), and
+  //   wants_more writes no state.
+  {
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<float> U(-2.f, 9.f);
+    long same = 0, total = 0, made = 0, block = 0, reprobes = 0;
+    for (int it = 0; it < 12000; ++it) {
+      const int kind = it % 3;   // 0 = every verify cell on a line · 1 = scattered cells · 2 = line with one inflated cell gone stale
+      const double t1 = 4 + (rng() % 100) / 10.0, slope = 0.2 + (rng() % 150) / 100.0;
+      const bool smp = rng() % 2;
+      float c5[5] = {U(rng), U(rng), U(rng), U(rng), U(rng)};
+      const int n_obs = 1 + rng() % 5, n_hit = rng() % 2;
+      const int which1 = 2 + rng() % 6, which2 = 2 + rng() % 6, bad = 3 + rng() % 4;
+      const double f1 = 1 + (rng() % 200) / 100.0, f2 = 1 + (rng() % 200) / 100.0, fbad = 1.5 + (rng() % 300) / 100.0;
+      auto make = [&] {
+        Gate g;
+        if (kind == 2) {   // the inflated cell first, then kStale + 1 decisions later the others (fresh)
+          g.observe_step(bad, (t1 + slope * (bad - 1)) * fbad);
+          for (long i = 0; i <= kStale; ++i) g.tick();
+        }
+        g.observe_step(1, t1);
+        if (kind == 0) { for (int m = 2; m <= kMaxRows; ++m) g.observe_step(m, t1 + slope * (m - 1)); }
+        else if (kind == 1) { g.observe_step(which1, t1 * f1); g.observe_step(which2, t1 * f2); }
+        else { for (int m = 2; m <= kMaxRows; ++m) if (m != bad) g.observe_step(m, t1 + slope * (m - 1)); }
+        g.observe_accept(smp, c5, n_obs, n_hit);
+        return g;
+      };
+      const int B = 4, max_k = 1 + rng() % 5, remaining = 1 + rng() % 8, stage = 1 + rng() % 3;
+      const float cmin = (rng() % 4) ? -1.f : 2.f;
+      std::vector<float> conf(B); for (auto& c : conf) c = kind == 2 ? 6.f + U(rng) * 0.2f : U(rng);
+      Gate full = make(), st = make();
+      const int k_main = brute_k(full, smp, conf, max_k, cmin, remaining);
+      const int k_full = full.choose_k(smp, conf.data(), B, max_k, cmin, remaining);
+      reprobes += k_full > k_main;
+      int nd = std::min(stage, B);
+      const int top = std::min(B, max_k);
+      if (!(stage < top)) nd = B;   // hived: no staging when the first stage is the whole block
+      else while (nd < top && st.wants_more(smp, conf.data(), nd, max_k, cmin, remaining)) ++nd;
+      const int k_st = st.choose_k(smp, conf.data(), nd, max_k, cmin, remaining);
+      ++total; same += k_st == k_full; made += nd; block += B;
+      EXPECT(k_st == k_full, "staged drafts: k %d != %d of the whole block (kind %d, stage %d, drafts %d, max_k %d, remaining %d)", k_st, k_full, kind, stage, nd,
+             max_k, remaining);
+    }
+    EXPECT(reprobes > 0, "the stale-slot cases must exercise choose_k's re-measurement");
+    fprintf(stderr, "[R6 staged drafts] same k %ld of %ld (re-measurements %ld) · drafts made %ld of %ld\n", same, total, reprobes, made, block);
+  }
   if (fails) { fprintf(stderr, "test_mtp_gate_cpu: %d FAILED\n", fails); return 1; }
   fprintf(stderr, "test_mtp_gate_cpu: all passed\n");
   return 0;

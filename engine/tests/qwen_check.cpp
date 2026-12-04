@@ -261,24 +261,27 @@ int main(int argc, char** argv) {
       write_npy_f32(out + name, hf.data(), rows, HC);
     };
   }
+  // QWEN_CHECK_NODUMP=1: no per-layer dumps and no dump prefill / decode (long prompts with QWEN_CHECK_SPEC: timing only)
+  const bool nodump = getenv("QWEN_CHECK_NODUMP") && atoi(getenv("QWEN_CHECK_NODUMP")) > 0;
+  if (nodump) { eng.layer_hook = nullptr; if (eng.tail()) eng.tail()->layer_hook = nullptr; }
   std::vector<float> logits((size_t)(n_dec + 1) * V);
-  eng.prefill(s, ids.data(), T_pre, logits.data());
+  if (!nodump) eng.prefill(s, ids.data(), T_pre, logits.data());
   eng.layer_hook = nullptr;
   if (eng.tail()) eng.tail()->layer_hook = nullptr;
   int32_t tok = 0;
-  if (decode_path) {
+  if (decode_path && !nodump) {
     QwenSeq* sp1[1] = {&s};
     eng.decode(sp1, ids.data() + T - 1, 1, logits.data());
   }
   std::vector<int32_t> dec;
-  for (int i = 0; i < n_dec; ++i) {
+  for (int i = 0; i < (nodump ? 0 : n_dec); ++i) {
     const float* lr = logits.data() + (size_t)i * V;
     tok = (int32_t)(std::max_element(lr, lr + V) - lr);
     dec.push_back(tok);
     QwenSeq* sp1[1] = {&s};
     eng.decode(sp1, &tok, 1, logits.data() + (size_t)(i + 1) * V);
   }
-  write_npy_f32(out + "/logits.npy", logits.data(), n_dec + 1, V);
+  if (!nodump) write_npy_f32(out + "/logits.npy", logits.data(), n_dec + 1, V);
   FILE* f = fopen((out + "/decode.json").c_str(), "w");
   fprintf(f, "{\"prompt\": %d, \"decode\": [", T);
   for (size_t i = 0; i < dec.size(); ++i) fprintf(f, "%s%d", i ? ", " : "", dec[i]);

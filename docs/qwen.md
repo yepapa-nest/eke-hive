@@ -374,6 +374,77 @@ toward rarer ones. Thinking mode leaks more in the answer than non-thinking (S0,
 answers). Recommendation: keep S0; a client that must have no Chinese words in Korean answers can opt into the filter (it costs the ability to
 answer in Japanese / Chinese in that request).
 
+### Language-mixing filter: context rules (Qwen4-35B-A3B, 2026-12-04)
+
+The list above shifts multi-ideograph and kana tokens everywhere in the answer. Two things stayed after it on Qwen4-35B-A3B (400 Korean
+prompts, 463K characters of answers): mixing it does not list — a single ideograph in a Korean word (체계를习得하기, 로终결), an English
+word glued to or following Korean text (시간staging이, 생각보다-simple한, 정책이 later 부동산), a Cyrillic or Thai word — and a requested
+Japanese or Chinese answer falling apart mid-sentence, because every one of its tokens paid the shift. The context rules shift by where the
+output is, not only by what the token is (`hive/token_mask.h`; a soft shift like the first list — nothing is removed, nothing is replaced
+after the fact; the model writes another token at that position itself):
+
+| List (`tools/build_cjk_mask.py --context`) | Tokens (Qwen4 vocabulary) | Shifted when |
+|---|---:|---|
+| unconditional (`HIVE_QWEN_TOKEN_MASK`): ≥ 2 ideographs, kana | 53,479 | in the answer, **except inside a foreign passage** |
+| `kor` (`HIVE_QWEN_TOKEN_MASK_KOR`): single ideographs, ideograph lead bytes, other scripts | 42,393 | the output is in Korean context |
+| `glue` (`HIVE_QWEN_TOKEN_MASK_GLUE`): Latin word pieces with no leading space, also after `- . _ / , ~ ·` | 44,853 | the last letter or digit of the output is Hangul |
+| `eng` (`HIVE_QWEN_TOKEN_MASK_ENG`): lowercase English words with a leading space; with a capital only closed-class words and derivational suffixes (However, Nobody, Interesting — not Python, Galaxy) | 51,396 | the last letter or digit of the output is Hangul |
+
+The state is followed token by token from a class byte per token (`HIVE_QWEN_TOKEN_CTX`):
+
+- **Korean context** begins at a Hangul syllable and goes on through spaces, punctuation, sentence ends, Latin letters, digits and
+  ideographs (a run of ideographs that broke through stays shifted). A line break, an opening bracket or quote, a colon, an equals sign,
+  a table bar, an arrow, a backtick, kana or a letter of another script ends it — a reading, a table cell, a quoted or translated passage,
+  code may follow.
+- **A foreign passage** begins when an ideograph, kana or another script is written outside the Korean context, and lasts until the next
+  Hangul syllable: the passage pays the unconditional shift once, where it begins. A request whose last user message holds ideographs or
+  kana and no Hangul begins in one (`用中文回答…` is answered in Chinese from its first token).
+- **Brackets**: a closing bracket brings back the context its opening bracket was written in (노비(贱民)制度的 — the text after `)` is the
+  Korean sentence again). One level; a line break drops it.
+- **English**: the first word after Korean text pays; the words after it (`git status`, `I am a student`), a unit after a number (`5kg`),
+  capitals that may be names, file extensions and domain suffixes do not.
+- The shift of the three context lists is `min(Δ, 5)` whatever the request's Δ — a heuristic over the output never removes a token; the
+  unconditional list keeps Δ = ∞ as a removal. With MTP each verify row gets the flags of the state after the drafts before it.
+
+Requests: on by server default where `HIVE_HANJA_FILTER_DEFAULT=1` (`config/qwen4.env`, Δ 5); `"hanja_filter": false` turns the filter off,
+`"hanja_context": false` keeps the unconditional list only. Lists are per tokenizer (`config/fn-cjk-mask.bin` + `config/qwen-mix.*`:
+Qwen3.8-Flash-Next and Qwen4-35B-A3B have the same vocabulary; the rules are measured on Qwen4-35B-A3B only — a new model is measured
+before it is switched on).
+
+Measured (Qwen4-35B-A3B FP8, RTX PRO 6000 96 GB; the same prompts and seeds per row; "mixing characters" = ideographs and other-script
+letters of runs that begin inside a Korean sentence + letters of English words glued to or following Hangul, code spans left out;
+readings in parentheses, text after a line break / colon / table bar, and capitalized words are not counted):
+
+| | filter off | unconditional list only | with the context rules |
+|---|---:|---:|---:|
+| 400 Korean prompts (`tools/hanja_eval.py --n 400 --max-tokens 1500`, a quarter thinking): mixing characters per 10,000 | 161.4 | 95.8 | **1.1** |
+| — ideographs · other scripts · glued English · English after a space (characters) | 3,813 · 113 · 1,239 · 2,311 | 213 · 156 · 1,650 · 2,417 | 14 · 2 · 3 · 33 |
+| — answers with any mixing | 355 | 281 | 14 |
+| — answers with ≥ 10 ideographs in a row | 11 (longest 1,193) | 0 | 1 (10) |
+| 10 conversations × 10 turns (`tools/mix_multiturn.py`): per 10,000 | — | 105.7 | **0.2** |
+| 80 technical answers (`tools/mix_tech.py`): expected commands / terms present | — | 125 / 126 | 125 / 126 |
+| — code spans per answer · English after a space, per 10,000 characters | — | 16.8 · 109.6 | 17.6 · 13.3 |
+| Requested Japanese · Chinese · Han in parentheses (`tools/hanja_intent.py`, of 10; three runs) | 9 · 6 · 10 | 7–8 · 4 · 10 | 8–9 · 5 · 10 |
+| Requests where other text is the right answer (`tools/mix_legit.py`, 94) | 84 | 81 | 82 |
+| Six Japanese / Chinese requests × 6 seeds: English words in the answers | 230 | 1,001 | 259 |
+
+All of it over 710K characters of answers (the rows above, 40 long answers and three runs of the agent suites): 105.8 → 2.5 mixing
+characters per 10,000, and 103.6 → 1.0 without the technical answers (their remaining English is `push`, `merge`, `cron` written as
+plain text). What the model writes instead reads as Korean (basically → 먹는 게, concentration → 밀집, study하기 → 이해하려면 먼저,
+iterable(반복 → 반복 가능한(iterable)). Verbatim strings (`비타민C`, `파일명은report.txt`, `山이라고`; 18 sentences, greedy and sampled)
+18 / 18 with and without the rules; tool-call loops 32 / 32; the agent suites (154 items × 3 runs) 123 · 125 · 117 → 122 · 126 · 124.
+Speculative and plain decoding give the same text with the filter on (`tools/mix_specdet.py`: 104 greedy answers, 27,646 tokens, one
+request at a time — MTP against `--no-mtp` 104 / 104, as with the filter off; requests decoded in one batch are not comparable run to run).
+The three context lists cost about 1 % of single-request decode speed against the unconditional list alone (same session, alternating
+daemons: greedy c1 295.2 → 292.7 tok/s over 6 / 12 runs, thinking low 282.9 → 280.1).
+`tools/mix_audit.py` replays the state over saved answers and sorts every remaining spot into "shifted, the model still wrote it" and
+"not shifted": of the 15 spots left in the 400 answers 11 were shifted, 4 were not (a unit after a comma, two-letter first pieces).
+
+Known limits: a list item or table cell that begins with an ideograph in a Korean answer pays only the unconditional shift (the place
+where a translation or a hanja table also begins); a request written in English for a Chinese or Japanese answer still pays the shift on
+its first token; technical terms in plain text move into code spans or Korean spelling (리베이스, 머지) more often; the filter also
+runs over tool-call arguments.
+
 ## Images and video
 
 The server (`server/families/qwen.py`) resizes as the checkpoint's processor config describes (patch 16, 2×2 merge, factor 32, mean
@@ -436,6 +507,7 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
   - **32 GB** (`config/profiles/qwen4-32.env`, `30.1–31.4 GiB` VRAM, `63 GiB` RAM, `6,384/10,240 = 62.3%` VRAM experts, MTP on, 128K ctx, batch 8): c1 `150.3` · c2 `196.4` · c4 `207.2` · c8 `267.1 tok/s`, TTFT `0.26 s`, 4K/8K/17K `1.27 / 1.75 / 4.33 s`.
   - **16 GB** (`config/profiles/qwen4-16.env`, `15.1–16.1 GiB` VRAM, `62 GiB` RAM, `1,996/10,240 = 19.5%`, MTP on, 32K ctx, batch 4): c1 `53.3` · c2 `46.0` · c4 `40.3` · c8 `39.5 tok/s`, TTFT `0.63 s`, 4K/8K/17K `3.02 / 5.16 / 13.77 s`.
   - **8 GB** (`config/profiles/qwen4-8.env`, `7.8–8.5 GiB` VRAM, `59 GiB` RAM, `352/10,240 = 3.4%`, MTP off, 32K ctx, batch 1): c1 `23.9 tok/s` (Korean `25.7`), TTFT `0.75 s`, 4K/8K/17K `16.12 / 24.90 / 60.60 s`.
+- Single-request decode after the verify-rows-on-demand and staged-draft changes (same day, previous build → this build in one session; same output): greedy c1 `277.8 → 297.0 tok/s`, thinking low / high / xhigh at temperature 1.0 c1 `259.9 → 282.1` / `260.3 → 288.6` / `266.6 → 290.0`, c2–c8 unchanged within the run-to-run spread.
 - Validation: 40-layer CPU oracle `cos 0.999985..0.999998`; `SCOPE=proj` vs pure BF16 injection `mean_cos 0.999904`, `L39 0.999907`; `quality_eval.py` (6 RULER lengths 4K–100K): QA `77/80`, Code `20/20`, Tool `22/22`, Ops `20/20`, RULER `39/42`, 220K Needle PASS (`13.1 s`); `tools/image_reuse_check.py`: PASS (`0.93 s → 0.15 s` median wall, recall `68/68 = 100 %`).
 
 ## Switches of this family
@@ -489,7 +561,11 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
 | `HIVE_QWEN_BF16_GEMM_ROWS` | 17 | row threshold above which BF16 projections use native cuBLAS GEMM instead of `fn_gemv_tc` |
 | `HIVE_QWEN_MX_EXPAND` | off | FP4-Local: expand the MXFP8 dense matrices to bf16 at load instead of keeping them as stored (A/B) |
 | `HIVE_QWEN_NORM_BF16` | off | round fp32 norm weights (FP4-Local) to bf16 as the NVFP4 checkpoint stores them (A/B) |
-| `HIVE_QWEN_TOKEN_MASK` | unset | token list of the opt-in answer-span Han / kana filter (`config/fn-cjk-mask.bin`; requests ask with `hanja_filter`) |
+| `HIVE_MTP_DRAFT_STAGE` | unset (`qwen4.env`: `2`) | staged draft chain of the single-request path: this many drafts first, then one more at a time while the gate could still verify more than it has (the same draft tokens, the same k — `mtp_gate.h` `wants_more`); `0` = the whole chain at once |
+| `HIVE_VERIFY_LAZY_ROWS` | on | single-request verify steps copy no full logit rows to the host when the sampler's rule is decided by the device candidates (greedy, or 0 < `top_k` ≤ candidates, no presence penalty); a row a tool-name span needs is read by itself. `0` = copy every row as before |
+| `HIVE_QWEN_TOKEN_MASK` | unset (`qwen4.env`: `config/fn-cjk-mask.bin`) | unconditional token list of the answer-span language-mixing filter (requests: `hanja_filter`, server default `HIVE_HANJA_FILTER_DEFAULT` / `HIVE_HANJA_PENALTY_DEFAULT`) |
+| `HIVE_QWEN_TOKEN_CTX` · `HIVE_QWEN_TOKEN_MASK_KOR` · `_GLUE` · `_ENG` | unset (`qwen4.env`: `config/qwen-mix.*`) | the filter's context rules: one class byte per token and the three lists shifted inside Korean text (`tools/build_cjk_mask.py --context`); need the unconditional list; a request turns them off with `"hanja_context": false` |
+| `HIVE_QWEN_TOKEN_ENG_SHIFT` | `5` | shift cap of the English-word list (`0` = that list off) |
 
 `HIVE_GLM_NUMA_SPLIT`, `HIVE_GLM_SPIN_US`, `HIVE_GLM_PROMOTE` and the prefill switches of `GlmExperts` (`HIVE_GLM_PREFILL_CPU`,
 `HIVE_GLM_PREFILL_ADAPT`) apply to this family's expert store as well. `HIVE_GLM_DEFER` and `HIVE_GLM_PREFETCH` do not (the engine

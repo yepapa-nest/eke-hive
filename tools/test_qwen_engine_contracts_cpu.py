@@ -76,8 +76,13 @@ def mtp_key():
     key = key[:key.index(';')]
     assert 'h_last' not in key and 'uintptr_t' not in key, 'mtp_draft: the graph key must not hold a sequence pointer'
     chain = d[d.index('auto chain = [&] {'):d.index('// CUDA graph of the draft chain')]
-    assert 'const bf16* hin = hin0;' in chain and 's.h_last' not in chain, 'mtp_draft: the chain must read the hidden state from the engine buffer'
-    assert 'CUDA_CHECK(cudaMemcpyAsync(hin0, s.h_last.p, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));' in d[:d.index('auto chain = [&] {')]
+    # (a continued chain, k0 > 0, starts from the ping-pong row the previous stage's last step wrote — an engine buffer as well)
+    assert 'const bf16* hin = k0 == 0 ? hin0 : mtp_hout_.as<bf16>() + (size_t)((k0 - 1) & 1) * HC;' in chain and 's.h_last' not in chain, \
+        'mtp_draft: the chain must read the hidden state from the engine buffer'
+    assert 'if (k0 == 0) CUDA_CHECK(cudaMemcpyAsync(hin0, s.h_last.p, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));' in d[:d.index('auto chain = [&] {')]
+    # a continuation is its own graph (steps k0 .. k − 1), and only the chain it continues may be continued
+    assert '"mtp" + std::to_string(k0) + "-"' in key, 'mtp_draft: a continued chain must not share the graph key of a whole chain'
+    assert 'if (k0 > 0 && (chain_seq_ != &s || chain_pos_ != p || chain_n_ != k0 || k0 >= k)) return k0;' in d, 'mtp_draft: a stale chain must not be continued'
     assert 'al(mtp_hout_, 3 * HC * 2);' in ENG, 'mtp_hout_ must hold the chain input row besides the two step outputs'
 
 

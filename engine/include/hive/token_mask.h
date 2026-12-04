@@ -18,19 +18,79 @@
 
 namespace hive::tmask {
 
+// Context lists (2026-12-04): beside the unconditional list three more token lists are shifted only where the output so far is Korean
+//   text, so that an ideograph, a glued Latin word or a stray English word inside a Korean sentence (examples: docs/qwen.md,
+//   tools/test_cjk_mask_cpu.py) is penalized while a reading in parentheses, a table cell, a quoted or translated passage is left to the model:
+//     · "kor" list (single ideographs, other scripts, ideograph lead bytes): shifted while the output is in Korean context — after a
+//       Hangul syllable, through spaces, punctuation, sentence ends, Latin letters, digits and ideographs (so a run of ideographs that
+//       broke through stays shifted — measured: one ideograph repeated 298 times after an English word); a line break, an opening bracket or quote, a colon, an equals sign, a
+//       table bar, an arrow, kana or a letter of another script ends the Korean context;
+//     · "glue" list (Latin word pieces without a leading space: "staging", "-simple", ".help") and "eng" list (lowercase English
+//       words with a leading space): shifted while the last letter or digit of the output is a Hangul syllable — the Korean context
+//       above, ended by an ASCII letter or digit as well: the first English word after Korean text pays (glued, behind a
+//       hyphen or a period, or after a space), the words after it ("git status", "I am a student") and a unit after a number
+//       ("5kg") do not.
+//   Foreign passages: once the output has left the Korean context and an ideograph, kana or a letter of another script has been written
+//   (a reading in parentheses, a translation after a colon or an arrow, an answer in Japanese), the unconditional list is no longer
+//   shifted until the next Hangul syllable — the passage pays the shift once, where it begins, not on every token (measured 2026-12-04:
+//   with every kana / multi-ideograph token shifted, requested Japanese and Chinese answers fell apart mid-sentence). A request with
+//   Δ = ∞ keeps its removal everywhere.
+//   Brackets: an opening bracket ends the context for what it holds (a reading, a gloss), its closing bracket brings back the context
+//   the bracket was opened in — after a reading in parentheses the text is the Korean sentence again (measured 2026-12-04: ideographs
+//   right after a reading in parentheses were the largest group the first context rules left). One level is kept; a line break drops it.
+//   Start of the answer: a request may begin in a foreign passage ("mask_foreign_start" — the server sets it when the user's message
+//   holds ideographs or kana and no Hangul: "用中文回答…" is answered in Chinese without paying the shift on its first token).
+//   The runtime's class table gives each token its effect (tools/build_cjk_mask.py --context): bits 0–1 = 1 the token leaves the output
+//   in Korean context · 2 it ends the context · 3 it ends the context and begins a foreign passage · 0 it keeps the state; bit 2 = its
+//   last character is a Hangul syllable; bit 3 = it holds an ideograph (keeps a Korean context, begins a foreign passage outside one);
+//   bit 4 = it holds an ASCII letter or digit after its last Hangul syllable; bit 5 = it opens a bracket; bit 6 = it closes one (before anything
+//   else it holds); bit 7 = it holds a line break. The shift of the context lists is finite: min(Δ, cap) — a heuristic over the output
+//   so far never removes a token (a single ideograph a Korean sentence talks about, a Russian word after Korean text stay writable
+//   under Δ = ∞).
+constexpr uint8_t kCtxKor = 1, kCtxEnd = 2, kCtxForeign = 3, kCtxGlue = 4, kCtxHan = 8, kCtxLatin = 16, kCtxOpen = 32, kCtxClose = 64, kCtxLine = 128;
+constexpr int kCtxLists = 3;   // 0 "kor" · 1 "glue" · 2 "eng"
+constexpr float kCtxMaxShift = 5.f;   // the measured operating point (2026-12-04, docs/qwen.md)
+
 // Per-request state: whether the request asked for the filter and whether its next token lies inside a thinking span.
 struct State {
   bool on = false;         // the request asked for the filter (and the runtime has a list)
   float penalty = INFINITY;   // Δ subtracted from the listed logits (∞ = removed)
   bool in_think = false;   // inside <think> … </think>
   int32_t end = -1, start = -1;   // </think> and <think> ids (start −1: a later <think> does not reopen the span)
+  // context lists: the runtime's per-token class table (nullptr = none: the unconditional list only), the shift cap of the "eng" list
+  //   (0 = that list is off) and the state of the output so far
+  const uint8_t* cls = nullptr;
+  int32_t n_cls = 0;
+  float eng_cap = 0.f;
+  bool kor = false;       // Korean context (the "kor" list)
+  bool kor_eng = false;   // … and no ASCII letter or digit since the last Hangul syllable (the "glue" and "eng" lists)
+  bool foreign = false;   // a foreign passage has begun outside the Korean context
+  bool foreign0 = false;  // … the answer begins in one (request "mask_foreign_start")
+  uint8_t depth = 0, saved = 0;   // open brackets, and the context the outermost one was opened in (bit 0 kor · 1 kor_eng · 2 foreign)
   void feed(int32_t t) {
     if (!on) return;
-    if (in_think) { if (t == end) in_think = false; }
+    if (cls && t >= 0 && t < n_cls) {
+      const uint8_t c = cls[t], e = c & 3;
+      if (c & kCtxLine) depth = 0;
+      if ((c & kCtxClose) && depth > 0 && --depth == 0) { kor = saved & 1; kor_eng = saved & 2; foreign = saved & 4; }
+      if (c & kCtxOpen) { if (depth == 0) saved = (uint8_t)((kor ? 1 : 0) | (kor_eng ? 2 : 0) | (foreign ? 4 : 0)); if (depth < 255) ++depth; }
+      if (e == kCtxKor) { kor = true; foreign = false; kor_eng = !(c & kCtxLatin); }
+      else {
+        if (e == kCtxEnd) kor = kor_eng = false;
+        else if (e == kCtxForeign) { kor = kor_eng = false; foreign = true; }
+        else if ((c & kCtxHan) && !kor) foreign = true;
+        if (c & kCtxLatin) kor_eng = false;
+      }
+    }
+    if (in_think) { if (t == end) { in_think = false; kor = kor_eng = false; foreign = foreign0; depth = 0; } }   // the answer starts outside the context of the thinking text
     else if (start >= 0 && t == start) in_think = true;
   }
   bool active() const { return on && !in_think; }
-  float row() const { return active() ? penalty : 0.f; }   // the row's shift (0 = untouched)
+  float row() const { return active() && !(foreign && std::isfinite(penalty)) ? penalty : 0.f; }   // the unconditional list's shift (0 = untouched)
+  float ctx_shift(float cap = kCtxMaxShift) const { return penalty < cap ? penalty : cap; }
+  float row_kor() const { return active() && kor ? ctx_shift() : 0.f; }
+  float row_glue() const { return active() && kor_eng ? ctx_shift() : 0.f; }
+  float row_eng() const { return active() && kor_eng && eng_cap > 0.f ? ctx_shift(eng_cap) : 0.f; }
 };
 
 // Row shifts of a verify call: row 0 predicts the token after `inputs[0]` (already fed into s), row i the token after inputs[i] —
@@ -39,6 +99,16 @@ inline void verify_flags(State s, const int32_t* inputs, int n, std::vector<floa
   for (int i = 0; i < n; ++i) {
     if (i > 0) s.feed(inputs[i]);
     out.push_back(s.row());
+  }
+}
+
+// Row shifts of the context lists for a verify call (rows as in verify_flags: row i predicts the token after inputs[i]).
+inline void verify_flags_ctx(State s, const int32_t* inputs, int n, std::vector<float> out[kCtxLists]) {
+  for (int i = 0; i < n; ++i) {
+    if (i > 0) s.feed(inputs[i]);
+    out[0].push_back(s.row_kor());
+    out[1].push_back(s.row_glue());
+    out[2].push_back(s.row_eng());
   }
 }
 

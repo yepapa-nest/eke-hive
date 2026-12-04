@@ -585,11 +585,16 @@ void Runtime::cache_line(int M, const GlmCacheStats& b, double t0) {
 // answer-span token filter: every decode / verify call is armed while the engine holds a list (flags of rows hived did not set = 0), so the
 //   captured graphs hold the masking kernel
 const std::vector<int32_t>* Runtime::token_mask() const { return eng_->token_mask().empty() ? nullptr : &eng_->token_mask(); }
+const std::vector<uint8_t>* Runtime::token_ctx() const { return eng_->token_ctx().empty() ? nullptr : &eng_->token_ctx(); }
+float Runtime::token_eng_cap() const { return eng_->token_eng_cap(); }
 void Runtime::arm_mask(int rows) {
-  if (eng_->token_mask().empty()) { row_mask_.clear(); return; }
-  row_mask_.resize(std::max<size_t>(row_mask_.size(), (size_t)rows), 0.f);
-  eng_->arm_mask(row_mask_.data(), rows);
-  row_mask_.clear();
+  if (eng_->token_mask().empty()) { row_mask_.clear(); for (auto& v : row_ctx_) v.clear(); return; }
+  const size_t n = (size_t)rows;
+  row_mask_.resize(std::max(row_mask_.size(), n), 0.f);
+  const float* ctx[hive::tmask::kCtxLists];
+  for (int k = 0; k < hive::tmask::kCtxLists; ++k) { row_ctx_[k].resize(std::max(row_ctx_[k].size(), n), 0.f); ctx[k] = row_ctx_[k].data(); }
+  eng_->arm_mask(row_mask_.data(), rows, ctx);
+  row_mask_.clear(); for (auto& v : row_ctx_) v.clear();
 }
 
 void Runtime::cands_dev(int M, bool argmax_only) {
@@ -614,6 +619,7 @@ void Runtime::cands_dev(int M, bool argmax_only) {
 int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images, std::vector<float>* logits_out,
                          ForwardStats* stats, bool) {
   HIVE_CHECK(M >= 1, "qwen forward: no tokens");
+  verify_rows_ = 0;
   fill_cache();
   // images: encode each span (one temporal patch: an image, or a pair of video frames), then let the prefill take those rows' embeddings
   //   from the encoder output; the merged grid (n_vit_h/2 × n_vit_w/2) gives the span's rope coordinates
@@ -693,6 +699,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
                             ForwardStats* stats) {
   const int M = (int)seqs.size();
   HIVE_CHECK(M >= 1 && M <= rows_cap_, "qwen decode batch size");
+  verify_rows_ = 0;
   fill_cache();
   const int V = model_.qm().cfg().vocab;
   const GlmCacheStats before = store_.stats();
@@ -731,6 +738,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
 void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats) {
   const GlmCacheStats before = store_.stats();
   const int k = eng_->mtp_k();
+  verify_rows_ = 0;
   drafts.assign(k, 0); conf.assign(k, 0.f);
   const QwenForwardStats e0 = eng_->stats();
   const double t0 = hive::mono_ms();
@@ -743,10 +751,31 @@ void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std
   stats_delta(stats, before);
 }
 
+int Runtime::mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats) {
+  const GlmCacheStats before = store_.stats();
+  k1 = std::min(k1, eng_->mtp_k());
+  verify_rows_ = 0;
+  if (k0 == 0) { drafts.clear(); conf.clear(); }
+  if (k1 <= k0 || (int)drafts.size() != k0) return (int)drafts.size();
+  int32_t d[8] = {0}; float c[8] = {0};
+  const QwenForwardStats e0 = eng_->stats();
+  const double t0 = hive::mono_ms();
+  const int n = eng_->mtp_draft(seq, tok, k1, d, c, k0);
+  if (prof_on()) prof_add("draft k=" + std::to_string(k0) + ".." + std::to_string(k1), hive::mono_ms() - t0, e0, eng_->stats(), before, store_.stats());
+  for (int i = k0; i < n; ++i) {
+    drafts.push_back(d[i]);
+    const float p = std::min(std::max(c[i], 1e-6f), 1.f - 1e-6f);   // as mtp_draft: log(p / (1 − p)) for the gate's buckets
+    conf.push_back(std::log(p / (1.f - p)));
+  }
+  stats_delta(stats, before);
+  return (int)drafts.size();
+}
+
 void Runtime::mtp_draft_batch(const std::vector<Seq*>& seqs, const std::vector<int32_t>& toks, std::vector<std::vector<int32_t>>& drafts,
                               std::vector<std::vector<float>>& conf, ForwardStats* stats) {
   const GlmCacheStats before = store_.stats();
   const int S = (int)seqs.size(), k = eng_->mtp_k();
+  verify_rows_ = 0;
   drafts.assign(S, {}); conf.assign(S, {});
   std::vector<QwenSeq*> qs(S);
   std::vector<int32_t> tk(S);
@@ -763,8 +792,31 @@ void Runtime::mtp_draft_batch(const std::vector<Seq*>& seqs, const std::vector<i
   stats_delta(stats, before);
 }
 
+std::span<float> Runtime::forward_verify_view(Seq& seq, const int32_t* ids, int M, ForwardStats* stats) {
+  struct ViewScope {
+    bool& flag;
+    explicit ViewScope(bool& f) : flag(f) { flag = true; }
+    ~ViewScope() { flag = false; }
+  } scope(verify_view_);
+  std::vector<float> unused;
+  const bool copied = verify_logits_;
+  forward_verify(seq, ids, M, unused, stats);
+  return {logits_pin_, copied ? (size_t)M * model_.qm().cfg().vocab : 0};
+}
+
+float* Runtime::verify_row(int row) {
+  HIVE_CHECK(row >= 0 && row < verify_rows_, "qwen verify_row: no such row in the last verify call");
+  const int V = model_.qm().cfg().vocab;
+  float* dst = logits_pin_ + (size_t)row * V;
+  cudaStream_t st = eng_->stream();
+  CUDA_CHECK(cudaMemcpyAsync(dst, eng_->logits_dev() + (size_t)row * V, (size_t)V * 4, cudaMemcpyDeviceToHost, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  return dst;
+}
+
 void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows, ForwardStats* stats) {
   HIVE_CHECK(M >= 1 && M <= rows_cap_, "qwen verify rows");
+  verify_rows_ = M;
   fill_cache();
   const int V = model_.qm().cfg().vocab;
   const GlmCacheStats before = store_.stats();
@@ -776,15 +828,15 @@ void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<fl
     eng_->disarm_mask();
   } catch (...) { eng_->disarm_mask(); seq.broken = true; throw; }
   const double t_eng = hive::mono_ms();
-  if (verify_logits_) logits_rows.assign(logits_pin_, logits_pin_ + (size_t)M * V);
-  else logits_rows.clear();   // greedy rows only (set_verify_logits(false)): the candidates carry the argmax
+  if (verify_logits_ && !verify_view_) logits_rows.assign(logits_pin_, logits_pin_ + (size_t)M * V);
+  else logits_rows.clear();   // no copy asked (set_verify_logits(false) / set_verify_mode), or the caller reads the pinned rows (forward_verify_view)
   const double t_lg = hive::mono_ms();
   if (prof_on()) prof_add(std::string(since_prefill_ < kWarmSteps ? "verify(warm) M=" : "verify M=") + std::to_string(M), hive::mono_ms() - t0, e0, eng_->stats(), before,
                           store_.stats());
   if (since_prefill_ < kWarmSteps) ++warm_samples_;  // cache still warming: not a representative step cost (see graph_captures)
   if (since_prefill_ < (1 << 30)) ++since_prefill_;
   const double t_c0 = hive::mono_ms();
-  cands_dev(M, !verify_logits_);  // candidates of every verify row (greedy steps skip top-k / softmax)
+  cands_dev(M, !verify_full_cands_);  // candidates of every verify row (greedy steps skip top-k / softmax)
   const double t_c1 = hive::mono_ms();
   stats_delta(stats, before);
   if (stats) stats->ms_total += hive::mono_ms() - t0;  cache_line(M, before, t0);
@@ -806,6 +858,7 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
   for (int p = 0; p < S; ++p) { seqs[p] = parts[p].seq; Ms[p] = parts[p].M; ids.insert(ids.end(), parts[p].ids, parts[p].ids + parts[p].M); }
   const int R = (int)ids.size();
   HIVE_CHECK(R >= 1 && R <= rows_cap_, "qwen batched verify rows");
+  verify_rows_ = 0;
   fill_cache();
   const GlmCacheStats before = store_.stats();
   const QwenForwardStats e0 = eng_->stats();
@@ -829,7 +882,7 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
   if (since_prefill_ < kWarmSteps) ++warm_samples_;
   if (since_prefill_ < (1 << 30)) ++since_prefill_;
   const double t_c0 = hive::mono_ms();
-  cands_dev(R, !verify_logits_);
+  cands_dev(R, !verify_full_cands_);
   const double t_c1 = hive::mono_ms();
   stats_delta(stats, before);
   if (stats) stats->ms_total += hive::mono_ms() - t0;

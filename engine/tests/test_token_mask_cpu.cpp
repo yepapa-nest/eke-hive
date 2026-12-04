@@ -94,6 +94,91 @@ int main() {
     printf("token_mask Δ %-4s %-24s: listed draws %d · frequencies within 4 SE of the shifted rule · unshifted sampler drew listed tokens %d/%d times\n",
            std::isinf(pen) ? "inf" : "3", c.name, listed, plain_masked, N);
   }
+  // Context lists (hive/token_mask.h). Class bytes: bits 0–1 = 1 Korean context · 2 ends it · 3 ends it and begins a foreign passage ·
+  //   0 keeps the state; +4 last character is Hangul; +8 ideograph token; +16 a Latin letter after the last Hangul.
+  {
+    // tokens: 0 a Hangul word · 1 " " · 2 "(" · 3 Cyrillic / kana (foreign) · 4 "\n" · 5 "," · 6 Hangul + space · 7 " later" (Latin) · 8 an ideograph · 9 </think>
+    const uint8_t cls[10] = {1 | 4, 0, 2, 3, 2, 0, 1, 16, 8, 0};
+    tmask::State c; c.on = true; c.penalty = 5.f; c.cls = cls; c.n_cls = 10; c.eng_cap = 5.f;
+    EXPECT(c.row() == 5.f && c.row_kor() == 0.f && c.row_glue() == 0.f && c.row_eng() == 0.f, "context: before the first Korean token only the unconditional list");
+    c.feed(0); EXPECT(c.row_kor() == 5.f && c.row_glue() == 5.f && c.row_eng() == 5.f, "context: right after a Hangul token every list applies");
+    c.feed(1); EXPECT(c.row_kor() == 5.f && c.row_glue() == 5.f && c.row_eng() == 5.f, "context: a space keeps the Korean context");
+    c.feed(5); EXPECT(c.row_kor() == 5.f && c.row_eng() == 5.f, "context: a comma keeps the Korean context");
+    c.feed(7); EXPECT(c.row_kor() == 5.f && c.row_eng() == 0.f && c.row_glue() == 0.f && c.row() == 5.f, "context: an English word (or a number) ends the eng / glue context only (the words after it, a unit after a number are free)");
+    c.feed(8); c.feed(8); EXPECT(c.row_kor() == 5.f && c.row() == 5.f && !c.foreign, "context: ideographs keep a Korean context (a run that broke through stays shifted)");
+    c.feed(0); EXPECT(c.row_eng() == 5.f, "context: Hangul restores the eng context");
+    c.feed(2); EXPECT(c.row_kor() == 0.f && c.row_eng() == 0.f && c.row() == 5.f, "context: an opening bracket ends it; the unconditional list still applies (a reading pays where it begins)");
+    c.feed(8); EXPECT(c.foreign && c.row() == 0.f && c.row_kor() == 0.f, "context: an ideograph outside the Korean context begins a foreign passage: nothing is shifted");
+    c.feed(4); c.feed(1); EXPECT(c.foreign && c.row() == 0.f, "context: the passage goes on across line breaks");
+    c.feed(0); EXPECT(!c.foreign && c.row() == 5.f && c.row_kor() == 5.f, "context: the next Hangul syllable ends the passage");
+    c.feed(3); EXPECT(c.foreign && c.row() == 0.f && c.row_kor() == 0.f && c.row_eng() == 0.f, "context: kana / another script after Hangul: the passage has begun");
+    c.feed(6); EXPECT(c.row_kor() == 5.f && c.row_glue() == 5.f && c.row_eng() == 5.f, "context: Hangul then a space inside one token — Korean context");
+    { tmask::State l = c; const uint8_t cl2[2] = {1 | 16, 0}; l.cls = cl2; l.n_cls = 2; l.feed(0); EXPECT(l.row_kor() == 5.f && l.row_eng() == 0.f, "context: a token with a Latin letter after its Hangul"); }
+    { tmask::State e0 = c; e0.eng_cap = 0.f; EXPECT(e0.row_eng() == 0.f && e0.row_kor() == 5.f, "context: eng cap 0 = that list is off"); }
+    { tmask::State e3 = c; e3.eng_cap = 3.f; EXPECT(e3.row_eng() == 3.f && e3.row_kor() == 5.f, "context: the eng list has its own cap"); }
+    tmask::State th = c; th.end = 9; th.in_think = true; th.kor = th.kor_eng = th.foreign = false;
+    th.feed(0); EXPECT(th.row() == 0.f && th.row_kor() == 0.f && th.row_glue() == 0.f && th.row_eng() == 0.f, "context: nothing inside the thinking span");
+    th.feed(3); th.feed(9); EXPECT(th.active() && th.row() == 5.f && th.row_kor() == 0.f && !th.foreign, "context: </think> clears the context of the thinking text");
+    tmask::State none; none.on = true; none.penalty = 5.f;
+    none.feed(0); none.feed(2); none.feed(8); EXPECT(none.row() == 5.f && none.row_kor() == 0.f && none.row_glue() == 0.f && none.row_eng() == 0.f, "context: a request without the class table is the unconditional list only");
+    // the context shift is finite whatever the request's Δ: min(Δ, cap); Δ = ∞ keeps its removal in a foreign passage
+    tmask::State inf; inf.on = true; inf.cls = cls; inf.n_cls = 10; inf.eng_cap = 5.f; inf.feed(0);
+    EXPECT(std::isinf(inf.row()) && inf.row_kor() == tmask::kCtxMaxShift && inf.row_glue() == tmask::kCtxMaxShift && inf.row_eng() == 5.f, "context: Δ = ∞ removes the unconditional list only");
+    { tmask::State f = inf; f.feed(2); f.feed(8); EXPECT(f.foreign && std::isinf(f.row()), "context: Δ = ∞ is a removal inside a foreign passage as well"); }
+    tmask::State lo = inf; lo.penalty = 3.f; EXPECT(lo.row_kor() == 3.f && lo.row_glue() == 3.f && lo.row_eng() == 3.f, "context: a smaller Δ applies as is");
+    tmask::State hi = inf; hi.penalty = 8.f; EXPECT(hi.row() == 8.f && hi.row_kor() == tmask::kCtxMaxShift, "context: a larger Δ is capped for the context lists");
+    { tmask::State o = inf; o.feed(12345); EXPECT(o.kor && o.kor_eng, "context: an id outside the class table leaves the context as it was"); }
+    // verify rows: row i predicts the token after inputs[i]; inputs[0] is already fed
+    tmask::State v; v.on = true; v.penalty = 5.f; v.cls = cls; v.n_cls = 10; v.eng_cap = 5.f; v.feed(0);
+    const int32_t in[8] = {0, 7, 0, 2, 8, 0, 3, 1};
+    std::vector<float> mf, mc[tmask::kCtxLists];
+    tmask::verify_flags(v, in, 8, mf);
+    tmask::verify_flags_ctx(v, in, 8, mc);
+    const float want_a[8] = {5, 5, 5, 5, 0, 5, 0, 0}, want_k[8] = {5, 5, 5, 0, 0, 5, 0, 0}, want_g[8] = {5, 0, 5, 0, 0, 5, 0, 0} /* the same condition as the eng list */, want_e[8] = {5, 0, 5, 0, 0, 5, 0, 0};
+    bool rows_ok = mf.size() == 8 && mc[0].size() == 8 && mc[1].size() == 8 && mc[2].size() == 8;
+    for (int i = 0; rows_ok && i < 8; ++i) rows_ok = mf[i] == want_a[i] && mc[0][i] == want_k[i] && mc[1][i] == want_g[i] && mc[2][i] == want_e[i];
+    EXPECT(rows_ok, "context: verify rows follow the drafts (all four lists)");
+    // the sequential state reaches the same flags as the verify rows
+    tmask::State q = v; bool same = true;
+    for (int i = 0; i < 8; ++i) { if (i > 0) q.feed(in[i]); same = same && q.row() == mf[i] && q.row_kor() == mc[0][i] && q.row_glue() == mc[1][i] && q.row_eng() == mc[2][i]; }
+    EXPECT(same, "context: verify rows == the state fed token by token");
+    // a verify call whose inputs cross </think>: rows inside thinking untouched, the first answer row starts without context
+    { tmask::State t2; t2.on = true; t2.penalty = 5.f; t2.cls = cls; t2.n_cls = 10; t2.eng_cap = 5.f; t2.end = 9; t2.in_think = true; t2.feed(0);
+      const int32_t in2[4] = {0, 9, 1, 0}; std::vector<float> a2, c2[tmask::kCtxLists]; tmask::verify_flags(t2, in2, 4, a2); tmask::verify_flags_ctx(t2, in2, 4, c2);
+      EXPECT(a2[0] == 0.f && a2[1] == 5.f && c2[0][0] == 0.f && c2[1][0] == 0.f && c2[0][1] == 0.f && c2[1][1] == 0.f && c2[2][1] == 0.f && c2[0][2] == 0.f && c2[0][3] == 5.f && c2[1][3] == 5.f && c2[2][3] == 5.f,
+             "context: verify rows across </think>"); }
+    // brackets: the closing bracket restores the context the bracket was opened in (one level; a line break drops it)
+    {
+      // tokens: 0 a Hangul word · 1 "(" (open, ends) · 2 ")" (close) · 3 an ideograph · 4 "\n" (line, ends) · 5 ":" (ends) · 6 ")(" (close, open, ends)
+      const uint8_t cb[7] = {1 | 4, 2 | 32, 64, 8, 2 | 128, 2, 2 | 32 | 64};
+      tmask::State b; b.on = true; b.penalty = 5.f; b.cls = cb; b.n_cls = 7; b.eng_cap = 5.f;
+      b.feed(0); b.feed(1); EXPECT(!b.kor && b.row() == 5.f && b.depth == 1, "brackets: an opening bracket ends the Korean context");
+      b.feed(3); EXPECT(b.foreign && b.row() == 0.f, "brackets: the reading inside is a foreign passage");
+      b.feed(2); EXPECT(b.kor && b.kor_eng && !b.foreign && b.row() == 5.f && b.row_kor() == 5.f && b.depth == 0, "brackets: the closing bracket brings the Korean sentence back");
+      b.feed(2); EXPECT(b.kor && b.depth == 0, "brackets: a closing bracket without an opening one changes nothing");
+      b.feed(5); b.feed(3); b.feed(1); b.feed(0); b.feed(2); EXPECT(!b.kor && b.foreign && b.row() == 0.f, "brackets: … or the foreign passage the bracket was opened in (ideograph, Korean reading in brackets, ideograph)");
+      b.feed(0); b.feed(1); b.feed(1); b.feed(3); b.feed(2); EXPECT(b.depth == 1 && b.foreign, "brackets: the inner closing bracket of a nested pair keeps the inner state");
+      b.feed(2); EXPECT(b.depth == 0 && b.kor && !b.foreign, "brackets: the outermost one restores");
+      b.feed(1); b.feed(3); b.feed(4); b.feed(2); EXPECT(b.depth == 0 && !b.kor && b.foreign, "brackets: a line break drops the open bracket");
+      b.feed(0); b.feed(1); b.feed(3); b.feed(6); EXPECT(b.depth == 1 && !b.kor && !b.foreign && b.row() == 5.f, "brackets: close and open in one token");
+      b.feed(2); EXPECT(b.kor && b.depth == 0, "brackets: … and its closing bracket");
+      // verify rows copy the bracket state with the rest
+      tmask::State v2; v2.on = true; v2.penalty = 5.f; v2.cls = cb; v2.n_cls = 7; v2.eng_cap = 5.f; v2.feed(0);
+      const int32_t in3[5] = {0, 1, 3, 2, 3}; std::vector<float> a3, c3[tmask::kCtxLists]; tmask::verify_flags(v2, in3, 5, a3); tmask::verify_flags_ctx(v2, in3, 5, c3);
+      EXPECT(a3[1] == 5.f && a3[2] == 0.f && a3[3] == 5.f && c3[0][3] == 5.f && c3[0][4] == 5.f && a3[4] == 5.f && v2.depth == 0, "brackets: verify rows");
+    }
+    // a request that begins in a foreign passage: nothing is shifted until the first Hangul syllable; the thinking span does not change that
+    {
+      tmask::State f0; f0.on = true; f0.penalty = 5.f; f0.cls = cls; f0.n_cls = 10; f0.eng_cap = 5.f; f0.foreign = f0.foreign0 = true;
+      EXPECT(f0.row() == 0.f, "foreign start: the first token is not shifted");
+      f0.feed(8); f0.feed(4); EXPECT(f0.row() == 0.f, "foreign start: the passage goes on");
+      f0.feed(0); EXPECT(f0.row() == 5.f && f0.row_kor() == 5.f, "foreign start: Hangul ends it");
+      tmask::State f1 = f0; f1.kor = f1.kor_eng = false; f1.foreign = true; f1.end = 9; f1.in_think = true;
+      f1.feed(0); f1.feed(9); EXPECT(f1.active() && f1.foreign && !f1.kor && f1.row() == 0.f, "foreign start: restored at </think> whatever the thinking text was");
+      tmask::State f2 = f0; f2.penalty = INFINITY; f2.kor = false; f2.foreign = true; EXPECT(std::isinf(f2.row()), "foreign start: Δ = ∞ stays a removal");
+    }
+    printf("token_mask context lists: state and verify rows ok\n");
+  }
   if (fails) { fprintf(stderr, "test_token_mask_cpu: %d failure(s)\n", fails); return 1; }
   printf("test_token_mask_cpu: passed\n");
   return 0;

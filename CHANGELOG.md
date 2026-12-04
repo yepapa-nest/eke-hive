@@ -1,6 +1,70 @@
 # Changelog
 
 
+## 2026-12-04 — Qwen runtime: language-mixing filter with context rules (Korean answers: 95.8 → 1.1 mixing characters per 10,000)
+
+The answer-span token filter of `hived_qwen` (`hanja_filter`, `hive/token_mask.h`) shifted one fixed list — multi-ideograph and kana
+tokens — everywhere in the answer. On Qwen4-35B-A3B that left single ideographs inside Korean words, English words glued to or
+following Korean text and other scripts (examples in docs/qwen.md), and it broke requested Japanese / Chinese answers,
+whose every token paid the shift. The filter now follows the output and shifts by context (docs/qwen.md "Language-mixing filter"):
+
+- **Three context lists** (`tools/build_cjk_mask.py --context` → `HIVE_QWEN_TOKEN_MASK_KOR` / `_GLUE` / `_ENG`, class bytes
+  `HIVE_QWEN_TOKEN_CTX`): single ideographs, ideograph lead bytes and other scripts while the output is in Korean context; Latin word
+  pieces without a leading space (also after `- . _ / , ~ ·`) and English words with a leading space while the last letter or digit of
+  the output is Hangul. Brackets restore the context they were opened in; a line break, a colon, a table bar, an arrow, a quote or a
+  backtick ends the Korean context.
+- **Foreign passages**: a passage that begins outside the Korean context pays the unconditional shift once and is then left alone until
+  the next Hangul syllable; a request whose last user message holds ideographs or kana and no Hangul starts in one
+  (`mask_foreign_start`, set by the server).
+- **Soft only**: the context shifts are `min(Δ, 5)` (`HIVE_QWEN_TOKEN_ENG_SHIFT` for the English list) — a request with Δ = ∞ removes
+  the unconditional list only. Nothing is replaced after sampling; with MTP every verify row carries the flags of the state after the
+  drafts before it, and the host-masked first row follows the same state.
+- **Requests / defaults**: `"hanja_context": false` keeps the unconditional list only (`"hanja_filter": false` = off as before);
+  `config/qwen4.env` loads the shipped lists (`config/fn-cjk-mask.bin`, `config/qwen-mix.*` — Qwen3.8-Flash-Next and Qwen4-35B-A3B
+  share the vocabulary) with the server default Δ 5. `config/qwen.env` is unchanged (opt-in, unconditional list).
+- **Measured (Qwen4-35B-A3B FP8, RTX PRO 6000 96 GB, the same prompts and seeds):** 400 Korean prompts, mixing characters per 10,000 —
+  filter off `161.4`, unconditional list `95.8`, with the rules `1.1` (answers with any mixing 355 / 281 / 14 of 400); ten 10-turn
+  conversations `105.7 → 0.2`; over 710K characters of answers `105.8 → 2.5` (`1.0` without the technical answers). Requested Japanese /
+  Chinese answers (of 10): off 9 · 6, list 7–8 · 4, rules 8–9 · 5; English words inside six Japanese / Chinese answers × 6 seeds
+  230 / 1,001 / 259. Requests where other text is the right answer (94): 84 / 81 / 82. Technical answers: expected terms 125 / 126 both.
+  Verbatim strings 18 / 18, tool-call loops 32 / 32, agent suites (154 × 3) 123 · 125 · 117 → 122 · 126 · 124. Speculative against
+  plain decoding with the filter on: 104 of 104 greedy answers identical (one request at a time). Cost: three more list kernels per
+  decode / verify head — single-request decode about 1 % slower than with the unconditional list alone (same session, alternating
+  daemons: greedy c1 `295.2 → 292.7 tok/s`, thinking low `282.9 → 280.1`).
+- **Tools**: `tools/mix_audit.py` (mixing characters per 10,000 and a replay of the engine state that says for every remaining spot
+  whether it was shifted), `tools/mix_legit.py`, `tools/mix_tech.py`, `tools/mix_multiturn.py`, `tools/mix_specdet.py`;
+  `tools/test_cjk_mask_cpu.py` and `engine/tests/test_token_mask_cpu.cpp` (state, brackets, verify rows, sentence walks).
+
+
+## 2026-12-04 — Qwen runtime: verify rows on demand and a staged draft chain (same output, single-request decode +7–11 %)
+
+Both changes are in the single-request speculative path of `hived_qwen` (`engine/src/hived.cpp`, `engine/src/qwen/`); requests decoded in a
+batch (c2 and above) take the batched path, which is unchanged.
+
+- **Verify rows on demand (`HIVE_VERIFY_LAZY_ROWS`, default on; `0` = copy as before).** A verify step copied rows × vocabulary logits
+  (3–5 MB) from the device to the host on every sampled step. The host sampler reads the full row only when its rule can leave the
+  device's candidate list (`top_k` ≤ 0 or above the candidate count), under a presence penalty (the Σexp correction reads tokens outside
+  the candidates) or with sampled drafts. Otherwise the step now makes no copy at all, and a row a tool-name span needs is read by itself
+  (`Runtime::verify_row`). The sampler reads the same numbers: seeded outputs are unchanged.
+- **Staged draft chain (`HIVE_MTP_DRAFT_STAGE`, drafts of the first stage; unset / `0` = the whole chain at once; `config/qwen4.env`: `2`).**
+  Every step paid a chain of four drafts (0.27 ms each) while the gate verified one or two of them on four steps out of five
+  (Qwen4 production trace, 20,027 steps: k = 1 28 %, 2 53 %, 3 17 %, 4 1.5 %). The chain now makes two drafts and goes on one at a time
+  only while the gate could still verify more than it has (`mtp_gate.h` `wants_more`: an upper bound on every longer prefix, and
+  `choose_k`'s re-measurement of a stale larger verify slot). The drafts are the same tokens (`QwenEngine::mtp_draft` continues the chain
+  from the state the previous stage left) and `choose_k` returns the same k as on the whole block (CPU test R6: 12,000 of 12,000 tables,
+  re-measurements included). Off under a VRAM cap in `config/profiles/qwen4-{32,16,8}.env` until measured there.
+- **Measured (RTX PRO 6000 Blackwell 96 GB, 450 W, `tools/bench_chat.py`, previous build and this build in the same session, two runs each
+  unless noted):** greedy c1 `277.8 → 297.0 tok/s` (+6.9 %); no thinking, temperature 0.7, c1 `273.4 → 296.6` (+8.5 %, one run);
+  thinking low, temperature 1.0, c1 `259.9 → 282.1` (+8.5 %); thinking high c1 `260.3 → 288.6` (+10.9 %); thinking xhigh c1
+  `266.6 → 290.0` (+8.8 %). c2 / c4 / c8 within the run-to-run spread (greedy `432.1 / 610.7 / 918.2 → 436.6 / 620.9 / 917.8`, thinking
+  high `427.0 / 635.9 / 888.9 → 432.5 / 639.2 / 899.8`). Per step (`HIVE_PROFILE`, thinking low c1): draft `1.10 → 0.78 ms`, logit copy
+  `0.17 → 0 ms`, verify forward `5.78 → 5.40 ms` (rows per verify 3.1 → 2.8), drafts made per step 4 → 2.8. Cold prefill is unchanged
+  (4K–177K prompts: 15–18K tok/s on both builds).
+- **Same output:** 66 fixed requests (greedy and seeded sampling at temperature 0.7 / 1.0, with and without thinking, presence penalty,
+  `top_k` 0, tool calls) return the same content, reasoning and tool calls on both builds (the previous build against itself: 66 of 66
+  as well). `qwen_check`: per-layer hidden states and logits bit-identical. Tool-call loops (8 scenarios × 4 modes, streamed and not):
+  32 of 32 on both.
+
 ## 2026-12-04 — Qwen4-35B-A3B-FP8 support and SM120 Blackwell kernel optimizations
 
 - **Official `Qwen/Qwen4-35B-A3B-FP8` support (`hived_qwen`, `server/families/qwen4.py`, `config/qwen4.env`, `config/profiles/qwen4*.env`).**
