@@ -1,0 +1,17 @@
+{
+  "model_type": "qwen4_moe",
+  "vocab_size": 248077,
+  "tokens": {
+    "kor": 42393,
+    "kor_lead_bytes": 331,
+    "glue": 44853,
+    "eng": 51396
+  },
+  "sha256": {
+    "kor": "97217c1fca3536c1035f75b04825e945ce0a16868dce1cbcc8825a538e8e4ca7",
+    "glue": "8b8f5859e78bafa773888b28b36307a0e28197d39e80261777667c45d3be7c99",
+    "eng": "647ec58c33beafb38894d668cba84df85bb5216a0b87503ca044fe27d50b34c0",
+    "ctx": "c9094b6a2523ed14eb6bfa8a8fc515cacf365fec0c6d38c4307b56ea7743e83b"
+  },
+  "tokenizer_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+}

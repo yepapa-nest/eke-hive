@@ -7,6 +7,7 @@
 //   span per temporal patch — the server sends each pair of video frames as its own span).
 #pragma once
 #include <cstdint>
+#include "hive/token_mask.h"
 #include <functional>
 #include <thread>
 #include <deque>
@@ -238,14 +239,29 @@ class Runtime {
   void trim_seq(Seq& s) const { reset_seq(s); }
   // false: forward_verify(_batch) skip the full-logit copy (rows × vocab floats to the host) and return logits_rows empty — for steps whose
   //   rows are all greedy (hived samples them from the device candidates' argmax)
-  void set_verify_logits(bool on) { verify_logits_ = on; }
+  void set_verify_logits(bool on) { verify_logits_ = on; verify_full_cands_ = on; }
+  // Rows on demand (2026-12-04): copy = the rows × vocab copy to the host as above; full_cands = the sampler's candidate lists (false = the
+  //   argmax only). With copy off and full_cands on, a sampled request whose rule is decided by the candidates alone (0 < top_k ≤ n_cands,
+  //   no presence penalty) takes no full row at all: the 3–5 MB device → host copy and its host copy per verify step are gone, and a row
+  //   that is needed after all (a tool-name span) is read with verify_row(). Same tokens: the sampler reads the same numbers.
+  void set_verify_mode(bool copy, bool full_cands) { verify_logits_ = copy; verify_full_cands_ = full_cands; }
+  // forward_verify without the copy into the caller's vector: the pinned rows of this call (empty when the copy was off), valid until the
+  //   next decode / verify call
+  std::span<float> forward_verify_view(Seq& seq, const int32_t* ids, int M, ForwardStats* stats);
+  // row `row` of the last verify call, read from the device into the pinned buffer (for calls made with the copy off)
+  float* verify_row(int row);
   // answer-span token filter (hive/token_mask.h): the engine's list (nullptr = none loaded) and the per-row flags of the next decode / verify
   //   call (hived sets them before forward_batch / forward_verify / forward_verify_batch; consumed by that call)
   const std::vector<int32_t>* token_mask() const;
   void set_row_mask(const std::vector<float>& f) { row_mask_ = f; }
+  // context lists (hive/token_mask.h): the engine's token class table (nullptr = none loaded) and the rows' shifts of the "kor" / "glue" lists
+  const std::vector<uint8_t>* token_ctx() const;
+  float token_eng_cap() const;
+  void set_row_mask_ctx(const std::vector<float>* rows) { for (int k = 0; k < hive::tmask::kCtxLists; ++k) row_ctx_[k] = rows[k]; }
  private:
-  bool verify_logits_ = true;
-  std::vector<float> row_mask_;
+  bool verify_logits_ = true, verify_full_cands_ = true;
+  int verify_rows_ = 0;                    // rows of the last verify call (verify_row)
+  std::vector<float> row_mask_, row_ctx_[hive::tmask::kCtxLists];
   void arm_mask(int rows);
   // asynchronous checkpoint copies: a job copies host segments from device sources (immutable KV rows, or a device snapshot of the
   //   per-step state) on its own stream and thread
@@ -349,6 +365,9 @@ class Runtime {
   bool mtp_enabled() const { return eng_->mtp_on(); }
   int mtp_block() const { return eng_->mtp_on() ? eng_->mtp_k() : 0; }
   void mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats);
+  // Steps k0 .. k1−1 of the draft chain (k0 = 0 starts it and clears drafts / conf; k0 > 0 continues the chain this sequence's last call
+  //   left and appends). Returns the drafts made in all. hived's gate looks at the confidences between the stages (mtp_gate.h wants_more).
+  int mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats);
   // drafts for several sequences in one MTP chain of S rows (hived's spec-batch block; same drafts as S mtp_draft calls). seqs without a
   //   hidden state get no drafts (drafts[s] empty)
   void mtp_draft_batch(const std::vector<Seq*>& seqs, const std::vector<int32_t>& toks, std::vector<std::vector<int32_t>>& drafts,

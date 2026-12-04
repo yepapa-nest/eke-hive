@@ -83,7 +83,12 @@ class QwenEngine {
   //   decode / verify heads lower the listed logits of rows with a non-zero shift (the runtime arms every decode / verify call while a list is loaded,
   //   so captured graphs always hold the masking kernel); prefill heads are never masked (the host masks that row)
   const std::vector<int32_t>& token_mask() const { return mask_host_; }
-  void arm_mask(const float* pen, int rows);
+  // context lists (hive/token_mask.h): HIVE_QWEN_TOKEN_MASK_KOR / _GLUE / _ENG (int32 ids) and HIVE_QWEN_TOKEN_CTX (one class byte per
+  //   token); ctx[k] are the rows' shifts of list k (nullptr = none). They need the unconditional list and the class table.
+  //   token_eng_cap(): the "eng" list's shift cap — HIVE_QWEN_TOKEN_ENG_SHIFT (default 5; 0 or no list = off).
+  const std::vector<uint8_t>& token_ctx() const { return ctx_host_; }
+  float token_eng_cap() const { return cond_host_[2].empty() ? 0.f : eng_cap_; }
+  void arm_mask(const float* pen, int rows, const float* const* ctx = nullptr);
   void disarm_mask() { mask_armed_ = false; }
   const int32_t* route_ids_dev() const { return rids_.as<int32_t>(); }   // the last MoE layer's top-k ids [rows, k] (validation)
   // KV / rope memory follows use (cap only reserves addresses); growth takes VRAM above HIVE_CACHE_RESERVE_MB (within the budget), giving
@@ -103,7 +108,11 @@ class QwenEngine {
   // MTP (hived contract, as GlmEngine)
   bool mtp_on() const { return mtp_k_ > 0 && m_.mtp() != nullptr; }
   int mtp_k() const { return mtp_k_; }
-  int mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf);
+  // k0 > 0 continues the chain of the previous call for the same sequence and entry (steps k0 .. k−1 from the hidden state step k0−1
+  //   left; nothing else may have run on the engine in between): the same kernels on the same bytes as one call of k steps, so a caller
+  //   can look at the first drafts' confidences before paying for the later ones. Returns the drafts made in all (k0 when the chain cannot
+  //   be continued).
+  int mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0 = 0);
   // Drafts for S sequences at once (S ≤ kDraftRows): the k-step MTP chain runs with S rows (one per sequence); drafts / conf [S · k],
   //   n_out[s] = drafts made for sequence s (0 when it has no hidden state). Same results as S calls of mtp_draft.
   void mtp_draft_batch(QwenSeq* const* seqs, const int32_t* toks, int S, int k, int32_t* drafts, float* conf, int* n_out);
@@ -230,6 +239,12 @@ class QwenEngine {
   DevBuf mask_ids_;
   float* mask_flags_ = nullptr;       // mapped pinned [64]: per-row shift
   float* mask_flags_d_ = nullptr;
+  std::vector<int32_t> cond_host_[3];   // context lists: 0 "kor", 1 "glue", 2 "eng" — ids, device copy, per-row shifts
+  std::vector<uint8_t> ctx_host_;
+  DevBuf cond_ids_[3];
+  float* cond_flags_[3] = {nullptr, nullptr, nullptr};
+  float* cond_flags_d_[3] = {nullptr, nullptr, nullptr};
+  float eng_cap_ = 5.f;
   bool mask_armed_ = false;
   size_t ws_bytes_ = 0;
   // PLE
@@ -346,6 +361,9 @@ class QwenEngine {
   DevBuf fh_;                          // [rows, hc·hidden] final hidden streams of the last forward (MTP inputs)
   // MTP work
   DevBuf mtp_emb_, mtp_en_, mtp_h_, mtp_hn_, mtp_fc_, mtp_hout_, mtp_ids_d_, mtp_conf_d_, one_f_, draft_rows_, draft_idx_;
+  const QwenSeq* chain_seq_ = nullptr;     // mtp_draft: the sequence, entry and steps done of the last single-sequence chain (continuation)
+  int64_t chain_pos_ = -1;
+  int chain_n_ = 0;
   DevBuf mtpb_h_, mtpb_ids_d_, mtpb_conf_d_;   // batched drafts: hidden rows [3][S][HC] (input, ping, pong), ids / conf [step][S]
   void mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int32_t* toks, const int64_t* pos, const bf16* h_in, bf16* h_out);
   DevBuf draft_q_, draft_s_, draft_lg_, draft_part_;   // 8-bit draft head (HIVE_QWEN_DRAFT_FP8), its bf16 logits, fn_draft_pick partials

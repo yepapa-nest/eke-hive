@@ -38,6 +38,7 @@ T=$(mktemp -d)/csf32; g++ -std=c++20 -O1 -pthread -Iengine/include -Iengine/thir
 if [[ -n "${HIVE_CSF32_REFERENCE:-}" ]]; then python3 tools/test_csf32_reference.py --reference "$HIVE_CSF32_REFERENCE" --binary "$T"; fi
 python3 tools/test_mxfp8_split_cpu.py  # exact BF16 activation splitting and fallback coverage; numpy only
 T=$(mktemp -d)/token_mask; g++ -std=c++20 -O2 -Iengine/include engine/tests/test_token_mask_cpu.cpp -o "$T" && "$T"  # answer-span token filter: thinking-span state, verify-row flags, masked sampler = renormalized rule (4 configs) + negative control
+python3 tools/test_cjk_mask_cpu.py  # answer-span filter lists (tools/build_cjk_mask.py): class byte, other scripts, glue pieces, sentence walks
 T=$(mktemp -d)/tool_mask; g++ -std=c++20 -O2 -Iengine/include engine/tests/test_tool_mask_cpu.cpp -o "$T" && "$T"  # allowed_tools: block / parameter / name-span state machine, automaton validation, constrained sampler = renormalized rule
 T=$(mktemp -d)/presence; g++ -std=c++20 -O2 -Iengine/include engine/tests/test_presence_cpu.cpp -o "$T" && "$T"  # presence_penalty on the candidate snapshot == the rule over the penalized row (greedy, top-k/p, min_p, order-free, ± penalty) + negative control
 T=$(mktemp -d)/qwen_simd; g++ -std=gnu++20 -O3 -mavx2 -mfma -mf16c engine/tests/test_qwen_cpu_simd.cpp -o "$T" && "$T"  # Qwen CPU engine AVX2 element-wise kernels == scalar twins (bit for bit)

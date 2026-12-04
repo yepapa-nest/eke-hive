@@ -141,8 +141,8 @@ def batch_checks(exe, td, tag, env):
 MUTANTS = [
     ('plain path samples unconstrained', 'else if (A->tool.in_span() && !A->logits.empty()) tok = A->tool.sample(', 'else if (false) tok = A->tool.sample(', 'plain'),
     ('verify path samples unconstrained',
-     'if (A.tool.in_span() && rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);\n          snapshot_cands(rt, i, rc);',
-     'if (false) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);\n          snapshot_cands(rt, i, rc);', 'mtp'),
+     'if (A.tool.in_span()) {\n            if (!rp && lazy_rows) rp = rt_verify_row(rt, i);',
+     'if (false) {\n            if (!rp && lazy_rows) rp = rt_verify_row(rt, i);', 'mtp'),
     ('batch verify path samples unconstrained',
      'if (A.tool.in_span() && rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);\n            snapshot_cands(rt, r, rc);',
      'if (false) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);\n            snapshot_cands(rt, r, rc);', 'batch'),

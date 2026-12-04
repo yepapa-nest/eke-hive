@@ -314,11 +314,13 @@ void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, i
   k::row_max_sumexp(lg, 1, c_.vocab, one_f_.as<float>(), mtp_conf_d_.as<float>() + 2 * step, mtp_conf_d_.as<float>() + 2 * step + 1, stream_);
 }
 
-int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf) {
-  if (!mtp_on() || !s.h_last_valid || k <= 0) return 0;
+int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0) {
+  if (k0 <= 0) { k0 = 0; chain_seq_ = nullptr; chain_n_ = 0; }   // a new chain: whatever the last one left cannot be continued any more
+  if (!mtp_on() || !s.h_last_valid || k <= 0) return k0;
   k = std::min(k, mtp_k_);
   const int64_t p = s.pos - 1;  // entry of (h_last, tok)
-  if (p < 0 || p + k + 1 > s.cap) return 0;
+  if (k0 > 0 && (chain_seq_ != &s || chain_pos_ != p || chain_n_ != k0 || k0 >= k)) return k0;   // not the chain this call would continue
+  if (p < 0 || p + k + 1 > s.cap) { chain_seq_ = nullptr; chain_n_ = 0; return k0; }
   kv_reserve(s, std::min<int64_t>(s.cap, s.pos + k + kKvSlack));
   const int HC = c_.hcw();
   // the chain reads the sequence's h_last from an engine buffer (mtp_hout_ row 2), as the batched chain does from mtpb_h_. 2026-11-11: step 0
@@ -327,10 +329,10 @@ int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float
   //   reads of the sequence goes through the pinned / mirrored tables (rope_dst_pin_, the attention row table), so with this copy one
   //   graph per (k, context bucket) serves every sequence. Same bytes, same kernels: the drafts are unchanged.
   bf16* const hin0 = mtp_hout_.as<bf16>() + (size_t)2 * HC;
-  CUDA_CHECK(cudaMemcpyAsync(hin0, s.h_last.p, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
+  if (k0 == 0) CUDA_CHECK(cudaMemcpyAsync(hin0, s.h_last.p, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
   auto chain = [&] {
-    const bf16* hin = hin0;
-    for (int i = 0; i < k; ++i) {
+    const bf16* hin = k0 == 0 ? hin0 : mtp_hout_.as<bf16>() + (size_t)((k0 - 1) & 1) * HC;   // step k0−1's output (the ping-pong row it wrote)
+    for (int i = k0; i < k; ++i) {
       bf16* hout = mtp_hout_.as<bf16>() + (size_t)(i & 1) * HC;
       mtp_step(s, i, tok, hin, p + i, hout);
       hin = hout;
@@ -342,7 +344,8 @@ int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float
   if (graphs && mtp_dev_ && !layer_hook && !layer_inject) {
     const bool scoring = (p + k) / kQsaRatio > kQsaTopBlocks;
     const int ctx = scoring ? (int)((p + k + 4095) / 4096 * 4096) : 0;
-    const std::string key = "mtp" + std::to_string(k) + ":" + std::to_string(scoring) + ":" + std::to_string(ctx);   // (no sequence pointer: hin0)
+    const std::string key = (k0 > 0 ? "mtp" + std::to_string(k0) + "-" : std::string("mtp")) + std::to_string(k) + ":" + std::to_string(scoring) + ":" +
+                            std::to_string(ctx);   // (no sequence pointer: hin0) · a continuation (steps k0 .. k−1) is its own graph
     graph_ctx_ = ctx;
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     gphase_ = 1;
@@ -370,8 +373,9 @@ int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float
   CUDA_CHECK(cudaMemcpyAsync(ids, mtp_ids_d_.p, (size_t)k * 4, cudaMemcpyDeviceToHost, stream_));
   CUDA_CHECK(cudaMemcpyAsync(ms, mtp_conf_d_.p, (size_t)k * 8, cudaMemcpyDeviceToHost, stream_));
   CUDA_CHECK(cudaStreamSynchronize(stream_));
-  for (int i = 0; i < k; ++i) { drafts[i] = ids[i]; conf[i] = ms[2 * i + 1] > 0.f ? 1.f / ms[2 * i + 1] : 0.f; }  // p(argmax) = 1 / Σ exp(l − max)
+  for (int i = k0; i < k; ++i) { drafts[i] = ids[i]; conf[i] = ms[2 * i + 1] > 0.f ? 1.f / ms[2 * i + 1] : 0.f; }  // p(argmax) = 1 / Σ exp(l − max)
   s.mtp_written = std::max(s.mtp_written, p + 1);  // the first entry used the real hidden: exact
+  chain_seq_ = &s; chain_pos_ = p; chain_n_ = k;
   return k;
 }
 
