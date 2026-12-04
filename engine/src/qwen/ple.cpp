@@ -34,18 +34,19 @@ namespace {
 
 struct Shards {
   std::vector<const TensorInfo*> t;   // valid only while the checkpoint is open (hived releases it after startup — the RAM copy is made before)
-  std::vector<const TensorInfo*> sc;  // NVFP4 table: each shard's E4M3 block scales [rows, 10] (empty for the FP8 table)
+  std::vector<const TensorInfo*> sc;  // NVFP4 table: each shard's E4M3 block scales [rows, head_dim/16] (empty for the FP8 table)
   std::vector<uint64_t> off;          // file offset of each shard's data (kept: the SSD reader needs it after the release)
   std::vector<int64_t> start;   // first global row of each shard
   int64_t rows = 0;
+  int head_dim = kPleHeadDim;   // 160 (FN 2560) or 128 (Qwen4 2048)
   size_t shard_of(int64_t r) const { return (size_t)(std::upper_bound(start.begin(), start.end(), r) - start.begin()) - 1; }
 };
 
 // ---- RAM ----------------------------------------------------------------------------------------------------------------------------------
 class PleRam final : public PleTable {
  public:
-  explicit PleRam(const Shards& s) : rows_(s.rows) {
-    bytes_ = (size_t)rows_ * kPleHeadDim;
+  explicit PleRam(const Shards& s) : rows_(s.rows), hd_(s.head_dim) {
+    bytes_ = (size_t)rows_ * hd_;
     CUDA_CHECK(cudaHostAlloc(&data_, bytes_, cudaHostAllocDefault));
     const double t0 = hive::mono_ms();
     std::atomic<size_t> next{0};
@@ -54,10 +55,10 @@ class PleRam final : public PleTable {
     for (int k = 0; k < nt; ++k)
       th.emplace_back([&] {
         for (size_t i; (i = next.fetch_add(1)) < s.t.size();)
-          std::memcpy(data_ + (size_t)s.start[i] * kPleHeadDim, s.t[i]->data, s.t[i]->nbytes);
+          std::memcpy(data_ + (size_t)s.start[i] * hd_, s.t[i]->data, s.t[i]->nbytes);
       });
     for (auto& x : th) x.join();
-    fprintf(stderr, "[qwen] PLE table in RAM: %lld rows · %.1f GiB pinned in %.1f s\n", (long long)rows_, bytes_ / 1073741824.0, (hive::mono_ms() - t0) / 1000);
+    fprintf(stderr, "[qwen] PLE table in RAM: %lld rows × %d B · %.1f GiB pinned in %.1f s\n", (long long)rows_, hd_, bytes_ / 1073741824.0, (hive::mono_ms() - t0) / 1000);
   }
   ~PleRam() override { if (data_) cudaFreeHost(data_); }
   void gather(const int64_t* rows, int n, uint8_t* dst) override {
@@ -66,7 +67,7 @@ class PleRam final : public PleTable {
         for (int j = 0; j < kPleHeads; ++j) {
           const int64_t r = rows[(size_t)i * kPleHeads + j];
           if (!(r >= 0 && r < rows_)) throw std::runtime_error("PLE row range");
-          std::memcpy(dst + ((size_t)i * kPleHeads + j) * kPleHeadDim, data_ + (size_t)r * kPleHeadDim, kPleHeadDim);
+          std::memcpy(dst + ((size_t)i * kPleHeads + j) * hd_, data_ + (size_t)r * hd_, hd_);
         }
     };
     if (n < 4096) { run(0, n); return; }
@@ -80,22 +81,24 @@ class PleRam final : public PleTable {
   }
   size_t host_bytes() const override { return bytes_; }
   const char* kind() const override { return "ram"; }
+  int head_dim() const override { return hd_; }
 
  private:
   int64_t rows_;
+  int hd_ = kPleHeadDim;
   size_t bytes_ = 0;
   uint8_t* data_ = nullptr;
 };
 
 // ---- RAM, NVFP4 (FP4-Local) ----------------------------------------------------------------------------------------------------------------
-//   two pinned arrays (data [rows, 80] · scales [rows, 10], 26.8 GiB (28.8 GB)) copied shard by shard; a lookup copies 80 + 10 bytes into the row's
-//   160-byte slot (ple_dequant_nvfp4 reads them there)
+//   two pinned arrays (data [rows, hd/2] · scales [rows, hd/16]) copied shard by shard; a lookup copies hd/2 + hd/16 bytes into the row's
+//   hd-byte slot (ple_dequant_nvfp4 reads them there)
 class PleRamNv final : public PleTable {
  public:
-  explicit PleRamNv(const Shards& s) : rows_(s.rows) {
-    bytes_ = (size_t)rows_ * (kNvData + kNvScale);
-    CUDA_CHECK(cudaHostAlloc(&data_, (size_t)rows_ * kNvData, cudaHostAllocDefault));
-    CUDA_CHECK(cudaHostAlloc(&scale_, (size_t)rows_ * kNvScale, cudaHostAllocDefault));
+  explicit PleRamNv(const Shards& s) : rows_(s.rows), hd_(s.head_dim), nv_data_(s.head_dim / 2), nv_scale_(s.head_dim / 16) {
+    bytes_ = (size_t)rows_ * (nv_data_ + nv_scale_);
+    CUDA_CHECK(cudaHostAlloc(&data_, (size_t)rows_ * nv_data_, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&scale_, (size_t)rows_ * nv_scale_, cudaHostAllocDefault));
     const double t0 = hive::mono_ms();
     std::atomic<size_t> next{0};
     const int nt = std::max(8, std::min(32, (int)std::thread::hardware_concurrency()));
@@ -103,12 +106,12 @@ class PleRamNv final : public PleTable {
     for (int k = 0; k < nt; ++k)
       th.emplace_back([&] {
         for (size_t i; (i = next.fetch_add(1)) < s.t.size();) {
-          std::memcpy(data_ + (size_t)s.start[i] * kNvData, s.t[i]->data, s.t[i]->nbytes);
-          std::memcpy(scale_ + (size_t)s.start[i] * kNvScale, s.sc[i]->data, s.sc[i]->nbytes);
+          std::memcpy(data_ + (size_t)s.start[i] * nv_data_, s.t[i]->data, s.t[i]->nbytes);
+          std::memcpy(scale_ + (size_t)s.start[i] * nv_scale_, s.sc[i]->data, s.sc[i]->nbytes);
         }
       });
     for (auto& x : th) x.join();
-    fprintf(stderr, "[qwen] PLE table in RAM (NVFP4): %lld rows · %.1f GiB pinned in %.1f s\n", (long long)rows_, bytes_ / 1073741824.0,
+    fprintf(stderr, "[qwen] PLE table in RAM (NVFP4): %lld rows × %d · %.1f GiB pinned in %.1f s\n", (long long)rows_, hd_, bytes_ / 1073741824.0,
             (hive::mono_ms() - t0) / 1000);
   }
   ~PleRamNv() override { if (data_) cudaFreeHost(data_); if (scale_) cudaFreeHost(scale_); }
@@ -118,9 +121,9 @@ class PleRamNv final : public PleTable {
         for (int j = 0; j < kPleHeads; ++j) {
           const int64_t r = rows[(size_t)i * kPleHeads + j];
           if (!(r >= 0 && r < rows_)) throw std::runtime_error("PLE row range");
-          uint8_t* d = dst + ((size_t)i * kPleHeads + j) * kPleHeadDim;
-          std::memcpy(d, data_ + (size_t)r * kNvData, kNvData);
-          std::memcpy(d + kNvData, scale_ + (size_t)r * kNvScale, kNvScale);
+          uint8_t* d = dst + ((size_t)i * kPleHeads + j) * hd_;
+          std::memcpy(d, data_ + (size_t)r * nv_data_, nv_data_);
+          std::memcpy(d + nv_data_, scale_ + (size_t)r * nv_scale_, nv_scale_);
         }
     };
     if (n < 4096) { run(0, n); return; }
@@ -134,10 +137,11 @@ class PleRamNv final : public PleTable {
   }
   size_t host_bytes() const override { return bytes_; }
   const char* kind() const override { return "ram"; }
+  int head_dim() const override { return hd_; }
 
  private:
-  static constexpr int kNvData = kPleHeadDim / 2, kNvScale = kPleHeadDim / 16;
   int64_t rows_;
+  int hd_ = kPleHeadDim, nv_data_ = kPleHeadDim / 2, nv_scale_ = kPleHeadDim / 16;
   size_t bytes_ = 0;
   uint8_t* data_ = nullptr;
   uint8_t* scale_ = nullptr;
@@ -146,7 +150,7 @@ class PleRamNv final : public PleTable {
 // ---- SSD ----------------------------------------------------------------------------------------------------------------------------------
 class PleSsd final : public PleTable {
  public:
-  PleSsd(const Shards& s, const std::string& path, size_t cache_bytes, int threads) : sh_(s) {
+  PleSsd(const Shards& s, const std::string& path, size_t cache_bytes, int threads) : sh_(s), hd_(s.head_dim) {
     sh_.t.clear();  // TensorInfo pointers die with Checkpoint::release_all — only offsets and row starts are used
     fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
     direct_ = fd_ >= 0;
@@ -155,10 +159,10 @@ class PleSsd final : public PleTable {
       if (fd_ < 0) throw std::runtime_error("PLE ssd: cannot open " + path + ": " + strerror(errno));
       fprintf(stderr, "[qwen] ⚠️PLE ssd: O_DIRECT open failed for %s — buffered reads (the page cache will grow)\n", path.c_str());
     }
-    const size_t per_row = kPleHeadDim + sizeof(EngramRowCache::Entry) + 16;
-    cache_.init(cache_bytes / per_row, kPleHeadDim);
+    const size_t per_row = (size_t)hd_ + sizeof(EngramRowCache::Entry) + 16;
+    cache_.init(cache_bytes / per_row, hd_);
     for (int i = 0; i < threads; ++i) workers_.emplace_back([this] { worker(); });
-    fprintf(stderr, "[qwen] PLE table on SSD: %lld rows in %s · %s · row cache %.0f MiB · %d readers\n", (long long)s.rows, path.c_str(),
+    fprintf(stderr, "[qwen] PLE table on SSD: %lld rows × %d B in %s · %s · row cache %.0f MiB · %d readers\n", (long long)s.rows, hd_, path.c_str(),
             direct_ ? "O_DIRECT" : "buffered", cache_.bytes() / 1048576.0, threads);
   }
   ~PleSsd() override {
@@ -196,14 +200,14 @@ class PleSsd final : public PleTable {
     Waiter bw;
     for (size_t i = 0; i < total; ++i) {
       const int64_t r = rows[i];
-      uint8_t* d = dst + i * kPleHeadDim;
+      uint8_t* d = dst + i * hd_;
       if (cache_.empty()) { jobs.push_back(Job{r, EngramRowCache::NONE, d, &bw}); continue; }
       EngramRowCache::Shard& S = cache_.shard_of((uint64_t)r);
       std::lock_guard<std::mutex> lk(S.mu);
       uint32_t e = cache_.find(S, (uint64_t)r);
       if (e != EngramRowCache::NONE) {
         EngramRowCache::Entry& E = cache_.e(e);
-        if (E.state == EngramRowCache::READY) { std::memcpy(d, cache_.data(e), kPleHeadDim); E.ref = 1; E.prot = 0; ++hit_; continue; }
+        if (E.state == EngramRowCache::READY) { std::memcpy(d, cache_.data(e), hd_); E.ref = 1; E.prot = 0; ++hit_; continue; }
         E.pins++;
         if (E.state == EngramRowCache::FAILED) { E.state = EngramRowCache::LOADING; jobs.push_back(Job{r, e, nullptr, nullptr}); }
         waits.push_back({e, (uint64_t)r, d});
@@ -225,7 +229,7 @@ class PleSsd final : public PleTable {
       std::unique_lock<std::mutex> lk(S.mu);
       EngramRowCache::Entry& E = cache_.e(w.e);
       S.cv.wait(lk, [&] { return E.state != EngramRowCache::LOADING; });
-      if (E.state == EngramRowCache::READY) std::memcpy(w.dst, cache_.data(w.e), kPleHeadDim);
+      if (E.state == EngramRowCache::READY) std::memcpy(w.dst, cache_.data(w.e), hd_);
       else if (err.empty()) err = "PLE ssd read failed (row " + std::to_string(w.key) + ")";
       E.pins--;
       if (E.state == EngramRowCache::FAILED && E.pins == 0) cache_.erase(S, w.e);
@@ -239,6 +243,7 @@ class PleSsd final : public PleTable {
   }
   size_t host_bytes() const override { return cache_.bytes(); }
   const char* kind() const override { return "ssd"; }
+  int head_dim() const override { return hd_; }
 
  private:
   struct Waiter { std::mutex mu; std::condition_variable cv; int pending = 0, failed = 0; std::string err; };
@@ -271,19 +276,19 @@ class PleSsd final : public PleTable {
       EngramRowCache::Shard& S = cache_.shard_of((uint64_t)j.row);
       std::lock_guard<std::mutex> lk(S.mu);
       EngramRowCache::Entry& E = cache_.e(j.e);
-      if (ok) { std::memcpy(cache_.data(j.e), tmp, kPleHeadDim); E.state = EngramRowCache::READY; }
+      if (ok) { std::memcpy(cache_.data(j.e), tmp, hd_); E.state = EngramRowCache::READY; }
       else { E.state = EngramRowCache::FAILED; if (E.pins == 0) cache_.erase(S, j.e); }
       S.cv.notify_all();
     }
   }
   bool read_row(int64_t r, uint8_t* dst, uint8_t* buf, std::string& err) {
     const size_t si = sh_.shard_of(r);
-    const uint64_t off = sh_.off[si] + (uint64_t)(r - sh_.start[si]) * kPleHeadDim;
+    const uint64_t off = sh_.off[si] + (uint64_t)(r - sh_.start[si]) * hd_;
     for (int attempt = 0; attempt <= 3; ++attempt) {
       const uint64_t al = direct_ ? align_.load() : 1;
-      const uint64_t a = off / al * al, len = (off + kPleHeadDim - a + al - 1) / al * al;
+      const uint64_t a = off / al * al, len = (off + hd_ - a + al - 1) / al * al;
       const ssize_t got = ::pread(fd_, buf, len, (off_t)a);
-      if (got >= 0 && (uint64_t)got >= off + kPleHeadDim - a) { std::memcpy(dst, buf + (off - a), kPleHeadDim); return true; }
+      if (got >= 0 && (uint64_t)got >= off + hd_ - a) { std::memcpy(dst, buf + (off - a), hd_); return true; }
       if (got < 0 && errno == EINVAL && direct_ && align_ < 4096) { align_ = 4096; --attempt; continue; }  // 4 KiB logical blocks
       err = got < 0 ? std::string(strerror(errno)) : "short read";
       std::this_thread::sleep_for(std::chrono::microseconds(attempt == 0 ? 200 : attempt == 1 ? 2000 : 20000));
@@ -291,6 +296,7 @@ class PleSsd final : public PleTable {
     return false;
   }
   Shards sh_;
+  int hd_ = kPleHeadDim;
   int fd_ = -1;
   bool direct_ = false;
   std::atomic<uint64_t> align_{512};
@@ -337,22 +343,27 @@ std::unique_ptr<PleTable> ple_open(Checkpoint& ck, const std::string& prefix, Pl
     std::memcpy(&weight_scale, ws.data, 4);
   } else {
     const TensorInfo& ws = ck.get(e + "ngram_embedding.weight_scale");
-    HIVE_CHECK(ws.dtype == "BF16" && ws.numel() == 1, "PLE: weight_scale must be one BF16 value");
-    weight_scale = bf2f(*reinterpret_cast<const bf16*>(ws.data));
+    HIVE_CHECK((ws.dtype == "BF16" || ws.dtype == "F32") && ws.numel() == 1, "PLE: weight_scale must be one BF16 or F32 value");
+    if (ws.dtype == "F32") std::memcpy(&weight_scale, ws.data, 4);
+    else weight_scale = bf2f(*reinterpret_cast<const bf16*>(ws.data));
   }
   Shards s;
+  s.head_dim = 0;
   for (int i = 0;; ++i) {
     const std::string n = e + "ngram_embedding.shard_" + std::to_string(i) + ".weight";
     if (!ck.has(n)) break;
     const TensorInfo& t = ck.get(n);
     if (nv) {
       const TensorInfo& sc = ck.get(e + "ngram_embedding.shard_" + std::to_string(i) + ".weight_scale");
-      HIVE_CHECK(t.dtype == "U8" && t.shape.size() == 2 && t.shape[1] == kPleHeadDim / 2 && sc.dtype == "F8_E4M3" && sc.shape.size() == 2 &&
-                     sc.shape[0] == t.shape[0] && sc.shape[1] == kPleHeadDim / 16,
-                 "PLE: NVFP4 shard must be U8 [rows, 80] + F8_E4M3 [rows, 10]: " + n);
+      if (s.head_dim == 0) s.head_dim = (int)t.shape[1] * 2;
+      HIVE_CHECK((s.head_dim == 160 || s.head_dim == 128) && t.dtype == "U8" && t.shape.size() == 2 && t.shape[1] == s.head_dim / 2 &&
+                     sc.dtype == "F8_E4M3" && sc.shape.size() == 2 && sc.shape[0] == t.shape[0] && sc.shape[1] == s.head_dim / 16,
+                 "PLE: NVFP4 shard shape mismatch: " + n);
       s.sc.push_back(&sc);
     } else {
-      HIVE_CHECK(t.dtype == "F8_E4M3" && t.shape.size() == 2 && t.shape[1] == kPleHeadDim, "PLE: shard must be FP8 [rows, 160]: " + n);
+      if (s.head_dim == 0) s.head_dim = (int)t.shape[1];
+      HIVE_CHECK((s.head_dim == 160 || s.head_dim == 128) && t.dtype == "F8_E4M3" && t.shape.size() == 2 && t.shape[1] == s.head_dim,
+                 "PLE: shard must be FP8 [rows, 128|160]: " + n);
     }
     s.t.push_back(&t); s.off.push_back(t.offset); s.start.push_back(s.rows); s.rows += t.shape[0];
   }

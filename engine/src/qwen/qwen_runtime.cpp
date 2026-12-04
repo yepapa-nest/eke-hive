@@ -82,6 +82,14 @@ ExpertStore::ExpertStore(const Config& c, int, size_t cache_bytes, int cpu_threa
   HIVE_CHECK(c.qm, "qwen store without a model");
   qm_ = c.qm;
   const QwenConfig& q = c.qm->cfg();
+  const std::string probe = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight";
+  if (c.qm->ckpt().has(probe) && c.qm->ckpt().get(probe).dtype == "F8_E4M3") {
+    HIVE_CHECK(c.qm->gpu_layers() == q.n_layers, "qwen fp8 experts require all layers on the GPU");
+    fp8_ = std::make_unique<QwenFp8Experts>(c.qm->ckpt(), q.n_layers, q.n_experts, q.hidden, q.moe_inter);
+    lay_.total = fp8_->record_bytes();
+    if (!defer_slots) { ensure_loaded(); fp8_->upload_vram(cache_bytes > 0 ? clamp_slots((int)(cache_bytes / lay_.total)) : -1); }
+    return;
+  }
   glm::ExpertSpec sp;
   sp.hidden = q.hidden; sp.inter = q.moe_inter; sp.n_routed = q.n_experts; sp.n_act = q.n_act; sp.limit = 0.f;  // plain SiLU (no clamp)
   for (int l = 0; l < c.qm->gpu_layers(); ++l) sp.moe_layers.push_back(l);   // every layer is MoE (a CPU tail holds its own experts)
@@ -92,13 +100,15 @@ ExpertStore::ExpertStore(const Config& c, int, size_t cache_bytes, int cpu_threa
 }
 void ExpertStore::ensure_loaded() {
   if (loaded_) return;
-  x_->load_all(std::max(16, threads_));
+  if (fp8_) fp8_->load_all(std::max(16, threads_));
+  else x_->load_all(std::max(16, threads_));
   loaded_ = true;
 }
 // HIVE_QWEN_VRAM_MB: the process may use at most this much device memory in all — the expert slots get what the budget leaves after the
 //   weights, the session pool and HIVE_CACHE_RESERVE_MB (the headroom the KV growth and the vision encoder take from)
 int ExpertStore::clamp_slots(int slots) const {
-  slots = std::min(std::max(0, slots), x_->n_keys());
+  const int total_keys = fp8_ ? fp8_->n_keys() : x_->n_keys();
+  slots = std::min(std::max(0, slots), total_keys);
   if (const char* v = getenv("HIVE_QWEN_VRAM_MB"); v && *v && atof(v) > 0 && qm_) {
     const size_t budget = (size_t)(atof(v) * 1048576.0);
     size_t fr = 0, tot = 0;
@@ -117,6 +127,10 @@ int ExpertStore::clamp_slots(int slots) const {
 }
 
 int ExpertStore::alloc_cache(int slots) {
+  if (fp8_) {
+    ensure_loaded();
+    return fp8_->upload_vram(clamp_slots(slots));
+  }
   const int n = x_->alloc_cache((size_t)clamp_slots(slots) * lay_.total);
   fprintf(stderr, "[qwen] expert cache: %d of %d experts can be resident (%.1f %%)%s\n", n, x_->n_keys(), 100.0 * n / std::max(1, x_->n_keys()),
           n >= x_->n_keys() ? " — every expert fits: decode routes on the device once they are loaded" : "");
@@ -124,6 +138,17 @@ int ExpertStore::alloc_cache(int slots) {
 }
 
 int Runtime::wake_restore(size_t reserve, std::string* why) {
+  if (store_.is_fp8()) {
+    int want = -1;
+    if (reserve > 0) {
+      size_t fr = 0, tot = 0;
+      CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+      want = fr > reserve ? store_.clamp_slots((int)((fr - reserve) / store_.fp8_ptr()->record_bytes())) : 0;
+    }
+    const bool ok = store_.fp8_ptr()->wake_restore(want, why);
+    eng_->clear_graphs();
+    return ok ? store_.n_resident() : -1;
+  }
   GlmExperts& x = store_.experts();
   // the slot count after the wake follows the startup rules: the free VRAM minus the reserve (HIVE_CACHE_FIT) or the count before the
   //   sleep, then the expert count and the VRAM budget (ExpertStore::clamp_slots) — GlmExperts::wake_alloc(-1) would apply neither
@@ -146,8 +171,8 @@ int Runtime::wake_restore(size_t reserve, std::string* why) {
 
 ExpertStore::CacheStats ExpertStore::cache_stats() const {
   CacheStats s;
-  s.resident = s.unique = x_->n_resident();
-  const GlmCacheStats& g = x_->stats();
+  s.resident = s.unique = n_resident();
+  const GlmCacheStats& g = stats();
   s.promotions = g.promoted; s.commits = g.promoted; s.evictions = g.evicted; s.h2d_records = g.promoted + g.streamed;
   return s;
 }
@@ -156,7 +181,7 @@ ExpertStore::CacheStats ExpertStore::cache_stats() const {
 Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOptions& opt) : model_(model), store_(store), opt_(opt) {
   opt_.max_batch = std::max(1, std::min(opt_.max_batch, kDecRows / 4));  // decode / verify kernels take kDecRows (64) rows: 16 sequences × (MTP k 3 + 1)
   store_.ensure_loaded();
-  eng_ = std::make_unique<QwenEngine>(model_.qm(), store_.experts(), std::max(opt_.max_chunk, 64));
+  eng_ = std::make_unique<QwenEngine>(model_.qm(), store_.nvfp4_ptr(), store_.fp8_ptr(), std::max(opt_.max_chunk, 64));
   rows_cap_ = std::max(opt_.max_batch, eng_->mtp_on() ? eng_->mtp_k() + 1 : 1);
   // HIVE_MTP_BATCH (same switch as DeepSeek): hived verifies the drafts of several sequences in one step (forward_verify_batch) —
   //   linear-attention / PLE snapshots for max_batch parts, rows up to 8 (the decode kernels' M limit)
@@ -459,6 +484,7 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
 //   pool), so the missing records are copied in on the first call that finds room for all of them — and again after the cache shrank for a
 //   long context and grew back. Decode then routes on the device (QwenEngine::moe_device).
 void Runtime::fill_cache() {
+  if (store_.is_fp8()) return;
   GlmExperts& x = store_.experts();
   // mapped device routing (QwenEngine, HIVE_QWEN_MAPPED_ROUTE) with a cache that cannot hold every expert: its free slots are filled (every
   //   layer alike, expert ids in turn — no scores yet at startup); the step bookkeeping then promotes the hot ones
@@ -522,7 +548,7 @@ void prof_add(const std::string& kind, double wall, const QwenForwardStats& e0, 
 
 void Runtime::stats_delta(ForwardStats* st, const GlmCacheStats& b) const {
   if (!st) return;
-  const GlmCacheStats& a = store_.experts().stats();
+  const GlmCacheStats& a = store_.stats();
   st->n_routed += (int)(a.routed - b.routed); st->n_hit += (int)(a.hit - b.hit); st->n_cpu += (int)(a.cpu - b.cpu);
   st->n_streamed += (int)(a.streamed - b.streamed); st->n_promoted += (int)(a.promoted - b.promoted);
 }
@@ -547,12 +573,11 @@ void Runtime::call_host(int kind, int rows, double t0, double eng_ms, double log
 void Runtime::cache_line(int M, const GlmCacheStats& b, double t0) {
   static const bool on = getenv("HIVE_TRACE_CACHE") && *getenv("HIVE_TRACE_CACHE") && strcmp(getenv("HIVE_TRACE_CACHE"), "0") != 0;
   if (!on) return;
-  GlmExperts& x = store_.experts();
-  const GlmCacheStats& a = x.stats();
+  const GlmCacheStats& a = store_.stats();
   size_t vfree = 0, vtot = 0;
   if ((cache_step_ & 63) == 0) cudaMemGetInfo(&vfree, &vtot);
   fprintf(stderr, "[cache] step %ld M=%d routed %d hit %d cpu %d streamed %d · resident %d pending %d / %d%s · wall %.2f ms\n", cache_step_, M,
-          (int)(a.routed - b.routed), (int)(a.hit - b.hit), (int)(a.cpu - b.cpu), (int)(a.streamed - b.streamed), x.n_resident(), x.n_pending(), x.n_slots(),
+          (int)(a.routed - b.routed), (int)(a.hit - b.hit), (int)(a.cpu - b.cpu), (int)(a.streamed - b.streamed), store_.n_resident(), store_.n_pending(), store_.n_slots(),
           vtot ? (" · vram free " + std::to_string(vfree >> 20) + " MiB").c_str() : "", hive::mono_ms() - t0);
   ++cache_step_;
 }
@@ -567,13 +592,14 @@ void Runtime::arm_mask(int rows) {
   row_mask_.clear();
 }
 
-void Runtime::cands_dev(int M) {
+void Runtime::cands_dev(int M, bool argmax_only) {
+  argmax_only_ = argmax_only;
   const int NC = opt_.sampler_cands, V = model_.qm().cfg().vocab;
   cudaStream_t st = eng_->stream();
   const float* lg = eng_->logits_dev();
   k::argmax_rows(lg, M, V, next_d_.as<int32_t>(), st);
   CUDA_CHECK(cudaMemcpyAsync(next_h_, next_d_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
-  if (NC > 0) {
+  if (NC > 0 && !argmax_only_) {
     k::row_max_sumexp(lg, M, V, cand_it_d_, cand_max_.as<float>(), cand_sum_.as<float>(), st);
     k::topk_select_rows(lg, M, V, NC, V, cand_idx_.as<int32_t>(), NC, st);
     k::gather_vals(lg, cand_idx_.as<int32_t>(), M, NC, V, cand_val_.as<float>(), st);
@@ -622,7 +648,7 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
     return next[0];
   }
   const QwenConfig& c = model_.qm().cfg();
-  const GlmCacheStats before = store_.experts().stats();
+  const GlmCacheStats before = store_.stats();
   const double t0 = hive::mono_ms();
   // layer yields: only an outer prefill (not one run inside a yield) of at least prefill_threshold rows — or, with HIVE_LAYER_YIELD_SMALL,
   //   of more rows than the decode-path size (64: those run in tens of milliseconds)
@@ -669,11 +695,11 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   HIVE_CHECK(M >= 1 && M <= rows_cap_, "qwen decode batch size");
   fill_cache();
   const int V = model_.qm().cfg().vocab;
-  const GlmCacheStats before = store_.experts().stats();
+  const GlmCacheStats before = store_.stats();
   const double t0 = hive::mono_ms();
   std::vector<QwenSeq*> gs(M);
   for (int m = 0; m < M; ++m) gs[m] = seqs[m];
-  store_.experts().reset_row_stats();
+  store_.reset_row_stats();
   const QwenForwardStats e0 = eng_->stats();
   try {
     arm_mask(M);
@@ -681,10 +707,10 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
     eng_->disarm_mask();
   } catch (...) { eng_->disarm_mask(); for (Seq* s : seqs) s->broken = true; throw; }
   const double t_eng = hive::mono_ms();
-  if (prof_on()) prof_add("decode M=" + std::to_string(M), t_eng - t0, e0, eng_->stats(), before, store_.experts().stats());
+  if (prof_on()) prof_add("decode M=" + std::to_string(M), t_eng - t0, e0, eng_->stats(), before, store_.stats());
   if (since_prefill_ < (1 << 30)) ++since_prefill_;
   const double t_c0 = hive::mono_ms();
-  cands_dev(M);
+  cands_dev(M, logits_out == nullptr);
   const double t_c1 = hive::mono_ms();
   for (Seq* q : seqs) q->mtp_hidden_valid = q->h_last_valid && eng_->mtp_on();
   next.assign(next_h_, next_h_ + M);
@@ -696,20 +722,20 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   stats_delta(stats, before);
   if (stats) {
     stats->row_hit.assign(M, 0); stats->row_cpu.assign(M, 0); stats->row_dma.assign(M, 0);
-    for (int m = 0; m < M; ++m) { stats->row_hit[m] = store_.experts().row_hit(m); stats->row_cpu[m] = store_.experts().row_cpu(m); }
+    for (int m = 0; m < M; ++m) { stats->row_hit[m] = store_.row_hit(m); stats->row_cpu[m] = store_.row_cpu(m); }
     stats->ms_total += hive::mono_ms() - t0;
   }  cache_line(M, before, t0);
   call_host(0, M, t0, t_eng - t0, t_lg - t_c1, t_c1 - t_c0);
 }
 
 void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats) {
-  const GlmCacheStats before = store_.experts().stats();
+  const GlmCacheStats before = store_.stats();
   const int k = eng_->mtp_k();
   drafts.assign(k, 0); conf.assign(k, 0.f);
   const QwenForwardStats e0 = eng_->stats();
   const double t0 = hive::mono_ms();
   const int n = eng_->mtp_draft(seq, tok, k, drafts.data(), conf.data());
-  if (prof_on()) prof_add("draft k=" + std::to_string(k), hive::mono_ms() - t0, e0, eng_->stats(), before, store_.experts().stats());
+  if (prof_on()) prof_add("draft k=" + std::to_string(k), hive::mono_ms() - t0, e0, eng_->stats(), before, store_.stats());
   drafts.resize(n); conf.resize(n);
   // hived's MTP gate buckets a logit-scale confidence (DeepSeek: its confidence head); this family gives the draft's softmax probability p —
   //   pass log(p / (1 − p)), monotone in p, so the gate's online acceptance table per bucket applies (HIVE_MTP_GATE2 learns it)
@@ -719,7 +745,7 @@ void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std
 
 void Runtime::mtp_draft_batch(const std::vector<Seq*>& seqs, const std::vector<int32_t>& toks, std::vector<std::vector<int32_t>>& drafts,
                               std::vector<std::vector<float>>& conf, ForwardStats* stats) {
-  const GlmCacheStats before = store_.experts().stats();
+  const GlmCacheStats before = store_.stats();
   const int S = (int)seqs.size(), k = eng_->mtp_k();
   drafts.assign(S, {}); conf.assign(S, {});
   std::vector<QwenSeq*> qs(S);
@@ -741,7 +767,7 @@ void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<fl
   HIVE_CHECK(M >= 1 && M <= rows_cap_, "qwen verify rows");
   fill_cache();
   const int V = model_.qm().cfg().vocab;
-  const GlmCacheStats before = store_.experts().stats();
+  const GlmCacheStats before = store_.stats();
   const double t0 = hive::mono_ms();
   const QwenForwardStats e0 = eng_->stats();
   try {
@@ -754,11 +780,11 @@ void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<fl
   else logits_rows.clear();   // greedy rows only (set_verify_logits(false)): the candidates carry the argmax
   const double t_lg = hive::mono_ms();
   if (prof_on()) prof_add(std::string(since_prefill_ < kWarmSteps ? "verify(warm) M=" : "verify M=") + std::to_string(M), hive::mono_ms() - t0, e0, eng_->stats(), before,
-                          store_.experts().stats());
+                          store_.stats());
   if (since_prefill_ < kWarmSteps) ++warm_samples_;  // cache still warming: not a representative step cost (see graph_captures)
   if (since_prefill_ < (1 << 30)) ++since_prefill_;
   const double t_c0 = hive::mono_ms();
-  cands_dev(M);  // candidates of every verify row (row_inv_temp set by the caller)
+  cands_dev(M, !verify_logits_);  // candidates of every verify row (greedy steps skip top-k / softmax)
   const double t_c1 = hive::mono_ms();
   stats_delta(stats, before);
   if (stats) stats->ms_total += hive::mono_ms() - t0;  cache_line(M, before, t0);
@@ -781,7 +807,7 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
   const int R = (int)ids.size();
   HIVE_CHECK(R >= 1 && R <= rows_cap_, "qwen batched verify rows");
   fill_cache();
-  const GlmCacheStats before = store_.experts().stats();
+  const GlmCacheStats before = store_.stats();
   const QwenForwardStats e0 = eng_->stats();
   const double t0 = hive::mono_ms();
   try {
@@ -790,20 +816,37 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
     eng_->disarm_mask();
   } catch (...) { eng_->disarm_mask(); for (auto& p : parts) p.seq->broken = true; throw; }
   const double t_eng = hive::mono_ms();
-  if (verify_logits_) logits_rows.assign(logits_pin_, logits_pin_ + (size_t)R * V);
-  else logits_rows.clear();
+  verify_view_size_ = 0;
+  if (verify_logits_) {
+    if (verify_view_) { logits_rows.clear(); verify_view_size_ = (size_t)R * V; }
+    else logits_rows.assign(logits_pin_, logits_pin_ + (size_t)R * V);
+  } else {
+    logits_rows.clear();
+  }
   const double t_lg = hive::mono_ms();
   if (prof_on()) prof_add("verify-batch S=" + std::to_string(S) + " R=" + std::to_string(R), hive::mono_ms() - t0, e0, eng_->stats(), before,
-                          store_.experts().stats());
+                          store_.stats());
   if (since_prefill_ < kWarmSteps) ++warm_samples_;
   if (since_prefill_ < (1 << 30)) ++since_prefill_;
   const double t_c0 = hive::mono_ms();
-  cands_dev(R);
+  cands_dev(R, !verify_logits_);
   const double t_c1 = hive::mono_ms();
   stats_delta(stats, before);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
   vb_seqs_ = seqs;  cache_line(R, before, t0);
   call_host(2, R, t0, t_eng - t0, t_lg - t_eng, t_c1 - t_c0);
+}
+
+std::span<float> Runtime::forward_verify_batch_view(std::vector<VerifyPart>& parts, ForwardStats* stats) {
+  struct ViewScope {
+    bool& flag;
+    explicit ViewScope(bool& f) : flag(f) { flag = true; }
+    ~ViewScope() { flag = false; }
+  } scope(verify_view_);
+  verify_view_size_ = 0;
+  std::vector<float> unused;
+  forward_verify_batch(parts, unused, stats);
+  return {logits_pin_, verify_view_size_};
 }
 
 void Runtime::rollback_batch(const std::vector<int>& n_keep) {

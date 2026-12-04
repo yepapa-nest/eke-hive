@@ -524,11 +524,12 @@ class Oracle:
         self.rope = Rope(self.cfg)
         cfg, P = self.cfg, "model.language_model."
         self.blocks = []
+        main_fp8 = self.ck.dtype(f"{P}layers.0.mlp.experts.0.gate_proj.weight") == "F8_E4M3"
         for l in range(cfg.n_layers):
             attn = cfg.layer_types[l] == "full_attention"
             core = Attn(self.W, cfg, self.rope, f"{P}layers.{l}.self_attn.") if attn else Gdn(self.W, cfg, l)
             ple = Ple(self.ck, self.W, cfg, l) if l in cfg.ple_layers else None
-            self.blocks.append((attn, core, ple, Moe(self.ck, self.W, cfg, f"{P}layers.{l}.mlp.", False)))
+            self.blocks.append((attn, core, ple, Moe(self.ck, self.W, cfg, f"{P}layers.{l}.mlp.", main_fp8)))
         self.mtp = None
         if mtp:
             fp8 = self.ck.dtype("mtp.layers.0.mlp.experts.0.gate_proj.weight") == "F8_E4M3"   # FP4-Local: NVFP4 MTP experts

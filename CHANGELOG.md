@@ -1,6 +1,29 @@
 # Changelog
 
 
+## 2026-12-04 — Qwen4-35B-A3B-FP8 support and SM120 Blackwell kernel optimizations
+
+- **Official `Qwen/Qwen4-35B-A3B-FP8` support (`hived_qwen`, `server/families/qwen4.py`, `config/qwen4.env`, `config/profiles/qwen4*.env`).**
+  40 layers (30 Gated DeltaNet + 10 full attention with QSA indexer), 256 FP8 128×128 block-wise routed experts per layer (top-8 + 1 shared), layer-1 FP8 PLE n-gram table in host RAM, MTP speculative layer, Qwen4 vision encoder, and native BF16 KV up to 1M context. Added `QwenFp8Experts` (`engine/include/hive/qwen/qwen_fp8_experts.h`, `engine/src/qwen/qwen_fp8_experts.cpp`) and grouped W8A16 decode/prefill expert kernels (`fn_moe.cu`, `fn_moe_pf.cu`), plus CPU family tests (`tools/test_qwen4_family_cpu.py`). Oracle parity against `oracle/qwen4_oracle.py` (CPU PyTorch): all 40 layers `cos 0.999985..0.999998`.
+- **SM120 Blackwell decode, verify, and prefill optimizations (`engine/src/qwen/`):**
+  - **Fused hyper-connection up-mix (`fn_hc_up_mix_out`):** eliminates 93 kernel launches and 81 intermediate `[M, 8192]` round-trips per MTP step; bit-identical (`cos = 1.00000000, maxdiff = 0.000000`).
+  - **Zero-copy `forward_verify_batch_view` + greedy `cands_argmax_only`:** avoids ~40 MB/step host logit copy at `c8` and skips top-k/softmax/D2H copies on greedy steps.
+  - **Zero-spill 8-bit GEMV (`gemv8_kernel<FMT, 1, 8, false>`):** eliminated 160 B stack and 852 B/thread local-memory register spills (`0 B stack, 0 B spills` in `ptxas -v`), added `NT=3,5` lean instances and SM-saturated `wt` (`HIVE_QWEN_SM_WT`, default on).
+  - **Ping-pong double-buffered `fn_gemv_kernel` (`NT<=2`)**, `NT=3,5,6` schedules, native BF16 cuBLAS GEMM for `M >= 17` (`HIVE_QWEN_BF16_GEMM_ROWS=17`), and vectorized `hc_expand8_kernel`.
+  - **SM120 Tensor-Core MTP draft head (`fn_gemv8`) + batched `fn_draft_pick_batch`** replacing scalar FP8 GEMV and serial draft picks at `c8`.
+  - **Programmatic Dependent Launch (`HIVE_QWEN_PDL=1` in `config/qwen4.env`)** across GEMV, MoE, GDN, QSA, and HC kernels, plus FP8 MoE `grid.y` capping.
+  - **Selective 8-bit dense scope (`HIVE_QWEN_DENSE8_SCOPE=proj`, `HIVE_QWEN_DENSE8_KEEP_BF16=1` in `config/qwen4.env`):** quantizes only the 80 large `lin`/`att` projections plus `lm_head` (`+1.73 GiB` VRAM beside BF16 prefill originals), keeping `hc`, `ple`, `router`, `shared`, and `mtp` native BF16 (40-layer injection vs pure BF16: `mean_cos 0.999904`, `L39 0.999907`, `logits_cos 0.999897`).
+- **Measured (RTX PRO 6000 Blackwell 96 GB, 450 W, all 10,240/10,240 FP8 experts resident in VRAM):**
+  - Microbenchmarks (`qwen_check`, baseline → optimized): plain decode `5.74 → 4.67 ms` (`174.3 → 214.0 tok/s`, `+22.8 %`), c1 MTP total `9.05 → 7.99 ms` (`−11.7 %`), c8 batched MTP verify `17.82 → 14.73 ms` (`−17.3 %`), 16K prefill `855 ms` (`19,173 tok/s`).
+  - End-to-end (`tools/bench_chat.py`): Greedy c1 `269.7` (code `306.5`) · c2 `424.7` · c4 `598.3` · c8 `942.2 tok/s` (TTFT median `0.02 s`); Thinking (`effort=high, temperature=1.0`) c1 `257.9` · c2 `426.2` · c4 `647.9` · c8 `897.7 tok/s`.
+  - Cold prefill (`tools/bench_chat.py`, unique salt per length, zero prefix reuse): 4K `0.32 s` (`11.8K tok/s`) · 8K `0.47 s` (`15.4K`) · 17K `1.08 s` (`16.1K`) · 42K `2.57 s` (`16.9K`) · 54K `3.40 s` (`16.7K`) · 100K `6.67 s` (`16.4K`) · 152K `9.55 s` (`15.9K tok/s`).
+  - Partial VRAM cache + pinned-RAM PCIe zero-copy offload with dynamic 16-sample LRU hot-expert promotion (`QwenFp8Experts`, `HIVE_QWEN_VRAM_MB`):
+    - **32 GB** (`30.1–31.4 GiB` VRAM, `63 GiB` RAM, `6,384/10,240 = 62.3%` VRAM experts, MTP on, 128K ctx, batch 8): c1 `150.3` · c2 `196.4` · c4 `207.2` · c8 `267.1 tok/s`, TTFT `0.26 s`, 4K/8K/17K `1.27 / 1.75 / 4.33 s`.
+    - **16 GB** (`15.1–16.1 GiB` VRAM, `62 GiB` RAM, `1,996/10,240 = 19.5%`, MTP on, 32K ctx, batch 4): c1 `53.3` · c2 `46.0` · c4 `40.3` · c8 `39.5 tok/s`, TTFT `0.63 s`, 4K/8K/17K `3.02 / 5.16 / 13.77 s`.
+    - **8 GB** (`7.8–8.5 GiB` VRAM, `59 GiB` RAM, `352/10,240 = 3.4%`, MTP off, 32K ctx, batch 1): c1 `23.9 tok/s` (Korean `25.7`), TTFT `0.75 s`, 4K/8K/17K `16.12 / 24.90 / 60.60 s`.
+  - Quality & reuse: `quality_eval.py` (6 RULER lengths 4K–100K) QA `77/80`, Code `20/20`, Tool `22/22`, Ops `20/20`, RULER `39/42` (5-length baseline `34/35`), 220K Needle PASS (`13.1 s`); `tools/image_reuse_check.py` PASS (first turn `0.93 s`, reused `0.15 s`, recall `68/68 = 100 %`).
+
+
 ## 2026-12-03 — Hy4 Flash: image conversations reuse their prefix, tensor-core indexer scores, rings-only restores, narrower sampling defaults
 
 - **Conversations with pictures reuse their prefix (`HIVE_IMAGE_CKPT=1` in `config/hy4.env`).** DeepSeek and Qwen had it; the Hy4

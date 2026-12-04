@@ -45,15 +45,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--family", choices=("hy4", "qwen"), help="reject a checkpoint from another model family")
+    parser.add_argument("--family", choices=("hy4", "qwen", "qwen4"), help="reject a checkpoint from another model family")
     args = parser.parse_args()
     config = json.loads((args.checkpoint / "config.json").read_text())
     family = config.get("model_type", "unknown")
-    expected = {"hy4": "hy_v4_flash", "qwen": "qwen4_exp"}
+    expected = {"hy4": "hy_v4_flash", "qwen": "qwen4_exp", "qwen4": "qwen4_moe"}
     if args.family and family != expected[args.family]:
         parser.error(f"--family {args.family} requires model_type {expected[args.family]}, got {family}")
     from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(str(args.checkpoint))
+    try:
+        tok = AutoTokenizer.from_pretrained(str(args.checkpoint), trust_remote_code=(family == "qwen4_moe"))
+    except Exception:
+        tok = AutoTokenizer.from_pretrained(str(args.checkpoint), subfolder="tokenizer-compat")
     n = len(tok)
     ids, cnt = [], {"han": 0, "kana": 0}
     for i in range(n):

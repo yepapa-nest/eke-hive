@@ -1,6 +1,6 @@
 # Eke Hive
 
-**A from-scratch inference engine for five popular open models — Tencent Hy4 Flash, DeepSeek-V4.1-Flash, GLM-5.3-Flash,
+**A from-scratch inference engine for six popular open models — Qwen4-35B-A3B, Tencent Hy4 Flash, DeepSeek-V4.1-Flash, GLM-5.3-Flash,
 Qwen3.8-Flash-Next and Qwen3.8-27B — that runs them on whatever GPU memory you give it, with the CPU and RAM computing the part that does not fit.**
 
 > *eke out* — to make a small supply go a long way. In beekeeping, an *eke* is the extra ring added to a hive
@@ -16,7 +16,7 @@ Qwen3.8-Flash-Next and Qwen3.8-27B — that runs them on whatever GPU memory you
 3. **No compromise with the whole model in VRAM.** The bar: with enough VRAM, each model matches or beats the best dedicated
    engine for it (Qwen3.8-Flash-Next: SGLang · Qwen3.8-27B: NInfer) — see the benchmark docs for where each axis stands.
 4. **Eke out every byte.** Down to 3- and 2-bit quantized builds, each configuration is tuned for the best speed it can reach.
-5. **Five models, not all models.** Eke Hive supports the most popular and useful open models only — Tencent Hy4 Flash,
+5. **Six models, not all models.** Eke Hive supports the most popular and useful open models only — Qwen4-35B-A3B, Tencent Hy4 Flash,
    DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next and Qwen3.8-27B — and follows new versions of these families. Beside them, a
    real-time voice set that shares the card: Gemma 4 12B (chat), Qwen3-ASR 1.7B (speech recognition) and Qwen3-TTS 1.7B
    (speech synthesis).
@@ -50,6 +50,10 @@ context 262,144, vision on, Threadripper PRO 3975WX + 8-channel DDR4-2667 + PCIe
 
 | Model | VRAM | RAM | c1 | TTFT | c4 | c8 | c16 | 8K / 32K / 64K |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen4-35B-A3B-FP8 *(450 W)* | 96 (47) | 62–167 | **269.7** | **0.02** | **598.3 / 183.2** | **942.2 / 131.9** | — | **0.47 / 1.08 (17K) / 2.57 (43K)** |
+| | 32 (31) | 63 | **150.3** | **0.26** | **207.2 / 54.1** | **267.1 / 39.1** | — | 1.75 / 4.33 (17K) / — |
+| | 16 (16) | 62 | **53.3** | **0.63** | **40.3 / 10.2** | **39.5 / 10.1** *(4 at a time)* | — | 5.16 / 13.77 (17K) / — |
+| | 8 (8) | 59 | **23.9** | **0.75** | — *(batch 1)* | — | — | 24.90 / 60.60 (17K) / — |
 | Tencent Hy4 Flash *(MXFP4 + FP4 KV, 450 W)* | 96 (90) | 193–216 | **103.1** | **0.09** | **183.8 / 48.7** | **238.0 / 31.2** | — | 1.37 / 2.45 (17K) / 7.11 (42K) |
 | | 32 (31) | 193 | 43.6 | 0.80 | 50.8 / 13.5 | 52.9 / 13.6 *(4 at a time)* | — | 5.52 / 4.37 (17K) / — |
 | | 16 (16) | 193 | 21.7 | 1.04 | — *(batch 1)* | — | — | 6.76 / 7.73 (17K) / — |
@@ -81,6 +85,7 @@ DeepSeek-V4.1-Flash at the same 450 W cap: 85.7 / 123.0 / 172.2 tok/s at c1 / c4
 How speed falls with VRAM depends on the model. For the three MoE models the speed is set by how many of the needed experts are
 in the VRAM cache; the misses are computed by the CPU from RAM.
 
+- **Qwen4-35B-A3B-FP8** keeps all 10,240 original FP8 experts (`30.0 GiB`) in VRAM on 96 GB alongside native BF16 1M KV, vision, and MTP while using only ~47 GiB VRAM (~48 GiB free) and ~62 GiB host RAM: `c1 269.7` (code `306.5`) · `c2 424.7` · `c4 598.3` · `c8 942.2 tok/s`, TTFT `0.02 s`, 17K prefill `1.08 s` (`16.1K tok/s`), 152K cold prefill `9.55 s` (`15.9K tok/s`), all at 450 W. Because non-expert weights are only 3.6–4.5 GiB, partial VRAM caching with pinned-RAM PCIe zero-copy offload and dynamic LRU hot-expert promotion scales down cleanly to consumer cards: **32 GB** (`62.3%` VRAM experts, MTP on, 128K ctx) `c1 150.3` / `c8 267.1 tok/s`; **16 GB** (`19.5%`, MTP on, 32K ctx) `c1 53.3 tok/s`; **8 GB** (`3.4%`, MTP off, batch 1) `c1 23.9 tok/s` — details in [docs/qwen.md](docs/qwen.md#qwen4-35b-a3b-fp8-2026-12-04).
 - **Tencent Hy4 Flash** quantizes all 20,992 routed experts to MSE MXFP4 (`73.5 GiB`, 100.0% VRAM resident on 96 GB alongside a 1M FP4 KV pool and vision encoder), running zero-sync GPU-direct decode inside 13-segment CUDA graphs with SM120 `FUSED3` and tensor-core indexer scores for long contexts (`c1 103.1` / `c8 238.0 tok/s`, 17K TTFT `2.45 s`, a 131K-token prompt read in `22.8 s`, all at 450 W — 1.2–1.5× the decode throughput of DeepSeek-V4.1-Flash at the same power cap with less than half the host RAM). Under `HIVE_VRAM_GB=32` (24% VRAM cache, 85.5% hit, DFly2 on) it sustains `43.6 tok/s` (`c4 50.8`), and at `HIVE_VRAM_GB=16` (5.2% VRAM cache, 62.0% hit, DFly2 off) it still delivers `21.7 tok/s` via PCIe streaming — full details and quality tables in [docs/hy4.md](docs/hy4.md).
 - **DeepSeek-V4.1-Flash** falls gently: one stream 85.3 → 56.6 tok/s from 96 to 32 GB, long prompts within 2 s of the whole card.
 - **GLM-5.3-Flash** keeps three quarters of its single-stream speed at 48 GB and the 64K prompt at ~16 s down to 48 GB: the profiles
@@ -332,7 +337,8 @@ yourself; they are not part of this repository. Licenses as stated in each relea
 
 | Model | Maker (official page) | Weights loaded | Format | License |
 | --- | --- | --- | --- | --- |
-| Tencent Hy4 Flash | Tencent ([`docs/hy4.md`](docs/hy4.md)) | Official `Hy4-flash-FP8` checkpoint (backbone, 4 Engram layers, ViT vision encoder, DFly2 drafter) | FP8 checkpoint; optional MSE MXFP4 routed experts (default on, 73.5 GiB NVMe cache) + FP4/FP8 sparse KV | Tencent Hy License |
+| Qwen4-35B-A3B-FP8 | Qwen ([`Qwen`](https://huggingface.co/Qwen)) | [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (~68 GB — 40 layers, 256 FP8 experts/layer, layer-1 FP8 PLE table, MTP, vision encoder, tokenizer) | original: block-128 FP8 routed experts, FP8 PLE, BF16 dense (optional INT8 `proj` decode copies) | Apache-2.0 |
+| Tencent Hy4 Flash | Tencent ([`tencent`](https://huggingface.co/tencent)) | [`tencent/Hy4-flash-FP8`](https://huggingface.co/tencent/Hy4-flash-FP8) (~268 GB — backbone, 4 Engram layers, ViT vision encoder, DFly2 drafter) | FP8 checkpoint; optional MSE MXFP4 routed experts (default on, 73.5 GiB NVMe cache) + FP4/FP8 sparse KV | Tencent Hy License |
 | DeepSeek-V4.1-Flash | DeepSeek ([`deepseek-ai`](https://huggingface.co/deepseek-ai)) | [`deepseek-ai/DeepSeek-V4.1-Flash`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) — everything: experts, dense weights, Engram tables, MTP layer, vision encoder, tokenizer and chat encoding | original: MXFP4 routed experts, FP8 dense, Engram tables | MIT |
 | GLM-5.3-Flash | Z.ai ([`zai-org`](https://huggingface.co/zai-org)) | [`nvidia/GLM-5.3-Flash-NVFP4`](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) (NVIDIA ModelOpt quantization of [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash)) + Z.ai's own FP8 tensors from `zai-org/GLM-5.3-Flash` (DSA attention projections, shared experts, MTP experts — `scripts/glm-fetch-fp8.py`) | NVFP4 routed experts, BF16 vision encoder · FP8 (Z.ai tensors) | NVFP4 release: MIT · Z.ai release: see its model card |
 | Qwen3.8-Flash-Next | Qwen ([`Qwen`](https://huggingface.co/Qwen)) | [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) (NVIDIA ModelOpt quantization of [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)) | NVFP4 | NVIDIA Open Model License; the base model's Qwen Community License 1.0 (both named on the model card) |
@@ -384,9 +390,18 @@ curl -s localhost:8430/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"hive","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
+For Qwen4-35B-A3B-FP8 (`scripts/build.sh` builds `hived_qwen` alongside `hived`, `hived_hy4`, and `hived_glm`; no `prepare.sh`):
+
+```bash
+huggingface-cli download Qwen/Qwen4-35B-A3B-FP8 --local-dir /models/Qwen4-35B-A3B-FP8
+# 96 GB (100% FP8 VRAM + 1M BF16 KV) — or HIVE_VRAM_GB=32 / 16 / 8
+HIVE_MODEL=qwen4 HIVE_VRAM_GB=96 HIVE_CKPT=/models/Qwen4-35B-A3B-FP8 scripts/hive-start.sh
+```
+
 For Tencent Hy4 Flash (`scripts/build.sh` builds `hived_hy4` alongside `hived` and `hived_glm`; no `prepare.sh`):
 
 ```bash
+huggingface-cli download tencent/Hy4-flash-FP8 --local-dir /models/Hy4-flash-FP8
 # 96 GB (100% MXFP4 VRAM + 1M FP4 KV + CUDA Graph + FUSED3) — or HIVE_VRAM_GB=32 / 16
 HIVE_MODEL=hy4 HIVE_VRAM_GB=96 HIVE_CKPT=/models/Hy4-flash-FP8 \
   HIVE_HY4_MXFP4_CACHE=/out/hy4-mxfp4-experts.bin scripts/hive-start.sh
@@ -450,7 +465,7 @@ Details: [docs/configuration.md](docs/configuration.md#http-request-fields). GLM
 
 ## Status
 
-Eke Hive is a dedicated engine for five models (Tencent Hy4 Flash, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B) and a voice set (Gemma 4 12B,
+Eke Hive is a dedicated engine for six models (Qwen4-35B-A3B-FP8, Tencent Hy4 Flash, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B) and a voice set (Gemma 4 12B,
 Qwen3-ASR, Qwen3-TTS) on one machine type that we own, put
 together from the parts we had. It is shared as-is: it works for us every day, and the documentation says exactly what was
 and was not measured. Other models and other GPUs are not planned; faster memory and PCIe would help most.

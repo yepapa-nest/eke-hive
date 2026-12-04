@@ -414,6 +414,30 @@ Known stale test: `engine/tests/test_qwen_qsa` reports `FAIL (4)` — the q / k 
 rounding" — on this tree before any of today's changes (checked on the 31d sources); the selection and attention checks pass. The
 reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
 
+## Qwen4-35B-A3B-FP8 (2026-12-04)
+
+`Qwen/Qwen4-35B-A3B-FP8` (`model_type: qwen4_exp`) runs on the same `hived_qwen` binary with `server/families/qwen4.py` and `config/qwen4.env`.
+
+| Part | Format | Placement (96 GB card) |
+|---|---|---|
+| 40 MoE layers × 256 routed experts (top-8, intermediate 640) | FP8 E4M3 + 128×128 FP32 block scales (`QwenFp8Experts`) | **100 % VRAM (10,240 / 10,240 experts)** |
+| 30 Gated DeltaNet + 10 full-attention (QSA indexer) layers | BF16 originals (prefill) + INT8 gs=128 `lin`/`att` + `lm_head` (`HIVE_QWEN_DENSE8_SCOPE=proj`, `KEEP_BF16=1`) | VRAM (`+1.73 GiB` for INT8 decode copies; `hc`/`ple`/`router`/`shared`/`mtp` stay BF16) |
+| PLE n-gram table (layer 1) | FP8 + BF16 scale | Pinned host RAM (~20.5B params) |
+| MTP speculative layer + vision encoder | FP8 experts / BF16 dense | VRAM (vision loaded on first image) |
+| KV cache (up to 1M context) | Native BF16 | VRAM (~23.1 GiB at 1M) |
+
+**Measured (RTX PRO 6000 Blackwell 96 GB, 450 W, `config/qwen4.env`):**
+
+- `qwen_check`: plain decode `4.67 ms` (`214.0 tok/s`, `+22.8 %` vs initial port `5.74 ms`), c1 MTP total `7.99 ms`, c8 batched MTP verify `14.73 ms`, 16K prefill `855 ms` (`19,173 tok/s`).
+- `tools/bench_chat.py` Greedy (`effort=none, temperature=0`): c1 `269.7` (code `306.5`) · c2 `424.7` · c4 `598.3` · c8 `942.2 tok/s`, TTFT median `0.02 s`.
+- `tools/bench_chat.py` Thinking (`effort=high, temperature=1.0`): c1 `257.9` · c2 `426.2` · c4 `647.9` · c8 `897.7 tok/s`, TTFT median `0.02 s`.
+- Cold prefill (`tools/bench_chat.py`, unique salt per length): 4K `0.32 s` (`11.8K tok/s`) · 8K `0.47 s` (`15.4K`) · 17K `1.08 s` (`16.1K`) · 42K `2.57 s` (`16.9K`) · 54K `3.40 s` (`16.7K`) · 100K `6.67 s` (`16.4K`) · 152K `9.55 s` (`15.9K tok/s`).
+- Smaller VRAM tiers (partial VRAM cache + pinned-RAM PCIe zero-copy offload with dynamic 16-sample LRU hot-expert promotion; `HIVE_QWEN_DENSE8_KEEP_BF16=0`):
+  - **32 GB** (`config/profiles/qwen4-32.env`, `30.1–31.4 GiB` VRAM, `63 GiB` RAM, `6,384/10,240 = 62.3%` VRAM experts, MTP on, 128K ctx, batch 8): c1 `150.3` · c2 `196.4` · c4 `207.2` · c8 `267.1 tok/s`, TTFT `0.26 s`, 4K/8K/17K `1.27 / 1.75 / 4.33 s`.
+  - **16 GB** (`config/profiles/qwen4-16.env`, `15.1–16.1 GiB` VRAM, `62 GiB` RAM, `1,996/10,240 = 19.5%`, MTP on, 32K ctx, batch 4): c1 `53.3` · c2 `46.0` · c4 `40.3` · c8 `39.5 tok/s`, TTFT `0.63 s`, 4K/8K/17K `3.02 / 5.16 / 13.77 s`.
+  - **8 GB** (`config/profiles/qwen4-8.env`, `7.8–8.5 GiB` VRAM, `59 GiB` RAM, `352/10,240 = 3.4%`, MTP off, 32K ctx, batch 1): c1 `23.9 tok/s` (Korean `25.7`), TTFT `0.75 s`, 4K/8K/17K `16.12 / 24.90 / 60.60 s`.
+- Validation: 40-layer CPU oracle `cos 0.999985..0.999998`; `SCOPE=proj` vs pure BF16 injection `mean_cos 0.999904`, `L39 0.999907`; `quality_eval.py` (6 RULER lengths 4K–100K): QA `77/80`, Code `20/20`, Tool `22/22`, Ops `20/20`, RULER `39/42`, 220K Needle PASS (`13.1 s`); `tools/image_reuse_check.py`: PASS (`0.93 s → 0.15 s` median wall, recall `68/68 = 100 %`).
+
 ## Switches of this family
 
 | Switch | Default | Meaning |
@@ -458,7 +482,11 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
 | `HIVE_QWEN_VERIFY_DYN` | on | verify part splits read from device memory: one verify graph per (rows, parts) serves any split (bit-identical) |
 | `HIVE_QWEN_DRAFT_GRAPH` | on | batched MTP draft chain captured as a CUDA graph |
 | `HIVE_QWEN_GRAPH_TRACE` | off | `[qwen-graph]` share of decode / verify forwards that replayed a captured graph |
-| `HIVE_QWEN_DENSE8_SCOPE` | all | `head`: only lm_head gets the 8-bit copy (FP4-Local: INT8 copies of its other bf16 matrices failed the gate) |
+| `HIVE_QWEN_DENSE8_SCOPE` | all | `head`: only `lm_head`; `proj`: the 4 large `lin`/`att` projections per layer + `lm_head` (`hc`/`ple`/`router`/`shared`/`mtp` stay BF16 — `config/qwen4.env`) |
+| `HIVE_QWEN_DENSE8_KEEP_BF16` | off (`qwen4.env`: `1`) | keep the BF16 originals of quantized projections for native BF16 prefill GEMMs while using INT8 copies in decode/verify |
+| `HIVE_QWEN_PDL` | off (`qwen4.env`: `1`) | SM120 Programmatic Dependent Launch (`pdl_trigger()`) across decode/verify GEMV, MoE, GDN, QSA, and HC kernels |
+| `HIVE_QWEN_SM_WT` | on | SM-saturated warp-tile selection in `fn_gemv` / `fn_gemv8` |
+| `HIVE_QWEN_BF16_GEMM_ROWS` | 17 | row threshold above which BF16 projections use native cuBLAS GEMM instead of `fn_gemv_tc` |
 | `HIVE_QWEN_MX_EXPAND` | off | FP4-Local: expand the MXFP8 dense matrices to bf16 at load instead of keeping them as stored (A/B) |
 | `HIVE_QWEN_NORM_BF16` | off | round fp32 norm weights (FP4-Local) to bf16 as the NVFP4 checkpoint stores them (A/B) |
 | `HIVE_QWEN_TOKEN_MASK` | unset | token list of the opt-in answer-span Han / kana filter (`config/fn-cjk-mask.bin`; requests ask with `hanja_filter`) |

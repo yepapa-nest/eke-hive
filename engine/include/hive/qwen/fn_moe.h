@@ -59,12 +59,17 @@ size_t fn_moe_prefill_ws_bytes(int S, int K, int E, int H, int I);
 struct FnPfCombine { const __nv_bfloat16* shared; const float* lg; int ld, col; __nv_bfloat16* out; };
 void fn_moe_prefill(const glm::ExpertRecLayout& L, const uint8_t* const* tab, int li, int E, const int32_t* ids, const float* w, int M, int K,
                     const __nv_bfloat16* x, int H, int I, float* out, void* ws, int S, cudaStream_t st, const FnPfCombine* cmb = nullptr);
+// Grouped BF16 tensor-core prefill for block-128 FP8 routed experts resident in VRAM (table: E·3 glm::Fp8BMat per expert).
+void fn_moe_fp8_prefill(const glm::Fp8BMat* table, int E, const int32_t* ids, const float* w, int M, int K,
+                        const __nv_bfloat16* x, int H, int I, float* out, void* ws, int S, cudaStream_t st, const FnPfCombine* cmb = nullptr);
 
 // draft token of one bf16 logit row: id = argmax (lowest index on ties; map[id] when map != null), conf = {max, Σexp(l − max)} (the
 //   row_max_sumexp pair) — two small kernels (fixed-order combine) instead of a bf16→fp32 copy + argmax + max/sum over the fp32 row.
 //   part: 3·fn_draft_pick_parts(V) floats
 int fn_draft_pick_parts(int V);
 void fn_draft_pick(const __nv_bfloat16* lg, int V, const int32_t* map, int32_t* id, float* conf, float* part, cudaStream_t st);
+// Batched draft pick for S rows [S, V] in 2 launches (bit-identical to S calls of fn_draft_pick).
+void fn_draft_pick_batch(const __nv_bfloat16* lg, int S, int V, const int32_t* map, int32_t* ids, float* confs, float* part, cudaStream_t st);
 // dst[i, :] = src[rows[i], :] for a bf16 [*, K] matrix (device row ids)
 void fn_gather_rows(const __nv_bfloat16* src, const int32_t* rows, int n, int K, __nv_bfloat16* dst, cudaStream_t st);
 void fn_bf16_to_f32(const __nv_bfloat16* a, size_t n, float* b, cudaStream_t st);

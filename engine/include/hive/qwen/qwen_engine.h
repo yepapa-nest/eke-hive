@@ -25,6 +25,7 @@
 #include "hive/qwen/ple.h"
 #include "hive/qwen/qsa.h"
 #include "hive/qwen/qwen_cpu.h"
+#include "hive/qwen/qwen_fp8_experts.h"
 #include "hive/qwen/qwen_model.h"
 
 namespace hive::qwen {
@@ -70,7 +71,8 @@ struct QwenForwardStats {
 
 class QwenEngine {
  public:
-  QwenEngine(QwenModel& m, GlmExperts& x, int max_chunk);
+  QwenEngine(QwenModel& m, GlmExperts& x, int max_chunk) : QwenEngine(m, &x, nullptr, max_chunk) {}
+  QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max_chunk);
   ~QwenEngine();
   void init_seq(QwenSeq& s, int64_t cap);
   // called by kv_reserve while VRAM is short, before the expert cache lends slots: free one idle sequence's KV, false when none is left
@@ -202,7 +204,8 @@ class QwenEngine {
   void kv_trim(QwenSeq& s, int64_t tokens);
   void apply_embed_override(bf16* x_dev, int64_t base, int rows);
   QwenModel& m_;
-  GlmExperts& ex_;
+  GlmExperts* ex_ = nullptr;
+  QwenFp8Experts* fp8_ = nullptr;
   const QwenConfig& c_;
   cudaStream_t stream_ = nullptr;
   Blas blas_;
@@ -345,9 +348,9 @@ class QwenEngine {
   DevBuf mtp_emb_, mtp_en_, mtp_h_, mtp_hn_, mtp_fc_, mtp_hout_, mtp_ids_d_, mtp_conf_d_, one_f_, draft_rows_, draft_idx_;
   DevBuf mtpb_h_, mtpb_ids_d_, mtpb_conf_d_;   // batched drafts: hidden rows [3][S][HC] (input, ping, pong), ids / conf [step][S]
   void mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int32_t* toks, const int64_t* pos, const bf16* h_in, bf16* h_out);
-  DevBuf draft_q_, draft_s_, draft_lg_, draft_part_;   // FP8 draft head (HIVE_QWEN_DRAFT_FP8), its bf16 logits, fn_draft_pick partials
+  DevBuf draft_q_, draft_s_, draft_lg_, draft_part_;   // 8-bit draft head (HIVE_QWEN_DRAFT_FP8), its bf16 logits, fn_draft_pick partials
   bf16* mtp_emb_pin_ = nullptr;
-  int draft_n_ = 0;
+  int draft_n_ = 0, draft_fmt_ = 0, draft_gs_ = 128;
   QwenForwardStats st_;
   // hybrid placement
   std::unique_ptr<cpu::QwenCpuEngine> tail_;

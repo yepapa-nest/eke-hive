@@ -28,11 +28,6 @@ __device__ __forceinline__ uint4 ld_stream(const void* p) {  // weights: read on
   asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
   return r;
 }
-__device__ __forceinline__ uint2 ld_stream8(const void* p) {
-  uint2 r;
-  asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
-  return r;
-}
 __device__ __forceinline__ void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -65,28 +60,60 @@ __global__ void __launch_bounds__(256, NT <= 1 ? 3 : 1) fn_gemv_kernel(const bf1
   float c[NT][4];
 #pragma unroll
   for (int u = 0; u < NT; ++u) c[u][0] = c[u][1] = c[u][2] = c[u][3] = 0.f;
-  for (int j0 = 0; j0 < ns; j0 += kTB) {
-    uint4 qa[kTB], qb[kTB];
+  if constexpr (NT <= 2) {
+    uint4 qa0[kTB], qb0[kTB], qa1[kTB], qb1[kTB];
+    auto load = [&](uint4 (&qa)[kTB], uint4 (&qb)[kTB], int j0) {
 #pragma unroll
-    for (int j = 0; j < kTB; ++j)
-      if (j0 + j < ns) { qa[j] = ld_stream(wa + 4 * (j0 + j)); qb[j] = ld_stream(wb + 4 * (j0 + j)); }
-    if (j0 == 0) pdl_wait();   // the first weights are in flight; x comes from the previous kernel
+      for (int j = 0; j < kTB; ++j)
+        if (j0 + j < ns) { qa[j] = ld_stream(wa + 4 * (j0 + j)); qb[j] = ld_stream(wb + 4 * (j0 + j)); }
+    };
+    auto comp = [&](const uint4 (&qa)[kTB], const uint4 (&qb)[kTB], int j0) {
 #pragma unroll
-    for (int j = 0; j < kTB; ++j)
-      if (j0 + j < ns) {
+      for (int j = 0; j < kTB; ++j)
+        if (j0 + j < ns) {
 #pragma unroll
-        for (int u = 0; u < NT; ++u) {
-          if (u * 8 >= M) break;
-          const uint4 xv = act[u] ? __ldg(xr[u] + 4 * (j0 + j)) : make_uint4(0, 0, 0, 0);
-          mma_bf16(c[u], qa[j].x, qb[j].x, qa[j].y, qb[j].y, xv.x, xv.y);
-          mma_bf16(c[u], qa[j].z, qb[j].z, qa[j].w, qb[j].w, xv.z, xv.w);
+          for (int u = 0; u < NT; ++u) {
+            if (u * 8 >= M) break;
+            const uint4 xv = act[u] ? __ldg(xr[u] + 4 * (j0 + j)) : make_uint4(0, 0, 0, 0);
+            mma_bf16(c[u], qa[j].x, qb[j].x, qa[j].y, qb[j].y, xv.x, xv.y);
+            mma_bf16(c[u], qa[j].z, qb[j].z, qa[j].w, qb[j].w, xv.z, xv.w);
+          }
         }
-      }
+    };
+    load(qa0, qb0, 0);
+    load(qa1, qb1, kTB);
+    pdl_wait();
+    for (int j0 = 0; j0 < ns; j0 += 2 * kTB) {
+      comp(qa0, qb0, j0);
+      load(qa0, qb0, j0 + 2 * kTB);
+      comp(qa1, qb1, j0 + kTB);
+      load(qa1, qb1, j0 + 3 * kTB);
+    }
+  } else {
+    for (int j0 = 0; j0 < ns; j0 += kTB) {
+      uint4 qa[kTB], qb[kTB];
+#pragma unroll
+      for (int j = 0; j < kTB; ++j)
+        if (j0 + j < ns) { qa[j] = ld_stream(wa + 4 * (j0 + j)); qb[j] = ld_stream(wb + 4 * (j0 + j)); }
+      if (j0 == 0) pdl_wait();
+#pragma unroll
+      for (int j = 0; j < kTB; ++j)
+        if (j0 + j < ns) {
+#pragma unroll
+          for (int u = 0; u < NT; ++u) {
+            if (u * 8 >= M) break;
+            const uint4 xv = act[u] ? __ldg(xr[u] + 4 * (j0 + j)) : make_uint4(0, 0, 0, 0);
+            mma_bf16(c[u], qa[j].x, qb[j].x, qa[j].y, qb[j].y, xv.x, xv.y);
+            mma_bf16(c[u], qa[j].z, qb[j].z, qa[j].w, qb[j].w, xv.z, xv.w);
+          }
+        }
+    }
   }
 #pragma unroll
   for (int u = 0; u < NT; ++u)
 #pragma unroll
     for (int k = 0; k < 4; ++k) red[warp][lane][u * 4 + k] = c[u][k];
+  pdl_trigger();
   __syncthreads();
   const int MA = 8 * NT;
   for (int i = threadIdx.x; i < tpb * 16 * MA; i += 256) {  // (tile tl2, row r < 16, act a < 8·NT)
@@ -105,6 +132,7 @@ __global__ void __launch_bounds__(256, NT <= 1 ? 3 : 1) fn_gemv_kernel(const bf1
 
 // y[a, n] = Σ_parts in order (bf16 out unless yf)
 __global__ void fn_gemv_reduce(const float* __restrict__ part, int ks, int M, int N, bf16* __restrict__ y, int ldy, float* __restrict__ yf) {
+  pdl_trigger();
   pdl_wait();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= M * N) return;
@@ -119,6 +147,7 @@ __global__ void fn_gemv_reduce(const float* __restrict__ part, int ks, int M, in
 //   s = bf16(silu(bf16(dl / hc)))) · 3 = router logits + shared expert gate|up (columns < nr → fp32 logits; the next 2I columns → y = bf16(
 //   silu(bf16(gate)) · bf16(up)) — the rounding points of the separate GEMV → hc_mix_act / swiglu_rows kernels)
 __global__ void fn_gemv_reduce_epi(const float* __restrict__ part, int ks, int M, int N, FnEpi e) {
+  pdl_trigger();
   pdl_wait();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (e.mode == 2) {
@@ -145,6 +174,72 @@ __global__ void fn_gemv_reduce_epi(const float* __restrict__ part, int ks, int M
   e.ys[(size_t)a * e.I + ii] = __float2bfloat16(g / (1.f + __expf(-g)) * u);
 }
 
+// Fused hyper-connection up projection + hc_mix_out for hc = 4: 4 warps/block (1 warp per copy c = 0..3), 16 columns per block.
+// Exact same MMA order (wt = 1) and bf16 rounding points as lin(w.up) + hc_mix_out, eliminating the intermediate [M, 4·dim] buffer and launch.
+template <int NT>
+__global__ void __launch_bounds__(128, NT <= 1 ? 6 : NT <= 2 ? 3 : 2)
+fn_hc_up_mix_out_kernel(const bf16* __restrict__ W, int dim, int rank, const bf16* __restrict__ s, const bf16* __restrict__ hn, int M,
+                        bf16* __restrict__ x) {
+  __shared__ float red[4][32][4 * NT];
+  const int d0 = (int)blockIdx.x * 16;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int ns = rank / 32;
+  const int n0 = warp * dim + d0;
+  const uint4* wa = reinterpret_cast<const uint4*>(W + (size_t)(n0 + g) * rank) + t;
+  const uint4* wb = reinterpret_cast<const uint4*>(W + (size_t)(n0 + g + 8) * rank) + t;
+  bool act[NT];
+  const uint4* sr[NT];
+#pragma unroll
+  for (int u = 0; u < NT; ++u) {
+    act[u] = u * 8 + g < M;
+    sr[u] = reinterpret_cast<const uint4*>(s + (size_t)(act[u] ? u * 8 + g : 0) * rank) + t;
+  }
+  float c[NT][4];
+#pragma unroll
+  for (int u = 0; u < NT; ++u) c[u][0] = c[u][1] = c[u][2] = c[u][3] = 0.f;
+  for (int j0 = 0; j0 < ns; j0 += kTB) {
+    uint4 qa[kTB], qb[kTB];
+#pragma unroll
+    for (int j = 0; j < kTB; ++j)
+      if (j0 + j < ns) { qa[j] = ld_stream(wa + 4 * (j0 + j)); qb[j] = ld_stream(wb + 4 * (j0 + j)); }
+    if (j0 == 0) pdl_wait();
+#pragma unroll
+    for (int j = 0; j < kTB; ++j)
+      if (j0 + j < ns) {
+#pragma unroll
+        for (int u = 0; u < NT; ++u) {
+          if (u * 8 >= M) break;
+          const uint4 xv = act[u] ? __ldg(sr[u] + 4 * (j0 + j)) : make_uint4(0, 0, 0, 0);
+          mma_bf16(c[u], qa[j].x, qb[j].x, qa[j].y, qb[j].y, xv.x, xv.y);
+          mma_bf16(c[u], qa[j].z, qb[j].z, qa[j].w, qb[j].w, xv.z, xv.w);
+        }
+      }
+  }
+#pragma unroll
+  for (int u = 0; u < NT; ++u)
+#pragma unroll
+    for (int k = 0; k < 4; ++k) red[warp][lane][u * 4 + k] = c[u][k];
+  pdl_trigger();
+  __syncthreads();
+  const int MA = 8 * NT;
+  for (int i = threadIdx.x; i < 16 * MA; i += 128) {
+    const int r = i / MA, a = i % MA;
+    if (a >= M) continue;
+    const int d = d0 + r;
+    const int u = a >> 3, a8 = a & 7;
+    const int ln = (r & 7) * 4 + (a8 >> 1), k = u * 4 + (a8 & 1) + (r >> 3) * 2;
+    float acc = 0.f;
+#pragma unroll
+    for (int cp = 0; cp < 4; ++cp) {
+      const float uv = __bfloat162float(__float2bfloat16(red[cp][ln][k]));
+      const float sg = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-uv))));
+      const float hnv = __bfloat162float(hn[((size_t)a * 4 + cp) * dim + d]);
+      acc += __bfloat162float(__float2bfloat16(sg * hnv));
+    }
+    x[(size_t)a * dim + d] = __float2bfloat16(acc * 0.25f);
+  }
+}
+
 int sm_count() {
   static int n = [] { int d = 0, v = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d); return v > 0 ? v : 1; }();
   return n;
@@ -156,19 +251,27 @@ static void fn_gemv_launch(dim3 grid, cudaStream_t st, const bf16* W, const bf16
   const int nt = (M + 7) / 8;
   if (nt == 1) launch_pdl(fn_gemv_kernel<1>, grid, dim3(256), 0, st, W, x, ldx, M, N, K, ks, wt, ws, y, ldy, yf);
   else if (nt == 2) launch_pdl(fn_gemv_kernel<2>, grid, dim3(256), 0, st, W, x, ldx, M, N, K, ks, wt, ws, y, ldy, yf);
-  else if (nt <= 4) launch_pdl(fn_gemv_kernel<4>, grid, dim3(256), 0, st, W, x, ldx, M, N, K, ks, wt, ws, y, ldy, yf);
+  else if (nt == 3) launch_pdl(fn_gemv_kernel<3>, grid, dim3(256), 0, st, W, x, ldx, M, N, K, ks, wt, ws, y, ldy, yf);
+  else if (nt == 4) launch_pdl(fn_gemv_kernel<4>, grid, dim3(256), 0, st, W, x, ldx, M, N, K, ks, wt, ws, y, ldy, yf);
+  else if (nt == 5) launch_pdl(fn_gemv_kernel<5>, grid, dim3(256), 0, st, W, x, ldx, M, N, K, ks, wt, ws, y, ldy, yf);
+  else if (nt == 6) launch_pdl(fn_gemv_kernel<6>, grid, dim3(256), 0, st, W, x, ldx, M, N, K, ks, wt, ws, y, ldy, yf);
   else launch_pdl(fn_gemv_kernel<8>, grid, dim3(256), 0, st, W, x, ldx, M, N, K, ks, wt, ws, y, ldy, yf);
 }
 
 // Batch-invariant bf16 GEMV for any 1..64 rows: the hive GLM tensor-core GEMV's exact schedule (K split only inside the block, wt warps per
-//   tile by its rule, the same mma order and part sum) with up to 8 activation tiles per weight read — row a's result does not depend on how
-//   many rows share the call (the GLM kernel takes ≤ 8 rows; cuBLAS / split-K changed the rounding with the batch size: bf16 batched
-//   decode of 12 sequences diverged from single-sequence decode, 2026-10-10). y bf16 [M, ldy], or yf fp32 when given.
+//   tile, the same mma order and part sum) with up to 8 activation tiles per weight read — row a's result does not depend on how
+//   many rows share the call. HIVE_QWEN_SM_WT (default on): increases wt when the grid under-occupies the GPU (< 3 blocks/SM, e.g. Qwen4
+//   H=2048 shapes: sh_down 16->128 blocks, lin/att.out 64->128, lin.in 386->772). y bf16 [M, ldy], or yf fp32 when given.
 void fn_gemv_tc(const bf16* W, int N, int K, const bf16* x, int ldx, int M, bf16* y, int ldy, float* yf, cudaStream_t st) {
   HIVE_CHECK(K % 32 == 0 && M >= 1 && M <= 64 && ldx % 8 == 0 && ((uintptr_t)W % 16) == 0 && ((uintptr_t)x % 16) == 0, "fn_gemv_tc: shape / alignment");
+  static const bool sm_wt = !(getenv("HIVE_QWEN_SM_WT") && strcmp(getenv("HIVE_QWEN_SM_WT"), "0") == 0);
   int wt = 1;
   while (wt < 8 && K % (2 * wt * 32) == 0 && K / (2 * wt) >= 512) wt *= 2;
-  const int tiles = (N + 15) / 16, tpb = 8 / wt;
+  const int tiles = (N + 15) / 16;
+  if (sm_wt) {
+    while (wt < 8 && K % (2 * wt * 32) == 0 && (tiles + 8 / wt - 1) / (8 / wt) < 3 * sm_count()) wt *= 2;
+  }
+  const int tpb = 8 / wt;
   fn_gemv_launch(dim3((tiles + tpb - 1) / tpb), st, W, x, ldx, M, N, K, 1, wt, nullptr, y, ldy, yf);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -220,6 +323,20 @@ void fn_gemv_epi(const bf16* W, int N, int K, const bf16* x, int ldx, int M, con
   CUDA_CHECK(cudaGetLastError());
 }
 
+void fn_hc_up_mix_out(const bf16* W_up, int dim, int rank, const bf16* s, const bf16* hn, int M, bf16* x, cudaStream_t st) {
+  HIVE_CHECK(M >= 1 && M <= 64 && dim % 16 == 0 && rank % 32 == 0 && ((uintptr_t)W_up % 16) == 0 && ((uintptr_t)s % 16) == 0,
+             "fn_hc_up_mix_out: shape / alignment");
+  const dim3 grid(dim / 16);
+  const int nt = (M + 7) / 8;
+  if (nt == 1) launch_pdl(fn_hc_up_mix_out_kernel<1>, grid, dim3(128), 0, st, W_up, dim, rank, s, hn, M, x);
+  else if (nt == 2) launch_pdl(fn_hc_up_mix_out_kernel<2>, grid, dim3(128), 0, st, W_up, dim, rank, s, hn, M, x);
+  else if (nt == 3) launch_pdl(fn_hc_up_mix_out_kernel<3>, grid, dim3(128), 0, st, W_up, dim, rank, s, hn, M, x);
+  else if (nt == 4) launch_pdl(fn_hc_up_mix_out_kernel<4>, grid, dim3(128), 0, st, W_up, dim, rank, s, hn, M, x);
+  else if (nt == 5) launch_pdl(fn_hc_up_mix_out_kernel<5>, grid, dim3(128), 0, st, W_up, dim, rank, s, hn, M, x);
+  else launch_pdl(fn_hc_up_mix_out_kernel<8>, grid, dim3(128), 0, st, W_up, dim, rank, s, hn, M, x);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace hive::qwen
 
 // ---- 8-bit dense weights (HIVE_QWEN_DENSE8): FP8 e4m3 or INT8 [N, K] with fp32 scales per (row, group of gs columns) --------------------------
@@ -259,7 +376,7 @@ __device__ __forceinline__ void dec16(uint4 q, uint32_t (&o)[8], float sc = 1.f)
 constexpr int kB8 = 4;
 // NT activation tiles of 8 rows (M ≤ 8·NT): every weight fragment feeds NT mma, so a batch of verify rows reads the weights once
 template <int FMT, int NT, int NWM = 8, bool LEAN = false>
-__global__ void __launch_bounds__(32 * NWM, LEAN ? 2 : NT <= 1 ? 3 : 1) gemv8_kernel(const uint8_t* __restrict__ W, const float* __restrict__ S, int gs, const bf16* __restrict__ x,
+__global__ void __launch_bounds__(32 * NWM, (NT <= 1 && LEAN) ? 3 : LEAN ? 2 : NT <= 1 ? 3 : 1) gemv8_kernel(const uint8_t* __restrict__ W, const float* __restrict__ S, int gs, const bf16* __restrict__ x,
                                                         int ldx, int M, int N, int K, int wt, bf16* __restrict__ y, int ldy, float* __restrict__ yf,
                                                         int ks, float* __restrict__ part) {
   // ks > 1 (split K across blocks, part != null): block = (tile group, K part kpi) writes fp32 partials part[(kpi · M + a) · N + n]
@@ -346,6 +463,7 @@ __global__ void __launch_bounds__(32 * NWM, LEAN ? 2 : NT <= 1 ? 3 : 1) gemv8_ke
   for (int u = 0; u < NT; ++u)
 #pragma unroll
     for (int k = 0; k < 4; ++k) red[warp][lane][u * 4 + k] = c[u][k];
+  pdl_trigger();
   __syncthreads();
   const int MA = 8 * NT;
   for (int i = threadIdx.x; i < tpb * 16 * MA; i += blockDim.x) {
@@ -415,12 +533,16 @@ void fn_quant8(const bf16* w, int N, int K, int fmt, int gs, uint8_t* q, float* 
 void fn_gemv8(const uint8_t* W, const float* S, int fmt, int gs, int N, int K, const bf16* x, int ldx, int M, bf16* y, int ldy, cudaStream_t st, float* yf) {
   HIVE_CHECK(fn_gemv8_ok(N, K, gs, M) && ldx % 8 == 0 && ((uintptr_t)W % 16) == 0 && ((uintptr_t)x % 16) == 0 && (fmt == 3) == (gs == 32),
              "fn_gemv8: shape / alignment");
+  static const bool sm_wt = !(getenv("HIVE_QWEN_SM_WT") && strcmp(getenv("HIVE_QWEN_SM_WT"), "0") == 0);
   int wt = 1;   // warps per tile: K parts of ≥ 512 columns (as the bf16 kernel), at most 8, each a multiple of 64 columns
   while (wt < 8 && K % (2 * wt * 64) == 0 && K / (2 * wt) >= 512) wt *= 2;
+  const int tiles = (N + 15) / 16;
+  if (sm_wt) {
+    while (wt < 8 && K % (2 * wt * 64) == 0 && K / (2 * wt) >= 256 && (tiles + 8 / wt - 1) / (8 / wt) < 3 * sm_count()) wt *= 2;
+  }
   // warps per block: 8, halved while the grid stays under 2 blocks per SM (hc up 10240 × 320: 80 blocks of 8 warps on 188 SMs) —
   //   HIVE_QWEN_GEMV8_MINW (default 4: hc up 6.7 → 6.2 µs, shared gate|up 10.2 → 8.6 µs at M = 4; 1 and 2 were slower — 2026-10-10) is the floor
   static const int minw = getenv("HIVE_QWEN_GEMV8_MINW") ? std::max(1, std::min(8, atoi(getenv("HIVE_QWEN_GEMV8_MINW")))) : 4;
-  const int tiles = (N + 15) / 16;
   int nw = 8;
   while (nw / 2 >= std::max(wt, minw) && (tiles + nw / wt - 1) / (nw / wt) < 2 * sm_count()) nw /= 2;
   const int nt = (M + 7) / 8;
@@ -435,17 +557,24 @@ void fn_gemv8(const uint8_t* W, const float* S, int fmt, int gs, int N, int K, c
   const int tpb = nw / wt, blocks = (tiles + tpb - 1) / tpb;
   auto go = [&](auto kern) { launch_pdl(kern, dim3(blocks), dim3(32 * nw), 0, st, W, S, gs, x, ldx, M, N, K, wt, y, ldy, yf, 1, (float*)nullptr); };
   if (fmt == 1) {
-    if (nt == 1) go(gemv8_kernel<1, 1>); else if (nt == 2) go(gemv8_kernel<1, 2>); else if (nt <= 4) go(gemv8_kernel<1, 4>); else go(gemv8_kernel<1, 8>);
+    if (nt == 1) lean ? go(gemv8_kernel<1, 1, 8, true>) : go(gemv8_kernel<1, 1>);
+    else if (nt == 2) lean ? go(gemv8_kernel<1, 2, 8, true>) : go(gemv8_kernel<1, 2>);
+    else if (nt == 3) lean ? go(gemv8_kernel<1, 3, 8, true>) : go(gemv8_kernel<1, 3>);
+    else if (nt == 4) lean ? go(gemv8_kernel<1, 4, 8, true>) : go(gemv8_kernel<1, 4>);
+    else if (nt == 5) lean ? go(gemv8_kernel<1, 5, 8, true>) : go(gemv8_kernel<1, 5>);
+    else go(gemv8_kernel<1, 8>);
   } else if (fmt == 3) {   // MXFP8 (the FP4-Local checkpoint's dense projections): the INT8 instance choices
-    if (nt == 1) go(gemv8_kernel<3, 1>);
+    if (nt == 1) lean ? go(gemv8_kernel<3, 1, 8, true>) : go(gemv8_kernel<3, 1>);
     else if (nt == 2) nw == 16 ? go(gemv8_kernel<3, 2, 16>) : lean ? go(gemv8_kernel<3, 2, 8, true>) : go(gemv8_kernel<3, 2>);
     else if (nt <= 4) nw == 16 ? go(gemv8_kernel<3, 4, 16>) : lean ? go(gemv8_kernel<3, 4, 8, true>) : go(gemv8_kernel<3, 4>);
     else go(gemv8_kernel<3, 8>);
   } else {
-    if (nt == 1) go(gemv8_kernel<2, 1>);
+    if (nt == 1) lean ? go(gemv8_kernel<2, 1, 8, true>) : go(gemv8_kernel<2, 1>);
     else if (nt == 2) nw == 16 ? go(gemv8_kernel<2, 2, 16>) : lean ? go(gemv8_kernel<2, 2, 8, true>) : go(gemv8_kernel<2, 2>);
-    else if (nt <= 4) nw == 16 ? go(gemv8_kernel<2, 4, 16>) : lean ? go(gemv8_kernel<2, 4, 8, true>) : go(gemv8_kernel<2, 4>);
-    else go(gemv8_kernel<2, 8>);
+    else if (nt == 3) lean ? go(gemv8_kernel<2, 3, 8, true>) : go(gemv8_kernel<2, 3>);
+    else if (nt == 4) nw == 16 ? go(gemv8_kernel<2, 4, 16>) : lean ? go(gemv8_kernel<2, 4, 8, true>) : go(gemv8_kernel<2, 4>);
+    else if (nt == 5) lean ? go(gemv8_kernel<2, 5, 8, true>) : go(gemv8_kernel<2, 5>);
+    else lean ? go(gemv8_kernel<2, 8, 8, true>) : go(gemv8_kernel<2, 8>);
   }
   CUDA_CHECK(cudaGetLastError());
 }

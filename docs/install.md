@@ -1,8 +1,9 @@
 # Install and run
 
-Check [requirements.md](requirements.md) first: a Blackwell (`sm_120a`) GPU, an AVX2 CPU, and for DeepSeek-V4.1-Flash
-~512 GB of RAM (or ~384 GB in SSD mode) and ~510 GB of fast NVMe; for GLM-5.3-Flash ~448 GB of RAM and ~200 GB of NVMe.
-The steps are the same for both models apart from the checkpoint (step 2) and the preparation (step 5).
+Check [requirements.md](requirements.md) first: a Blackwell (`sm_120a`) GPU, an AVX2 CPU, and host RAM/NVMe sized for the model you choose —
+for Qwen4-35B-A3B-FP8 ~64–96 GB RAM and ~70 GB NVMe; for Tencent Hy4 Flash ~220 GB RAM and ~270 GB NVMe; for DeepSeek-V4.1-Flash
+~512 GB RAM (or ~384 GB in SSD mode) and ~510 GB NVMe; for GLM-5.3-Flash ~448 GB RAM and ~200 GB NVMe.
+The steps are the same for all models apart from the checkpoint download (step 2) and DeepSeek's one-time Engram preparation (step 5).
 
 ## 1. Host setup
 
@@ -48,9 +49,23 @@ On our reference RTX PRO 6000 Blackwell host, applying the three mitigations bel
 
    *(On platforms with PCIe BAR allocation issues under older BIOSes, `pci=realloc` may also be needed alongside `pcie_aspm=off`.)*
 
-## 2. Checkpoint
+## 2. Checkpoints (weights to download)
 
-DeepSeek-V4.1-Flash:
+Eke Hive does not bundle model weights. Download one or more official checkpoints from Hugging Face onto a fast local NVMe drive and point `HIVE_CKPT` at its directory:
+
+- **Qwen4-35B-A3B-FP8** (~68 GB, Apache-2.0 — 35B MoE + PLE + vision + MTP; runs on 96 / 32 / 16 GB GPUs, no `prepare.sh`):
+
+```bash
+huggingface-cli download Qwen/Qwen4-35B-A3B-FP8 --local-dir /models/Qwen4-35B-A3B-FP8
+```
+
+- **Tencent Hy4 Flash** (~268 GB, Tencent Hy License — 220B MoE + 4 Engram layers + ViT + DFly2; runs on 96 / 32 / 16 GB GPUs, no `prepare.sh`):
+
+```bash
+huggingface-cli download tencent/Hy4-flash-FP8 --local-dir /models/Hy4-flash-FP8
+```
+
+- **DeepSeek-V4.1-Flash** (~510 GB, MIT — requires `scripts/prepare.sh` once per checkpoint):
 
 ```bash
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash --local-dir /models/DeepSeek-V4.1-Flash
@@ -61,7 +76,7 @@ The directory must contain `config.json`, the `model-*.safetensors` shards, `tok
 and image preprocessing from there). Put it on a local NVMe: start-up reads the whole checkpoint, and SSD mode
 reads Engram rows from it while serving.
 
-GLM-5.3-Flash: NVIDIA's NVFP4 checkpoint plus the FP8 tensors of Z.ai's original release (attention projections and shared
+- **GLM-5.3-Flash** (~200 GB total): NVIDIA's NVFP4 checkpoint plus the FP8 tensors of Z.ai's original release (attention projections and shared
 experts; `--mtp-experts` adds the draft layer's experts), fetched with HTTP range requests:
 
 ```bash
@@ -69,10 +84,20 @@ huggingface-cli download nvidia/GLM-5.3-Flash-NVFP4 --local-dir /models/GLM-5.3-
 python3 scripts/glm-fetch-fp8.py /models/GLM-5.3-Flash-zai-fp8 --mtp-experts   # ~9 GiB; HIVE_GLM_FP8_DIR points here
 ```
 
+- **Qwen3.8-Flash-Next** (~124 GB NVFP4 or ~96 GB FP4-Local) and **Qwen3.8-27B** (+ DFlash2 drafter):
+
+```bash
+huggingface-cli download nvidia/Qwen3.8-Flash-Next-NVFP4 --local-dir /models/Qwen3.8-Flash-Next-NVFP4
+# or QAD FP4-Local: huggingface-cli download nvidia/Qwen3.8-Flash-Next-FP4-Local --local-dir /models/Qwen3.8-Flash-Next-FP4-Local
+huggingface-cli download unsloth/Qwen3.8-27B-NVFP4 --local-dir /models/Qwen3.8-27B-NVFP4
+huggingface-cli download z-lab/Qwen3.8-27B-DFlash2 --local-dir /models/Qwen3.8-27B-DFlash2
+```
+
 ## 3. Configure
 
-All scripts read a configuration file — [`config/hive.env`](../config/hive.env) for DeepSeek, or
-[`config/glm.env`](../config/glm.env) when `HIVE_CKPT` is a GLM checkpoint (set `HIVE_CONFIG` to choose one explicitly).
+All scripts read a configuration file selected automatically from `HIVE_CKPT`'s `config.json` — [`config/qwen4.env`](../config/qwen4.env) for Qwen4-35B-A3B-FP8,
+[`config/hy4.env`](../config/hy4.env) for Tencent Hy4 Flash, [`config/hive.env`](../config/hive.env) for DeepSeek-V4.1-Flash,
+[`config/glm.env`](../config/glm.env) for GLM-5.3-Flash, or [`config/qwen.env`](../config/qwen.env) for Qwen3.8-Flash-Next (set `HIVE_CONFIG` to choose one explicitly).
 These are the configurations the published numbers were measured with. Do not edit it; put your own values in a separate file and point `HIVE_LOCAL_ENV` at it (or export them):
 
 ```bash

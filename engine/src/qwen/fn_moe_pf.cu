@@ -13,6 +13,7 @@
 //   (3) down GEMM: block = (tile, 128 rows of H), y rows of the tile are contiguous; part = bf16(acc·g2) per (row, k) pair;
 //   (4) reduce: out[row] = Σ_k part·w in k order (the decode reduce order; deterministic, no atomics on the outputs).
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 
@@ -258,6 +259,171 @@ __global__ void __launch_bounds__(kThreads) pf_gemm_kernel(glm::ExpertRecLayout 
         for (int nt = 0; nt < NTW; ++nt) {
           const int c = wn * WCOLS + nt * 8 + q2;
           *reinterpret_cast<__nv_bfloat162*>(o + c) = __floats2bfloat162_rn(acc[mt][nt][h2 * 2] * g2, acc[mt][nt][h2 * 2 + 1] * g2);
+        }
+      }
+  }
+}
+
+// 32 e4m3 values (two uint4 loads) from one 128-column scale block → 32 bf16 at dst
+__device__ __forceinline__ void dequant32_fp8(uint4 q0, uint4 q1, float s, bf16* dst) {
+  const unsigned w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+  unsigned o[16];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    uint32_t h0, h1;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(static_cast<uint16_t>(w[j] & 0xFFFFu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(static_cast<uint16_t>(w[j] >> 16)));
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    o[2 * j + 0] = pack_bf2(f0.x * s, f0.y * s);
+    o[2 * j + 1] = pack_bf2(f1.x * s, f1.y * s);
+  }
+  uint4* d = reinterpret_cast<uint4*>(dst);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) d[i] = make_uint4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
+}
+
+template <bool GU, int BMT, int GN = kGuN, int DN = kDnN>
+__global__ void __launch_bounds__(kThreads) pf_gemm_fp8_kernel(const glm::Fp8BMat* __restrict__ table, const PfTile* __restrict__ tiles,
+                                                               const int* __restrict__ n_tiles, const int* __restrict__ perm, int K,
+                                                               const bf16* __restrict__ a_src, int H, int I, bf16* __restrict__ out) {
+  if ((int)blockIdx.x >= *n_tiles) return;
+  extern __shared__ __align__(16) unsigned char smem[];
+  bf16* As = reinterpret_cast<bf16*>(smem);
+  constexpr int BN = GU ? 2 * GN : DN, RB = BN / 128;
+  constexpr int WM = BMT == 128 ? 2 : 1, WN = 8 / WM, WROWS = BMT / WM, MT = WROWS / 16, WCOLS = BN / WN, NTW = WCOLS / 8, NP = NTW / 2;
+  constexpr int AI = BMT / 32;
+  constexpr int SA = a_stages(BMT);
+  bf16* Bs = As + SA * BMT * PK;
+  const PfTile tl = tiles[blockIdx.x];
+  const glm::Fp8BMat* em = table + (size_t)tl.e * 3;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp / WN, wn = warp % WN;
+  const int Kd = GU ? H : I;
+  const int sb_k = (Kd + 127) / 128;
+  const int nb0 = blockIdx.y * (GU ? GN : DN);
+  const bf16* arow[AI];
+  int acol[AI], arr[AI];
+#pragma unroll
+  for (int i = 0; i < AI; ++i) {
+    const int c = tid + i * kThreads, r = c >> 3;
+    arr[i] = r; acol[i] = (c & 7) * 8;
+    const int rr = r < tl.m ? r : 0;
+    arow[i] = GU ? a_src + (size_t)(perm[tl.slot0 + rr] / K) * H : a_src + (size_t)(tl.slot0 + rr) * I;
+  }
+  const int bh = tid & 1;
+  const uint8_t* bw[RB];
+  const float* bs[RB];
+#pragma unroll
+  for (int r = 0; r < RB; ++r) {
+    const int br = (tid >> 1) + r * 128;
+    if (GU) {
+      const int i = nb0 + (br % GN);
+      const glm::Fp8BMat& m = br < GN ? em[0] : em[1];
+      bw[r] = m.w + (size_t)i * H;
+      bs[r] = m.s + (size_t)(i / 128) * sb_k;
+    } else {
+      const int n = nb0 + br;
+      bw[r] = em[2].w + (size_t)n * I;
+      bs[r] = em[2].s + (size_t)(n / 128) * sb_k;
+    }
+  }
+  auto load_a = [&](int buf, int k0) {
+#pragma unroll
+    if (k0 >= 0)
+      for (int i = 0; i < AI; ++i) cp16(As + ((size_t)buf * BMT + arr[i]) * PK + acol[i], arow[i] + k0 + acol[i]);
+    cp_commit();
+  };
+  uint4 bq0[4][RB], bq1[4][RB];
+  float bsc[4][RB];
+  auto load_b = [&](int slot, int k0) {
+    const int kk = k0 + bh * 32;
+#pragma unroll
+    for (int r = 0; r < RB; ++r) {
+      bq0[slot][r] = __ldg(reinterpret_cast<const uint4*>(bw[r] + kk));
+      bq1[slot][r] = __ldg(reinterpret_cast<const uint4*>(bw[r] + kk + 16));
+      bsc[slot][r] = __ldg(bs[r] + (kk >> 7));
+    }
+  };
+  auto store_b = [&](int buf, int slot) {
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+      dequant32_fp8(bq0[slot][r], bq1[slot][r], bsc[slot][r], Bs + ((size_t)buf * BN + (tid >> 1) + r * 128) * PK + bh * 32);
+  };
+  float acc[MT][NTW][4];
+#pragma unroll
+  for (int a = 0; a < MT; ++a)
+#pragma unroll
+    for (int b = 0; b < NTW; ++b)
+#pragma unroll
+      for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.f;
+  const int nk = Kd / BK;
+#pragma unroll
+  for (int q = 0; q < SA - 1; ++q) load_a(q, q < nk ? q * BK : -1);
+#pragma unroll
+  for (int q = 0; q < 3; ++q) if (q < nk) load_b(q, q * BK);
+  store_b(0, 0);
+  cp_wait<SA - 2>();
+  __syncthreads();
+  for (int kt0 = 0; kt0 < nk; kt0 += 4)
+#pragma unroll
+  for (int jj = 0; jj < 4; ++jj) {
+    const int kt = kt0 + jj;
+    if (kt >= nk) break;
+    const int cur = jj & 1, nxt = cur ^ 1;
+    if (kt + 3 < nk) load_b((jj + 3) & 3, (kt + 3) * BK);
+    load_a((kt + SA - 1) % SA, kt + SA - 1 < nk ? (kt + SA - 1) * BK : -1);
+    const bf16* Ab = As + (size_t)(kt % SA) * BMT * PK;
+    const bf16* Bb = Bs + (size_t)cur * BN * PK;
+#pragma unroll
+    for (int ks = 0; ks < BK / 16; ++ks) {
+      if (wm * WROWS >= tl.m) break;
+      unsigned af[MT][4], bfr[NP][4];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) ldm4(af[mt], Ab + (size_t)(wm * WROWS + mt * 16 + (lane & 15)) * PK + ks * 16 + (lane >> 4) * 8);
+#pragma unroll
+      for (int np = 0; np < NP; ++np)
+        ldm4(bfr[np], Bb + (size_t)(wn * WCOLS + np * 16 + (lane & 7) + (lane >> 4) * 8) * PK + ks * 16 + ((lane >> 3) & 1) * 8);
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < NTW; ++nt) mma16816(acc[mt][nt], af[mt], bfr[nt >> 1][(nt & 1) * 2], bfr[nt >> 1][(nt & 1) * 2 + 1]);
+    }
+    if (kt + 1 < nk) store_b(nxt, (jj + 1) & 3);
+    cp_wait<SA - 2>();
+    __syncthreads();
+  }
+  const int g = lane >> 2, q2 = (lane & 3) * 2;
+  if (GU) {
+    float* Cs = reinterpret_cast<float*>(smem);
+    constexpr int CS = BN + 4;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+      for (int nt = 0; nt < NTW; ++nt) {
+        const int r = wm * WROWS + mt * 16 + g, c = wn * WCOLS + nt * 8 + q2;
+        Cs[r * CS + c] = acc[mt][nt][0]; Cs[r * CS + c + 1] = acc[mt][nt][1];
+        Cs[(r + 8) * CS + c] = acc[mt][nt][2]; Cs[(r + 8) * CS + c + 1] = acc[mt][nt][3];
+      }
+    __syncthreads();
+    for (int idx = tid; idx < BMT * GN; idx += kThreads) {
+      const int r = idx / GN, i = idx % GN;
+      if (r >= tl.m) break;
+      const float gv = __bfloat162float(__float2bfloat16(Cs[r * CS + i]));
+      const float uv = __bfloat162float(__float2bfloat16(Cs[r * CS + GN + i]));
+      out[(size_t)(tl.slot0 + r) * I + nb0 + i] = __float2bfloat16(gv / (1.f + __expf(-gv)) * uv);
+    }
+  } else {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+      for (int h2 = 0; h2 < 2; ++h2) {
+        const int r = wm * WROWS + mt * 16 + g + h2 * 8;
+        if (r >= tl.m) continue;
+        bf16* o = out + (size_t)perm[tl.slot0 + r] * H + nb0;
+#pragma unroll
+        for (int nt = 0; nt < NTW; ++nt) {
+          const int c = wn * WCOLS + nt * 8 + q2;
+          *reinterpret_cast<__nv_bfloat162*>(o + c) = __floats2bfloat162_rn(acc[mt][nt][h2 * 2], acc[mt][nt][h2 * 2 + 1]);
         }
       }
   }
@@ -929,6 +1095,53 @@ void fn_moe_prefill(const glm::ExpertRecLayout& L, const uint8_t* const* tab, in
         pf_gemm_kernel<false, BMS, kGuN, 256><<<dim3(max_tiles, H / 256), kThreads, smem_for(BMS, 256), st>>>(L, lt, W.tiles, W.n_tiles, W.perm, K, W.y, H, I, W.part);
       else
         pf_gemm_kernel<false, BMS><<<dim3(max_tiles, H / kDnN), kThreads, smem_for(BMS), st>>>(L, lt, W.tiles, W.n_tiles, W.perm, K, W.y, H, I, W.part);
+    }
+    const size_t pairs2 = (size_t)n * H / 2;
+    if (cmb)
+      pf_reduce_combine_kernel<<<(unsigned)((pairs2 + 255) / 256), 256, 0, st>>>(W.part, sid, w + (size_t)s0 * K, n, K, E, H, cmb->shared + (size_t)s0 * H,
+                                                                                 cmb->lg + (size_t)s0 * cmb->ld, cmb->ld, cmb->col, cmb->out + (size_t)s0 * H);
+    else
+      pf_reduce_kernel<<<(unsigned)((pairs2 + 255) / 256), 256, 0, st>>>(W.part, sid, w + (size_t)s0 * K, n, K, E, H, out + (size_t)s0 * H);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void fn_moe_fp8_prefill(const glm::Fp8BMat* table, int E, const int32_t* ids, const float* w, int M, int K,
+                        const __nv_bfloat16* x, int H, int I, float* out, void* ws, int S, cudaStream_t st, const FnPfCombine* cmb) {
+  if (M <= 0) return;
+  HIVE_CHECK(fn_moe_prefill_supported(H, I) && S >= 1 && E <= 1024, "fn_moe_fp8_prefill shape");
+  static bool attr = false;
+  if (!attr) {
+    CUDA_CHECK(cudaFuncSetAttribute(pf_gemm_fp8_kernel<true, BM>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_for(BM)));
+    CUDA_CHECK(cudaFuncSetAttribute(pf_gemm_fp8_kernel<false, BM>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_for(BM)));
+    CUDA_CHECK(cudaFuncSetAttribute(pf_gemm_fp8_kernel<true, BMS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_for(BMS)));
+    CUDA_CHECK(cudaFuncSetAttribute(pf_gemm_fp8_kernel<false, BMS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_for(BMS)));
+    CUDA_CHECK(cudaFuncSetAttribute(pf_gemm_fp8_kernel<true, BMS, 128>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_for(BMS, 256)));
+    CUDA_CHECK(cudaFuncSetAttribute(pf_gemm_fp8_kernel<false, BMS, kGuN, 256>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_for(BMS, 256)));
+    attr = true;
+  }
+  const PfWs W = pf_layout(ws, S, K, E, H, I);
+  for (int s0 = 0; s0 < M; s0 += S) {
+    const int n = std::min(S, M - s0), P = n * K;
+    const int32_t* sid = ids + (size_t)s0 * K;
+    CUDA_CHECK(cudaMemsetAsync(W.cnt, 0, (size_t)E * 4, st));
+    pf_count_kernel<<<(P + 255) / 256, 256, 0, st>>>(sid, P, E, W.cnt);
+    const int bm = P >= 96 * E ? BM : BMS;
+    pf_scan_kernel<<<1, 1024, 0, st>>>(W.cnt, E, bm, W.cursor, W.tiles, W.n_tiles);
+    pf_fill_kernel<<<(P + 255) / 256, 256, 0, st>>>(sid, P, E, W.cursor, W.perm);
+    const int max_tiles = P / bm + E;
+    if (bm == BM) {
+      pf_gemm_fp8_kernel<true, BM><<<dim3(max_tiles, I / kGuN), kThreads, smem_for(BM), st>>>(table, W.tiles, W.n_tiles, W.perm, K, x + (size_t)s0 * H, H, I, W.y);
+      pf_gemm_fp8_kernel<false, BM><<<dim3(max_tiles, H / kDnN), kThreads, smem_for(BM), st>>>(table, W.tiles, W.n_tiles, W.perm, K, W.y, H, I, W.part);
+    } else {
+      if (g_pf_gn == 128 && I % 128 == 0)
+        pf_gemm_fp8_kernel<true, BMS, 128><<<dim3(max_tiles, I / 128), kThreads, smem_for(BMS, 256), st>>>(table, W.tiles, W.n_tiles, W.perm, K, x + (size_t)s0 * H, H, I, W.y);
+      else
+        pf_gemm_fp8_kernel<true, BMS><<<dim3(max_tiles, I / kGuN), kThreads, smem_for(BMS), st>>>(table, W.tiles, W.n_tiles, W.perm, K, x + (size_t)s0 * H, H, I, W.y);
+      if (g_pf_dn == 256 && H % 256 == 0)
+        pf_gemm_fp8_kernel<false, BMS, kGuN, 256><<<dim3(max_tiles, H / 256), kThreads, smem_for(BMS, 256), st>>>(table, W.tiles, W.n_tiles, W.perm, K, W.y, H, I, W.part);
+      else
+        pf_gemm_fp8_kernel<false, BMS><<<dim3(max_tiles, H / kDnN), kThreads, smem_for(BMS), st>>>(table, W.tiles, W.n_tiles, W.perm, K, W.y, H, I, W.part);
     }
     const size_t pairs2 = (size_t)n * H / 2;
     if (cmb)

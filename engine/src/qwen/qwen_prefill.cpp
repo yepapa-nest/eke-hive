@@ -29,8 +29,9 @@ void QwenEngine::prefill_layer_major(QwenSeq& s, const int32_t* ids, int T, floa
                         up((size_t)T * K * 4), up((size_t)T * K * 4)};
   size_t total = 0;
   for (size_t x : sz) total += x;
-  const size_t rec = ex_.layout().total;
-  uint8_t* p = ex_.lend_tail_slots((int)((total + rec - 1) / rec));
+  HIVE_CHECK(ex_ != nullptr, "qwen: layer-major prefill requires NVFP4 cache store");
+  const size_t rec = ex_->layout().total;
+  uint8_t* p = ex_->lend_tail_slots((int)((total + rec - 1) / rec));
   bf16* hall = (bf16*)p; p += sz[0];
   bf16* xnall = (bf16*)p; p += sz[1];
   float* outall = (float*)p; p += sz[2];
@@ -40,7 +41,7 @@ void QwenEngine::prefill_layer_major(QwenSeq& s, const int32_t* ids, int T, floa
   float* rw = (float*)p;
   struct Lent {  // also on an exception: the slots come back and hcur_ is cleared (the caller marks the sequence broken)
     QwenEngine& e; bool on;
-    ~Lent() { if (!on) return; cudaStreamSynchronize(e.stream_); e.ex_.return_tail_slots(); e.hcur_ = nullptr; }
+    ~Lent() { if (!on) return; cudaStreamSynchronize(e.stream_); e.ex_->return_tail_slots(); e.hcur_ = nullptr; }
   } lent{*this, true};
   std::vector<std::vector<RowInfo>> brows(nblk);
   for (int b = 0; b < nblk; ++b) {
@@ -87,7 +88,7 @@ void QwenEngine::prefill_layer_major(QwenSeq& s, const int32_t* ids, int T, floa
     CUDA_CHECK(cudaMemsetAsync(outall, 0, (size_t)T * H * 4, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     const double t0 = hive::mono_ms();
-    ex_.prefill_layer(l, T, h_ids_.data(), h_w_.data(), xnall, outall, stream_);
+    ex_->prefill_layer(l, T, h_ids_.data(), h_w_.data(), xnall, outall, stream_);
     st_.ms_moe += hive::mono_ms() - t0;
     for (int b = 0; b < nblk; ++b) {
       int r0, n; blk(b, r0, n);
@@ -114,7 +115,7 @@ void QwenEngine::prefill_layer_major(QwenSeq& s, const int32_t* ids, int T, floa
   }
   head(hall + (size_t)(T - 1) * HC, 1, logits_last);
   CUDA_CHECK(cudaStreamSynchronize(stream_));
-  ex_.return_tail_slots();
+  ex_->return_tail_slots();
   hcur_ = nullptr;
   lent.on = false;
   s.pos = pos0 + T;

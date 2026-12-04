@@ -33,6 +33,7 @@ __device__ __forceinline__ float wf(float v) { return v; }
 template <typename WT>
 __global__ void gemma_rmsnorm_kernel(const bf16* __restrict__ x, int ldx, const WT* __restrict__ w, int group, float eps, bf16* __restrict__ out,
                                      int ldo) {
+  pdl_trigger();
   pdl_wait();
   __shared__ float red[32];
   const int m = blockIdx.x, g = blockIdx.y;
@@ -47,6 +48,7 @@ __global__ void gemma_rmsnorm_kernel(const bf16* __restrict__ x, int ldx, const 
 }
 
 __global__ void hc_mix_act_kernel(const bf16* __restrict__ dl, int ld, int M, int rank, float inv_hc, bf16* __restrict__ s) {
+  pdl_trigger();
   pdl_wait();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= M * rank) return;
@@ -56,6 +58,7 @@ __global__ void hc_mix_act_kernel(const bf16* __restrict__ dl, int ld, int M, in
 }
 
 __global__ void hc_mix_out_kernel(const bf16* __restrict__ u, const bf16* __restrict__ hn, int M, int hc, int dim, bf16* __restrict__ x) {
+  pdl_trigger();
   pdl_wait();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= M * dim) return;
@@ -70,6 +73,7 @@ __global__ void hc_mix_out_kernel(const bf16* __restrict__ u, const bf16* __rest
 
 __global__ void hc_combine_kernel(bf16* __restrict__ h, const bf16* __restrict__ y, int ldy, const bf16* __restrict__ dl, int ld, int rank, int M, int hc,
                                   int dim, float inv_hc) {
+  pdl_trigger();
   pdl_wait();
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)M * hc * dim) return;
@@ -126,6 +130,7 @@ __global__ void hc_combine8_kernel(bf16* __restrict__ h, const bf16* __restrict_
 template <typename WT>
 __global__ void hc_combine_norm_kernel(bf16* __restrict__ h, const bf16* __restrict__ y, int ldy, const bf16* __restrict__ dl, int ld, int rank, int hc,
                                        int dim, float inv_hc, const WT* __restrict__ w, float eps, bf16* __restrict__ hn) {
+  pdl_trigger();
   pdl_wait();
   __shared__ float red[32];
   const int m = blockIdx.x, c = blockIdx.y;
@@ -153,12 +158,20 @@ __global__ void hc_expand_kernel(const bf16* __restrict__ x, int M, int hc, int 
   h[i] = x[(size_t)m * dim + d];
 }
 
+__global__ void hc_expand8_kernel(const bf16* __restrict__ x, int M, int hc, int dim, bf16* __restrict__ h) {
+  const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  if (i >= (size_t)M * hc * dim) return;
+  const int m = (int)(i / ((size_t)hc * dim)), d = (int)(i % dim);
+  *reinterpret_cast<uint4*>(h + i) = *reinterpret_cast<const uint4*>(x + (size_t)m * dim + d);
+}
+
 // one warp per row: softmax over E bf16-rounded logits, k argmax rounds (strict >: the smaller id wins ties), optional renormalisation
 // kMaxPer = logits per lane (E ≤ 32·kMaxPer). Every index into p[] is a compile-time constant (unrolled), so it stays in registers; lane r
 //   keeps the r-th pick and every lane sums the picked weights in pick order (the same fp32 order as a serial sum)
 template <int kMaxPer>
 __global__ void router_kernel(const float* __restrict__ logits, int ld, int M, int E, int k, bool renorm, int32_t* __restrict__ ids, float* __restrict__ w,
                               int32_t* ids_host, float* w_host) {
+  pdl_trigger();
   pdl_wait();
   const int m = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (m >= M) return;
@@ -334,7 +347,10 @@ void mask_logits(float* logits, int rows, int V, const float* pen, const int32_t
 
 void hc_expand(const bf16* x, int M, int hc, int dim, bf16* h, cudaStream_t st) {
   if (M <= 0) return;
-  hc_expand_kernel<<<blocks_for((size_t)M * hc * dim), 256, 0, st>>>(x, M, hc, dim, h);
+  if (dim % 8 == 0 && ((uintptr_t)x & 15) == 0 && ((uintptr_t)h & 15) == 0)
+    hc_expand8_kernel<<<blocks_for((size_t)M * hc * dim / 8), 256, 0, st>>>(x, M, hc, dim, h);
+  else
+    hc_expand_kernel<<<blocks_for((size_t)M * hc * dim), 256, 0, st>>>(x, M, hc, dim, h);
   CUDA_CHECK(cudaGetLastError());
 }
 

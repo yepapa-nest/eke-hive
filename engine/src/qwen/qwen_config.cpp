@@ -16,9 +16,11 @@ QwenConfig QwenConfig::load(const std::string& dir) {
   std::ifstream f(dir + "/config.json");
   if (!f) throw std::runtime_error("no config.json in " + dir);
   json all = json::parse(f);
-  if (all.value("model_type", std::string()) != "qwen4_exp") throw std::runtime_error("config: model_type is not qwen4_exp");
+  const std::string mt = all.value("model_type", std::string());
+  if (mt != "qwen4_exp" && mt != "qwen4_moe") throw std::runtime_error("config: model_type is neither qwen4_exp nor qwen4_moe");
   const json& t = all.contains("text_config") ? all["text_config"] : all;
   QwenConfig c;
+  c.model_type = mt;
   auto gi = [&](const json& j, const char* k, int& v) { if (j.contains(k) && j[k].is_number()) v = j[k].get<int>(); };
   auto gf = [&](const json& j, const char* k, float& v) { if (j.contains(k) && j[k].is_number()) v = j[k].get<float>(); };
   gi(t, "hidden_size", c.hidden); gi(t, "num_hidden_layers", c.n_layers); gi(t, "vocab_size", c.vocab); gi(t, "hc_count", c.hc);
@@ -67,15 +69,17 @@ QwenConfig QwenConfig::load(const std::string& dir) {
   }
   gi(all, "image_token_id", c.image_token_id); gi(all, "video_token_id", c.video_token_id); gi(all, "vision_start_token_id", c.vision_start_id);
   gi(all, "vision_end_token_id", c.vision_end_id);
-  // the kernels are written for these shapes (gdn.h, qsa.h, ple.h constants) — a different checkpoint must fail here, not inside a kernel
-  HIVE_CHECK(c.hidden == 2560 && c.hc == 4 && c.hc_rank == 320, "qwen: hidden 2560 · hc 4 · hc_lowrank 320 expected");
-  HIVE_CHECK(c.lin_k_heads == 16 && c.lin_v_heads == 48 && c.lin_k_dim == 128 && c.lin_v_dim == 128 && c.conv_k == 4, "qwen: GatedDeltaNet shape");
-  HIVE_CHECK(c.n_heads == 24 && c.n_kv_heads == 2 && c.head_dim == 256 && c.rotary_dim == 64, "qwen: attention shape");
+  // the kernels are instantiated for the Qwen3.8-Flash-Next (2560 / 48 / 24) and Qwen4-35B-A3B (2048 / 32 / 16) shapes
+  const bool is_fn = c.hidden == 2560 && c.hc == 4 && c.hc_rank == 320 && c.lin_k_heads == 16 && c.lin_v_heads == 48 && c.n_heads == 24;
+  const bool is_q4 = c.hidden == 2048 && c.hc == 4 && c.hc_rank == 256 && c.lin_k_heads == 16 && c.lin_v_heads == 32 && c.n_heads == 16;
+  HIVE_CHECK(is_fn || is_q4, "qwen: unsupported hidden / hc_lowrank / GDN / QSA head shape");
+  HIVE_CHECK(c.lin_k_dim == 128 && c.lin_v_dim == 128 && c.conv_k == 4, "qwen: GatedDeltaNet head dim / conv_k");
+  HIVE_CHECK(c.n_kv_heads == 2 && c.head_dim == 256 && c.rotary_dim == 64, "qwen: attention head dim / kv heads");
   HIVE_CHECK(c.idx_heads == 4 && c.idx_dim == 128 && c.idx_budget == 2048 && c.idx_ratio == 4, "qwen: QSA indexer shape");
   HIVE_CHECK(c.mrope_section[0] + c.mrope_section[1] + c.mrope_section[2] == c.rotary_dim / 2, "qwen: mrope sections must cover the rotary pairs");
   HIVE_CHECK(c.n_act <= 16 && c.n_experts <= 1024 && c.moe_inter % 32 == 0, "qwen: MoE shape");
   HIVE_CHECK(c.ple_layer_ids.size() <= 1, "qwen: at most one PLE layer supported");
-  HIVE_CHECK(c.ple_layer_ids.empty() || (c.ple_dim == 2560 && c.ple_conv == 4 && c.ngram == 3 && c.heads_per_ngram == 8), "qwen: PLE shape");
+  HIVE_CHECK(c.ple_layer_ids.empty() || (c.ple_dim == c.hidden && c.ple_conv == 4 && c.ngram == 3 && c.heads_per_ngram == 8), "qwen: PLE shape");
   return c;
 }
 

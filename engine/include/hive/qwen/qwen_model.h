@@ -31,6 +31,7 @@
 namespace hive::qwen {
 
 struct QwenConfig {
+  std::string model_type = "qwen4_exp";
   int hidden = 2560, n_layers = 48, vocab = 248320, hc = 4, hc_rank = 320;
   float rms_eps = 1e-6f;
   // linear attention (Gated DeltaNet)
@@ -67,6 +68,12 @@ struct QwenConfig {
   int lin_conv_ch() const { return 2 * lin_k_width() + lin_v_width(); }  // 10240
   int idx_topk_blocks() const { return idx_budget / idx_ratio; }         // 512
   int idx_width() const { return idx_budget + idx_ratio - 1; }           // 2051 selected positions per query (incl. its open group)
+  int gdn_proj_width() const { return lin_conv_ch() + lin_v_width() + 2 * lin_v_heads; }
+  size_t gdn_conv_state_floats() const { return (size_t)(conv_k - 1) * lin_conv_ch(); }
+  size_t gdn_state_floats() const { return (size_t)lin_v_heads * lin_k_dim * lin_v_dim; }
+  int qsa_proj_width() const { return 2 * q_width() + 2 * kv_width() + (idx_heads + 1) * idx_dim; }
+  int ple_heads() const { return (ngram - 1) * heads_per_ngram; }
+  int ple_head_dim() const { return ple_dim / ple_heads(); }             // 160 (FN 2560) or 128 (Qwen4 2048)
   static QwenConfig load(const std::string& ckpt_dir);
 };
 
