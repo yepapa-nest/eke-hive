@@ -344,14 +344,18 @@ distribution — the default is a sampling setting, not a filter (measured below
   request has one; the paths that could need a token outside the candidates take the full row (`hive/presence.h`,
   `tests/test_presence_cpu.cpp`: equal to the rule over the fully penalized row for greedy, top-k / top-p, min_p and the order-free path,
   positive and negative penalties).
-- **Han / kana filter** (opt-in): `"hanja_filter": true` (or `x-hanja-filter: 1`) lowers the logits of a fixed token list in the answer span
-  (after `</think>`; the whole output of a non-thinking request) by `"hanja_penalty"` (default ∞ — never sampled). The list: every token whose
+- **Han / kana filter** (opt-in on Qwen3.8-Flash-Next; on by default at Δ 5 with the context rules below on Qwen4-35B-A3B):
+  `"hanja_filter": true` (or `x-hanja-filter: 1`) lowers the logits of a fixed token list in the answer span
+  (after `</think>`; the whole output of a non-thinking request) by `"hanja_penalty"` (a request that names no penalty: ∞ — never sampled;
+  the server default `HIVE_HANJA_PENALTY_DEFAULT`: 5). The list: every token whose
   text is two or more Han ideographs and nothing else, or contains kana — single ideographs stay (개항(開港)); built once with
   `tools/build_cjk_mask.py <ckpt> config/fn-cjk-mask.bin` (53,479 of 248,077 tokens) and loaded with `HIVE_QWEN_TOKEN_MASK`. The shift is
   applied to the logits on the device before the candidate selection (decode and verify heads, captured graphs included) and on the host for
   the first token after a prefill; with MTP the verify rows are shifted the same way, so the output distribution does not depend on
-  speculation (`hive/token_mask.h`, `tests/test_token_mask_cpu.cpp`). A request that asks for Japanese or Chinese text cannot get it while the
-  filter is on — that is why it is not a default.
+  speculation (`hive/token_mask.h`, `tests/test_token_mask_cpu.cpp`). With this list alone a request for Japanese or Chinese text cannot
+  get it at Δ = ∞ and pays the shift on every token at a finite Δ (measured on Qwen4-35B-A3B at Δ 5: 7–8 of 10 Japanese and 4 of 10
+  Chinese requests answered in that language, with English words mixed in) — that is why the list alone is not a default, and what the
+  foreign-passage rule of the context rules below removes.
 
 Measured (FP4-Local N4, 2026-10-31; `tools/hanja_eval.py`: 400 Korean free-response prompts, non-thinking, two seed sets = 800 answers per
 row, temperature 0.6 fixed; "Han word" = an answer with two or more ideographs in a row outside parentheses — 上空, 精准, 面临的 — kana counted
@@ -371,8 +375,9 @@ script (≥ 5 kana · ≥ 10 ideographs and ≤ 2 Hangul · ≥ 2 parenthesized 
 The leak rate is ~2 % of answers whatever the setting: the differences between S0–S4 are within the Poisson spread of ~20 events (± 4–5),
 and the sampled quality runs spread ± 4 between seeds. presence_penalty 1.5 does not help (27): it pushes the model off tokens it already used,
 toward rarer ones. Thinking mode leaks more in the answer than non-thinking (S0, 120 prompts each: `reasoning_effort` low 17, medium 6 Han-word
-answers). Recommendation: keep S0; a client that must have no Chinese words in Korean answers can opt into the filter (it costs the ability to
-answer in Japanese / Chinese in that request).
+answers). Recommendation for Qwen3.8-Flash-Next (the measurements above): keep S0; a client that must have no Chinese words in Korean
+answers can opt into the filter (with the list alone it costs the ability to answer in Japanese / Chinese in that request). The list alone
+does not touch English words or single ideographs inside Korean text — on Qwen4-35B-A3B those were most of what was left (next section).
 
 ### Language-mixing filter: context rules (Qwen4-35B-A3B, 2026-12-04)
 
