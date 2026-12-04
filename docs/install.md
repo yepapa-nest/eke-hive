@@ -1,7 +1,7 @@
 # Install and run
 
 Check [requirements.md](requirements.md) first: a Blackwell (`sm_120a`) GPU, an AVX2 CPU, and host RAM/NVMe sized for the model you choose —
-for Qwen4-35B-A3B-FP8 ~64–96 GB RAM and ~70 GB NVMe; for Tencent Hy4 Flash ~220 GB RAM and ~270 GB NVMe; for DeepSeek-V4.1-Flash
+for Qwen4-35B-A3B-FP8 ~64–96 GB RAM and ~56 GB NVMe; for Tencent Hy4 Flash ~220 GB RAM and ~270 GB NVMe; for DeepSeek-V4.1-Flash
 ~512 GB RAM (or ~384 GB in SSD mode) and ~510 GB NVMe; for GLM-5.3-Flash ~448 GB RAM and ~200 GB NVMe.
 The steps are the same for all models apart from the checkpoint download (step 2) and DeepSeek's one-time Engram preparation (step 5).
 
@@ -53,7 +53,7 @@ On our reference RTX PRO 6000 Blackwell host, applying the three mitigations bel
 
 Eke Hive does not bundle model weights. Download one or more official checkpoints from Hugging Face onto a fast local NVMe drive and point `HIVE_CKPT` at its directory:
 
-- **Qwen4-35B-A3B-FP8** (~68 GB, Apache-2.0 — 35B MoE + PLE + vision + MTP; runs on 96 / 32 / 16 GB GPUs, no `prepare.sh`):
+- **Qwen4-35B-A3B-FP8** (~56 GB, Apache-2.0 — 35B MoE + PLE + vision + MTP; runs on 96 / 32 / 16 / 8 GB GPUs, no `prepare.sh`):
 
 ```bash
 huggingface-cli download Qwen/Qwen4-35B-A3B-FP8 --local-dir /models/Qwen4-35B-A3B-FP8
