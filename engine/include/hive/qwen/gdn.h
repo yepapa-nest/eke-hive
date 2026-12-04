@@ -32,16 +32,17 @@ constexpr size_t kGdnConvStateFloats = (size_t)(kGdnConvTaps - 1) * kGdnConvCh; 
 constexpr size_t kGdnStateFloats = (size_t)kGdnVHeads * kGdnDim * kGdnDim;                // 786432
 
 struct GdnParams {
-  const float* conv_w;       // [10240, 4] fp32 (tap 3 = current token)
-  const float* A_log;        // [48] fp32
-  const float* dt_bias;      // [48] fp32
+  const float* conv_w;       // [ConvCh, 4] fp32 (tap 3 = current token)
+  const float* A_log;        // [v_heads] fp32
+  const float* dt_bias;      // [v_heads] fp32
   const __nv_bfloat16* norm_w;  // [128] bf16
   float norm_eps;
+  int v_heads = kGdnVHeads;  // 48 (Qwen3.8-Flash-Next) or 32 (Qwen4-35B-A3B)
 };
 
-// Prefill/extend T tokens of ONE sequence. proj bf16 [T, ld] (layout above); out bf16 [T, 6144]. conv_state / state are read and updated
-//   in place. workspace ≥ gdn_workspace_bytes(T) (256-byte aligned). T = 0 is a no-op.
-size_t gdn_workspace_bytes(int T);
+// Prefill/extend T tokens of ONE sequence. proj bf16 [T, ld] (layout above); out bf16 [T, v_heads·128]. conv_state / state are read and updated
+//   in place. workspace ≥ gdn_workspace_bytes(T, p.v_heads) (256-byte aligned). T = 0 is a no-op.
+size_t gdn_workspace_bytes(int T, int v_heads = kGdnVHeads);
 void gdn_forward_seq(const GdnParams& p, const __nv_bfloat16* proj, int ld, int T, float* conv_state, float* state, __nv_bfloat16* out,
                      void* workspace, size_t ws_bytes, cudaStream_t st);
 // Batched decode: M sequences, one token each (row m), per-row state pointers (device-readable arrays of M pointers). Bit-identical to

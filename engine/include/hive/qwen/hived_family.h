@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <memory>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -24,6 +25,7 @@
 #include "hive/devmem.h"
 #include "hive/glm/glm_experts.h"
 #include "hive/qwen/qwen_engine.h"
+#include "hive/qwen/qwen_fp8_experts.h"
 #include "hive/qwen/qwen_model.h"
 #include "hive/qwen/qwen_vision.h"
 #include "hive/host_image.h"
@@ -92,21 +94,33 @@ class ExpertStore {
   int clamp_slots(int slots) const;   // at most the expert count, and what HIVE_QWEN_VRAM_MB leaves
   static int fit_slots(size_t free_bytes, size_t reserve, size_t rec) { return free_bytes > reserve ? (int)((free_bytes - reserve) / rec) : 0; }
   CacheStats cache_stats() const;
-  int n_slots() const { return x_->n_slots(); }
-  int n_resident() const { return x_->n_resident(); }
-  uint64_t total_uses() const { return x_->stats().routed; }
-  size_t experts_host_bytes() const { return x_->host_bytes(); }
+  int n_slots() const { return fp8_ ? fp8_->n_keys() : x_->n_slots(); }
+  int n_resident() const { return fp8_ ? fp8_->n_resident() : x_->n_resident(); }
+  int n_pending() const { return fp8_ ? 0 : x_->n_pending(); }
+  uint64_t total_uses() const { return stats().routed; }
+  size_t experts_host_bytes() const { return fp8_ ? fp8_->host_bytes() : x_->host_bytes(); }
   size_t engram_host_bytes() const { return 0; }
   std::vector<std::pair<int, double>> coverage(const std::vector<int>&) const { return {}; }
-  int staging_slots() const { return x_->staging_slots(); }
+  int staging_slots() const { return fp8_ ? 0 : x_->staging_slots(); }
   int elastic_slots() const { return 0; }
-  int sleep_phys_slots() const { return x_->slots_before_sleep(); }
-  std::vector<int32_t> resident_keys_by_score() const { return x_->resident_keys_by_score(); }
-  int n_layers() const { return x_->n_moe_layers(); }
-  int E() const { return x_->n_experts(); }
+  int sleep_phys_slots() const { return fp8_ ? fp8_->n_keys() : x_->slots_before_sleep(); }
+  std::vector<int32_t> resident_keys_by_score() const { return fp8_ ? std::vector<int32_t>{} : x_->resident_keys_by_score(); }
+  int n_layers() const { return fp8_ ? fp8_->n_layers() : x_->n_moe_layers(); }
+  int E() const { return fp8_ ? fp8_->n_experts() : x_->n_experts(); }
+  bool is_fp8() const { return fp8_ != nullptr; }
+  bool asleep() const { return fp8_ ? fp8_->asleep() : x_->asleep(); }
+  const GlmCacheStats& stats() const { return fp8_ ? fp8_->stats() : x_->stats(); }
+  void reset_row_stats() { if (x_) x_->reset_row_stats(); }
+  int row_hit(int m) const { return x_ ? x_->row_hit(m) : 0; }
+  int row_cpu(int m) const { return x_ ? x_->row_cpu(m) : 0; }
+  size_t sleep_release() { return fp8_ ? fp8_->sleep_release() : x_->sleep_release(); }
+  int warm_from_keys(const std::vector<int32_t>& keys) { return fp8_ ? fp8_->n_resident() : x_->warm_from_keys(keys); }
+  GlmExperts* nvfp4_ptr() { return x_.get(); }
+  QwenFp8Experts* fp8_ptr() { return fp8_.get(); }
   GlmExperts& experts() { return *x_; }
  private:
   std::unique_ptr<GlmExperts> x_;
+  std::unique_ptr<QwenFp8Experts> fp8_;
   RecLayout lay_;
   int threads_;
   bool loaded_ = false;
@@ -295,20 +309,20 @@ class Runtime {
   int warm_left() const { return 0; }
   int image_patch_bytes() const { return QwenVision::kPatchDim * 2; }  // one temporal patch: 3 × 2 × 16 × 16 bf16
   int promote_after_step() { return 0; }
-  int warm_from_keys(const std::vector<int32_t>& keys) { return store_.experts().warm_from_keys(keys); }
+  int warm_from_keys(const std::vector<int32_t>& keys) { return store_.warm_from_keys(keys); }
   // Sleep (hived {"op":"sleep"} — level 1 here; level 2 offloads sessions through save_image, level 3 releases every VMM region: weights,
   //   sessions, scratch, cuBLAS workspace, all allocated through hive/devmem.h when HIVE_SLEEP_VMM=1): the expert slots and the staging ring
   //   are freed; wake re-allocates them (reserve > 0 = HIVE_CACHE_FIT: as many slots as the free VRAM minus reserve holds, else the count
   //   before the sleep) and wake_warm refills them from the resident list hived saved before the sleep.
-  size_t sleep_release() { vision_.reset(); return store_.experts().sleep_release(); }
+  size_t sleep_release() { vision_.reset(); return store_.sleep_release(); }
   int wake_restore(size_t reserve, std::string* why);  // qwen_runtime.cpp (slot count clamped like at startup)
   int wake_warm(const std::vector<int32_t>& keys, const std::function<void(int, int)>& progress = {}) {
-    if (store_.experts().asleep()) return 0;
+    if (store_.asleep()) return 0;
     const int n = warm_from_keys(keys);
     if (progress) progress((int)keys.size(), (int)keys.size());
     return n;
   }
-  bool asleep() const { return const_cast<ExpertStore&>(store_).experts().asleep(); }
+  bool asleep() const { return store_.asleep(); }
   // Layer yield (HIVE_LAYER_YIELD — hive/layer_yield.h, the same hooks hived gives the DeepSeek runtime): a prefill forward pauses at layer
   //   boundaries (QwenEngine::layer_boundary) so hived can admit short requests and run decode steps of the active set. Nothing is copied:
   //   the inner forwards use rows the outer prefill does not hold (QwenEngine::yield_enter).
@@ -325,6 +339,7 @@ class Runtime {
   int layer_yield_cap() const { return ly_.cap; }  // the most rows a layer yield can lend (hived: whether a later yield can admit a waiting request)
   const RuntimeOptions& opt() const { return opt_; }
   int n_cands() const { return opt_.sampler_cands; }
+  bool cands_argmax_only() const { return argmax_only_; }
   float* row_inv_temp() { return cand_it_h_; }
   const int32_t* cand_idx(int m) const { return cand_idx_h_ + (size_t)m * opt_.sampler_cands; }
   const float* cand_val(int m) const { return cand_val_h_ + (size_t)m * opt_.sampler_cands; }
@@ -342,6 +357,7 @@ class Runtime {
   void rollback(Seq& seq, int n_keep);
   struct VerifyPart { Seq* seq = nullptr; const int32_t* ids = nullptr; int M = 0; };
   void forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<float>& logits_rows, ForwardStats* stats);
+  std::span<float> forward_verify_batch_view(std::vector<VerifyPart>& parts, ForwardStats* stats);
   void rollback_batch(const std::vector<int>& n_keep);
   bool mtp_batch_enabled() const { return mtp_batch_; }
   // {"op":"set","mtp_batch":...} (hived): run-time switch. Batched verify buffers exist only when HIVE_MTP_BATCH was on at startup, so turning it on
@@ -358,7 +374,9 @@ class Runtime {
   long graph_eager_runs() const { return warm_samples_; }
 
  private:
-  void cands_dev(int M);
+  void cands_dev(int M, bool argmax_only = false);
+  bool argmax_only_ = false, verify_view_ = false;
+  size_t verify_view_size_ = 0;
   void fill_cache();  // every expert resident whenever the slots can hold them all (see qwen_runtime.cpp)
   void stats_delta(ForwardStats* st, const GlmCacheStats& before) const;
   void cache_line(int M, const GlmCacheStats& before, double t0);  // HIVE_TRACE_CACHE: the [cache] line of a decode / verify step

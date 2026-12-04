@@ -460,6 +460,7 @@ bool g_moe_ref = false;
 __global__ void reduce_combine_kernel(const float* __restrict__ part, int M, int K, int H, const bf16* __restrict__ shared, const float* __restrict__ lg,
                                       int ld, int col, bf16* __restrict__ out, const glm::MoePair* __restrict__ pairs = nullptr,
                                       const float* __restrict__ add = nullptr) {
+  pdl_trigger();
   pdl_wait();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= M * H) return;
@@ -475,8 +476,38 @@ __global__ void reduce_combine_kernel(const float* __restrict__ part, int M, int
   out[i] = __float2bfloat16(__bfloat162float(__float2bfloat16(v)) + __bfloat162float(__float2bfloat16(g * __bfloat162float(shared[i]))));
 }
 
-// ---- FP8 experts (the MTP layer: e4m3 with 128×128 block scales, glm::Fp8BMat triples in a device table) -----------------------------------
-// groups by expert id (the table entry), then the same structure as the NVFP4 kernels; 16 weights per lane step, block scale per 128 columns
+// ---- FP8 experts (e4m3 with 128×128 block scales, glm::Fp8BMat triples in a device table) --------------------------------------------------
+// Reference path (HIVE_QWEN_FP8_MOE_REF=1 or shapes where H/I are not multiples of 512, e.g. FN MTP I=640): scalar fp8_row_dot.
+// Fast path (default for H % 512 == 0 && I % 512 == 0, e.g. Qwen4-35B-A3B H=2048, I=512): O(n) expert-id grouping + SM120 bf16 tensor-core
+//   mma.sync.aligned.m16n8k16 reading each expert's FP8 weights ONCE across all m <= 8 activation rows of a group, with hardware e4m3 -> f16x2
+//   dequantization (exact in bf16) and per-128-column block scale flush.
+__device__ __forceinline__ uint4 ld_stream_moe(const void* p) {
+  uint4 r;
+  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ void mma_bf16_moe(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t pack_bf16_moe(float a, float b) {
+  const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+  return *reinterpret_cast<const uint32_t*>(&v);
+}
+__device__ __forceinline__ void dec16_e4m3_bf16(uint4 q, uint32_t (&o)[8]) {
+  const uint32_t w[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    uint32_t h0, h1;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(static_cast<uint16_t>(w[j] & 0xFFFFu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(static_cast<uint16_t>(w[j] >> 16)));
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    o[j * 2 + 0] = pack_bf16_moe(f0.x, f0.y);
+    o[j * 2 + 1] = pack_bf16_moe(f1.x, f1.y);
+  }
+}
 __device__ __forceinline__ void dec16_e4m3(uint4 q, float (&w)[16]) {
   const uint32_t words[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
@@ -487,6 +518,189 @@ __device__ __forceinline__ void dec16_e4m3(uint4 q, float (&w)[16]) {
       const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hr));
       w[j * 4 + b * 2] = f.x; w[j * 4 + b * 2 + 1] = f.y;
     }
+}
+__global__ void __launch_bounds__(kGroupThreads) group_e2_kernel(const int32_t* __restrict__ ids, const float* __restrict__ wts, int M, int K, int E,
+                                                                 const glm::Fp8BMat* __restrict__ tab, glm::MoePair* __restrict__ pairs,
+                                                                 Group* __restrict__ groups, int* __restrict__ n_groups) {
+  pdl_trigger();
+  pdl_wait();
+  __shared__ int cnt[1024], base[1024];
+  __shared__ int key[kGroupMaxPairs], rank[kGroupMaxPairs];
+  __shared__ const uint8_t* rec[kGroupMaxPairs];
+  __shared__ int wsum[kGroupThreads / 32];
+  const int n = M * K;
+  for (int i = threadIdx.x; i < E; i += blockDim.x) cnt[i] = 0;
+  __syncthreads();
+  for (int p = threadIdx.x; p < n; p += blockDim.x) {
+    const int e = ids[p];
+    const bool ok = e >= 0 && e < E;
+    const int kk = ok ? e : 0;
+    const uint8_t* r = reinterpret_cast<const uint8_t*>(tab + 3 * kk);
+    rec[p] = r; key[p] = kk;
+    pairs[p] = glm::MoePair{p / K, r, ok ? wts[p] : 0.f};
+    rank[p] = atomicAdd(&cnt[kk], 1);
+  }
+  __syncthreads();
+  const int per = (E + blockDim.x - 1) / blockDim.x, k0 = threadIdx.x * per;
+  int loc = 0;
+  for (int i = k0; i < min(k0 + per, E); ++i) loc += (cnt[i] + kMem - 1) / kMem;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int inc = loc;
+  for (int o = 1; o < 32; o <<= 1) { const int v = __shfl_up_sync(0xffffffff, inc, o); if (lane >= o) inc += v; }
+  if (lane == 31) wsum[warp] = inc;
+  __syncthreads();
+  int off = inc - loc;
+  for (int w = 0; w < warp; ++w) off += wsum[w];
+  for (int i = k0; i < min(k0 + per, E); ++i) { base[i] = off; off += (cnt[i] + kMem - 1) / kMem; }
+  if (threadIdx.x == blockDim.x - 1) *n_groups = off;
+  __syncthreads();
+  for (int p = threadIdx.x; p < n; p += blockDim.x) {
+    const int kk = key[p], r = rank[p], gi = base[kk] + r / kMem, sl = r % kMem;
+    groups[gi].p[sl] = p;
+    if (sl == 0) { groups[gi].rec = rec[p]; groups[gi].m = min(kMem, cnt[kk] - (r / kMem) * kMem); }
+  }
+}
+// SM120 tensor-core FP8 gate+up: block = (I/16, n_groups), 8 warps = 4 K-splits for gate (warps 0..3) + 4 K-splits for up (warps 4..7).
+// All m <= 8 rows of the group share a single streaming pass over the FP8 weights; block-128 scale applied once every 2 steps (128 cols).
+__global__ void __launch_bounds__(256, 3) gu8_tc_kernel(const glm::MoePair* __restrict__ pairs, const Group* __restrict__ groups,
+                                                        const int* __restrict__ n_groups, const bf16* __restrict__ x, int H, int I,
+                                                        bf16* __restrict__ y) {
+  pdl_wait();
+  if ((int)blockIdx.y >= *n_groups) return;
+  __shared__ float red[8][32][4];
+  const Group gr = groups[blockIdx.y];
+  const int m = gr.m;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int is_up = warp >> 2, sub = warp & 3;
+  const int n0 = (int)blockIdx.x * 16;
+  const int kp = H >> 2, k0 = sub * kp, nb128 = kp >> 7;
+  const int sb_k = H >> 7;
+  const glm::Fp8BMat& W = reinterpret_cast<const glm::Fp8BMat*>(gr.rec)[is_up];
+  const int ra = n0 + g, rb = n0 + g + 8;
+  const uint4* wa = reinterpret_cast<const uint4*>(W.w + (size_t)ra * H + k0) + t;
+  const uint4* wb = reinterpret_cast<const uint4*>(W.w + (size_t)rb * H + k0) + t;
+  const float* sc_row = W.s + (size_t)(n0 >> 7) * sb_k + (k0 >> 7);
+  const bool act = g < m;
+  const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t)(act ? pairs[gr.p[g]].row : 0) * H + k0) + 2 * t;
+  float c[4] = {0.f, 0.f, 0.f, 0.f};
+  uint4 qa0 = ld_stream_moe(wa), qb0 = ld_stream_moe(wb);
+  for (int b = 0; b < nb128; ++b) {
+    const int j0 = b * 2;
+    uint4 qa1 = ld_stream_moe(wa + 4 * (j0 + 1));
+    uint4 qb1 = ld_stream_moe(wb + 4 * (j0 + 1));
+    float cg[4] = {0.f, 0.f, 0.f, 0.f};
+    {
+      uint32_t A[8], B[8];
+      dec16_e4m3_bf16(qa0, A); dec16_e4m3_bf16(qb0, B);
+      const uint4 x0 = act ? __ldg(xr + 8 * j0) : make_uint4(0, 0, 0, 0);
+      const uint4 x1 = act ? __ldg(xr + 8 * j0 + 1) : make_uint4(0, 0, 0, 0);
+      mma_bf16_moe(cg, A[0], B[0], A[1], B[1], x0.x, x0.y);
+      mma_bf16_moe(cg, A[2], B[2], A[3], B[3], x0.z, x0.w);
+      mma_bf16_moe(cg, A[4], B[4], A[5], B[5], x1.x, x1.y);
+      mma_bf16_moe(cg, A[6], B[6], A[7], B[7], x1.z, x1.w);
+    }
+    if (b + 1 < nb128) {
+      qa0 = ld_stream_moe(wa + 4 * (j0 + 2));
+      qb0 = ld_stream_moe(wb + 4 * (j0 + 2));
+    }
+    {
+      uint32_t A[8], B[8];
+      dec16_e4m3_bf16(qa1, A); dec16_e4m3_bf16(qb1, B);
+      const uint4 x0 = act ? __ldg(xr + 8 * (j0 + 1)) : make_uint4(0, 0, 0, 0);
+      const uint4 x1 = act ? __ldg(xr + 8 * (j0 + 1) + 1) : make_uint4(0, 0, 0, 0);
+      mma_bf16_moe(cg, A[0], B[0], A[1], B[1], x0.x, x0.y);
+      mma_bf16_moe(cg, A[2], B[2], A[3], B[3], x0.z, x0.w);
+      mma_bf16_moe(cg, A[4], B[4], A[5], B[5], x1.x, x1.y);
+      mma_bf16_moe(cg, A[6], B[6], A[7], B[7], x1.z, x1.w);
+    }
+    const float sc = __ldg(sc_row + b);
+    c[0] = fmaf(cg[0], sc, c[0]); c[1] = fmaf(cg[1], sc, c[1]);
+    c[2] = fmaf(cg[2], sc, c[2]); c[3] = fmaf(cg[3], sc, c[3]);
+  }
+#pragma unroll
+  for (int k = 0; k < 4; ++k) red[warp][lane][k] = c[k];
+  pdl_trigger();
+  __syncthreads();
+  if (threadIdx.x < 128) {
+    const int r = threadIdx.x >> 3, a = threadIdx.x & 7;
+    if (a < m) {
+      const int ln = (r & 7) * 4 + (a >> 1), k = (a & 1) + (r >> 3) * 2;
+      float gv = red[0][ln][k] + red[1][ln][k] + red[2][ln][k] + red[3][ln][k];
+      float uv = red[4][ln][k] + red[5][ln][k] + red[6][ln][k] + red[7][ln][k];
+      gv = __bfloat162float(__float2bfloat16(gv));
+      uv = __bfloat162float(__float2bfloat16(uv));
+      y[(size_t)gr.p[a] * I + n0 + r] = __float2bfloat16(gv / (1.f + __expf(-gv)) * uv);
+    }
+  }
+}
+// SM120 tensor-core FP8 down: block = (H/32, n_groups), 8 warps = 2 row-tiles of 16 rows × 4 K-splits of I/4.
+__global__ void __launch_bounds__(256, 3) down8_tc_kernel(const glm::MoePair* __restrict__ pairs, const Group* __restrict__ groups,
+                                                          const int* __restrict__ n_groups, const bf16* __restrict__ y, int H, int I,
+                                                          float* __restrict__ part) {
+  pdl_wait();
+  if ((int)blockIdx.y >= *n_groups) return;
+  __shared__ float red[8][32][4];
+  const Group gr = groups[blockIdx.y];
+  const int m = gr.m;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int tl = warp >> 2, sub = warp & 3;
+  const int n0 = (int)blockIdx.x * 32 + tl * 16;
+  const int kp = I >> 2, k0 = sub * kp, nb128 = kp >> 7;
+  const int sb_k = I >> 7;
+  const glm::Fp8BMat& W = reinterpret_cast<const glm::Fp8BMat*>(gr.rec)[2];
+  const int ra = n0 + g, rb = n0 + g + 8;
+  const uint4* wa = reinterpret_cast<const uint4*>(W.w + (size_t)ra * I + k0) + t;
+  const uint4* wb = reinterpret_cast<const uint4*>(W.w + (size_t)rb * I + k0) + t;
+  const float* sc_row = W.s + (size_t)(n0 >> 7) * sb_k + (k0 >> 7);
+  const bool act = g < m;
+  const uint4* yr = reinterpret_cast<const uint4*>(y + (size_t)(act ? gr.p[g] : 0) * I + k0) + 2 * t;
+  float c[4] = {0.f, 0.f, 0.f, 0.f};
+  uint4 qa0 = ld_stream_moe(wa), qb0 = ld_stream_moe(wb);
+  for (int b = 0; b < nb128; ++b) {
+    const int j0 = b * 2;
+    uint4 qa1 = ld_stream_moe(wa + 4 * (j0 + 1));
+    uint4 qb1 = ld_stream_moe(wb + 4 * (j0 + 1));
+    float cg[4] = {0.f, 0.f, 0.f, 0.f};
+    {
+      uint32_t A[8], B[8];
+      dec16_e4m3_bf16(qa0, A); dec16_e4m3_bf16(qb0, B);
+      const uint4 y0 = act ? __ldg(yr + 8 * j0) : make_uint4(0, 0, 0, 0);
+      const uint4 y1 = act ? __ldg(yr + 8 * j0 + 1) : make_uint4(0, 0, 0, 0);
+      mma_bf16_moe(cg, A[0], B[0], A[1], B[1], y0.x, y0.y);
+      mma_bf16_moe(cg, A[2], B[2], A[3], B[3], y0.z, y0.w);
+      mma_bf16_moe(cg, A[4], B[4], A[5], B[5], y1.x, y1.y);
+      mma_bf16_moe(cg, A[6], B[6], A[7], B[7], y1.z, y1.w);
+    }
+    if (b + 1 < nb128) {
+      qa0 = ld_stream_moe(wa + 4 * (j0 + 2));
+      qb0 = ld_stream_moe(wb + 4 * (j0 + 2));
+    }
+    {
+      uint32_t A[8], B[8];
+      dec16_e4m3_bf16(qa1, A); dec16_e4m3_bf16(qb1, B);
+      const uint4 y0 = act ? __ldg(yr + 8 * (j0 + 1)) : make_uint4(0, 0, 0, 0);
+      const uint4 y1 = act ? __ldg(yr + 8 * (j0 + 1) + 1) : make_uint4(0, 0, 0, 0);
+      mma_bf16_moe(cg, A[0], B[0], A[1], B[1], y0.x, y0.y);
+      mma_bf16_moe(cg, A[2], B[2], A[3], B[3], y0.z, y0.w);
+      mma_bf16_moe(cg, A[4], B[4], A[5], B[5], y1.x, y1.y);
+      mma_bf16_moe(cg, A[6], B[6], A[7], B[7], y1.z, y1.w);
+    }
+    const float sc = __ldg(sc_row + b);
+    c[0] = fmaf(cg[0], sc, c[0]); c[1] = fmaf(cg[1], sc, c[1]);
+    c[2] = fmaf(cg[2], sc, c[2]); c[3] = fmaf(cg[3], sc, c[3]);
+  }
+#pragma unroll
+  for (int k = 0; k < 4; ++k) red[warp][lane][k] = c[k];
+  pdl_trigger();
+  __syncthreads();
+  const int tl2 = threadIdx.x >> 7, r = (threadIdx.x >> 3) & 15, a = threadIdx.x & 7;
+  if (a < m) {
+    const int ln = (r & 7) * 4 + (a >> 1), k = (a & 1) + (r >> 3) * 2;
+    const int w0 = tl2 * 4;
+    const float v = red[w0][ln][k] + red[w0 + 1][ln][k] + red[w0 + 2][ln][k] + red[w0 + 3][ln][k];
+    const int n = (int)blockIdx.x * 32 + tl2 * 16 + r;
+    part[(size_t)gr.p[a] * H + n] = __bfloat162float(__float2bfloat16(v)) * pairs[gr.p[a]].w;
+  }
 }
 __global__ void __launch_bounds__(kGroupThreads) group_e_kernel(const int32_t* __restrict__ ids, const float* __restrict__ wts, int M, int K, int E,
                                                                 const glm::Fp8BMat* __restrict__ tab, glm::MoePair* __restrict__ pairs,
@@ -607,12 +821,23 @@ void fn_moe_fp8_routed(const glm::Fp8BMat* table, int E, const int32_t* ids, con
   Group* groups = reinterpret_cast<Group*>(p); p += align256((size_t)n * sizeof(Group));
   int* n_groups = reinterpret_cast<int*>(p); p += 256;
   glm::MoePair* pairs = reinterpret_cast<glm::MoePair*>(p);
-  launch_pdl(group_e_kernel, dim3(1), dim3(kGroupThreads), 0, st, ids, w, M, K, E, table, pairs, groups, n_groups);
-  CUDA_CHECK(cudaGetLastError());
-  launch_pdl(gu8_kernel, dim3(dim3((I + kGuRows - 1) / kGuRows, n)), dim3(kGuThreads), (size_t)kMem * H * 2, st, pairs, groups, n_groups, x, H, I, y);
-  CUDA_CHECK(cudaGetLastError());
-  launch_pdl(down8_kernel, dim3(dim3(H / kDnRows, n)), dim3(kDnThreads), (size_t)kMem * I * 2, st, pairs, groups, n_groups, y, H, I, part);
-  CUDA_CHECK(cudaGetLastError());
+  static const bool ref = getenv("HIVE_QWEN_FP8_MOE_REF") && atoi(getenv("HIVE_QWEN_FP8_MOE_REF")) > 0;
+  if (!ref && E <= 1024 && H % 512 == 0 && I % 512 == 0) {
+    const int max_g = std::min(n, E + (n - 1) / kMem);
+    launch_pdl(group_e2_kernel, dim3(1), dim3(kGroupThreads), 0, st, ids, w, M, K, E, table, pairs, groups, n_groups);
+    CUDA_CHECK(cudaGetLastError());
+    launch_pdl(gu8_tc_kernel, dim3(I / 16, max_g), dim3(256), 0, st, pairs, groups, n_groups, x, H, I, y);
+    CUDA_CHECK(cudaGetLastError());
+    launch_pdl(down8_tc_kernel, dim3(H / 32, max_g), dim3(256), 0, st, pairs, groups, n_groups, y, H, I, part);
+    CUDA_CHECK(cudaGetLastError());
+  } else {
+    launch_pdl(group_e_kernel, dim3(1), dim3(kGroupThreads), 0, st, ids, w, M, K, E, table, pairs, groups, n_groups);
+    CUDA_CHECK(cudaGetLastError());
+    launch_pdl(gu8_kernel, dim3(dim3((I + kGuRows - 1) / kGuRows, n)), dim3(kGuThreads), (size_t)kMem * H * 2, st, pairs, groups, n_groups, x, H, I, y);
+    CUDA_CHECK(cudaGetLastError());
+    launch_pdl(down8_kernel, dim3(dim3(H / kDnRows, n)), dim3(kDnThreads), (size_t)kMem * I * 2, st, pairs, groups, n_groups, y, H, I, part);
+    CUDA_CHECK(cudaGetLastError());
+  }
   launch_pdl(reduce_combine_kernel, dim3((M * H + 255) / 256), dim3(256), 0, st, part, M, K, H, shared, lg, ld, col, out, (const glm::MoePair*)nullptr, (const float*)nullptr);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -716,6 +941,7 @@ __global__ void gather_rows_kernel(const __nv_bfloat16* __restrict__ src, const 
 // draft pick: per block of kPickPer logits the max, its lowest index and Σexp(l − block max); then one warp combines the blocks in order
 constexpr int kPickPer = 2048;
 __global__ void pick_part_kernel(const __nv_bfloat16* __restrict__ lg, int V, float* __restrict__ part) {
+  pdl_trigger();
   pdl_wait();
   __shared__ float sm[8], ss[8];
   __shared__ int si[8];
@@ -746,6 +972,7 @@ __global__ void pick_part_kernel(const __nv_bfloat16* __restrict__ lg, int V, fl
 }
 __global__ void pick_final_kernel(const float* __restrict__ part, int nb, const int32_t* __restrict__ map, int32_t* __restrict__ id,
                                   float* __restrict__ conf) {
+  pdl_trigger();
   pdl_wait();
   if (threadIdx.x != 0) return;
   float mx = -INFINITY; int mi = 0;
@@ -755,6 +982,53 @@ __global__ void pick_final_kernel(const float* __restrict__ part, int nb, const 
   *id = map ? map[mi] : mi;
   conf[0] = mx; conf[1] = s;
 }
+__global__ void pick_part_batch_kernel(const __nv_bfloat16* __restrict__ lg, int V, int nb, float* __restrict__ part) {
+  pdl_trigger();
+  pdl_wait();
+  __shared__ float sm[8], ss[8];
+  __shared__ int si[8];
+  const int r = blockIdx.y;
+  const __nv_bfloat16* row = lg + (size_t)r * V;
+  const int v0 = blockIdx.x * kPickPer, v1 = min(V, v0 + kPickPer), lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  float mx = -INFINITY; int mi = 0x7fffffff;
+  for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x) { const float x = __bfloat162float(row[v]); if (x > mx) { mx = x; mi = v; } }
+  for (int o = 16; o > 0; o >>= 1) {
+    const float om = __shfl_xor_sync(0xffffffffu, mx, o); const int oi = __shfl_xor_sync(0xffffffffu, mi, o);
+    if (om > mx || (om == mx && oi < mi)) { mx = om; mi = oi; }
+  }
+  if (lane == 0) { sm[w] = mx; si[w] = mi; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    for (int i = 1; i < (int)(blockDim.x >> 5); ++i) if (sm[i] > sm[0] || (sm[i] == sm[0] && si[i] < si[0])) { sm[0] = sm[i]; si[0] = si[i]; }
+  }
+  __syncthreads();
+  const float bm = sm[0];
+  float s = 0.f;
+  for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x) s += expf(__bfloat162float(row[v]) - bm);
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  if (lane == 0) ss[w] = s;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float t = 0.f;
+    for (int i = 0; i < (int)(blockDim.x >> 5); ++i) t += ss[i];
+    float* out = part + ((size_t)r * nb + blockIdx.x) * 3;
+    out[0] = bm; out[1] = t; out[2] = __int_as_float(si[0]);
+  }
+}
+__global__ void pick_final_batch_kernel(const float* __restrict__ part, int nb, const int32_t* __restrict__ map, int32_t* __restrict__ ids,
+                                        float* __restrict__ confs) {
+  pdl_trigger();
+  pdl_wait();
+  if (threadIdx.x != 0) return;
+  const int r = blockIdx.x;
+  const float* p = part + (size_t)r * nb * 3;
+  float mx = -INFINITY; int mi = 0;
+  for (int b = 0; b < nb; ++b) if (p[3 * b] > mx) { mx = p[3 * b]; mi = __float_as_int(p[3 * b + 2]); }
+  float s = 0.f;
+  for (int b = 0; b < nb; ++b) s += p[3 * b + 1] * expf(p[3 * b] - mx);
+  ids[r] = map ? map[mi] : mi;
+  confs[2 * r] = mx; confs[2 * r + 1] = s;
+}
 }  // namespace
 
 int fn_draft_pick_parts(int V) { return (V + kPickPer - 1) / kPickPer; }
@@ -762,6 +1036,13 @@ void fn_draft_pick(const __nv_bfloat16* lg, int V, const int32_t* map, int32_t* 
   const int nb = fn_draft_pick_parts(V);
   launch_pdl(pick_part_kernel, dim3(nb), dim3(256), 0, st, lg, V, part);
   launch_pdl(pick_final_kernel, dim3(1), dim3(32), 0, st, part, nb, map, id, conf);
+  CUDA_CHECK(cudaGetLastError());
+}
+void fn_draft_pick_batch(const __nv_bfloat16* lg, int S, int V, const int32_t* map, int32_t* ids, float* confs, float* part, cudaStream_t st) {
+  if (S <= 0) return;
+  const int nb = fn_draft_pick_parts(V);
+  launch_pdl(pick_part_batch_kernel, dim3(nb, S), dim3(256), 0, st, lg, V, nb, part);
+  launch_pdl(pick_final_batch_kernel, dim3(S), dim3(32), 0, st, part, nb, map, ids, confs);
   CUDA_CHECK(cudaGetLastError());
 }
 

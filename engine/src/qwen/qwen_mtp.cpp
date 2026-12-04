@@ -36,7 +36,7 @@ void QwenEngine::alloc_snapshots(int parts) {
   if (snap_replay_) snap_conv0_.resize((size_t)parts * n_lin_);
   if (m_.ple_layer() >= 0) snap_ple_.resize((size_t)parts * kmax);
   if (snap_replay_ && parts > 1) {
-    if (!proj_save_.p) proj_save_.alloc((size_t)n_lin_ * kDecRows * kGdnProjWidth * 2);
+    if (!proj_save_.p) proj_save_.alloc((size_t)n_lin_ * kDecRows * c_.gdn_proj_width() * 2);
     if (rb_parts_ < parts) {   // one pointer section per part: every replayed part runs in the same launches (gdn_decode_rows_multi)
       if (rb_pin_) CUDA_CHECK(cudaFreeHost(rb_pin_));
       CUDA_CHECK(cudaMallocHost(&rb_pin_, (size_t)parts * n_lin_ * 2 * sizeof(float*)));
@@ -52,7 +52,7 @@ void QwenEngine::alloc_snapshots(int parts) {
   snap_live_ = 0;
   ensure_parts(std::max(1, live));
   fprintf(stderr, "[qwen] MTP: up to %d drafts per step · verify snapshots: capacity %d part(s), %.0f MiB per batched part (allocated on use)\n", mtp_k_,
-          parts, (double)(n_lin_ * ((snap_replay_ ? 1 : kmax) * kGdnStateFloats + (kmax + 1) * kGdnConvStateFloats) * 4.0) / 1048576.0);
+          parts, (double)(n_lin_ * ((snap_replay_ ? 1 : kmax) * c_.gdn_state_floats() + (kmax + 1) * c_.gdn_conv_state_floats()) * 4.0) / 1048576.0);
 }
 
 void QwenEngine::ensure_parts(int n) {
@@ -60,20 +60,20 @@ void QwenEngine::ensure_parts(int n) {
   const int kmax = std::max(1, mtp_k_);
   size_t need = 0;
   for (int p = snap_live_; p < n; ++p)
-    need += (size_t)n_lin_ * (((!snap_replay_ || p == 0) ? kmax : 1) * kGdnStateFloats + (kmax + 1) * kGdnConvStateFloats) * 4;
+    need += (size_t)n_lin_ * (((!snap_replay_ || p == 0) ? kmax : 1) * c_.gdn_state_floats() + (kmax + 1) * c_.gdn_conv_state_floats()) * 4;
   make_room(need);
   for (int p = snap_live_; p < n; ++p) {
     for (int li = 0; li < n_lin_; ++li)
       for (int r = 0; r < kmax; ++r) {
         const size_t i = ((size_t)p * kmax + r) * n_lin_ + li;
-        if (!snap_replay_ || p == 0 || r == 0) snap_state_[i].alloc(kGdnStateFloats * 4);
-        snap_conv_[i].alloc(kGdnConvStateFloats * 4);
+        if (!snap_replay_ || p == 0 || r == 0) snap_state_[i].alloc(c_.gdn_state_floats() * 4);
+        snap_conv_[i].alloc(c_.gdn_conv_state_floats() * 4);
         snap_ptr_pin_[((size_t)p * n_lin_ + li) * 16 + r] = snap_conv_[i].as<float>();
         snap_ptr_pin_[((size_t)p * n_lin_ + li) * 16 + 8 + r] = snap_state_[i].as<float>();
       }
     if (replay_part(p))
       for (int li = 0; li < n_lin_; ++li) {
-        snap_conv0_[(size_t)p * n_lin_ + li].alloc(kGdnConvStateFloats * 4);
+        snap_conv0_[(size_t)p * n_lin_ + li].alloc(c_.gdn_conv_state_floats() * 4);
         snap_ptr_pin_[((size_t)p * n_lin_ + li) * 16 + 7] = snap_conv0_[(size_t)p * n_lin_ + li].as<float>();   // conv window before row 0
       }
     if (!snap_ple_.empty())
@@ -140,14 +140,15 @@ void QwenEngine::mtp_kv(QwenSeq& s, int64_t pos0, int n, const bf16* h_rows, con
   mtp_input(emb, h_rows, n, hc);
   hc_mix(w.layer.hc_attn, hc, n, x_.as<bf16>());
   const AttnW& a = w.layer.att;
-  lin(a.in, x_.as<bf16>(), H, n, proj_.as<bf16>(), kQsaProjWidth);
+  const int pw = c_.qsa_proj_width();
+  lin(a.in, x_.as<bf16>(), H, n, proj_.as<bf16>(), pw);
   QsaRow* qr = qrows_alloc(n);
   for (int i = 0; i < n; ++i) qr[i] = QsaRow{s.mtp.view(s.rope.as<int32_t>()), (int)(pos0 + i)};
-  const QsaWeights qw{a.q_norm.as<bf16>(), a.k_norm.as<bf16>(), a.iq_norm.as<bf16>(), a.ik_norm.as<bf16>(), c_.rms_eps};
+  const QsaWeights qw{a.q_norm.as<bf16>(), a.k_norm.as<bf16>(), a.iq_norm.as<bf16>(), a.ik_norm.as<bf16>(), c_.rms_eps, c_.n_heads};
   const QsaRope rope{rope_inv_freq_.as<float>(), rope_axis_.as<int32_t>()};
   QsaRow* qd = qrows_dev_.as<QsaRow>() + (qr - qrows_pin_);
   CUDA_CHECK(cudaMemcpyAsync(qd, qr, (size_t)n * sizeof(QsaRow), cudaMemcpyHostToDevice, stream_));
-  qsa_prep(qw, rope, qd, n, proj_.as<bf16>(), kQsaProjWidth, q_.as<bf16>(), iq_.as<bf16>(), stream_);
+  qsa_prep(qw, rope, qd, n, proj_.as<bf16>(), pw, q_.as<bf16>(), iq_.as<bf16>(), stream_);
   CUDA_CHECK(cudaStreamSynchronize(stream_));  // mtp_emb_pin_ is rewritten by the next call
   s.mtp_written = std::max(s.mtp_written, pos0 + n);
 }
@@ -180,7 +181,8 @@ void QwenEngine::mtp_kv_multi(const MtpKvPart* parts, int P) {
   // passes of ≤ 64 / hc rows (fc_hidden runs n · hc rows: above 64 the GEMV would give way to the prefill GEMM, other arithmetic than the
   //   per-part calls); each pass reads its own rows of the pinned / gathered buffers, so only the end waits
   const AttnW& a = w.layer.att;
-  const QsaWeights qw{a.q_norm.as<bf16>(), a.k_norm.as<bf16>(), a.iq_norm.as<bf16>(), a.ik_norm.as<bf16>(), c_.rms_eps};
+  const int pw = c_.qsa_proj_width();
+  const QsaWeights qw{a.q_norm.as<bf16>(), a.k_norm.as<bf16>(), a.iq_norm.as<bf16>(), a.ik_norm.as<bf16>(), c_.rms_eps, c_.n_heads};
   const QsaRope rope{rope_inv_freq_.as<float>(), rope_axis_.as<int32_t>()};
   const int cap = std::max(1, 64 / std::max(1, c_.hc));
   for (int p0 = 0, r0 = 0; p0 < P;) {
@@ -190,13 +192,13 @@ void QwenEngine::mtp_kv_multi(const MtpKvPart* parts, int P) {
       bf16* hc = mtp_h_.as<bf16>();
       mtp_input(mtp_emb_pin_ + (size_t)r0 * H, hin + (size_t)r0 * HC, m, hc);
       hc_mix(w.layer.hc_attn, hc, m, x_.as<bf16>());
-      lin(a.in, x_.as<bf16>(), H, m, proj_.as<bf16>(), kQsaProjWidth);
+      lin(a.in, x_.as<bf16>(), H, m, proj_.as<bf16>(), pw);
       QsaRow* qr = qrows_alloc(m);
       for (int p = p0, r = 0; p < p1; ++p)
         for (int i = 0; i < parts[p].n; ++i, ++r) qr[r] = QsaRow{parts[p].s->mtp.view(parts[p].s->rope.as<int32_t>()), (int)(parts[p].pos0 + i)};
       QsaRow* qd = qrows_dev_.as<QsaRow>() + (qr - qrows_pin_);
       CUDA_CHECK(cudaMemcpyAsync(qd, qr, (size_t)m * sizeof(QsaRow), cudaMemcpyHostToDevice, stream_));
-      qsa_prep(qw, rope, qd, m, proj_.as<bf16>(), kQsaProjWidth, q_.as<bf16>(), iq_.as<bf16>(), stream_);
+      qsa_prep(qw, rope, qd, m, proj_.as<bf16>(), pw, q_.as<bf16>(), iq_.as<bf16>(), stream_);
     }
     p0 = p1; r0 += m;
   }
@@ -275,17 +277,27 @@ void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, i
   write_rope(o, rope_dst_pin_ + step, 1, stream_);
   hc_mix(L.hc_attn, hc, 1, x_.as<bf16>());
   attn_layer(-1, rows, x_.as<bf16>(), y_.as<bf16>(), true);
-  hc_combine_(L.hc_attn, hc, y_.as<bf16>(), 1, dl_.as<bf16>());
-  hc_mix(L.hc_mlp, hc, 1, x_.as<bf16>());
+  if (hc_fuse()) {
+    hc_combine_norm(hc, y_.as<bf16>(), H, dl_.as<bf16>(), L.hc_attn.down_inj.out, c_.hc_rank, 1, c_.hc, H, L.hc_mlp.norm, c_.rms_eps,
+                    hn_.as<bf16>(), stream_);
+    hc_mix(L.hc_mlp, hc, 1, x_.as<bf16>(), true);
+  } else {
+    hc_combine_(L.hc_attn, hc, y_.as<bf16>(), 1, dl_.as<bf16>());
+    hc_mix(L.hc_mlp, hc, 1, x_.as<bf16>());
+  }
   mtp_moe(L.moe, x_.as<bf16>(), 1, y_.as<bf16>());
   hc_combine_(L.hc_mlp, hc, y_.as<bf16>(), 1, dl_.as<bf16>());
   CUDA_CHECK(cudaMemcpyAsync(h_out, hc, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
   hc_mix(w.mixer, hc, 1, xfin_.as<bf16>());
   float* lg = logits_dev_.as<float>();
-  if (draft_q_.p) {   // FP8 draft head (all rows, or the HIVE_QWEN_DRAFT_VOCAB rows)
+  if (draft_q_.p) {   // 8-bit draft head (all rows, or the HIVE_QWEN_DRAFT_VOCAB rows)
     const int V = draft_n_ > 0 ? draft_n_ : c_.vocab;
-    const glm::Fp8BMat W{draft_q_.as<uint8_t>(), draft_s_.as<float>(), V, H};
-    glm::fp8b_gemv(W, xfin_.as<bf16>(), H, 1, draft_lg_.as<bf16>(), V, stream_);
+    if (draft_fmt_ > 0) {
+      fn_gemv8(draft_q_.as<uint8_t>(), draft_s_.as<float>(), draft_fmt_, draft_gs_, V, H, xfin_.as<bf16>(), H, 1, draft_lg_.as<bf16>(), V, stream_);
+    } else {
+      const glm::Fp8BMat W{draft_q_.as<uint8_t>(), draft_s_.as<float>(), V, H};
+      glm::fp8b_gemv(W, xfin_.as<bf16>(), H, 1, draft_lg_.as<bf16>(), V, stream_);
+    }
     fn_draft_pick(draft_lg_.as<bf16>(), V, draft_n_ > 0 ? draft_rows_.as<int32_t>() : nullptr, mtp_ids_d_.as<int32_t>() + step,
                   mtp_conf_d_.as<float>() + 2 * step, draft_part_.as<float>(), stream_);
     return;
@@ -393,21 +405,29 @@ void QwenEngine::mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int3
   write_rope(o, rope_dst_pin_ + step * S, S, stream_);
   hc_mix(L.hc_attn, hc, S, x_.as<bf16>());
   attn_layer(-1, rows, x_.as<bf16>(), y_.as<bf16>(), true);
-  hc_combine_(L.hc_attn, hc, y_.as<bf16>(), S, dl_.as<bf16>());
-  hc_mix(L.hc_mlp, hc, S, x_.as<bf16>());
+  if (hc_fuse()) {
+    hc_combine_norm(hc, y_.as<bf16>(), H, dl_.as<bf16>(), L.hc_attn.down_inj.out, c_.hc_rank, S, c_.hc, H, L.hc_mlp.norm, c_.rms_eps,
+                    hn_.as<bf16>(), stream_);
+    hc_mix(L.hc_mlp, hc, S, x_.as<bf16>(), true);
+  } else {
+    hc_combine_(L.hc_attn, hc, y_.as<bf16>(), S, dl_.as<bf16>());
+    hc_mix(L.hc_mlp, hc, S, x_.as<bf16>());
+  }
   mtp_moe(L.moe, x_.as<bf16>(), S, y_.as<bf16>());
   hc_combine_(L.hc_mlp, hc, y_.as<bf16>(), S, dl_.as<bf16>());
   CUDA_CHECK(cudaMemcpyAsync(h_out, hc, (size_t)S * HC * 2, cudaMemcpyDeviceToDevice, stream_));
   hc_mix(w.mixer, hc, S, xfin_.as<bf16>());
   const int V = draft_n_ > 0 ? draft_n_ : c_.vocab;
-  const glm::Fp8BMat W{draft_q_.as<uint8_t>(), draft_s_.as<float>(), V, H};
-  for (int r0 = 0; r0 < S; r0 += 8)
-    glm::fp8b_gemv(W, xfin_.as<bf16>() + (size_t)r0 * H, H, std::min(8, S - r0), draft_lg_.as<bf16>() + (size_t)r0 * V, V, stream_);
-  const int np = fn_draft_pick_parts(V);
-  for (int r = 0; r < S; ++r)
-    fn_draft_pick(draft_lg_.as<bf16>() + (size_t)r * V, V, draft_n_ > 0 ? draft_rows_.as<int32_t>() : nullptr,
-                  mtpb_ids_d_.as<int32_t>() + (size_t)step * kDraftRows + r, mtpb_conf_d_.as<float>() + ((size_t)step * kDraftRows + r) * 2,
-                  draft_part_.as<float>() + (size_t)r * np * 3, stream_);
+  if (draft_fmt_ > 0) {
+    fn_gemv8(draft_q_.as<uint8_t>(), draft_s_.as<float>(), draft_fmt_, draft_gs_, V, H, xfin_.as<bf16>(), H, S, draft_lg_.as<bf16>(), V, stream_);
+  } else {
+    const glm::Fp8BMat W{draft_q_.as<uint8_t>(), draft_s_.as<float>(), V, H};
+    for (int r0 = 0; r0 < S; r0 += 8)
+      glm::fp8b_gemv(W, xfin_.as<bf16>() + (size_t)r0 * H, H, std::min(8, S - r0), draft_lg_.as<bf16>() + (size_t)r0 * V, V, stream_);
+  }
+  fn_draft_pick_batch(draft_lg_.as<bf16>(), S, V, draft_n_ > 0 ? draft_rows_.as<int32_t>() : nullptr,
+                      mtpb_ids_d_.as<int32_t>() + (size_t)step * kDraftRows, mtpb_conf_d_.as<float>() + (size_t)step * kDraftRows * 2,
+                      draft_part_.as<float>(), stream_);
 }
 
 void QwenEngine::mtp_draft_batch(QwenSeq* const* seqs, const int32_t* toks, int S, int k, int32_t* drafts, float* conf, int* n_out) {
@@ -535,7 +555,7 @@ void QwenEngine::verify_batch(QwenSeq* const* seqs, const int* Ms, int S, const 
     forward(rows, ids, false, logits_host, true);
   } catch (...) { verify_ = false; vparts_.clear(); throw; }
   verify_ = false;
-  ex_.after_step(R);
+  if (ex_) ex_->after_step(R);
 }
 
 void QwenEngine::rollback_batch(const int* n_keep, int S) {
@@ -599,14 +619,15 @@ void QwenEngine::rollback_batch(const int* n_keep, int S) {
       const int li = l < (int)lin_index_.size() ? lin_index_[l] : -1;
       if (li < 0) continue;
       const LinW& w = m_.layer(l).lin;
-      const GdnParams gp{w.conv_w.as<float>(), w.A_log.as<float>(), w.dt_bias.as<float>(), w.norm.as<bf16>(), c_.rms_eps};
+      const int pw = c_.gdn_proj_width(), vw = c_.lin_v_width();
+      const GdnParams gp{w.conv_w.as<float>(), w.A_log.as<float>(), w.dt_bias.as<float>(), w.norm.as<bf16>(), c_.rms_eps, c_.lin_v_heads};
       for (size_t q = 0; q < replays.size(); ++q) {
         const Replay& rp = replays[q];
         float** rb = rd + (size_t)rp.p * n_lin_ * 2;
-        gp_parts[q] = GdnRowsPart{proj_save_.as<bf16>() + ((size_t)li * kDecRows + rp.r0) * kGdnProjWidth, rp.nk, rb + li * 2, rb + li * 2 + 1,
-                                  nullptr, nullptr, gdn_out_.as<bf16>() + (size_t)rp.r0 * kGdnVWidth, 0, nullptr};
+        gp_parts[q] = GdnRowsPart{proj_save_.as<bf16>() + ((size_t)li * kDecRows + rp.r0) * pw, rp.nk, rb + li * 2, rb + li * 2 + 1,
+                                  nullptr, nullptr, gdn_out_.as<bf16>() + (size_t)rp.r0 * vw, 0, nullptr};
       }
-      gdn_decode_rows_multi(gp, kGdnProjWidth, (int)gp_parts.size(), gp_parts.data(), stream_);
+      gdn_decode_rows_multi(gp, pw, (int)gp_parts.size(), gp_parts.data(), stream_);
     }
   }
   CUDA_CHECK(cudaStreamSynchronize(stream_));

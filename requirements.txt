@@ -2,6 +2,7 @@ fastapi
 uvicorn
 transformers
 tokenizers
+tiktoken
 safetensors
 numpy
 Pillow

@@ -79,32 +79,45 @@ __device__ __forceinline__ void rope_head(float (&x)[J], const QsaRope& rp, cons
 }
 
 // ---- prep --------------------------------------------------------------------------------------------------------------------------
+template <int QH>
+struct QsaGeom {
+  static constexpr int kQGW = 2 * QH * D;
+  static constexpr int kKOff = kQGW;
+  static constexpr int kVOff = kKOff + kKvW;
+  static constexpr int kIqOff = kVOff + kKvW;
+  static constexpr int kIkOff = kIqOff + kQsaIdxHeads * DI;
+  static constexpr int kProjWidth = kIkOff + DI;
+};
+
+template <int QH>
 __global__ void __launch_bounds__(256) qsa_prep_kernel(QsaWeights w, QsaRope rp, const QsaRow* __restrict__ rows, const bf16* __restrict__ proj, int ld,
                                                        bf16* __restrict__ q, bf16* __restrict__ iq) {
+  using G = QsaGeom<QH>;
+  pdl_trigger();
   pdl_wait();
   const int r = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const QsaRow row = rows[r];
   const bf16* pr = proj + (size_t)r * ld;
   const int32_t* coord = row.c.rope + (size_t)row.pos * 3;
   // v and the raw indexer key: plain copies
-  for (int i = tid; i < kKvW; i += blockDim.x) row.c.v[(size_t)row.pos * kKvW + i] = pr[kQsaVOff + i];
-  for (int i = tid; i < DI; i += blockDim.x) row.c.ik[(size_t)row.pos * DI + i] = pr[kQsaIkOff + i];
-  // head units: 0..23 query heads, 24..25 key heads, 26..29 indexer query heads
-  for (int u = warp; u < kQsaHeads + kQsaKvHeads + kQsaIdxHeads; u += 8) {
-    if (u < kQsaHeads + kQsaKvHeads) {
-      const bool isq = u < kQsaHeads;
-      const bf16* src = isq ? pr + (size_t)u * 2 * D : pr + kQsaKOff + (size_t)(u - kQsaHeads) * D;
+  for (int i = tid; i < kKvW; i += blockDim.x) row.c.v[(size_t)row.pos * kKvW + i] = pr[G::kVOff + i];
+  for (int i = tid; i < DI; i += blockDim.x) row.c.ik[(size_t)row.pos * DI + i] = pr[G::kIkOff + i];
+  // head units: 0..QH-1 query heads, QH..QH+1 key heads, QH+2..QH+5 indexer query heads
+  for (int u = warp; u < QH + kQsaKvHeads + kQsaIdxHeads; u += 8) {
+    if (u < QH + kQsaKvHeads) {
+      const bool isq = u < QH;
+      const bf16* src = isq ? pr + (size_t)u * 2 * D : pr + G::kKOff + (size_t)(u - QH) * D;
       float x[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) x[j] = __bfloat162float(src[lane + 32 * j]);
       norm_head<8>(x, isq ? w.q_norm : w.k_norm, w.eps, lane);
       rope_head<8>(x, rp, coord, lane);
-      bf16* dst = isq ? q + ((size_t)r * kQsaHeads + u) * D : row.c.k + ((size_t)row.pos * kQsaKvHeads + (u - kQsaHeads)) * D;
+      bf16* dst = isq ? q + ((size_t)r * QH + u) * D : row.c.k + ((size_t)row.pos * kQsaKvHeads + (u - QH)) * D;
 #pragma unroll
       for (int j = 0; j < 8; ++j) dst[lane + 32 * j] = __float2bfloat16(x[j]);
     } else {
-      const int hi = u - kQsaHeads - kQsaKvHeads;
-      const bf16* src = pr + kQsaIqOff + (size_t)hi * DI;
+      const int hi = u - QH - kQsaKvHeads;
+      const bf16* src = pr + G::kIqOff + (size_t)hi * DI;
       float x[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(src[lane + 32 * j]);
@@ -118,6 +131,7 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(QsaWeights w, QsaRope rp,
 }
 
 __global__ void __launch_bounds__(256) qsa_compress_kernel(QsaWeights w, QsaRope rp, const QsaRow* __restrict__ rows, int n) {
+  pdl_trigger();
   pdl_wait();
   const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= n) return;
@@ -147,6 +161,7 @@ constexpr int kScoreRows = 8, kScoreChunk = 1024;
 
 // T_rows[i] = visible groups of row r0 + i when it needs scoring (> 512), else 0
 __global__ void qsa_visible_kernel(const QsaRow* __restrict__ rows, int r0, int nb, int32_t* __restrict__ T_rows) {
+  pdl_trigger();
   pdl_wait();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= nb) return;
@@ -205,6 +220,7 @@ __global__ void __launch_bounds__(256) qsa_score_kernel(const QsaRow* __restrict
 
 // idx row (width kQsaSel): dense rows → 0..pos; scored rows → expanded top groups + open-group tail
 __global__ void qsa_expand_kernel(const QsaRow* __restrict__ rows, int r0, int nb, const int32_t* __restrict__ top, int32_t* __restrict__ idx) {
+  pdl_trigger();
   pdl_wait();
   const int i = blockIdx.x, tid = threadIdx.x;
   if (i >= nb) return;
@@ -234,6 +250,7 @@ struct SelLayout { size_t score, trows, top, total; int Gs; };
 constexpr int kSdG = 32;
 __global__ void __launch_bounds__(128) qsa_score_dec_kernel(const QsaRow* __restrict__ rows, int r0, int nb, const bf16* __restrict__ iq,
                                                             float* __restrict__ score, int Gs) {
+  pdl_trigger();
   pdl_wait();
   __shared__ float sq[kScoreRows][kQsaIdxHeads][DI];
   __shared__ int sV[kScoreRows];
@@ -401,19 +418,22 @@ SelLayout sel_layout(int n, int ctx) {
 constexpr int kTile = 32, kKS = D + 2;   // K row stride (bf16): 258 = 129 words → consecutive rows start on different banks
 constexpr int kAttnThreads = kHeadsPerKv * 32;
 
-__global__ void __launch_bounds__(kAttnThreads) qsa_attn_kernel(const QsaRow* __restrict__ rows, const bf16* __restrict__ q, const bf16* __restrict__ proj,
-                                                                int ld, const int32_t* __restrict__ idx, bf16* __restrict__ out) {
+template <int QH>
+__global__ void __launch_bounds__((QH / kQsaKvHeads) * 32) qsa_attn_kernel(const QsaRow* __restrict__ rows, const bf16* __restrict__ q,
+                                                                           const bf16* __restrict__ proj, int ld, const int32_t* __restrict__ idx,
+                                                                           bf16* __restrict__ out) {
+  constexpr int HPK = QH / kQsaKvHeads;
   pdl_wait();
-  __shared__ float sq[kHeadsPerKv][D];
+  __shared__ float sq[HPK][D];
   __shared__ __align__(16) bf16 sk[kTile * kKS];
   __shared__ __align__(16) bf16 sv[kTile * D];
   __shared__ int sidx[kTile];
   __shared__ int sany;
   const int r = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const QsaRow row = rows[r];
-  const int h = g * kHeadsPerKv + warp;   // this warp's query head
-  for (int i = tid; i < kHeadsPerKv * D; i += blockDim.x)
-    (&sq[0][0])[i] = __bfloat162float(q[((size_t)r * kQsaHeads + g * kHeadsPerKv) * D + i]);
+  const int h = g * HPK + warp;   // this warp's query head
+  for (int i = tid; i < HPK * D; i += blockDim.x)
+    (&sq[0][0])[i] = __bfloat162float(q[((size_t)r * QH + g * HPK) * D + i]);
   const int32_t* ir = idx + (size_t)r * kQsaSel;
   float m = -INFINITY, l = 0.f, o[8];
 #pragma unroll
@@ -472,7 +492,7 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attn_kernel(const QsaRow* __
     m = mn;
   }
   const bf16* gate = proj + (size_t)r * ld + (size_t)h * 2 * D + D;
-  bf16* dst = out + ((size_t)r * kQsaHeads + h) * D;
+  bf16* dst = out + ((size_t)r * QH + h) * D;
   const float inv = l > 0.f ? 1.0f / l : 0.f;
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
@@ -520,8 +540,12 @@ __device__ __forceinline__ void tc_mma(float (&c)[4], const unsigned (&a)[4], un
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+template <int QH>
 __global__ void __launch_bounds__(128) qsa_attn_tc_kernel(const QsaRow* __restrict__ rows, const bf16* __restrict__ q, const bf16* __restrict__ proj,
                                                           int ld, const int32_t* __restrict__ idx, bf16* __restrict__ out, int splits, float* __restrict__ part) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int HPK = QH / kQsaKvHeads;
   extern __shared__ __align__(16) unsigned char tc_raw[];
   TcSmem& S = *reinterpret_cast<TcSmem*>(tc_raw);
   const int r = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -529,11 +553,11 @@ __global__ void __launch_bounds__(128) qsa_attn_tc_kernel(const QsaRow* __restri
   const int32_t* ir = idx + (size_t)r * kQsaSel;
   const bf16* kb = row.c.k + (size_t)g * D;
   const bf16* vb = row.c.v + (size_t)g * D;
-  // Q: 12 heads × 256 (rows 12..15 zero)
+  // Q: HPK heads × 256 (rows HPK..15 zero)
   for (int i = tid; i < 16 * (D / 8); i += 128) {
     const int hr = i / (D / 8), c = (i % (D / 8)) * 8;
     uint4 v = make_uint4(0, 0, 0, 0);
-    if (hr < kHeadsPerKv) v = *reinterpret_cast<const uint4*>(q + ((size_t)r * kQsaHeads + g * kHeadsPerKv + hr) * D + c);
+    if (hr < HPK) v = *reinterpret_cast<const uint4*>(q + ((size_t)r * QH + g * HPK + hr) * D + c);
     *reinterpret_cast<uint4*>(S.q + hr * kQS + c) = v;
   }
   if (tid < 16) { S.m[tid] = -INFINITY; S.l[tid] = 0.f; }
@@ -639,15 +663,15 @@ __global__ void __launch_bounds__(128) qsa_attn_tc_kernel(const QsaRow* __restri
       }
     return;
   }
-  // out = bf16(bf16(o / l) · sigmoid(gate)) for the 12 real heads
+  // out = bf16(bf16(o / l) · sigmoid(gate)) for the HPK real heads
 #pragma unroll
   for (int hh = 0; hh < 2; ++hh) {
     const int hr = gq + hh * 8;
-    if (hr >= kHeadsPerKv) continue;
+    if (hr >= HPK) continue;
     const float L = S.l[hr], inv = L > 0.f ? 1.0f / L : 0.f;
-    const int h = g * kHeadsPerKv + hr;
+    const int h = g * HPK + hr;
     const bf16* gate = proj + (size_t)r * ld + (size_t)h * 2 * D + D;
-    bf16* dst = out + ((size_t)r * kQsaHeads + h) * D;
+    bf16* dst = out + ((size_t)r * QH + h) * D;
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
       const int d = warp * 64 + nt * 8 + q2;
@@ -882,8 +906,12 @@ __global__ void __launch_bounds__(kMrThreads, 1) qsa_attn_mr_kernel(const QsaRow
 }
 
 // combine of the split-KV partials, splits in order: block = (row, head), thread = 2 dims
+template <int QH>
 __global__ void qsa_attn_combine_kernel(const float* __restrict__ part, int splits, const bf16* __restrict__ proj, int ld, bf16* __restrict__ out) {
-  const int r = blockIdx.x, h = blockIdx.y, g = h / kHeadsPerKv, hr = h % kHeadsPerKv;
+  pdl_trigger();
+  pdl_wait();
+  constexpr int HPK = QH / kQsaKvHeads;
+  const int r = blockIdx.x, h = blockIdx.y, g = h / HPK, hr = h % HPK;
   const float* base = part + ((size_t)r * kQsaKvHeads + g) * splits * (32 + 16 * D);
   float M = -INFINITY;
   for (int s2 = 0; s2 < splits; ++s2) M = fmaxf(M, base[(size_t)s2 * (32 + 16 * D) + hr]);
@@ -899,7 +927,7 @@ __global__ void qsa_attn_combine_kernel(const float* __restrict__ part, int spli
     float o = 0.f;
     for (int s2 = 0; s2 < splits; ++s2) if (w[s2] != 0.f) o += base[(size_t)s2 * (32 + 16 * D) + 32 + (size_t)hr * D + d] * w[s2];
     const float a = rb(o * inv), gt = __bfloat162float(gate[d]);
-    out[((size_t)r * kQsaHeads + h) * D + d] = __float2bfloat16(a * (1.0f / (1.0f + expf(-gt))));
+    out[((size_t)r * QH + h) * D + d] = __float2bfloat16(a * (1.0f / (1.0f + expf(-gt))));
   }
 }
 
@@ -920,8 +948,13 @@ void qsa_rope_tables(float theta, const int* section, bool interleaved, float* i
 
 void qsa_prep(const QsaWeights& w, const QsaRope& rope, const QsaRow* rows, int n, const bf16* proj, int ld, bf16* q, bf16* iq, cudaStream_t st) {
   if (n <= 0) return;
-  HIVE_CHECK(ld >= kQsaProjWidth && ld % 2 == 0, "qsa_prep: projection row stride");
-  launch_pdl(qsa_prep_kernel, dim3(n), dim3(256), 0, st, w, rope, rows, proj, ld, q, iq);
+  if (w.n_heads == 16) {
+    HIVE_CHECK(ld >= QsaGeom<16>::kProjWidth && ld % 2 == 0, "qsa_prep: projection row stride");
+    launch_pdl(qsa_prep_kernel<16>, dim3(n), dim3(256), 0, st, w, rope, rows, proj, ld, q, iq);
+  } else {
+    HIVE_CHECK(w.n_heads == 24 && ld >= QsaGeom<24>::kProjWidth && ld % 2 == 0, "qsa_prep: projection row stride");
+    launch_pdl(qsa_prep_kernel<24>, dim3(n), dim3(256), 0, st, w, rope, rows, proj, ld, q, iq);
+  }
   CUDA_CHECK(cudaGetLastError());
   launch_pdl(qsa_compress_kernel, dim3((n + 7) / 8), dim3(256), 0, st, w, rope, rows, n);
   CUDA_CHECK(cudaGetLastError());
@@ -977,17 +1010,26 @@ void qsa_select(const QsaRow* rows, int n, int max_pos, const bf16* iq, int32_t*
   }
 }
 
-void qsa_attention(const QsaRow* rows, int n, const bf16* q, const bf16* proj, int ld, const int32_t* idx, bf16* out, cudaStream_t st) {
+void qsa_attention(const QsaRow* rows, int n, const bf16* q, const bf16* proj, int ld, const int32_t* idx, bf16* out, cudaStream_t st, int n_heads) {
   if (n <= 0) return;
-  // HIVE_QWEN_QSA_TC (default on): calls of more than 64 rows (prefill chunks) on the tensor-core kernel; decode / verify rows keep the
-  //   CUDA-core kernel
   static const bool tc = !(getenv("HIVE_QWEN_QSA_TC") && strcmp(getenv("HIVE_QWEN_QSA_TC"), "0") == 0);
-  if (tc && n > 64) {
-    static bool attr = false;
-    if (!attr) { CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(TcSmem))); attr = true; }
-    qsa_attn_tc_kernel<<<dim3(n, kQsaKvHeads, 1), 128, sizeof(TcSmem), st>>>(rows, q, proj, ld, idx, out, 1, nullptr);
+  if (n_heads == 16) {
+    if (tc && n > 64) {
+      static bool attr16 = false;
+      if (!attr16) { CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_tc_kernel<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(TcSmem))); attr16 = true; }
+      qsa_attn_tc_kernel<16><<<dim3(n, kQsaKvHeads, 1), 128, sizeof(TcSmem), st>>>(rows, q, proj, ld, idx, out, 1, nullptr);
+    } else {
+      launch_pdl(qsa_attn_kernel<16>, dim3(dim3(n, kQsaKvHeads)), dim3((16 / kQsaKvHeads) * 32), 0, st, rows, q, proj, ld, idx, out);
+    }
   } else {
-    launch_pdl(qsa_attn_kernel, dim3(dim3(n, kQsaKvHeads)), dim3(kAttnThreads), 0, st, rows, q, proj, ld, idx, out);
+    HIVE_CHECK(n_heads == 24, "qsa_attention: unsupported n_heads");
+    if (tc && n > 64) {
+      static bool attr24 = false;
+      if (!attr24) { CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_tc_kernel<24>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(TcSmem))); attr24 = true; }
+      qsa_attn_tc_kernel<24><<<dim3(n, kQsaKvHeads, 1), 128, sizeof(TcSmem), st>>>(rows, q, proj, ld, idx, out, 1, nullptr);
+    } else {
+      launch_pdl(qsa_attn_kernel<24>, dim3(dim3(n, kQsaKvHeads)), dim3(kAttnThreads), 0, st, rows, q, proj, ld, idx, out);
+    }
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -998,15 +1040,11 @@ size_t qsa_attention_mr_ws_bytes(int n) {
   return g * kMrCap * 4 + (g * kMrCap + 255) / 256 * 256 + g * 4 + 256;
 }
 bool qsa_attention_mr(const QsaRow* rows, int n, int max_pos, const bf16* q, const bf16* proj, int ld, const int32_t* idx, bf16* out, void* ws,
-                      size_t ws_bytes, cudaStream_t st) {
-  // opt-in (HIVE_QWEN_QSA_MR=1): the same math in another fp32 order, and at a fixed seed that order flips borderline answers — quality gate
-  //   2026-10-31 (quality_eval, non-thinking, seed 20261001): ruler 32/35 against 35/35 twice for the per-row kernel (vartrack at 4K, 16K and
-  //   100K), qa 73/80 against 72/80; with HIVE_QWEN_QSA_MR=0 the same build passes every vartrack item. Measured: 16K-token prefill attention
-  //   246 → 131 ms (12 layers, 600 W).
+                      size_t ws_bytes, cudaStream_t st, int n_heads) {
   static const bool on = getenv("HIVE_QWEN_QSA_MR") && atoi(getenv("HIVE_QWEN_QSA_MR")) > 0;
   const int W = max_pos / kQsaRatio / 32 + 1;   // bitmap words over the groups 0 .. max_pos / 4
   const size_t un_smem = (size_t)(2 * W + kMrCap) * 4;
-  if (!on || n <= 64 || qsa_attention_mr_ws_bytes(n) > ws_bytes || un_smem > 96 * 1024) return false;
+  if (!on || n_heads != kQsaHeads || n <= 64 || qsa_attention_mr_ws_bytes(n) > ws_bytes || un_smem > 96 * 1024) return false;
   static bool attr = false;
   if (!attr) {
     CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_mr_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(MrSmem)));
@@ -1027,13 +1065,21 @@ bool qsa_attention_mr(const QsaRow* rows, int n, int max_pos, const bf16* q, con
 size_t qsa_attention_split_ws_bytes(int n, int splits) { return (size_t)n * kQsaKvHeads * splits * (32 + 16 * D) * 4; }
 
 void qsa_attention_split(const QsaRow* rows, int n, const bf16* q, const bf16* proj, int ld, const int32_t* idx, bf16* out, int splits, void* ws,
-                         cudaStream_t st) {
+                         cudaStream_t st, int n_heads) {
   if (n <= 0) return;
   HIVE_CHECK(splits >= 2 && splits <= 32, "qsa_attention_split: splits");
-  static bool attr = false;
-  if (!attr) { CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(TcSmem))); attr = true; }
-  qsa_attn_tc_kernel<<<dim3(n, kQsaKvHeads, splits), 128, sizeof(TcSmem), st>>>(rows, q, proj, ld, idx, out, splits, static_cast<float*>(ws));
-  qsa_attn_combine_kernel<<<dim3(n, kQsaHeads), 128, 0, st>>>(static_cast<const float*>(ws), splits, proj, ld, out);
+  if (n_heads == 16) {
+    static bool attr16 = false;
+    if (!attr16) { CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_tc_kernel<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(TcSmem))); attr16 = true; }
+    launch_pdl(qsa_attn_tc_kernel<16>, dim3(n, kQsaKvHeads, splits), dim3(128), sizeof(TcSmem), st, rows, q, proj, ld, idx, out, splits, static_cast<float*>(ws));
+    launch_pdl(qsa_attn_combine_kernel<16>, dim3(n, 16), dim3(128), 0, st, static_cast<const float*>(ws), splits, proj, ld, out);
+  } else {
+    HIVE_CHECK(n_heads == 24, "qsa_attention_split: unsupported n_heads");
+    static bool attr24 = false;
+    if (!attr24) { CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_tc_kernel<24>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(TcSmem))); attr24 = true; }
+    launch_pdl(qsa_attn_tc_kernel<24>, dim3(n, kQsaKvHeads, splits), dim3(128), sizeof(TcSmem), st, rows, q, proj, ld, idx, out, splits, static_cast<float*>(ws));
+    launch_pdl(qsa_attn_combine_kernel<24>, dim3(n, 24), dim3(128), 0, st, static_cast<const float*>(ws), splits, proj, ld, out);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

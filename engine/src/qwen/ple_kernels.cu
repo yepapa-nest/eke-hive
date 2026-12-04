@@ -16,23 +16,24 @@ namespace {
 
 __device__ __forceinline__ float rbf(float x) { return __bfloat162float(__float2bfloat16(x)); }
 
-__global__ void ple_dequant_kernel(const uint8_t* __restrict__ rows, int M, float scale, bf16* __restrict__ e) {
+__global__ void ple_dequant_kernel(const uint8_t* __restrict__ rows, int M, int row_dim, float scale, bf16* __restrict__ e) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= (size_t)M * kPleRow) return;
+  if (i >= (size_t)M * row_dim) return;
   __nv_fp8_e4m3 v; v.__x = rows[i];
   e[i] = __float2bfloat16(rbf(float(v)) * scale);
 }
 
-__global__ void ple_dequant_nv_kernel(const uint8_t* __restrict__ rows, int M, float scale2, bf16* __restrict__ e) {
+__global__ void ple_dequant_nv_kernel(const uint8_t* __restrict__ rows, int M, int head_dim, float scale2, bf16* __restrict__ e) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= (size_t)M * kPleRow) return;
-  const uint8_t* slot = rows + (i / kPleHeadDim) * kPleHeadDim;   // one head row of 160 values
-  const int d = (int)(i % kPleHeadDim);
+  const int row_dim = kPleHeads * head_dim;
+  if (i >= (size_t)M * row_dim) return;
+  const uint8_t* slot = rows + (i / head_dim) * head_dim;   // one head row of head_dim values
+  const int d = (int)(i % head_dim);
   const uint8_t b = slot[d >> 1];
   const uint8_t nib = (d & 1) ? (b >> 4) : (b & 15);
   const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
   const float v = (nib & 8) ? -mag[nib & 7] : mag[nib & 7];
-  __nv_fp8_e4m3 sc; sc.__x = slot[kPleHeadDim / 2 + d / 16];
+  __nv_fp8_e4m3 sc; sc.__x = slot[head_dim / 2 + d / 16];
   e[i] = __float2bfloat16(v * (float(sc) * scale2));
 }
 
@@ -189,14 +190,14 @@ unsigned blocks_for(size_t n, int t = 256) { return (unsigned)std::max<size_t>(1
 
 }  // namespace
 
-void ple_dequant(const uint8_t* rows, int M, float scale, bf16* e, cudaStream_t st) {
+void ple_dequant(const uint8_t* rows, int M, float scale, bf16* e, cudaStream_t st, int row_dim) {
   if (M <= 0) return;
-  ple_dequant_kernel<<<blocks_for((size_t)M * kPleRow), 256, 0, st>>>(rows, M, scale, e);
+  ple_dequant_kernel<<<blocks_for((size_t)M * row_dim), 256, 0, st>>>(rows, M, row_dim, scale, e);
   CUDA_CHECK(cudaGetLastError());
 }
-void ple_dequant_nvfp4(const uint8_t* rows, int M, float scale2, bf16* e, cudaStream_t st) {
+void ple_dequant_nvfp4(const uint8_t* rows, int M, float scale2, bf16* e, cudaStream_t st, int head_dim) {
   if (M <= 0) return;
-  ple_dequant_nv_kernel<<<blocks_for((size_t)M * kPleRow), 256, 0, st>>>(rows, M, scale2, e);
+  ple_dequant_nv_kernel<<<blocks_for((size_t)M * kPleHeads * head_dim), 256, 0, st>>>(rows, M, head_dim, scale2, e);
   CUDA_CHECK(cudaGetLastError());
 }
 

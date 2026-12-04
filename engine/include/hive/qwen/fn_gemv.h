@@ -48,4 +48,9 @@ void fn_gemv8_epi(const uint8_t* W, const float* S, int fmt, int gs, int N, int 
 // batch-invariant bf16 GEMV (1..64 rows; the GLM gemv_tc schedule): y bf16, or yf fp32 when non-null
 void fn_gemv_tc(const __nv_bfloat16* W, int N, int K, const __nv_bfloat16* x, int ldx, int M, __nv_bfloat16* y, int ldy, float* yf, cudaStream_t st);
 
+// Fused hyper-connection up projection + hc_mix_out for hc = 4, 1..64 rows (bit-identical to lin(w.up) + hc_mix_out):
+//   x[m, d] = bf16( (1/4) · Σ_{c=0..3} bf16( bf16(sigmoid(bf16((s · W_upᵀ)[m, c·dim + d]))) · hn[m, c·dim + d] ) )
+void fn_hc_up_mix_out(const __nv_bfloat16* W_up, int dim, int rank, const __nv_bfloat16* s, const __nv_bfloat16* hn, int M,
+                      __nv_bfloat16* x, cudaStream_t st);
+
 }  // namespace hive::qwen

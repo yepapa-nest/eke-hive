@@ -70,6 +70,8 @@ class PleTable {
   virtual void prefetch(const int64_t* /*rows*/, int /*n_tokens*/) {}   // read-ahead hint (SSD)
   virtual size_t host_bytes() const = 0;
   virtual const char* kind() const = 0;
+  virtual int head_dim() const { return kPleHeadDim; }
+  int row_dim() const { return kPleHeads * head_dim(); }
 };
 // Opens the table from the checkpoint (mode from HIVE_QWEN_PLE: ram | ssd), reads the hash buffers and the weight scale (FP8: the bf16
 //   per-table scale; NVFP4: scale_2). nvfp4 (optional): set to whether the table is NVFP4; a caller that passes nullptr gets an error for
@@ -77,10 +79,10 @@ class PleTable {
 std::unique_ptr<PleTable> ple_open(Checkpoint& ck, const std::string& prefix, PleHash& hash, float& weight_scale, bool* nvfp4 = nullptr);
 
 // ---- Block (GPU) -----------------------------------------------------------------------------------------------------------------------------
-// e[m, :] = bf16(fp8(rows[m, :]) · scale) — rows uint8 [M, 2560] (may be pinned host memory, UVA), e bf16 [M, 2560]
-void ple_dequant(const uint8_t* rows, int M, float scale, __nv_bfloat16* e, cudaStream_t st);
-// the NVFP4 table's rows (each 160-byte slot = 80 data bytes + 10 E4M3 scales): e = bf16(e2m1 · (e4m3 · scale2))
-void ple_dequant_nvfp4(const uint8_t* rows, int M, float scale2, __nv_bfloat16* e, cudaStream_t st);
+// e[m, :] = bf16(fp8(rows[m, :]) · scale) — rows uint8 [M, row_dim] (may be pinned host memory, UVA), e bf16 [M, row_dim]
+void ple_dequant(const uint8_t* rows, int M, float scale, __nv_bfloat16* e, cudaStream_t st, int row_dim = kPleRow);
+// the NVFP4 table's rows (each head_dim-byte slot = head_dim/2 data bytes + head_dim/16 E4M3 scales): e = bf16(e2m1 · (e4m3 · scale2))
+void ple_dequant_nvfp4(const uint8_t* rows, int M, float scale2, __nv_bfloat16* e, cudaStream_t st, int head_dim = kPleHeadDim);
 // gv[m, c, d] = bf16(gate(m, c) · value[m, d]) with gate from norm_key(key) · norm_query(h) (both (1 + w) grouped per dim) as above.
 //   key, h bf16 [M, hc·dim] · value bf16 [M, dim] · gv bf16 [M, hc·dim]
 void ple_gate(const __nv_bfloat16* key, const __nv_bfloat16* h, const __nv_bfloat16* norm_key, const __nv_bfloat16* norm_query,

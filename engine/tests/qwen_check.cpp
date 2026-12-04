@@ -86,23 +86,32 @@ int main(int argc, char** argv) {
   if (const char* e = getenv("QWEN_CHECK_PREFILL"); e && *e) { pre_n = atoi(e); if (const char* c2 = strchr(e, ',')) pre_chunk = atoi(c2 + 1); }
   QwenModel model(argv[1], spec_steps > 0, getenv("HIVE_QWEN_GPU_LAYERS") ? atoi(getenv("HIVE_QWEN_GPU_LAYERS")) : -1);   // < n_layers: hybrid
   const QwenConfig& c = model.cfg();
-  glm::ExpertSpec sp;
-  sp.hidden = c.hidden; sp.inter = c.moe_inter; sp.n_routed = c.n_experts; sp.n_act = c.n_act; sp.limit = 0.f;
-  for (int l = 0; l < model.gpu_layers(); ++l) sp.moe_layers.push_back(l);
-  sp.ckpt = &model.ckpt();
-  glm::GlmExperts experts(sp, 0, threads, 8);
-  experts.load_all(threads);
-  experts.alloc_cache((size_t)(cache_gib * 1073741824.0));
-  // QWEN_CHECK_FILL=1: fill the cache before the dumps too, so the prompt takes the serving path (device-routed grouped prefill experts)
-  const bool fill = getenv("QWEN_CHECK_FILL") && atoi(getenv("QWEN_CHECK_FILL")) > 0;
-  if ((spec_steps > 0 || pre_n > 0 || fill) && experts.n_slots() >= experts.n_keys()) {   // the runtime's fill_cache: every expert resident → device routing
-    std::vector<int32_t> miss;
-    for (int k = 0; k < experts.n_keys(); ++k) if (experts.slot_of(k) < 0) miss.push_back(k);
-    const int n = experts.warm_from_keys(miss);
-    printf("qwen_check: expert cache filled with %d records (%d / %d resident)\n", n, experts.n_resident(), experts.n_keys());
+  std::unique_ptr<glm::GlmExperts> nv_experts;
+  std::unique_ptr<QwenFp8Experts> fp8_experts;
+  const std::string probe = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight";
+  if (model.ckpt().has(probe) && model.ckpt().get(probe).dtype == "F8_E4M3") {
+    fp8_experts = std::make_unique<QwenFp8Experts>(model.ckpt(), c.n_layers, c.n_experts, c.hidden, c.moe_inter);
+    fp8_experts->load_all(threads);
+    fp8_experts->upload_vram();
+  } else {
+    glm::ExpertSpec sp;
+    sp.hidden = c.hidden; sp.inter = c.moe_inter; sp.n_routed = c.n_experts; sp.n_act = c.n_act; sp.limit = 0.f;
+    for (int l = 0; l < model.gpu_layers(); ++l) sp.moe_layers.push_back(l);
+    sp.ckpt = &model.ckpt();
+    nv_experts = std::make_unique<glm::GlmExperts>(sp, 0, threads, 8);
+    nv_experts->load_all(threads);
+    nv_experts->alloc_cache((size_t)(cache_gib * 1073741824.0));
+    // QWEN_CHECK_FILL=1: fill the cache before the dumps too, so the prompt takes the serving path (device-routed grouped prefill experts)
+    const bool fill = getenv("QWEN_CHECK_FILL") && atoi(getenv("QWEN_CHECK_FILL")) > 0;
+    if ((spec_steps > 0 || pre_n > 0 || fill) && nv_experts->n_slots() >= nv_experts->n_keys()) {   // the runtime's fill_cache: every expert resident → device routing
+      std::vector<int32_t> miss;
+      for (int k = 0; k < nv_experts->n_keys(); ++k) if (nv_experts->slot_of(k) < 0) miss.push_back(k);
+      const int n = nv_experts->warm_from_keys(miss);
+      printf("qwen_check: expert cache filled with %d records (%d / %d resident)\n", n, nv_experts->n_resident(), nv_experts->n_keys());
+    }
   }
   const int T = (int)ids.size();
-  QwenEngine eng(model, experts, pre_n > 0 ? std::min(pre_n, pre_chunk) : std::max(64, std::min(T, 16384)));   // long prompts: hived's chunk
+  QwenEngine eng(model, nv_experts.get(), fp8_experts.get(), pre_n > 0 ? std::min(pre_n, pre_chunk) : std::max(64, std::min(T, 16384)));   // long prompts: hived's chunk
   if (pre_n > 0) {
     std::vector<int32_t> pid(pre_n);
     uint64_t z = 0x9E3779B97F4A7C15ull;

@@ -26,6 +26,7 @@ python3 tools/test_validation_cpu.py
 python3 tools/test_server_cpu.py
 python3 tools/test_glm_family_cpu.py  # GLM family: effort mapping, unset = high, HIVE_GLM_NOTHINK
 python3 tools/test_qwen_family_cpu.py  # Qwen3.8-Flash-Next family: effort mapping, tool-call parsing, stop ids, image/video preprocessing and spans
+python3 tools/test_qwen4_family_cpu.py  # Qwen4-35B-A3B family: effort mapping (off/low/high/xhigh), preserve_thinking, tool-call parsing, stop ids
 python3 tools/test_qwen_engine_contracts_cpu.py  # Qwen engine text contracts (the engine itself needs CUDA): per-forward members saved across a layer yield, scoring under a graph's context cap, draft graph key without a sequence pointer, PLE block sync in the layer-major prefill
 python3 tools/test_glm_experts_step_cpu.py  # GlmExperts (GLM / Qwen expert cache) step bookkeeping sliced from glm_experts.cpp: after_step == its eager definition (random worlds), warm start with promotions in flight, 2 negative controls, text contracts
 python3 tools/test_gemma_family_cpu.py  # Gemma 4 family: thinking mapping, template (tool-response branch), tool-call / thought-channel parsing, stop ids, defaults

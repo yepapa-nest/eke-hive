@@ -61,11 +61,13 @@ void QwenModel::make_dense8() {
     conv(L.moe.sh_gu); conv(L.moe.sh_down);
     conv(L.plew.key); conv(L.plew.value);
   };
-  // HIVE_QWEN_DENSE8_SCOPE=head: only lm_head gets the 8-bit copy (with HIVE_QWEN_DENSE8_HEAD=1). FP4-Local, 2026-10-31: its dense projections
-  //   are MXFP8 as stored (fmt8 3, not touched here); INT8 copies of the remaining bf16 ones (hyper-connection up, PLE key / value, the MTP
-  //   layer) failed the quality gate twice (164 · 166 against 168; the same with them bf16: 169)
+  // HIVE_QWEN_DENSE8_SCOPE=head: only lm_head gets the 8-bit copy (with HIVE_QWEN_DENSE8_HEAD=1).
+  // HIVE_QWEN_DENSE8_SCOPE=proj: only the 4 large attention/GDN projections (lin.in, lin.out, att.in, att.out) get 8-bit copies, keeping
+  //   hyper-connections, PLE, router, shared expert, and MTP native BF16 (must pass quality gate before adopting).
   const char* scope = getenv("HIVE_QWEN_DENSE8_SCOPE");
-  if (!(scope && !strcmp(scope, "head"))) {
+  if (scope && !strcmp(scope, "proj")) {
+    for (LayerW& L : layers_) { conv(L.att.in); conv(L.att.out); conv(L.lin.in); conv(L.lin.out); }
+  } else if (!(scope && !strcmp(scope, "head"))) {
     for (LayerW& L : layers_) layer(L);
     hc(mixer_);
     if (mtp_) { conv(mtp_->fc_emb); conv(mtp_->fc_hidden); layer(mtp_->layer); hc(mtp_->mixer); }

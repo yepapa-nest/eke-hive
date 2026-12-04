@@ -151,7 +151,7 @@ class ClosingStreamingResponse(StreamingResponse):
 FAMILY = "deepseek_v4"   # model family of the checkpoint (config.json model_type); adapter families: ADAPTER_FAMILIES
 STOP_IDS: list = []      # stop token ids (DeepSeek: the tokenizer's eos; GLM: config eos_token_id list; Qwen: generation_config eos list)
 # model_type → adapter module in server/families (the checkpoint's chat template through transformers + the module's parsing / media)
-ADAPTER_FAMILIES = {"glm5_next": "glm", "qwen4_exp": "qwen", "qwen3_5": "q27", "gemma4_unified": "gemma", "hy_v4_flash": "hy4"}
+ADAPTER_FAMILIES = {"glm5_next": "glm", "qwen4_exp": "qwen", "qwen4_moe": "qwen4", "qwen3_5": "q27", "gemma4_unified": "gemma", "hy_v4_flash": "hy4"}
 
 
 def adapter_family() -> bool:
@@ -189,8 +189,15 @@ def _load_modules(ckpt: str):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         fam = importlib.import_module("families." + ADAPTER_FAMILIES[cfg["model_type"]])
 
-        TOK = AutoTokenizer.from_pretrained(ckpt)
-        if fam.FAMILY in ("qwen4_exp", "qwen3_5", "gemma4_unified", "hy_v4_flash"):
+        if cfg.get("model_type") == "qwen4_moe":
+            try:
+                TOK = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
+            except Exception as e:
+                print(f"[server] Qwen4Tokenizer (tiktoken) load failed ({type(e).__name__}: {e}); falling back to tokenizer-compat")
+                TOK = AutoTokenizer.from_pretrained(ckpt, subfolder="tokenizer-compat")
+        else:
+            TOK = AutoTokenizer.from_pretrained(ckpt)
+        if fam.FAMILY in ("qwen4_exp", "qwen4_moe", "qwen3_5", "gemma4_unified", "hy_v4_flash"):
             fam.init(TOK, cfg, ckpt)  # stop ids from generation_config.json
         else:
             fam.init(TOK, cfg)
@@ -417,7 +424,7 @@ HANJA_PENALTY_DEFAULT = _penalty(os.environ.get("HIVE_HANJA_PENALTY_DEFAULT"), 5
 
 def hanja_filter_mode(body: dict, headers) -> tuple:
     """Return the request override, then the configured family filter default."""
-    if FAMILY not in ("qwen4_exp", "hy_v4_flash"):
+    if FAMILY not in ("qwen4_exp", "qwen4_moe", "hy_v4_flash"):
         return ("off", "family")
     kw = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
     for v in (body.get("hanja_filter"), kw.get("hanja_filter"), headers.get("x-hanja-filter") if headers is not None else None):
@@ -4258,7 +4265,7 @@ async def chat(request: Request):
         "min_p": _num(body.get("min_p"), 0.0),
         # presence_penalty (OpenAI: −2..2, subtracted from the logit of every token already in this response — the daemon applies it at every
         #   sampled row, verify rows included; Qwen3.8-Flash-Next only, the other families keep ignoring it as before)
-        **({"presence_penalty": max(-2.0, min(2.0, float(pp)))} if FAMILY == "qwen4_exp" and (pp := _num(body.get("presence_penalty"), family_default("presence_penalty", 0.0, thinking_mode))) else {}),
+        **({"presence_penalty": max(-2.0, min(2.0, float(pp)))} if FAMILY in ("qwen4_exp", "qwen4_moe") and (pp := _num(body.get("presence_penalty"), family_default("presence_penalty", 0.0, thinking_mode))) else {}),
         "seed": int(_num(body.get("seed"), 0)) if abs(_num(body.get("seed"), 0)) < 2 ** 62 else 0,
         # ignore_eos (benchmark harnesses measure throughput at a fixed output length): no stop token, run to max_tokens
         "stop_ids": [] if body.get("ignore_eos") else stop_ids(),

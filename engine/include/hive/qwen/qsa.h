@@ -47,7 +47,7 @@ struct QsaCache {
 // One query row: its sequence's cache and its position p (the row's token is written at p).
 struct QsaRow { QsaCache c; int pos; };
 
-struct QsaWeights { const __nv_bfloat16* q_norm; const __nv_bfloat16* k_norm; const __nv_bfloat16* iq_norm; const __nv_bfloat16* ik_norm; float eps; };
+struct QsaWeights { const __nv_bfloat16* q_norm; const __nv_bfloat16* k_norm; const __nv_bfloat16* iq_norm; const __nv_bfloat16* ik_norm; float eps; int n_heads = kQsaHeads; };
 
 // Prep for n rows (rows: device-readable array of n QsaRow; each row's rope coordinates must already be in its cache at rope[pos]):
 //   from proj bf16 [n, ld] writes q bf16 [n, 24, 256] (normed + roped), iq bf16 [n, 4, 128] (normed + roped), and into each row's cache
@@ -64,9 +64,9 @@ size_t qsa_select_ws_bytes(int n, int ctx);
 //   with ≤ 512 visible groups still skip the scoring inside the kernels), so the captured launches do not depend on max_pos.
 void qsa_select(const QsaRow* rows, int n, int max_pos, const __nv_bfloat16* iq, int32_t* idx, void* ws, size_t ws_bytes, cudaStream_t st,
                 int ctx_cap = 0, bool one_seq = false);   // one_seq: every row belongs to one sequence (prefill chunk) — tensor-core scoring
-// Attention for n rows: q [n, 24, 256], gate = proj's gate halves (row stride ld), idx [n, 2051] → out bf16 [n, 6144].
+// Attention for n rows: q [n, n_heads, 256], gate = proj's gate halves (row stride ld), idx [n, 2051] → out bf16 [n, n_heads·256].
 void qsa_attention(const QsaRow* rows, int n, const __nv_bfloat16* q, const __nv_bfloat16* proj, int ld, const int32_t* idx,
-                   __nv_bfloat16* out, cudaStream_t st);
+                   __nv_bfloat16* out, cudaStream_t st, int n_heads = kQsaHeads);
 
 // Prefill rows of ONE sequence (consecutive positions, ascending), n > 64: several rows per block over the union of their selected groups
 //   (qsa.cu qsa_attn_mr_kernel) — the same math as qsa_attention, fp32 sums in another order. max_pos = the largest row position.
@@ -74,12 +74,12 @@ void qsa_attention(const QsaRow* rows, int n, const __nv_bfloat16* q, const __nv
 //   qsa_attention. ws ≥ qsa_attention_mr_ws_bytes(n).
 size_t qsa_attention_mr_ws_bytes(int n);
 bool qsa_attention_mr(const QsaRow* rows, int n, int max_pos, const __nv_bfloat16* q, const __nv_bfloat16* proj, int ld, const int32_t* idx,
-                      __nv_bfloat16* out, void* ws, size_t ws_bytes, cudaStream_t st);
+                      __nv_bfloat16* out, void* ws, size_t ws_bytes, cudaStream_t st, int n_heads = kQsaHeads);
 
 // Decode / verify rows: the tensor-core attention with the selected positions split over `splits` blocks per (row, kv head) (2..32) and a
 //   fixed-order combine — a 4-row verify otherwise runs on 8 blocks. ws ≥ qsa_attention_split_ws_bytes(n, splits).
 size_t qsa_attention_split_ws_bytes(int n, int splits);
 void qsa_attention_split(const QsaRow* rows, int n, const __nv_bfloat16* q, const __nv_bfloat16* proj, int ld, const int32_t* idx,
-                         __nv_bfloat16* out, int splits, void* ws, cudaStream_t st);
+                         __nv_bfloat16* out, int splits, void* ws, cudaStream_t st, int n_heads = kQsaHeads);
 
 }  // namespace hive::qwen
