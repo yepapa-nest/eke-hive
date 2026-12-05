@@ -92,6 +92,12 @@ if [ "${HIVE_MODEL_FAMILY:-}" = q27 ] && [ -n "${HIVE_Q27_DFLASH:-}" ] && [ "$HI
   [ -f "$HIVE_Q27_DFLASH/model.safetensors" ] || { echo "HIVE_Q27_DFLASH=$HIVE_Q27_DFLASH has no model.safetensors" >&2; exit 1; }
   FAMILY_MOUNTS+=(-v "$HIVE_Q27_DFLASH":"$HIVE_Q27_DFLASH":ro)
 fi
+if [ "${HIVE_MODEL_FAMILY:-}" = qwen ] || [ "${HIVE_MODEL_FAMILY:-}" = qwen4 ]; then
+  if [ -n "${HIVE_QWEN_DFLASH2_DIR:-}" ] && [ "$HIVE_QWEN_DFLASH2_DIR" != 0 ]; then
+    [ -f "$HIVE_QWEN_DFLASH2_DIR/config.json" ] || { echo "HIVE_QWEN_DFLASH2_DIR=$HIVE_QWEN_DFLASH2_DIR has no config.json" >&2; exit 1; }
+    FAMILY_MOUNTS+=(-v "$HIVE_QWEN_DFLASH2_DIR":"$HIVE_QWEN_DFLASH2_DIR":ro)
+  fi
+fi
 
 # HIVE_SESSION_STORE: the persistent session store (docs/configuration.md) — a host directory, mounted read-write at the same path
 #   (the daemon keeps one subdirectory per model and build in it; several families may share the directory)
