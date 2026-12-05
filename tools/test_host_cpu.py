@@ -163,8 +163,8 @@ int main(int argc,char** argv){
  struct StoreStub{json stats(){return json::object();}};std::atomic<StoreStub*> sstore_live{nullptr};
  // graceful stop state (hived HIVE_GRACEFUL_STOP_S): off in this fixture, as in the default daemon
  std::atomic<int> stop_state{0};int stop_pipe[2]={-1,-1};const double graceful_stop_s=0;
- // Z1 sleep/wake control ops (hived {"op":"sleep"/"wake"}): queued for the engine thread — none in this fixture
- struct Ctl{int fd;bool sleep;double deadline;int level;};std::deque<Ctl> ctl_q;std::atomic<bool> sleep_asked{false};
+ // Z1 sleep/wake/vram control ops (hived {"op":"sleep"/"wake"/"vram"}): queued for the engine thread — none in this fixture
+ enum{kCtlWake=0,kCtlSleep=1,kCtlVram=2};struct Ctl{int fd;int kind;double deadline;int level;size_t limit_bytes=0;size_t reserve_bytes=0;};std::deque<Ctl> ctl_q;std::atomic<bool> sleep_asked{false};
  std::vector<int> flush_q;  // {"op":"flush"} connections (hived) — none are drained in this fixture
  std::atomic<int> g_mtp_batch_override{-1};  // {"op":"set","mtp_batch":...} run-time override (hived global — the engine thread is not part of this fixture)
  std::atomic<int> g_sample_drafts_override{-1};  // {"op":"set","sample_drafts":...} run-time override (hived global, same)
