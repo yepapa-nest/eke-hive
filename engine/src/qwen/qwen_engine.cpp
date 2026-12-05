@@ -317,6 +317,13 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
             m_.gpu_layers(), c.n_layers - 1, tail_->host_bytes() / 1073741824.0);
   }
   CUDA_CHECK(cudaStreamSynchronize(stream_));
+  {
+    size_t fr = 0, tot = 0;
+    CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    const size_t delta = free0_ > fr ? free0_ - fr : 0;
+    const size_t exp_b = fp8_ ? fp8_->vram_bytes() : 0;
+    base_vram_bytes_ = delta > exp_b ? delta - exp_b : delta;
+  }
   fprintf(stderr, "[qwen] engine: chunk %d · %d linear + %d attention layers · workspace %.0f MiB · PLE %s · device routing %s · VRAM budget %s · MTP k %d\n",
           max_chunk, n_lin_, n_attn_, ws_bytes_ / 1048576.0, ple_ ? ple_->kind() : "none", device_route_ ? "on" : "off",
           budget_ ? (std::to_string(budget_ >> 20) + " MiB").c_str() : "none (whole card)", mtp_k_);
@@ -333,19 +340,32 @@ QwenEngine::~QwenEngine() {
 }
 
 // ---- memory ----------------------------------------------------------------------------------------------------------------------------
+size_t QwenEngine::own_vram_bytes() const {
+  return base_vram_bytes_ + (fp8_ ? fp8_->vram_bytes() : 0) + (own_kv_fn_ ? own_kv_fn_() : 0);
+}
+
 size_t QwenEngine::vram_avail() const {
   size_t fr = 0, tot = 0;
   CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
   if (!budget_) return fr;
+  if (fp8_ || own_kv_fn_) {
+    const size_t used = own_vram_bytes();
+    return std::min(fr, budget_ > used ? budget_ - used : 0);
+  }
   const size_t used = free0_ > fr ? free0_ - fr : 0;
   return std::min(fr, budget_ > used ? budget_ - used : 0);
 }
 
 void QwenEngine::make_room(size_t bytes) {
   const size_t av = vram_avail();
-  if (av >= bytes + kv_headroom_ || !ex_) return;
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
-  ex_->shrink_cache(bytes + kv_headroom_ - av);
+  if (av >= bytes + kv_headroom_) return;
+  if (ex_) {
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    ex_->shrink_cache(bytes + kv_headroom_ - av);
+  } else if (fp8_ && fp8_->vmm_enabled()) {
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (fp8_->shrink_cache(bytes + kv_headroom_ - av, stream_) > 0) clear_graphs();
+  }
 }
 
 void QwenEngine::give_back_room() {
@@ -408,12 +428,13 @@ void QwenEngine::kv_reserve(QwenSeq& s, int64_t tokens, bool reclaim) {
       while (av < need + kv_headroom_ && kv_reclaim_()) av = vram_avail();
       no_regrow_ = false;
     }
-    if (av < need + kv_headroom_ && ex_) {
+    if (av < need + kv_headroom_ && (ex_ || (fp8_ && fp8_->vmm_enabled()))) {
       CUDA_CHECK(cudaStreamSynchronize(stream_));  // kernels of the last step may still read tail slots
       fprintf(stderr, "[qwen] KV growth to %lld tokens lends the expert cache %.0f MiB (free %.0f MiB, need %.0f + headroom %.0f MiB, reclaim %s)\n",
               (long long)t, (need + kv_headroom_ - av) / 1048576.0, av / 1048576.0, need / 1048576.0, kv_headroom_ / 1048576.0,
               kv_reclaim_ ? (reclaim ? "tried" : "not allowed here") : "none");
-      ex_->shrink_cache(need + kv_headroom_ - av);
+      if (ex_) ex_->shrink_cache(need + kv_headroom_ - av);
+      else if (fp8_->shrink_cache(need + kv_headroom_ - av, stream_) > 0) clear_graphs();
     }
   }
   const size_t T = (size_t)t;

@@ -92,7 +92,10 @@ class ExpertStore {
   const RecLayout& layout() const { return lay_; }
   // slots beyond the expert count are not allocated (with the whole card every record fits); a VRAM budget (HIVE_QWEN_VRAM_MB) caps them
   int alloc_cache(int slots);
-  int clamp_slots(int slots) const;   // at most the expert count, and what HIVE_QWEN_VRAM_MB leaves
+  int clamp_slots(int slots) const;   // at most the expert count, and what HIVE_QWEN_VRAM_MB / runtime budget leaves
+  void set_runtime_budget(size_t bytes) { runtime_budget_set_ = true; runtime_budget_ = bytes; }
+  bool has_runtime_budget() const { return runtime_budget_set_; }
+  size_t runtime_budget() const { return runtime_budget_; }
   static int fit_slots(size_t free_bytes, size_t reserve, size_t rec) { return free_bytes > reserve ? (int)((free_bytes - reserve) / rec) : 0; }
   CacheStats cache_stats() const;
   int n_slots() const { return fp8_ ? fp8_->n_keys() : x_->n_slots(); }
@@ -126,6 +129,8 @@ class ExpertStore {
   int threads_;
   bool loaded_ = false;
   QwenModel* qm_ = nullptr;
+  bool runtime_budget_set_ = false;
+  size_t runtime_budget_ = 0;
 };
 
 // load helpers (DeepSeek: bulk_load.h / expert_store.h) — the expert load is one parallel pass (GlmExperts::load_all)
@@ -339,6 +344,16 @@ class Runtime {
   //   before the sleep) and wake_warm refills them from the resident list hived saved before the sleep.
   size_t sleep_release() { vision_.reset(); return store_.sleep_release(); }
   int wake_restore(size_t reserve, std::string* why);  // qwen_runtime.cpp (slot count clamped like at startup)
+  // Runtime dynamic VRAM budget control (FP8 VMM): resizes expert cache and updates engine budget in place.
+  bool supports_vram_resize() const { return store_.is_fp8(); }
+  int resize_vram_budget(size_t limit_bytes, size_t reserve_bytes, std::string* why);
+  void set_own_kv_fn(std::function<size_t()> fn) { eng_->set_own_kv_fn(std::move(fn)); }
+  size_t seq_vram_bytes(const Seq& s) const { return s.vram_bytes(); }
+  size_t vision_vram_bytes() const { return vision_ ? vision_->weight_bytes() : 0; }
+  size_t vram_budget() const { return eng_->vram_budget(); }
+  size_t own_vram_bytes() const { return eng_->own_vram_bytes(); }
+  size_t experts_vram_bytes() const { return store_.fp8_ptr() ? store_.fp8_ptr()->vram_bytes() : 0; }
+  bool experts_vmm() const { return store_.fp8_ptr() ? store_.fp8_ptr()->vmm_enabled() : false; }
   int wake_warm(const std::vector<int32_t>& keys, const std::function<void(int, int)>& progress = {}) {
     if (store_.asleep()) return 0;
     const int n = warm_from_keys(keys);

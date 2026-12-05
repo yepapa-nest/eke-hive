@@ -3413,22 +3413,32 @@ async def health():
 #   /resume_memory_occupation (= /admin/wake): re-acquires the slots, reloads the experts that were resident before sleep,
 #     then 200. 503 if VRAM is insufficient (stays asleep, retryable).
 #   Both are idempotent (200 immediately if already in that state). 503 {"state":"loading"} while the daemon is still loading.
-_CTL_STATUS = (("not idle", 400), ("sleep cancelled", 409), ("wake failed", 503), ("shutting down", 503))
+_CTL_STATUS = (("not idle", 400), ("sleep cancelled", 409), ("wake failed", 503), ("shutting down", 503),
+               ("below fixed", 400), ("not supported", 400), ("FP8 expert", 400))
 
 
 async def _control(op: str, request: Request | None):
     kw = {}
-    if op == "sleep" and request is not None:
+    if op in ("sleep", "vram") and request is not None:
         try:
             body = await request.json()
         except Exception:
             body = None  # empty body / not JSON = no options (normalized)
-        t = body.get("timeout_s") if isinstance(body, dict) else None
-        if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
-            kw["timeout_s"] = float(t)
-        lv = body.get("level") if isinstance(body, dict) else None  # 2 = session KV to RAM too; 3 = + dense weights and Work (VMM, resident sleep); otherwise 1
-        if isinstance(lv, (int, float)) and not isinstance(lv, bool) and lv >= 2:
-            kw["level"] = 3 if lv >= 3 else 2
+        if isinstance(body, dict):
+            t = body.get("timeout_s")
+            if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
+                kw["timeout_s"] = float(t)
+            if op == "sleep":
+                lv = body.get("level")  # 2 = session KV to RAM too; 3 = + dense weights and Work (VMM, resident sleep); otherwise 1
+                if isinstance(lv, (int, float)) and not isinstance(lv, bool) and lv >= 2:
+                    kw["level"] = 3 if lv >= 3 else 2
+            elif op == "vram":
+                lm = body.get("limit_mb")
+                if isinstance(lm, (int, float)) and not isinstance(lm, bool) and lm >= 0:
+                    kw["limit_mb"] = float(lm)
+                rm = body.get("reserve_mb")
+                if isinstance(rm, (int, float)) and not isinstance(rm, bool) and rm > 0:
+                    kw["reserve_mb"] = float(rm)
     try:
         res = await DAEMON.control(op, **kw)
     except (FileNotFoundError, ConnectionRefusedError) as e:
@@ -3450,6 +3460,21 @@ async def release_memory_occupation(request: Request):
 @app.post("/admin/wake")
 async def resume_memory_occupation(request: Request):
     return await _control("wake", request)
+
+
+@app.get("/admin/vram")
+async def get_vram_budget():
+    try:
+        state = await asyncio.wait_for(DAEMON.stats(), timeout=2.0)
+        return {"ok": True, "state": state.get("state", "ready"), "vram": state.get("vram"),
+                "vram_budget": state.get("vram_budget"), "resident": state.get("resident"), "slots": state.get("slots")}
+    except Exception as e:
+        return JSONResponse({"ok": False, "state": "loading", "error": str(e)}, status_code=503)
+
+
+@app.post("/admin/vram")
+async def set_vram_budget(request: Request):
+    return await _control("vram", request)
 
 
 # /flush_cache (POST, as SGLang): drop every reusable prompt state in hived — session checkpoints and history, archived sessions, shared

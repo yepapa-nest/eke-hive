@@ -109,8 +109,13 @@ void ExpertStore::ensure_loaded() {
 int ExpertStore::clamp_slots(int slots) const {
   const int total_keys = fp8_ ? fp8_->n_keys() : x_->n_keys();
   slots = std::min(std::max(0, slots), total_keys);
-  if (const char* v = getenv("HIVE_QWEN_VRAM_MB"); v && *v && atof(v) > 0 && qm_) {
-    const size_t budget = (size_t)(atof(v) * 1048576.0);
+  size_t budget = 0;
+  if (runtime_budget_set_) {
+    budget = runtime_budget_;
+  } else if (const char* v = getenv("HIVE_QWEN_VRAM_MB"); v && *v && atof(v) > 0) {
+    budget = (size_t)(atof(v) * 1048576.0);
+  }
+  if (budget > 0 && qm_) {
     size_t fr = 0, tot = 0;
     CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
     const size_t used = qm_->free_at_load() > fr ? qm_->free_at_load() - fr : 0;
@@ -140,10 +145,19 @@ int ExpertStore::alloc_cache(int slots) {
 int Runtime::wake_restore(size_t reserve, std::string* why) {
   if (store_.is_fp8()) {
     int want = -1;
-    if (reserve > 0) {
-      size_t fr = 0, tot = 0;
-      CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
-      want = fr > reserve ? store_.clamp_slots((int)((fr - reserve) / store_.fp8_ptr()->record_bytes())) : 0;
+    const size_t rec = store_.fp8_ptr()->record_bytes();
+    size_t fr = 0, tot = 0;
+    CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    const int keys = store_.fp8_ptr()->n_keys();
+    int phys_want = reserve > 0 ? (fr > reserve ? (int)((fr - reserve) / rec) : 0) : keys;
+    const size_t budget = eng_->vram_budget();
+    if (budget > 0) {
+      const size_t fixed_and_kv = eng_->own_vram_bytes() - store_.fp8_ptr()->vram_bytes();
+      const size_t res = reserve > 0 ? reserve : cache_reserve_bytes();
+      const size_t left = budget > fixed_and_kv + res ? budget - fixed_and_kv - res : 0;
+      want = std::min(phys_want, std::min(keys, (int)(left / rec)));
+    } else {
+      want = std::min(phys_want, keys);
     }
     const bool ok = store_.fp8_ptr()->wake_restore(want, why);
     eng_->clear_graphs();
@@ -167,6 +181,44 @@ int Runtime::wake_restore(size_t reserve, std::string* why) {
     *why = "not enough free VRAM for the expert staging ring (free " + std::to_string((long long)(fr >> 20)) + " MiB)";
   }
   return n;
+}
+
+int Runtime::resize_vram_budget(size_t limit_bytes, size_t reserve_bytes, std::string* why) {
+  if (!store_.is_fp8()) {
+    if (why) *why = "dynamic VRAM resize is supported on FP8 expert stores only";
+    return -1;
+  }
+  vision_.reset();
+  CUDA_CHECK(cudaDeviceSynchronize());
+  QwenFp8Experts* fp8 = store_.fp8_ptr();
+  const int keys = fp8->n_keys();
+  const size_t rec = fp8->record_bytes();
+  const size_t res = reserve_bytes > 0 ? reserve_bytes : cache_reserve_bytes();
+  const size_t cur_exp = fp8->vram_bytes();
+  const size_t fixed_and_kv = eng_->own_vram_bytes() > cur_exp ? eng_->own_vram_bytes() - cur_exp : 0;
+  size_t fr = 0, tot = 0;
+  CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+  const size_t phys_avail = fr + cur_exp > res ? fr + cur_exp - res : 0;
+  int want = keys;
+  if (limit_bytes > 0) {
+    if (limit_bytes < fixed_and_kv + (512ull << 20)) {
+      if (why) {
+        *why = "limit_mb (" + std::to_string((long long)(limit_bytes >> 20)) +
+               " MiB) is below fixed model+KV footprint (" + std::to_string((long long)(fixed_and_kv >> 20)) + " MiB)";
+      }
+      return -1;
+    }
+    const size_t budget_avail = limit_bytes > fixed_and_kv + res ? limit_bytes - fixed_and_kv - res : 0;
+    want = std::min(keys, (int)(std::min(budget_avail, phys_avail) / rec));
+  } else {
+    want = std::min(keys, (int)(phys_avail / rec));
+  }
+  store_.set_runtime_budget(limit_bytes);
+  eng_->set_vram_budget(limit_bytes);
+  if (fp8->asleep()) return 0;
+  const int got = fp8->resize_vram(want, eng_->stream());
+  eng_->clear_graphs();
+  return got;
 }
 
 ExpertStore::CacheStats ExpertStore::cache_stats() const {
