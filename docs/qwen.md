@@ -548,6 +548,36 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
 - Multi-block candidate sampling (`HIVE_CANDS_FAST=1`, 32 blocks/row; greedy `42.4 → 5.9 µs`, M=3 sampling `287.8 → 66.0 µs`, 8/8 GPU bit-identical) + pipelined `load_image` H2D with serialized 8-thread `CopyPool` (2026-12-05, 450 W, 2-round avg, language-mixing filter on): thinking `high` `c1 297.0` (code `350.3`) · `c2 436.1` · `c4 638.0` · `c8 911.6 tok/s`, greedy `c1 286.5` (per-stream `293.0`, code `332.1`) · `c2 443.4` · `c4 630.4` · `c8 955.9 tok/s`, 59.5K thinking restore `129.0 → 116.4 ms`.
 - Validation: 40-layer CPU oracle `cos 0.999985..0.999998`; `SCOPE=proj` vs pure BF16 injection `mean_cos 0.999904`, `L39 0.999907`; `quality_eval.py` (6 RULER lengths 4K–100K): QA `77/80`, Code `20/20`, Tool `22/22`, Ops `20/20`, RULER `39/42`, 220K Needle PASS (`13.1 s`); `tools/image_reuse_check.py`: PASS (`0.93 s → 0.15 s` median wall, recall `68/68 = 100 %`).
 
+## Qwen4-35B-A3B-NVFP4 + DFlash2 (2026-12-06)
+
+`RadixArk/Qwen4-35B-A3B-NVFP4` (ModelOpt NVFP4 routed experts + BF16 dense/attention/HC/KV) paired with `RadixArk/Qwen4-35B-A3B-Dflash2` (5-layer causal GQA block-diffusion drafter with dynamic grouped convolutions and a rank-256 top-16 `CandidateSelector`) runs on `hived_qwen` with `HIVE_QWEN_DFLASH2_DIR`.
+
+| Part | Format | Placement (96 GB card) |
+|---|---|---|
+| 40 MoE layers × 256 routed experts (top-8, intermediate 640) | NVFP4 (`GlmExperts`, 1.69 MiB/record) | **100 % VRAM (`16.9 GiB`, `10,240/10,240` resident)** |
+| 30 Gated DeltaNet + 10 full-attention (QSA) + HC/PLE/Shared/Router | BF16 originals + INT8 gs=128 `proj` (`HIVE_QWEN_DENSE8_SCOPE=proj`, `KEEP_BF16=1`) | VRAM (`6.05 GiB`) |
+| DFlash2 drafter (5 causal GQA layers, window 2048, block 8, taps `[19,23,27,31,35]` `hc_mix`) | INT8+BF16 fused QKV/GateUp + BF16 codebooks (`QwenDFlash2`) | VRAM (`0.55 GiB`) |
+| PLE n-gram table (layer 1) | FP8 + BF16 scale | Pinned host RAM (`19.1 GiB`) |
+| Total process VRAM (100% resident, 1M BF16 KV pool, graphs) | Native BF16 KV | **`31.5 GiB` (`max-batch 8`) / `32.9 GiB` (`max-batch 16`)** |
+
+**Key optimizations:**
+- **SM120 FP4→E4M3→F16 Tensor-Core MoE (`engine/src/qwen/fn_moe.cu`):** `gu4_e4m3tc_kernel` and `down4_e4m3tc_kernel` stream 64B `uint4` FP4 blocks with zero warp shuffles, convert E2M1→E4M3→F16x2 via hardware `cvt.rn.f16x2.e4m3x2`, pack gate (rows 0..7) and up (rows 8..15) in one `x` read, and accumulate via `mma.f16` (`REG:71`, `LOCAL:0`, zero register spills; 8-row verify `7.25 → 6.60–6.90 ms`, MTP `c8` `+95 tok/s`).
+- **CUDA-graphed single & batched DFlash2 (`engine/src/qwen/qwen_dflash2.{h,cpp,cu}`):** Fused `qkv_split_norm_rope(_batch)`, GQA shared-memory FlashAttention (`attention_part_gqa(_batch)`), fused `kv_norm_rope_cache`, deferred `nk`-only `append()` in `rollback_batch`, and single-launch CUDA graph capture for both `c1` (`draft_single_graphed`, `DRAFT_MS 1.10 ms`) and `c2..c16` (`draft_batch_graphed`, DFlash2 `c8 902.7 → 1,097.6 tok/s`).
+- **In-graph lossless `T>0` speculative sampling (`HIVE_MTP_SAMPLE_DRAFTS=1`):** `selector_kernel` samples from the top-16 candidate distribution under `(temperature, top_p, top_k, min_p)` inside the draft CUDA graph and exports sparse `hive::spec::Dist` to `hived.cpp`'s `min(1, p/q)` verifier with `HIVE_VERIFY_LAZY_ROWS` enabled when `0 < top_k ≤ n_cands`.
+- **Dense GEMV ping-pong & `NWB=16` (`engine/src/qwen/fn_gemv.cu`):** Fixed `gemv8_kernel<2, 3, 16>` dispatch for `M = 17..24`, added ping-pong double buffering to `fn_gemv_kernel` (`NT ≥ 3`) and `fn_hc_up_mix_out_kernel` (`STACK:0`, `LOCAL:0`).
+
+**Measured (RTX PRO 6000 Blackwell 96 GB, 450 W, unlocked clocks, exclusive GPU, language-mixing filter on):**
+
+| Config | VRAM | Coding Peak c1 | Greedy c1 (code) | Think `high` c1 (code) | c2 (G / H) | c4 (G / H) | c8 (G / H) | 152K Cold Prefill |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| FP8 + MTP (baseline) | 47 GiB | ~350 | 291.5 (330) | 282.4 (335) | 438.4 / 428.1 | 615.8 / 631.0 | 898.2 / 917.6 | 14.7K tok/s |
+| NVFP4 + MTP (Phase 5) | 33.5 GiB | 388.3 | 322.2 (364.6) | 316.2 (384.7) | 493.5 / 490.9 | 706.9 / 742.3 | 1,126.9 / 1,075.4 | 16.4K tok/s |
+| **NVFP4 + DFlash2 (Phase 5)** | **31.5–32.9 GiB** | **544.1–547.3** | **344.7 (471.4)** | **334.7 (499.1)** | **515.1 / 520.3** | **717.6 / 768.6** | **1,097.6 / 1,065.3** | **17.2K tok/s** |
+
+- Cold prefill (`NVFP4 + DFlash2`, unique nonce per length): `16K` `0.88 s` (`17.2K tok/s`) · `64K` `3.47 s` (`17.3K`) · `128K` `6.99 s` (`17.2K`) · `152K` `8.32 s` (`17.2K tok/s`).
+- `450 W` vs `600 W` A/B (`NVFP4 + DFlash2`): `c1` `335.1` vs `341.6`, `c8` `1,097.6` vs `1,099.9`, coding peak `547.3` vs `545.4 tok/s` (`450 W` retains 99%+ of `600 W` throughput).
+- **Quality validation (`RadixArk/Qwen4-35B-A3B-NVFP4` + final Phase 5 binary):** HumanEval / HE+ **`95.7% / 89.0%`** (FP8 `96.3% / 87.8%`), GSM8K:100 **`99.0%`** (FP8 `98.0%`), IFEval strict **`84.29% / 89.57%`** (FP8 `81.33% / 87.53%`), `quality_eval.py` QA **`77/80`**, Code **`20/20`**, Tool **`22/22`**, Ops **`20/20`**, RULER 4K–100K **`34/35 (97.1%, 100K 7/7)`**, tool calling `32/32` normal & `32/32` streaming, Korean language mixing `0.96 / 10K` (400 prompts), speculative parity (`det.py` DFlash2 vs MTP) **`22/22 exact`**.
+
 ## Switches of this family
 
 | Switch | Default | Meaning |
@@ -608,6 +638,14 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
 | `HIVE_QWEN_TOKEN_ENG_SHIFT` | `5` | shift cap of the English-word list (`0` = that list off) |
 | `HIVE_QWEN_TOKEN_PARA_SHIFT` | `3.5` | gentle line-start continuation shift on `glue`/`eng` after a line break inside Korean prose (`mask_kor_prompt`; off inside ```` ``` ```` code fences or after hard resets; `0` = off) |
 | `HIVE_CANDS_FAST` | on | multi-block split-V fused candidate extraction (`sample_cands_fast`, 32 blocks/row with exact fallback); `0` = legacy 1-block-per-row kernels |
+| `HIVE_QWEN_DFLASH2_DIR` | unset | path to a `DFlash2DraftModel` checkpoint (replaces native MTP; 5 causal GQA layers, block 8, rank-256 top-16 selector) |
+| `HIVE_QWEN_DFLASH2_CAPTURE` | `hc_mix` | target feature capture point for `target_layer_ids`: `hc_mix` (`layer[l+1].hc_attn` mix, default), `hc_mean`, `hc_mix_same`, `hc_mlp_mix`, `hc_mixer`, `hc_stream0` |
+| `HIVE_QWEN_DFLASH2_INT8` | on | group-128 INT8 copies of DFlash2 linear weights (`0` = BF16) |
+| `HIVE_QWEN_DFLASH2_GRAPH` | on | CUDA graph capture for single (`draft_single_graphed`) and batched (`draft_batch_graphed`) DFlash2 drafts (`0` = eager) |
+| `HIVE_QWEN_DFLASH2_K` | `7` | maximum DFlash2 proposals per step (`1..7`, further bounded by `HIVE_QWEN_MTP_K`) |
+| `HIVE_QWEN_DFLASH2_BATCH_K` | `3` (S≥4) / `4` (S<4) | per-sequence DFlash2 proposal cap in batched decode (`S ≥ 2`) |
+| `HIVE_QWEN_GEMV8_NWB` | `8` (`qwen4.env`: `16`) | warps per block (`8` or `16`) for `gemv8_kernel` at `9..32` rows (`16` shares activations across more N-tiles in L1) |
+| `HIVE_QWEN_DENSE8_GEMM_ROWS` | `0` (off) | opt-in row threshold to route kept-BF16 dense projections to cuBLAS BF16 GEMM instead of `fn_gemv8` (measured slower at `M=18..24`, kept off) |
 
 `HIVE_GLM_NUMA_SPLIT`, `HIVE_GLM_SPIN_US`, `HIVE_GLM_PROMOTE` and the prefill switches of `GlmExperts` (`HIVE_GLM_PREFILL_CPU`,
 `HIVE_GLM_PREFILL_ADAPT`) apply to this family's expert store as well. `HIVE_GLM_DEFER` and `HIVE_GLM_PREFETCH` do not (the engine

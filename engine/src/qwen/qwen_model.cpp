@@ -4,6 +4,8 @@
 #include "hive/ckpt_quant.h"
 #include "hive/glm/glm_moe.h"
 #include "hive/qwen/fn_gemv.h"
+#include "hive/qwen/fn_moe.h"
+#include "hive/qwen/qwen_dflash2.h"
 
 #include <algorithm>
 #include <cmath>
@@ -236,7 +238,7 @@ QwenModel::QwenModel(const std::string& dir, bool load_mtp, int gpu_layers) : cf
   const QwenConfig& c = cfg_;
   { size_t fr = 0, tot = 0; CUDA_CHECK(cudaMemGetInfo(&fr, &tot)); free_at_load_ = fr; }
   gpu_layers_ = gpu_layers < 0 || gpu_layers > c.n_layers ? c.n_layers : gpu_layers;
-  if (gpu_layers_ < c.n_layers) load_mtp = false;   // the MTP block reads the final stream of every layer — not with a CPU tail
+  if (gpu_layers_ < c.n_layers || dflash2_dir()) load_mtp = false;   // DFlash2 replaces NextN MTP; CPU tail has no MTP
   layers_.resize(c.n_layers);
   for (int l = 0; l < c.n_layers; ++l) layers_[l].attn = c.is_attn[l];
   if (!c.ple_layer_ids.empty()) ple_layer_ = c.ple_layer_ids[0] - 1;
@@ -289,7 +291,10 @@ QwenModel::QwenModel(const std::string& dir, bool load_mtp, int gpu_layers) : cf
     load_hc("mtp.hyper_connection_mixer.", w.mixer, false);
     const int E = c.n_experts, I = c.moe_inter, H = c.hidden;
     const char* names[3] = {"gate_proj", "up_proj", "down_proj"};
-    if (ckpt_.get(p + "mlp.experts.0.gate_proj.weight").dtype == "U8") {
+    const std::string p0 = p + "mlp.experts.0.gate_proj.weight";
+    const std::string pf_gu = p + "mlp.experts.gate_up_proj";
+    const std::string pf_dn = p + "mlp.experts.down_proj";
+    if (ckpt_.has(p0) && ckpt_.get(p0).dtype == "U8") {
       // NVFP4 experts (NVIDIA FP4-Local: W4A16, plain E4M3 block scales + fp32 global): records in the main layers' format
       //   (glm::ExpertRecLayout — gate weights, scales, up weights, scales, down weights, scales, the three globals), one arena in VRAM
       const glm::ExpertRecLayout RL = glm::ExpertRecLayout::make(H, I);
@@ -315,6 +320,75 @@ QwenModel::QwenModel(const std::string& dir, bool load_mtp, int gpu_layers) : cf
       }
       vram_bytes_ += (size_t)E * RL.total;
       fprintf(stderr, "[qwen] MTP: NextN layer loaded · %d routed experts NVFP4 in VRAM (%.2f GiB)\n", E, (double)E * RL.total / 1073741824.0);
+    } else if (!ckpt_.has(p0) && ckpt_.has(pf_gu) && ckpt_.has(pf_dn)) {
+      // Fused 3D BF16 experts (e.g. RadixArk NVFP4 keeping native BF16 MTP): quantize on load to block-128 FP8 (drafts only, target verifies)
+      const TensorInfo& tgu = ckpt_.get(pf_gu);
+      const TensorInfo& tdn = ckpt_.get(pf_dn);
+      HIVE_CHECK(tgu.dtype == "BF16" && tdn.dtype == "BF16" && tgu.shape.size() == 3 && tdn.shape.size() == 3 &&
+                     tgu.shape[0] == E && tgu.shape[1] == 2 * I && tgu.shape[2] == H &&
+                     tdn.shape[0] == E && tdn.shape[1] == H && tdn.shape[2] == I,
+                 "qwen: fused BF16 MTP expert shape mismatch");
+      const size_t wgu = (size_t)I * H, sgu = (size_t)((I + 127) / 128) * ((H + 127) / 128) * 4;
+      const size_t wd = (size_t)H * I, sd = (size_t)((H + 127) / 128) * ((I + 127) / 128) * 4;
+      const size_t per = (wgu * 2 + wd + 255) / 256 * 256 + (sgu * 2 + sd + 255) / 256 * 256 + 1024;
+      w.expert_arena.alloc((size_t)E * per);
+      uint8_t* base = w.expert_arena.as<uint8_t>();
+      DevBuf tmp(std::max(wgu, wd) * 2);
+      for (int e = 0; e < E; ++e) {
+        uint8_t* q = base + (size_t)e * per;
+        std::array<glm::Fp8BMat, 3> m{};
+        const uint8_t* src[3] = {
+            tgu.data + (size_t)e * 2 * I * H * 2,
+            tgu.data + ((size_t)e * 2 * I + I) * H * 2,
+            tdn.data + (size_t)e * H * I * 2,
+        };
+        const int Ns[3] = {I, I, H}, Ks[3] = {H, H, I};
+        for (int j = 0; j < 3; ++j) {
+          const int N = Ns[j], K = Ks[j];
+          const size_t nb = (size_t)N * K;
+          const size_t sb = (size_t)((N + 127) / 128) * ((K + 127) / 128) * 4;
+          CUDA_CHECK(cudaMemcpy(tmp.p, src[j], nb * 2, cudaMemcpyHostToDevice));
+          uint8_t* sq = q + (nb + 255) / 256 * 256;
+          fn_quant_fp8b(tmp.as<bf16>(), N, K, q, reinterpret_cast<float*>(sq), 0);
+          m[j] = glm::Fp8BMat{q, reinterpret_cast<const float*>(sq), N, K};
+          q = sq + (sb + 255) / 256 * 256;
+          HIVE_CHECK(q <= base + (size_t)(e + 1) * per, "qwen: MTP expert arena overflow");
+        }
+        w.experts.push_back(m);
+      }
+      CUDA_CHECK(cudaDeviceSynchronize());
+      vram_bytes_ += (size_t)E * per;
+      fprintf(stderr, "[qwen] MTP: NextN layer loaded · %d fused BF16 routed experts → FP8 in VRAM (%.2f GiB)\n", E, (double)E * per / 1073741824.0);
+    } else if (ckpt_.has(p0) && ckpt_.get(p0).dtype == "BF16") {
+      // Per-expert BF16 MTP experts → block-128 FP8 on load (drafts only, target verifies)
+      const size_t wgu = (size_t)I * H, sgu = (size_t)((I + 127) / 128) * ((H + 127) / 128) * 4;
+      const size_t wd = (size_t)H * I, sd = (size_t)((H + 127) / 128) * ((I + 127) / 128) * 4;
+      const size_t per = (wgu * 2 + wd + 255) / 256 * 256 + (sgu * 2 + sd + 255) / 256 * 256 + 1024;
+      w.expert_arena.alloc((size_t)E * per);
+      uint8_t* base = w.expert_arena.as<uint8_t>();
+      DevBuf tmp(std::max(wgu, wd) * 2);
+      for (int e = 0; e < E; ++e) {
+        uint8_t* q = base + (size_t)e * per;
+        std::array<glm::Fp8BMat, 3> m{};
+        for (int j = 0; j < 3; ++j) {
+          const std::string b = p + "mlp.experts." + std::to_string(e) + "." + names[j] + ".weight";
+          const TensorInfo& tw = ckpt_.get(b);
+          const int N = (int)tw.shape[0], K = (int)tw.shape[1];
+          HIVE_CHECK(tw.dtype == "BF16" && ((j < 2 && N == I && K == H) || (j == 2 && N == H && K == I)), "qwen: BF16 MTP expert shape " + b);
+          const size_t nb = (size_t)N * K;
+          const size_t sb = (size_t)((N + 127) / 128) * ((K + 127) / 128) * 4;
+          CUDA_CHECK(cudaMemcpy(tmp.p, tw.data, tw.nbytes, cudaMemcpyHostToDevice));
+          uint8_t* sq = q + (nb + 255) / 256 * 256;
+          fn_quant_fp8b(tmp.as<bf16>(), N, K, q, reinterpret_cast<float*>(sq), 0);
+          m[j] = glm::Fp8BMat{q, reinterpret_cast<const float*>(sq), N, K};
+          q = sq + (sb + 255) / 256 * 256;
+          HIVE_CHECK(q <= base + (size_t)(e + 1) * per, "qwen: MTP expert arena overflow");
+        }
+        w.experts.push_back(m);
+      }
+      CUDA_CHECK(cudaDeviceSynchronize());
+      vram_bytes_ += (size_t)E * per;
+      fprintf(stderr, "[qwen] MTP: NextN layer loaded · %d BF16 routed experts → FP8 in VRAM (%.2f GiB)\n", E, (double)E * per / 1073741824.0);
     } else {
     // FP8 experts: weight e4m3 [N, K] + weight_scale_inv BF16 [N/128, K/128] → fp32 scales (glm::Fp8BMat), one arena in VRAM
     const size_t wgu = (size_t)I * H, sgu = (size_t)((I + 127) / 128) * ((H + 127) / 128) * 4;

@@ -265,6 +265,7 @@ __global__ void __launch_bounds__(kGroupThreads) group_ids2_kernel(const int32_t
                                                                    const uint8_t* const* __restrict__ tab, int li, int E, glm::MoePair* __restrict__ pairs,
                                                                    Group* __restrict__ groups, int* __restrict__ n_groups,
                                                                    const uint8_t* const* __restrict__ host_tab, int pcie_div) {
+  pdl_trigger();
   pdl_wait();
   __shared__ int cnt[kKeyMax], base[kKeyMax];
   __shared__ int mrank[1024];
@@ -702,6 +703,170 @@ __global__ void __launch_bounds__(256, 3) down8_tc_kernel(const glm::MoePair* __
     part[(size_t)gr.p[a] * H + n] = __bfloat162float(__float2bfloat16(v)) * pairs[gr.p[a]].w;
   }
 }
+__device__ __forceinline__ void scales64_moe(uint16_t s2, uint32_t& s_lo, uint32_t& s_hi) {
+  uint32_t sc;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sc) : "h"(s2));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(sc) : "r"(sc), "r"(0x54005400u));  // × 64 (exact)
+  s_lo = __byte_perm(sc, 0, 0x1010);
+  s_hi = __byte_perm(sc, 0, 0x3232);
+}
+__device__ __forceinline__ void decode8h_moe(uint32_t w, uint32_t sc, uint32_t (&h)[4]) {
+  const uint32_t ev = ((w << 4) & 0x80808080u) | ((w << 2) & 0x1C1C1C1Cu);
+  const uint32_t od = (w & 0x80808080u) | ((w >> 2) & 0x1C1C1C1Cu);
+  asm("{\n.reg .b16 a, b, c, d;\nmov.b32 {a, b}, %4;\nmov.b32 {c, d}, %5;\ncvt.rn.f16x2.e4m3x2 %0, a;\ncvt.rn.f16x2.e4m3x2 %1, b;\n"
+      "cvt.rn.f16x2.e4m3x2 %2, c;\ncvt.rn.f16x2.e4m3x2 %3, d;\n}"
+      : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3]) : "r"(ev), "r"(od));
+#pragma unroll
+  for (int k = 0; k < 4; ++k) asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h[k]) : "r"(sc));
+}
+__device__ __forceinline__ void x8_to_h_moe(const uint4 xv, uint32_t (&b)[4]) {
+  const uint32_t u[4] = {xv.x, xv.y, xv.z, xv.w};
+  float f[8];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) { f[2 * k] = __uint_as_float(u[k] << 16); f[2 * k + 1] = __uint_as_float(u[k] & 0xFFFF0000u); }
+  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(b[0]) : "f"(f[0]), "f"(f[2]));
+  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(b[1]) : "f"(f[4]), "f"(f[6]));
+  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(b[2]) : "f"(f[1]), "f"(f[3]));
+  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(b[3]) : "f"(f[5]), "f"(f[7]));
+}
+__device__ __forceinline__ void mma_f16_moe(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void mma32_nvfp4(float (&c)[4], const uint4 qa, uint16_t sa, const uint4 qb, uint16_t sb, const uint4 (&xv)[4]) {
+  uint32_t al, ah, bl, bh;
+  scales64_moe(sa, al, ah);
+  scales64_moe(sb, bl, bh);
+  const uint32_t wa[4] = {qa.x, qa.y, qa.z, qa.w}, wb[4] = {qb.x, qb.y, qb.z, qb.w};
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    uint32_t ha[4], hb[4], xb[4];
+    decode8h_moe(wa[t], t < 2 ? al : ah, ha);
+    decode8h_moe(wb[t], t < 2 ? bl : bh, hb);
+    x8_to_h_moe(xv[t], xb);
+    mma_f16_moe(c, ha[0], hb[0], ha[1], hb[1], xb[0], xb[1]);
+    mma_f16_moe(c, ha[2], hb[2], ha[3], hb[3], xb[2], xb[3]);
+  }
+}
+// SM120 zero-shuffle 64B-coalesced hardware e2m1->e4m3->f16x2 tensor-core NVFP4 gate+up:
+// block = (I/8, max_g), 8 warps split H into 8 x (H/8) segments; mma rows 0..7 = gate, 8..15 = up (x loaded/converted ONCE for both!).
+__global__ void __launch_bounds__(256, 3) gu4_e4m3tc_kernel(glm::ExpertRecLayout L, const glm::MoePair* __restrict__ pairs,
+                                                            const Group* __restrict__ groups, const int* __restrict__ n_groups,
+                                                            const bf16* __restrict__ x, int H, int I, bf16* __restrict__ y) {
+  pdl_wait();
+  if ((int)blockIdx.y >= *n_groups) return;
+  const Group gr = groups[blockIdx.y];
+  const uint8_t* rec = gr.rec;
+  if (!rec) return;
+  __shared__ float red[8][32][4];
+  const int m = gr.m;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int i0 = (int)blockIdx.x * 8;
+  const int kp = H >> 3, k0 = warp * kp, n128 = kp >> 7;
+  const int row = i0 + g;
+  const uint4* wg = reinterpret_cast<const uint4*>(rec + L.w1 + (size_t)row * (H >> 1) + (k0 >> 1)) + t;
+  const uint4* wu = reinterpret_cast<const uint4*>(rec + L.w3 + (size_t)row * (H >> 1) + (k0 >> 1)) + t;
+  const uint16_t* sg = reinterpret_cast<const uint16_t*>(rec + L.s1 + (size_t)row * (H >> 4) + (k0 >> 4)) + t;
+  const uint16_t* su = reinterpret_cast<const uint16_t*>(rec + L.s3 + (size_t)row * (H >> 4) + (k0 >> 4)) + t;
+  const bool act = g < m;
+  const bf16* xr = x + (size_t)(act ? pairs[gr.p[g]].row : 0) * H + k0;
+  float c[4] = {0.f, 0.f, 0.f, 0.f};
+  uint4 qg = ld_stream_moe(wg), qu = ld_stream_moe(wu);
+  uint16_t s2g = __ldg(sg), s2u = __ldg(su);
+  for (int j = 0; j < n128; ++j) {
+    uint4 qg_n, qu_n;
+    uint16_t s2g_n = 0, s2u_n = 0;
+    if (j + 1 < n128) {
+      qg_n = ld_stream_moe(wg + 4 * (j + 1));
+      qu_n = ld_stream_moe(wu + 4 * (j + 1));
+      s2g_n = __ldg(sg + 4 * (j + 1));
+      s2u_n = __ldg(su + 4 * (j + 1));
+    }
+    uint4 xv[4];
+    const uint4* xp = reinterpret_cast<const uint4*>(xr + 32 * (4 * j + t));
+#pragma unroll
+    for (int k = 0; k < 4; ++k) xv[k] = act ? __ldg(xp + k) : make_uint4(0, 0, 0, 0);
+    mma32_nvfp4(c, qg, s2g, qu, s2u, xv);
+    if (j + 1 < n128) { qg = qg_n; qu = qu_n; s2g = s2g_n; s2u = s2u_n; }
+  }
+#pragma unroll
+  for (int k = 0; k < 4; ++k) red[warp][lane][k] = c[k];
+  pdl_trigger();
+  __syncthreads();
+  if (threadIdx.x < 64) {
+    const int fr = threadIdx.x >> 3, fa = threadIdx.x & 7;
+    if (fa < m) {
+      const float g1 = *reinterpret_cast<const float*>(rec + L.g);
+      const float g3 = *reinterpret_cast<const float*>(rec + L.g + 4);
+      const int ln = fr * 4 + (fa >> 1), k = fa & 1;
+      float gv = 0.f, uv = 0.f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) { gv += red[w][ln][k]; uv += red[w][ln][2 + k]; }
+      gv = __bfloat162float(__float2bfloat16(gv * g1));
+      uv = __bfloat162float(__float2bfloat16(uv * g3));
+      y[(size_t)gr.p[fa] * I + i0 + fr] = __float2bfloat16(gv / (1.f + __expf(-gv)) * uv);
+    }
+  }
+}
+// SM120 zero-shuffle 64B-coalesced hardware e2m1->e4m3->f16x2 tensor-core NVFP4 down:
+// block = (H/64, max_g), 8 warps = 4 row-tiles of 16 rows x 2 K-splits of I/2.
+__global__ void __launch_bounds__(256, 3) down4_e4m3tc_kernel(glm::ExpertRecLayout L, const glm::MoePair* __restrict__ pairs,
+                                                              const Group* __restrict__ groups, const int* __restrict__ n_groups,
+                                                              const bf16* __restrict__ y, int H, int I, float* __restrict__ part) {
+  pdl_wait();
+  if ((int)blockIdx.y >= *n_groups) return;
+  const Group gr = groups[blockIdx.y];
+  const uint8_t* rec = gr.rec;
+  if (!rec) return;
+  __shared__ float red[8][32][4];
+  const int m = gr.m;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int tl = warp >> 1, sub = warp & 1;
+  const int n0 = (int)blockIdx.x * 64 + tl * 16;
+  const int kp = I >> 1, k0 = sub * kp, n128 = kp >> 7;
+  const int ra = n0 + g, rb = n0 + g + 8;
+  const uint4* wa = reinterpret_cast<const uint4*>(rec + L.w2 + (size_t)ra * (I >> 1) + (k0 >> 1)) + t;
+  const uint4* wb = reinterpret_cast<const uint4*>(rec + L.w2 + (size_t)rb * (I >> 1) + (k0 >> 1)) + t;
+  const uint16_t* sa = reinterpret_cast<const uint16_t*>(rec + L.s2 + (size_t)ra * (I >> 4) + (k0 >> 4)) + t;
+  const uint16_t* sb = reinterpret_cast<const uint16_t*>(rec + L.s2 + (size_t)rb * (I >> 4) + (k0 >> 4)) + t;
+  const bool act = g < m;
+  const bf16* yr = y + (size_t)(act ? gr.p[g] : 0) * I + k0;
+  float c[4] = {0.f, 0.f, 0.f, 0.f};
+  uint4 qa = ld_stream_moe(wa), qb = ld_stream_moe(wb);
+  uint16_t s2a = __ldg(sa), s2b = __ldg(sb);
+  for (int j = 0; j < n128; ++j) {
+    uint4 qa_n, qb_n;
+    uint16_t s2a_n = 0, s2b_n = 0;
+    if (j + 1 < n128) {
+      qa_n = ld_stream_moe(wa + 4 * (j + 1));
+      qb_n = ld_stream_moe(wb + 4 * (j + 1));
+      s2a_n = __ldg(sa + 4 * (j + 1));
+      s2b_n = __ldg(sb + 4 * (j + 1));
+    }
+    uint4 yv[4];
+    const uint4* yp = reinterpret_cast<const uint4*>(yr + 32 * (4 * j + t));
+#pragma unroll
+    for (int k = 0; k < 4; ++k) yv[k] = act ? __ldg(yp + k) : make_uint4(0, 0, 0, 0);
+    mma32_nvfp4(c, qa, s2a, qb, s2b, yv);
+    if (j + 1 < n128) { qa = qa_n; qb = qb_n; s2a = s2a_n; s2b = s2b_n; }
+  }
+#pragma unroll
+  for (int k = 0; k < 4; ++k) red[warp][lane][k] = c[k];
+  pdl_trigger();
+  __syncthreads();
+  const float g2 = *reinterpret_cast<const float*>(rec + L.g + 8);
+  for (int i = threadIdx.x; i < 512; i += 256) {
+    const int tl2 = i >> 7, r = (i >> 3) & 15, a = i & 7;
+    if (a < m) {
+      const int ln = (r & 7) * 4 + (a >> 1), k = (a & 1) + (r >> 3) * 2;
+      const int w0 = tl2 * 2;
+      const float v = (red[w0][ln][k] + red[w0 + 1][ln][k]) * g2;
+      const int n = (int)blockIdx.x * 64 + tl2 * 16 + r;
+      part[(size_t)gr.p[a] * H + n] = __bfloat162float(__float2bfloat16(v)) * pairs[gr.p[a]].w;
+    }
+  }
+}
 __global__ void __launch_bounds__(kGroupThreads) group_e_kernel(const int32_t* __restrict__ ids, const float* __restrict__ wts, int M, int K, int E,
                                                                 const glm::Fp8BMat* __restrict__ tab, glm::MoePair* __restrict__ pairs,
                                                                 Group* __restrict__ groups, int* __restrict__ n_groups) {
@@ -864,18 +1029,26 @@ void fn_moe_decode_routed(const glm::ExpertRecLayout& L, const int32_t* ids, con
     HIVE_CHECK(E + n <= kKeyMax && H % 16 == 0 && I % 16 == 0, "fn_moe_decode_routed: v2 shape");
     launch_pdl(group_ids2_kernel, dim3(1), dim3(kGroupThreads), 0, st, ids, w, M, K, rec_tab, li, E, pairs, groups, n_groups, host_tab, pcie_div);
     CUDA_CHECK(cudaGetLastError());
-    // block shapes (HIVE_QWEN_MOE_GU_RPW rows per warp 2|4, HIVE_QWEN_MOE_DN_RPT row groups per block 1|2|4) — per-row arithmetic unchanged
-    static const int rpw = getenv("HIVE_QWEN_MOE_GU_RPW") && atoi(getenv("HIVE_QWEN_MOE_GU_RPW")) >= 4 ? 4 : 2;
-    static const int rpt = getenv("HIVE_QWEN_MOE_DN_RPT") ? std::max(1, std::min(4, atoi(getenv("HIVE_QWEN_MOE_DN_RPT")))) : 1;
-    const dim3 gg((I + 8 * rpw - 1) / (8 * rpw), n);
-    if (rpw == 4) launch_pdl(gu2_kernel<4>, gg, dim3(kGuThreads), (size_t)kMem * H * 2, st, L, pairs, groups, n_groups, x, H, I, y);
-    else launch_pdl(gu2_kernel<2>, gg, dim3(kGuThreads), (size_t)kMem * H * 2, st, L, pairs, groups, n_groups, x, H, I, y);
-    CUDA_CHECK(cudaGetLastError());
-    const int rt = rpt == 3 ? 2 : rpt;
-    const dim3 dg((H / kDnRows + rt - 1) / rt, n);
-    if (rt == 4) launch_pdl(down2_kernel<4>, dg, dim3(kDnThreads), (size_t)kMem * I * 2, st, L, pairs, groups, n_groups, y, H, I, part);
-    else if (rt == 2) launch_pdl(down2_kernel<2>, dg, dim3(kDnThreads), (size_t)kMem * I * 2, st, L, pairs, groups, n_groups, y, H, I, part);
-    else launch_pdl(down2_kernel<1>, dg, dim3(kDnThreads), (size_t)kMem * I * 2, st, L, pairs, groups, n_groups, y, H, I, part);
+    static const bool use_tc4 = !(getenv("HIVE_QWEN_NVFP4_TC") && strcmp(getenv("HIVE_QWEN_NVFP4_TC"), "0") == 0);
+    if (use_tc4 && M <= 64 && H % 1024 == 0 && I % 256 == 0 && E <= 1024) {
+      const int max_g = std::min(n, E + (n - 1) / kMem);
+      launch_pdl(gu4_e4m3tc_kernel, dim3(I / 8, max_g), dim3(256), 0, st, L, pairs, groups, n_groups, x, H, I, y);
+      CUDA_CHECK(cudaGetLastError());
+      launch_pdl(down4_e4m3tc_kernel, dim3(H / 64, max_g), dim3(256), 0, st, L, pairs, groups, n_groups, y, H, I, part);
+    } else {
+      // block shapes (HIVE_QWEN_MOE_GU_RPW rows per warp 2|4, HIVE_QWEN_MOE_DN_RPT row groups per block 1|2|4) — per-row arithmetic unchanged
+      static const int rpw = getenv("HIVE_QWEN_MOE_GU_RPW") && atoi(getenv("HIVE_QWEN_MOE_GU_RPW")) >= 4 ? 4 : 2;
+      static const int rpt = getenv("HIVE_QWEN_MOE_DN_RPT") ? std::max(1, std::min(4, atoi(getenv("HIVE_QWEN_MOE_DN_RPT")))) : 1;
+      const dim3 gg((I + 8 * rpw - 1) / (8 * rpw), n);
+      if (rpw == 4) launch_pdl(gu2_kernel<4>, gg, dim3(kGuThreads), (size_t)kMem * H * 2, st, L, pairs, groups, n_groups, x, H, I, y);
+      else launch_pdl(gu2_kernel<2>, gg, dim3(kGuThreads), (size_t)kMem * H * 2, st, L, pairs, groups, n_groups, x, H, I, y);
+      CUDA_CHECK(cudaGetLastError());
+      const int rt = rpt == 3 ? 2 : rpt;
+      const dim3 dg((H / kDnRows + rt - 1) / rt, n);
+      if (rt == 4) launch_pdl(down2_kernel<4>, dg, dim3(kDnThreads), (size_t)kMem * I * 2, st, L, pairs, groups, n_groups, y, H, I, part);
+      else if (rt == 2) launch_pdl(down2_kernel<2>, dg, dim3(kDnThreads), (size_t)kMem * I * 2, st, L, pairs, groups, n_groups, y, H, I, part);
+      else launch_pdl(down2_kernel<1>, dg, dim3(kDnThreads), (size_t)kMem * I * 2, st, L, pairs, groups, n_groups, y, H, I, part);
+    }
   }
   CUDA_CHECK(cudaGetLastError());
   if (join) CUDA_CHECK(cudaStreamWaitEvent(st, join, 0));   // the CPU share (hybrid route) is complete

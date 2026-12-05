@@ -32,6 +32,7 @@
 #include "hive/host_image.h"
 #include "hive/layer_yield.h"
 #include "hive/gpu_marks.h"  // read progress the GPU has reached (HIVE_STAGE_PROGRESS_MS)
+#include "hive/spec_sample.h"
 
 namespace hive::qwen::fam {
 
@@ -385,8 +386,16 @@ class Runtime {
   float row_sumexp(int m) const { return cand_sum_h_[m]; }
   int32_t row_argmax(int m) const { return next_h_[m]; }
   bool mtp_enabled() const { return eng_->mtp_on(); }
-  int mtp_block() const { return eng_->mtp_on() ? eng_->mtp_k() : 0; }
-  void mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats);
+  int mtp_block() const { return eng_->mtp_on() ? std::min(eng_->mtp_k(), draft_limit_) : 0; }
+  void set_draft_limit(int k) { if (dflash2_dir()) draft_limit_ = std::max(0, k); }
+  struct DraftSampling {
+    float temperature = 0.f, top_p = 1.f;
+    int top_k = 0;
+    float min_p = 0.f;
+    std::mt19937_64* rng = nullptr;
+  };
+  void mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats,
+                 const DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* qd = nullptr);
   // Steps k0 .. k1−1 of the draft chain (k0 = 0 starts it and clears drafts / conf; k0 > 0 continues the chain this sequence's last call
   //   left and appends). Returns the drafts made in all. hived's gate looks at the confidences between the stages (mtp_gate.h wants_more).
   int mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats);
@@ -446,6 +455,7 @@ class Runtime {
   ly::GpuMarks pg_marks_;                    // layer-boundary events of the reporting forward
   void layer_yield_point();
   int rows_cap_ = 0;
+  int draft_limit_ = 8;
   bool mtp_batch_ = false;                 // HIVE_MTP_BATCH (constructor)
   bool mtp_batch_seen_ = false, mtp_batch_start_ = false;  // set_mtp_batch: the startup value (captured on the first call, after the constructor)
   std::vector<QwenSeq*> vb_seqs_;          // parts of the last forward_verify_batch (for rollback_batch)

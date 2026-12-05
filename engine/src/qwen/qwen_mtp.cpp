@@ -315,6 +315,7 @@ void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, i
 }
 
 int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0) {
+  if (dflash2_) return dflash2_draft(s, tok, k, drafts, conf, k0);
   if (k0 <= 0) { k0 = 0; chain_seq_ = nullptr; chain_n_ = 0; }   // a new chain: whatever the last one left cannot be continued any more
   if (!mtp_on() || !s.h_last_valid || k <= 0) return k0;
   k = std::min(k, mtp_k_);
@@ -438,6 +439,65 @@ void QwenEngine::mtp_draft_batch(QwenSeq* const* seqs, const int32_t* toks, int 
   for (int b = 0; b < S; ++b) n_out[b] = 0;
   if (!mtp_on() || k <= 0 || S <= 0) return;
   k = std::min(k, mtp_k_);
+  if (dflash2_) {
+    const char* skip = getenv("HIVE_QWEN_DFLASH2_SKIP_SELECTOR");
+    const bool skip_sel = skip && std::strcmp(skip, "1") == 0;
+    std::vector<int> use;
+    for (int b = 0; b < S; ++b) {
+      if (draft_ready(*seqs[b]) && seqs[b]->cap - seqs[b]->pos - 1 >= 1) use.push_back(b);
+    }
+    if (skip_sel || use.size() <= 1) {
+      for (int b : use) n_out[b] = dflash2_draft(*seqs[b], toks[b], k, drafts + (size_t)b * k, conf + (size_t)b * k, 0);
+      return;
+    }
+    const int H = c_.hidden;
+    const int mask_id = dflash2_->config().mask;
+    const int head_v = dflash2_head_vocab();
+    const int32_t* vmap = dflash2_vocab_map();
+    const char* bkenv = getenv("HIVE_QWEN_DFLASH2_BATCH_K");
+    const int k_cap = bkenv && *bkenv ? std::max(1, std::min(k, atoi(bkenv)))
+                                      : ((int)use.size() >= 4 ? std::min(k, 3) : std::min(k, 4));
+    const int block_rows = k_cap + 1;
+    const int max_s = std::max(1, 64 / block_rows);
+    for (size_t u0 = 0; u0 < use.size(); u0 += max_s) {
+      const int n = (int)std::min<size_t>(max_s, use.size() - u0);
+      int k_eff = k_cap;
+      for (int r = 0; r < n; ++r) {
+        QwenSeq& s = *seqs[use[u0 + r]];
+        k_eff = (int)std::min<int64_t>(k_eff, s.cap - s.pos - 1);
+      }
+      if (k_eff <= 0) continue;
+      const int B = k_eff + 1;
+      std::vector<const QwenDFlash2State*> st(n);
+      std::vector<int32_t> anc(n);
+      for (int r = 0; r < n; ++r) {
+        const int b = use[u0 + r];
+        QwenSeq& s = *seqs[b];
+        kv_reserve(s, std::min<int64_t>(s.cap, s.pos + k_eff + kKvSlack));
+        st[r] = s.dflash2.get();
+        anc[r] = toks[b];
+        HIVE_CHECK(anc[r] >= 0 && anc[r] < c_.vocab, "qwen DFlash2 anchor outside vocabulary");
+        for (int j = 0; j < B; ++j) {
+          const int id = j == 0 ? anc[r] : mask_id;
+          std::memcpy(emb_pin_ + (size_t)(r * B + j) * H, m_.embed_host() + (size_t)id * H, (size_t)H * 2);
+        }
+      }
+      std::vector<int32_t> out_ids((size_t)n * k_eff);
+      std::vector<float> out_conf((size_t)n * k_eff);
+      dflash2_->draft_batch_graphed(st.data(), n, emb_pin_, B, anc.data(),
+                                    [this](const bf16* h, int rows, float* logits) { head_logits_draft(h, rows, logits); },
+                                    head_v, vmap, out_ids.data(), out_conf.data());
+      for (int r = 0; r < n; ++r) {
+        const int b = use[u0 + r];
+        for (int j = 0; j < k_eff; ++j) {
+          drafts[(size_t)b * k + j] = out_ids[(size_t)r * k_eff + j];
+          conf[(size_t)b * k + j] = out_conf[(size_t)r * k_eff + j];
+        }
+        n_out[b] = k_eff;
+      }
+    }
+    return;
+  }
   // sequences the chain can serve together: hidden state present, room for k entries; the rest (and a non-FP8 head) take mtp_draft
   std::vector<int> use;
   for (int b = 0; b < S; ++b) {
@@ -606,13 +666,20 @@ void QwenEngine::rollback_batch(const int* n_keep, int S) {
     }
     s.pos = vp.pos0 + nk;
     s.tokens.resize(s.tokens.size() - (size_t)(M - nk));
-    if (mtp_on()) {
+    if (dflash2_ && s.dflash2) {
+      const size_t stride = (size_t)QwenDFlash2Config::layers * c_.hidden;
+      dflash2_->append(*s.dflash2, vp.pos0, df2_cap_dec_.as<bf16>() + (size_t)vp.r0 * stride, nk);
+    } else if (s.dflash2 && s.dflash2->length > s.pos) {
+      s.dflash2->truncate(s.pos);
+    }
+    if (df2_cseq_ == &s) df2_cseq_ = nullptr;
+    if (m_.mtp() && mtp_on()) {
       if (nk >= 2) kv_parts.push_back({&s, vp.pos0, nk - 1, fh_.as<bf16>() + (size_t)vp.r0 * HC, verify_ids_.data() + vp.r0 + 1});
       CUDA_CHECK(cudaMemcpyAsync(s.h_last.p, fh_.as<bf16>() + (size_t)(vp.r0 + nk - 1) * HC, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
       s.h_last_valid = true;
     }
   }
-  mtp_kv_multi(kv_parts.data(), (int)kv_parts.size());
+  if (!kv_parts.empty()) mtp_kv_multi(kv_parts.data(), (int)kv_parts.size());
   if (!replays.empty()) {
     // rows 0 .. nk−1 of every replayed part again from the saved projections, one launch pair per linear layer for all of them (was one
     //   per part per layer plus a stream sync per part)
@@ -662,6 +729,82 @@ void QwenEngine::mtp_after_forward(const std::vector<RowInfo>& rows, const int32
     }
   }
   CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void QwenEngine::dflash2_after_forward(const bf16* cap_buf, int cap_first, int cap_rows, const std::vector<RowInfo>& rows, bool prefill) {
+  if (!dflash2_ || cap_rows <= 0) return;
+  const size_t stride = (size_t)QwenDFlash2Config::layers * c_.hidden;
+  if (prefill) {
+    QwenSeq& s = *rows[0].s;
+    dflash2_->append(*s.dflash2, rows[0].pos + cap_first, cap_buf, cap_rows);
+    if (df2_cseq_ == &s) df2_cseq_ = nullptr;
+  } else if (verify_) {
+    for (const VPart& vp : vparts_) {
+      dflash2_->append(*vp.s->dflash2, vp.pos0, cap_buf + (size_t)vp.r0 * stride, vp.M);
+      if (df2_cseq_ == vp.s) df2_cseq_ = nullptr;
+    }
+  } else {
+    for (size_t r = 0; r < rows.size(); ++r) {
+      dflash2_->append(*rows[r].s->dflash2, rows[r].pos, cap_buf + r * stride, 1);
+      if (df2_cseq_ == rows[r].s) df2_cseq_ = nullptr;
+    }
+  }
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+int QwenEngine::dflash2_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0) {
+  if (k0 < 0) k0 = 0;
+  if (!draft_ready(s) || k <= 0) return k0;
+  k = (int)std::min<int64_t>(std::min(k, mtp_k_), s.cap - s.pos - 1);
+  if (k <= k0) return k0;
+  HIVE_CHECK(tok >= 0 && tok < c_.vocab, "qwen DFlash2 anchor outside vocabulary");
+  if (k0 > 0 && df2_cseq_ == &s && df2_cpos_ == s.pos && df2_ctok_ == tok && k <= df2_cn_) {
+    for (int i = k0; i < k; ++i) { drafts[i] = df2_cids_[i]; conf[i] = df2_cconf_[i]; }
+    return k;
+  }
+  const int k_run = (int)std::min<int64_t>(std::max(k, mtp_k_), s.cap - s.pos - 1);
+  if (k_run <= 0) return k0;
+  kv_reserve(s, std::min<int64_t>(s.cap, s.pos + k_run + kKvSlack));
+  for (int r = 0; r <= k_run; ++r) {
+    const int id = r == 0 ? tok : dflash2_->config().mask;
+    std::memcpy(emb_pin_ + (size_t)r * c_.hidden, m_.embed_host() + (size_t)id * c_.hidden, (size_t)c_.hidden * 2);
+  }
+  const char* skip = getenv("HIVE_QWEN_DFLASH2_SKIP_SELECTOR");
+  const bool skip_sel = skip && std::strcmp(skip, "1") == 0;
+  if (skip_sel) {
+    CUDA_CHECK(cudaMemcpyAsync(x_.p, emb_pin_, (size_t)(k_run + 1) * c_.hidden * 2, cudaMemcpyHostToDevice, stream_));
+    const bf16* hidden = dflash2_->forward(*s.dflash2, x_.as<bf16>(), k_run + 1);
+    dflash2_->propose(hidden + c_.hidden, k_run, tok, [this](const bf16* h, int rows, float* logits) { head_logits(h, rows, logits); },
+                      true, df2_cids_, df2_cconf_);
+  } else {
+    dflash2_->draft_single_graphed(*s.dflash2, emb_pin_, k_run + 1, tok,
+                                   [this](const bf16* h, int rows, float* logits) { head_logits_draft(h, rows, logits); },
+                                   dflash2_head_vocab(), dflash2_vocab_map(), df2_cids_, df2_cconf_);
+  }
+  df2_cseq_ = &s;
+  df2_cpos_ = s.pos;
+  df2_ctok_ = tok;
+  df2_cn_ = k_run;
+  for (int i = k0; i < k; ++i) { drafts[i] = df2_cids_[i]; conf[i] = df2_cconf_[i]; }
+  return k;
+}
+
+int QwenEngine::dflash2_draft_sampled(QwenSeq& s, int32_t tok, int k, const Df2SampleSpec& spec, int32_t* drafts, float* conf,
+                                      int32_t* q_ids_out, float* q_probs_out) {
+  if (!dflash2_ || !draft_ready(s) || k <= 0) return 0;
+  k = (int)std::min<int64_t>(std::min(k, mtp_k_), s.cap - s.pos - 1);
+  if (k <= 0) return 0;
+  HIVE_CHECK(tok >= 0 && tok < c_.vocab, "qwen DFlash2 anchor outside vocabulary");
+  kv_reserve(s, std::min<int64_t>(s.cap, s.pos + k + kKvSlack));
+  for (int r = 0; r <= k; ++r) {
+    const int id = r == 0 ? tok : dflash2_->config().mask;
+    std::memcpy(emb_pin_ + (size_t)r * c_.hidden, m_.embed_host() + (size_t)id * c_.hidden, (size_t)c_.hidden * 2);
+  }
+  dflash2_->draft_single_graphed(*s.dflash2, emb_pin_, k + 1, tok,
+                                 [this](const bf16* h, int rows, float* logits) { head_logits_draft(h, rows, logits); },
+                                 dflash2_head_vocab(), dflash2_vocab_map(), drafts, conf, &spec, q_ids_out, q_probs_out);
+  df2_cseq_ = nullptr;
+  return k;
 }
 
 }  // namespace hive::qwen

@@ -112,6 +112,8 @@ add_library(hive_qwen STATIC
   src/qwen/ple_kernels.cu
   src/qwen/qwen_vision.cu
   src/qwen/qwen_fp8_experts.cpp
+  src/qwen/qwen_dflash2.cpp
+  src/qwen/qwen_dflash2.cu
   src/qwen/qwen_engine.cpp
   src/qwen/qwen_prefill.cpp
   src/qwen/qwen_mtp.cpp

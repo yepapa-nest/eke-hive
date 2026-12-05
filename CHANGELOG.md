@@ -1,6 +1,18 @@
 # Changelog
 
 
+## 2026-12-06 — Qwen4-35B-A3B NVFP4 + DFlash2, SM120 FP4→E4M3→F16 TC MoE, Batched DFlash2 Graphs, and Sampled Speculative Verification
+
+- **Native Qwen4 DFlash2 drafter (`engine/include/hive/qwen/qwen_dflash2.h`, `engine/src/qwen/qwen_dflash2.{cpp,cu}`, `qwen_mtp.cpp`):** Added 5-layer causal GQA block-diffusion drafter (`HIVE_QWEN_DFLASH2_DIR`, `RadixArk/Qwen4-35B-A3B-Dflash2`) with dynamic grouped depthwise convs, rank-256 top-16 `CandidateSelector`, fused `qkv_split_norm_rope(_batch)`, GQA shared-memory FlashAttention, fused `kv_norm_rope_cache`, deferred `nk`-only `append()` in `rollback_batch`, and CUDA graph capture for both single (`draft_single_graphed`, `1.10 ms`) and batched (`draft_batch_graphed`) steps. Audited 6 target feature capture modes (`hc_mix`, `hc_mean`, `hc_mix_same`, `hc_mlp_mix`, `hc_mixer`, `hc_stream0`), confirming `hc_mix` (`layer[l+1].hc_attn` output) as the exact training tap.
+- **SM120 hardware FP4→E4M3→F16 Tensor-Core MoE (`engine/src/qwen/fn_moe.cu`):** Replaced software-emulated FP4 conversion in decode MoE with `gu4_e4m3tc_kernel` and `down4_e4m3tc_kernel` (zero-shuffle 64B `uint4` streaming, hardware `cvt.rn.f16x2.e4m3x2`, fused gate+up single `x` load, `mma.f16`, `REG:71`, `LOCAL:0` zero spills). Reduced 8-row verify latency from `7.25 → 6.60–6.90 ms` and lifted NVFP4+MTP `c8` by `+95 tok/s` (`1,032 → 1,126.9 tok/s`).
+- **In-graph lossless `T>0` speculative sampling (`qwen_dflash2.{h,cpp,cu}`, `qwen_runtime.cpp`, `hived.cpp`):** Implemented `RtHasSampledDraft` for `QwenRuntime` with in-graph `selector_kernel` sampling (`temperature`, `top_p`, `top_k`, `min_p`, top-1 confidence for `gate2`) and extended `HIVE_VERIFY_LAZY_ROWS` to skip full-vocab D2H logit copies when `0 < top_k ≤ n_cands`.
+- **Dense GEMV ping-pong & `NWB=16` (`engine/src/qwen/fn_gemv.cu`):** Fixed `gemv8_kernel<2, 3, 16>` dispatch for `M=17..24` (`HIVE_QWEN_GEMV8_NWB=16`), added ping-pong double buffering to `fn_gemv_kernel` (`NT ≥ 3`) and `fn_hc_up_mix_out_kernel` (`STACK:0`, `LOCAL:0`), and replaced slow libm `expf` with `__expf` before BF16 rounding.
+- **Measured (`RadixArk/Qwen4-35B-A3B-NVFP4` + `Dflash2`, RTX PRO 6000 96 GB, 450 W, unlocked clocks, `31.5–32.9 GiB` VRAM, `10,240/10,240` resident):**
+  - Coding peak `c1`: **`544.1–547.3 tok/s`** (`AL=4.22–4.27`); mixed `tools/bench_chat.py` greedy **`c1 344.7`** (code `471.4`) · **`c2 515.1`** · **`c4 717.6`** · **`c8 1,097.6 tok/s`**; thinking `high` (`T=1.0`) **`c1 334.7`** (code `499.1`) · **`c2 520.3`** · **`c4 768.6`** · **`c8 1,065.3 tok/s`**.
+  - Cold prefill (`16K / 64K / 128K / 152K`): **`17.2K / 17.3K / 17.2K / 17.2K tok/s`** (`152K` in `8.32 s`, `+16.7%` vs FP8 `14.7K`).
+  - Quality & losslessness: `quality_eval.py` QA **`77/80`**, Code **`20/20`**, Tool **`22/22`**, Ops **`20/20`**, RULER 4K–100K **`34/35 (97.1%, 100K 7/7)`**; HumanEval+ `89.0%`, GSM8K:100 `99.0%`, IFEval strict `84.29%/89.57%`, `det.py` DFlash2 vs MTP **`22/22 exact`**.
+
+
 ## 2026-12-05 — Qwen4 runtime: CUDA VMM dynamic VRAM budget (`/admin/vram`) and process-owned VRAM accounting
 
 - **In-place CUDA VMM expert arena (`engine/include/hive/qwen/qwen_fp8_experts.h`, `engine/src/qwen/qwen_fp8_experts.cpp`):** Replaced the fixed `DevBuf` allocation in `QwenFp8Experts` with `GrowBuf` (`HIVE_QWEN_FP8_VMM`, default on; `0` = legacy `cudaMalloc`). Added `resize_vram(target_slots)` and `shrink_cache(bytes)`: shrinking keeps resident prefix slots intact (`0 B` copied) and unmaps tail VMM slabs while redirecting evicted entries to mapped pinned host memory; expanding remaps only missing tail slabs and streams missing experts with async pinned H2D.

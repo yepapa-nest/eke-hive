@@ -38,7 +38,7 @@ constexpr int kTB = 2;
 // block = 8 warps = 8/wt tiles of 16 rows; the wt warps of a tile split the block's K part (K/ks columns) in wt sub-parts; block
 //   (tile group, K part kpi) writes part[(kpi · M + a) · N + n] (fp32), sub-parts added in order
 template <int NT>   // NT activation tiles of 8 rows (M ≤ 8·NT), each weight fragment feeding NT mma
-__global__ void __launch_bounds__(256, NT <= 1 ? 3 : 1) fn_gemv_kernel(const bf16* __restrict__ W, const bf16* __restrict__ x, int ldx, int M, int N, int K,
+__global__ void __launch_bounds__(256, NT <= 1 ? 3 : NT <= 4 ? 2 : 1) fn_gemv_kernel(const bf16* __restrict__ W, const bf16* __restrict__ x, int ldx, int M, int N, int K,
                                                           int ks, int wt, float* __restrict__ part, bf16* __restrict__ y = nullptr, int ldy = 0,
                                                           float* __restrict__ yf = nullptr) {
   // part == null (ks = 1): the result is written directly — y bf16 or yf fp32 (fn_gemv_tc)
@@ -90,23 +90,26 @@ __global__ void __launch_bounds__(256, NT <= 1 ? 3 : 1) fn_gemv_kernel(const bf1
       load(qa1, qb1, j0 + 3 * kTB);
     }
   } else {
-    for (int j0 = 0; j0 < ns; j0 += kTB) {
-      uint4 qa[kTB], qb[kTB];
+    uint4 qa0, qb0, qa1, qb1;
+    if (0 < ns) { qa0 = ld_stream(wa); qb0 = ld_stream(wb); }
+    if (1 < ns) { qa1 = ld_stream(wa + 4); qb1 = ld_stream(wb + 4); }
+    pdl_wait();
+    auto comp1 = [&](const uint4& qa, const uint4& qb, int j) {
 #pragma unroll
-      for (int j = 0; j < kTB; ++j)
-        if (j0 + j < ns) { qa[j] = ld_stream(wa + 4 * (j0 + j)); qb[j] = ld_stream(wb + 4 * (j0 + j)); }
-      if (j0 == 0) pdl_wait();
-#pragma unroll
-      for (int j = 0; j < kTB; ++j)
-        if (j0 + j < ns) {
-#pragma unroll
-          for (int u = 0; u < NT; ++u) {
-            if (u * 8 >= M) break;
-            const uint4 xv = act[u] ? __ldg(xr[u] + 4 * (j0 + j)) : make_uint4(0, 0, 0, 0);
-            mma_bf16(c[u], qa[j].x, qb[j].x, qa[j].y, qb[j].y, xv.x, xv.y);
-            mma_bf16(c[u], qa[j].z, qb[j].z, qa[j].w, qb[j].w, xv.z, xv.w);
-          }
-        }
+      for (int u = 0; u < NT; ++u) {
+        if (u * 8 >= M) break;
+        const uint4 xv = act[u] ? __ldg(xr[u] + 4 * j) : make_uint4(0, 0, 0, 0);
+        mma_bf16(c[u], qa.x, qb.x, qa.y, qb.y, xv.x, xv.y);
+        mma_bf16(c[u], qa.z, qb.z, qa.w, qb.w, xv.z, xv.w);
+      }
+    };
+    for (int j0 = 0; j0 < ns; j0 += 2) {
+      comp1(qa0, qb0, j0);
+      if (j0 + 2 < ns) { qa0 = ld_stream(wa + 4 * (j0 + 2)); qb0 = ld_stream(wb + 4 * (j0 + 2)); }
+      if (j0 + 1 < ns) {
+        comp1(qa1, qb1, j0 + 1);
+        if (j0 + 3 < ns) { qa1 = ld_stream(wa + 4 * (j0 + 3)); qb1 = ld_stream(wb + 4 * (j0 + 3)); }
+      }
     }
   }
 #pragma unroll
@@ -159,7 +162,7 @@ __global__ void fn_gemv_reduce_epi(const float* __restrict__ part, int ks, int M
     e.y[(size_t)a * e.ldy + n] = d;
     if (n < e.rank) {
       const float t = __bfloat162float(__float2bfloat16(__bfloat162float(d) * e.inv_hc));
-      e.s[(size_t)a * e.rank + n] = __float2bfloat16(t * (1.f / (1.f + expf(-t))));
+      e.s[(size_t)a * e.rank + n] = __float2bfloat16(t * (1.f / (1.f + __expf(-t))));
     }
     return;
   }
@@ -197,12 +200,13 @@ fn_hc_up_mix_out_kernel(const bf16* __restrict__ W, int dim, int rank, const bf1
   float c[NT][4];
 #pragma unroll
   for (int u = 0; u < NT; ++u) c[u][0] = c[u][1] = c[u][2] = c[u][3] = 0.f;
-  for (int j0 = 0; j0 < ns; j0 += kTB) {
-    uint4 qa[kTB], qb[kTB];
+  uint4 qa0[kTB], qb0[kTB], qa1[kTB], qb1[kTB];
+  auto load = [&](uint4 (&qa)[kTB], uint4 (&qb)[kTB], int j0) {
 #pragma unroll
     for (int j = 0; j < kTB; ++j)
       if (j0 + j < ns) { qa[j] = ld_stream(wa + 4 * (j0 + j)); qb[j] = ld_stream(wb + 4 * (j0 + j)); }
-    if (j0 == 0) pdl_wait();
+  };
+  auto comp = [&](const uint4 (&qa)[kTB], const uint4 (&qb)[kTB], int j0) {
 #pragma unroll
     for (int j = 0; j < kTB; ++j)
       if (j0 + j < ns) {
@@ -214,6 +218,15 @@ fn_hc_up_mix_out_kernel(const bf16* __restrict__ W, int dim, int rank, const bf1
           mma_bf16(c[u], qa[j].z, qb[j].z, qa[j].w, qb[j].w, xv.z, xv.w);
         }
       }
+  };
+  load(qa0, qb0, 0);
+  load(qa1, qb1, kTB);
+  pdl_wait();
+  for (int j0 = 0; j0 < ns; j0 += 2 * kTB) {
+    comp(qa0, qb0, j0);
+    load(qa0, qb0, j0 + 2 * kTB);
+    comp(qa1, qb1, j0 + kTB);
+    load(qa1, qb1, j0 + 3 * kTB);
   }
 #pragma unroll
   for (int u = 0; u < NT; ++u)
@@ -232,7 +245,7 @@ fn_hc_up_mix_out_kernel(const bf16* __restrict__ W, int dim, int rank, const bf1
 #pragma unroll
     for (int cp = 0; cp < 4; ++cp) {
       const float uv = __bfloat162float(__float2bfloat16(red[cp][ln][k]));
-      const float sg = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-uv))));
+      const float sg = __bfloat162float(__float2bfloat16(1.f / (1.f + __expf(-uv))));
       const float hnv = __bfloat162float(hn[((size_t)a * 4 + cp) * dim + d]);
       acc += __bfloat162float(__float2bfloat16(sg * hnv));
     }
@@ -571,7 +584,7 @@ void fn_gemv8(const uint8_t* W, const float* S, int fmt, int gs, int N, int K, c
   } else {
     if (nt == 1) lean ? go(gemv8_kernel<2, 1, 8, true>) : go(gemv8_kernel<2, 1>);
     else if (nt == 2) nw == 16 ? go(gemv8_kernel<2, 2, 16>) : lean ? go(gemv8_kernel<2, 2, 8, true>) : go(gemv8_kernel<2, 2>);
-    else if (nt == 3) lean ? go(gemv8_kernel<2, 3, 8, true>) : go(gemv8_kernel<2, 3>);
+    else if (nt == 3) nw == 16 ? go(gemv8_kernel<2, 3, 16>) : lean ? go(gemv8_kernel<2, 3, 8, true>) : go(gemv8_kernel<2, 3>);
     else if (nt == 4) nw == 16 ? go(gemv8_kernel<2, 4, 16>) : lean ? go(gemv8_kernel<2, 4, 8, true>) : go(gemv8_kernel<2, 4>);
     else if (nt == 5) lean ? go(gemv8_kernel<2, 5, 8, true>) : go(gemv8_kernel<2, 5>);
     else lean ? go(gemv8_kernel<2, 8, 8, true>) : go(gemv8_kernel<2, 8>);

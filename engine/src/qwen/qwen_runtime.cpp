@@ -231,9 +231,10 @@ ExpertStore::CacheStats ExpertStore::cache_stats() const {
 
 // ---- Runtime ---------------------------------------------------------------------------------------------------------------
 Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOptions& opt) : model_(model), store_(store), opt_(opt) {
-  opt_.max_batch = std::max(1, std::min(opt_.max_batch, kDecRows / 4));  // decode / verify kernels take kDecRows (64) rows: 16 sequences × (MTP k 3 + 1)
   store_.ensure_loaded();
   eng_ = std::make_unique<QwenEngine>(model_.qm(), store_.nvfp4_ptr(), store_.fp8_ptr(), std::max(opt_.max_chunk, 64));
+  const int per_seq = eng_->dflash2_on() ? 8 : 4;
+  opt_.max_batch = std::max(1, std::min(opt_.max_batch, kDecRows / per_seq));  // decode / verify kernels take kDecRows (64) rows
   rows_cap_ = std::max(opt_.max_batch, eng_->mtp_on() ? eng_->mtp_k() + 1 : 1);
   // HIVE_MTP_BATCH (same switch as DeepSeek): hived verifies the drafts of several sequences in one step (forward_verify_batch) —
   //   linear-attention / PLE snapshots for max_batch parts, rows up to 8 (the decode kernels' M limit)
@@ -501,7 +502,7 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   const QwenConfig& c = model_.qm().cfg();
   const double t0 = hive::mono_ms();
   struct T { double t0; ~T() { if (trace_host()) fprintf(stderr, "[qwen-host] save_image %.2f ms\n", hive::mono_ms() - t0); } } tr{t0};
-  const size_t n_bufs = s.conv.size() * 2 + (s.ple_state.p ? 1 : 0) + 1 + s.attn.size() * 4 + (s.h_last.p ? 5 : 0);
+  const size_t n_bufs = s.conv.size() * 2 + (s.ple_state.p ? 1 : 0) + 1 + s.attn.size() * 4 + (s.h_last.p ? 5 : 0) + (s.dflash2 ? 2 * QwenDFlash2Config::layers : 0);
   static const bool delta = [] { const char* v = getenv("HIVE_CKPT_DELTA"); return v && *v && strcmp(v, "0") != 0; }();
   if (!delta || !base || base == &img || base->generation != s.generation || base->pos > s.pos || base->bufs.size() != n_bufs ||
       base->tokens.size() > s.tokens.size() || !std::equal(base->tokens.begin(), base->tokens.end(), s.tokens.begin())) base = nullptr;
@@ -516,6 +517,7 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   if (async) {
     for (size_t i = 0; i < s.conv.size(); ++i) mut_bytes += s.conv[i].n + s.state[i].n;
     mut_bytes += s.ple_state.n + s.h_last.n + 256 * 8;
+    if (s.dflash2) mut_bytes += s.dflash2->bytes_at(s.pos) * (2 * QwenDFlash2Config::layers) + 256 * (2 * QwenDFlash2Config::layers);
     // short sessions: the KV rows are snapshotted on the device too (≤ HIVE_QWEN_CKPT_SNAP_MB in all, default 192 ≈ 2.4K tokens; a 1K-token image is 150 MB), so the job no longer reads
     //   the sequence and reset_seq / load_image need not wait for it — a pool eviction's copy blocked the next admission 33 ms (c1, 1K tokens)
     {
@@ -584,6 +586,15 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
     grab(s.mtp.k.p, P * row_kv, BM * row_kv); grab(s.mtp.v.p, P * row_kv, BM * row_kv); grab(s.mtp.ik.p, P * row_i, BM * row_i);
     grab(s.mtp.gk.p, (P / R) * row_i, (BM / R) * row_i); grab(s.h_last.p, s.h_last.n, 0, true);
   }
+  if (s.dflash2) {
+    HIVE_CHECK(s.dflash2->length == s.pos, "qwen DFlash2 image during an incomplete forward");
+    const size_t df_bytes = s.dflash2->bytes_at(s.pos);
+    const size_t df_keep = base && s.pos + QwenDFlash2Config::block <= s.dflash2->capacity ? s.dflash2->bytes_at(base->pos) : 0;
+    for (int l = 0; l < QwenDFlash2Config::layers; ++l) {
+      grab(s.dflash2->key[l].p, df_bytes, df_keep, true);
+      grab(s.dflash2->value[l].p, df_bytes, df_keep, true);
+    }
+  }
   if (s.tail) { out.tail = s.tail->save_bytes(); for (const auto& t : out.tail) { copied += t.size(); total += t.size(); } }
   if (job) {
     CUDA_CHECK(cudaEventCreateWithFlags(&job->ready, cudaEventDisableTiming));
@@ -624,13 +635,20 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   put(s.rope.p, s.rope.mapped);
   for (AttnCache& a : s.attn) { put(a.k.p, a.k.mapped); put(a.v.p, a.v.mapped); put(a.ik.p, a.ik.mapped); put(a.gk.p, a.gk.mapped); }
   if (s.h_last.p) { put(s.mtp.k.p, s.mtp.k.mapped); put(s.mtp.v.p, s.mtp.v.mapped); put(s.mtp.ik.p, s.mtp.ik.mapped); put(s.mtp.gk.p, s.mtp.gk.mapped); put(s.h_last.p, s.h_last.n); }
+  if (s.dflash2) {
+    for (int l = 0; l < QwenDFlash2Config::layers; ++l) {
+      put(s.dflash2->key[l].p, s.dflash2->key[l].mapped);
+      put(s.dflash2->value[l].p, s.dflash2->value[l].mapped);
+    }
+    s.dflash2->length = img.pos;
+  }
   stage_h2d_end();
   HIVE_CHECK(k == img.bufs.size(), "qwen image layout mismatch (count)");
   HIVE_CHECK(!s.tail == img.tail.empty(), "qwen image layout mismatch (CPU-tail state)");
   if (s.tail) s.tail->load_bytes(img.tail);
   s.pos = img.pos; s.tokens = img.tokens; s.generation = img.generation; s.broken = false; s.rope_delta = img.rope_delta;
   s.engram_history.clear();
-  s.h_last_valid = img.h_last_valid && s.h_last.p; s.mtp_written = img.mtp_written; s.mtp_hidden_valid = s.h_last_valid && eng_->mtp_on();
+  s.h_last_valid = img.h_last_valid && s.h_last.p; s.mtp_written = img.mtp_written; s.mtp_hidden_valid = eng_->draft_ready(s);
 }
 
 // Every expert fits the cache (the whole card, no budget): the slots are allocated after this runtime (hived sizes them after the session
@@ -866,7 +884,7 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
   cand_it_h_[0] = 1.f;
   cands_dev(1);
   if (logits_out) *logits_out = prefill_logits_;
-  seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
+  seq.mtp_hidden_valid = eng_->draft_ready(seq);
   stats_delta(stats, before);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
   return next_h_[0];
@@ -896,7 +914,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   const double t_c0 = hive::mono_ms();
   cands_dev(M, logits_out == nullptr);
   const double t_c1 = hive::mono_ms();
-  for (Seq* q : seqs) q->mtp_hidden_valid = q->h_last_valid && eng_->mtp_on();
+  for (Seq* q : seqs) q->mtp_hidden_valid = eng_->draft_ready(*q);
   next.assign(next_h_, next_h_ + M);
   if (logits_out) {
     logits_out->assign(M, std::vector<float>());
@@ -912,14 +930,55 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   call_host(0, M, t0, t_eng - t0, t_lg - t_c1, t_c1 - t_c0);
 }
 
-void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats) {
+void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats,
+                        const DraftSampling* sd, std::vector<hive::spec::Dist>* qd) {
   const GlmCacheStats before = store_.stats();
   const int k = eng_->mtp_k();
   verify_rows_ = 0;
   drafts.assign(k, 0); conf.assign(k, 0.f);
+  if (qd) qd->clear();
   const QwenForwardStats e0 = eng_->stats();
   const double t0 = hive::mono_ms();
-  const int n = eng_->mtp_draft(seq, tok, k, drafts.data(), conf.data());
+  int n = 0;
+  if (sd && qd && sd->temperature > 0.f && sd->rng && eng_->dflash2_on()) {
+    Df2SampleSpec spec;
+    spec.temperature = sd->temperature;
+    spec.top_p = sd->top_p;
+    spec.top_k = sd->top_k;
+    spec.min_p = sd->min_p;
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    for (int i = 0; i < 7; ++i) spec.u[i] = U(*sd->rng);
+    int32_t q_ids[7 * 16];
+    float q_probs[7 * 16];
+    n = eng_->dflash2_draft_sampled(seq, tok, k, spec, drafts.data(), conf.data(), q_ids, q_probs);
+    qd->resize(n);
+    const int V = model_.qm().cfg().vocab;
+    for (int i = 0; i < n; ++i) {
+      hive::spec::Dist& d = (*qd)[i];
+      d.dense = false;
+      d.V = V;
+      d.kept.clear();
+      d.kept.reserve(16);
+      d.total = 0.0;
+      float best_p = -1.f;
+      int32_t arg = -1;
+      for (int j = 0; j < 16; ++j) {
+        const int32_t id = q_ids[i * 16 + j];
+        const float pr = q_probs[i * 16 + j];
+        if (id >= 0 && pr > 0.f) {
+          d.kept.push_back({id, pr});
+          d.total += pr;
+          if (pr > best_p) { best_p = pr; arg = id; }
+        }
+      }
+      d.argmax = arg;
+      std::sort(d.kept.begin(), d.kept.end(), [](const std::pair<int32_t, float>& a, const std::pair<int32_t, float>& b) {
+        return a.first < b.first;
+      });
+    }
+  } else {
+    n = eng_->mtp_draft(seq, tok, k, drafts.data(), conf.data());
+  }
   if (prof_on()) prof_add("draft k=" + std::to_string(k), hive::mono_ms() - t0, e0, eng_->stats(), before, store_.stats());
   drafts.resize(n); conf.resize(n);
   // hived's MTP gate buckets a logit-scale confidence (DeepSeek: its confidence head); this family gives the draft's softmax probability p —
@@ -1022,7 +1081,7 @@ void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<fl
 
 void Runtime::rollback(Seq& seq, int n_keep) {
   eng_->rollback(seq, n_keep);
-  seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
+  seq.mtp_hidden_valid = eng_->draft_ready(seq);
 }
 
 void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<float>& logits_rows, ForwardStats* stats) {
@@ -1082,7 +1141,7 @@ std::span<float> Runtime::forward_verify_batch_view(std::vector<VerifyPart>& par
 void Runtime::rollback_batch(const std::vector<int>& n_keep) {
   HIVE_CHECK(n_keep.size() == vb_seqs_.size(), "qwen batched rollback: parts");
   eng_->rollback_batch(n_keep.data(), (int)n_keep.size());
-  for (QwenSeq* s : vb_seqs_) static_cast<Seq*>(s)->mtp_hidden_valid = s->h_last_valid && eng_->mtp_on();
+  for (QwenSeq* s : vb_seqs_) static_cast<Seq*>(s)->mtp_hidden_valid = eng_->draft_ready(*s);
   vb_seqs_.clear();
 }
 

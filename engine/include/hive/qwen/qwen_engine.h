@@ -25,6 +25,7 @@
 #include "hive/qwen/ple.h"
 #include "hive/qwen/qsa.h"
 #include "hive/qwen/qwen_cpu.h"
+#include "hive/qwen/qwen_dflash2.h"
 #include "hive/qwen/qwen_fp8_experts.h"
 #include "hive/qwen/qwen_model.h"
 
@@ -60,12 +61,14 @@ struct QwenSeq {
   DevBuf h_last;                      // bf16 [hc·hidden]: final hidden stream (before the mixer) of the last processed position
   bool h_last_valid = false;
   int64_t mtp_written = 0;
+  std::unique_ptr<QwenDFlash2State> dflash2;
   std::unique_ptr<cpu::CpuSeq> tail;  // hybrid placement: the state of the CPU-tail layers (host memory)
   size_t vram_bytes() const {
     auto ab = [](const AttnCache& a) { return a.k.mapped + a.v.mapped + a.ik.mapped + a.gk.mapped; };
     size_t n = device_bytes + rope.mapped;
     for (const auto& a : attn) n += ab(a);
     if (h_last.p) n += ab(mtp);
+    if (dflash2) n += dflash2->vram_bytes();
     return n;
   }
 };
@@ -117,14 +120,22 @@ class QwenEngine {
   void set_own_kv_fn(std::function<size_t()> fn) { own_kv_fn_ = std::move(fn); }
   void prefill(QwenSeq& s, const int32_t* ids, int T, float* logits_last);
   void decode(QwenSeq* const* seqs, const int32_t* ids, int M, float* logits);
-  // MTP (hived contract, as GlmEngine)
-  bool mtp_on() const { return mtp_k_ > 0 && m_.mtp() != nullptr; }
+  // MTP / DFlash2 (hived contract, as GlmEngine)
+  bool mtp_on() const { return mtp_k_ > 0 && (dflash2_ != nullptr || m_.mtp() != nullptr); }
+  bool dflash2_on() const { return dflash2_ != nullptr; }
+  bool draft_ready(const QwenSeq& s) const {
+    return mtp_on() && (dflash2_ ? (s.dflash2 != nullptr && s.pos > 0 && s.dflash2->length == s.pos) : s.h_last_valid);
+  }
   int mtp_k() const { return mtp_k_; }
   // k0 > 0 continues the chain of the previous call for the same sequence and entry (steps k0 .. k−1 from the hidden state step k0−1
   //   left; nothing else may have run on the engine in between): the same kernels on the same bytes as one call of k steps, so a caller
   //   can look at the first drafts' confidences before paying for the later ones. Returns the drafts made in all (k0 when the chain cannot
   //   be continued).
   int mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0 = 0);
+  // Sampled DFlash2 draft for temperature > 0 (HIVE_MTP_SAMPLE_DRAFTS): draws tokens from the top-16 selector distribution and writes
+  //   q_ids[i*16..i*16+15], q_probs[i*16..i*16+15] for exact lossless min(1, p/q) verification.
+  int dflash2_draft_sampled(QwenSeq& s, int32_t tok, int k, const Df2SampleSpec& spec, int32_t* drafts, float* conf,
+                            int32_t* q_ids_out, float* q_probs_out);
   // Drafts for S sequences at once (S ≤ kDraftRows): the k-step MTP chain runs with S rows (one per sequence); drafts / conf [S · k],
   //   n_out[s] = drafts made for sequence s (0 when it has no hidden state). Same results as S calls of mtp_draft.
   void mtp_draft_batch(QwenSeq* const* seqs, const int32_t* toks, int S, int k, int32_t* drafts, float* conf, int* n_out);
@@ -179,6 +190,7 @@ class QwenEngine {
     bf16* hcur = nullptr; std::vector<EmbedOverride> emb; int64_t emb_base = 0; bool on = false;
     bool pf_dev = false, dr_now = false, hyb_now = false, map_now = false, pre_normed = false, verify = false, vdyn = false, mask_armed = false;
     int nonres_now = 0, hyb_rows = 0, gphase = 0, graph_ctx = 0, mtp_slot = 0, route_rows = 0;
+    QwenDFlash2::Capture* df2_cap = nullptr; int df2_off = 0;
   };
   bool yield_enter(YieldSave& s);
   void yield_exit(YieldSave& s);   // (no throw: it also runs while an exception from the yield body unwinds)
@@ -206,8 +218,14 @@ class QwenEngine {
   void moe_layer(int l, int rows, bool prefill, const bf16* x, bf16* out);
   void moe_shared(const MoeW& w, const bf16* x, int rows, bf16* shared_out);
   void lin(const QMat& W, const bf16* A, int lda, int rows, bf16* C, int ldc);
+  void head_logits(const bf16* x, int rows, float* logits_dev);
+  void head_logits_draft(const bf16* x, int rows, float* logits_dev);
+  int dflash2_head_vocab() const;
+  const int32_t* dflash2_vocab_map() const;
   void head(const bf16* h, int rows, float* logits_host);
   void router_logits(const QMat& W, const bf16* x, int rows, float* lg, int ld);         // final mixer → lm_head over the rows' hidden streams
+  void dflash2_after_forward(const bf16* cap_buf, int cap_first, int cap_rows, const std::vector<RowInfo>& rows, bool prefill);
+  int dflash2_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0 = 0);
   // MTP (qwen_mtp.cpp)
   // ov_row: index (in the current prefill call's ids) of next_ids[0], so pad tokens of an image span take the vision rows as their
   //   embedding like the main model did (−1 = no image rows in this call)
@@ -384,6 +402,17 @@ class QwenEngine {
   DevBuf draft_q_, draft_s_, draft_lg_, draft_part_;   // 8-bit draft head (HIVE_QWEN_DRAFT_FP8), its bf16 logits, fn_draft_pick partials
   bf16* mtp_emb_pin_ = nullptr;
   int draft_n_ = 0, draft_fmt_ = 0, draft_gs_ = 128;
+  // DFlash2 drafter (opt-in via HIVE_QWEN_DFLASH2_DIR)
+  std::unique_ptr<QwenDFlash2> dflash2_;
+  DevBuf df2_cap_dec_;                          // fixed [kDecRows, 5*H] capture buffer for CUDA-graph decode/verify
+  QwenDFlash2::Capture* df2_cap_ = nullptr;     // active prefill capture (saved/restored across layer yields)
+  int df2_off_ = 0;
+  const QwenSeq* df2_cseq_ = nullptr;           // 1-pass cache for staged draft calls (HIVE_MTP_DRAFT_STAGE)
+  int64_t df2_cpos_ = -1;
+  int32_t df2_ctok_ = -1;
+  int df2_cn_ = 0;
+  int32_t df2_cids_[8]{};
+  float df2_cconf_[8]{};
   QwenForwardStats st_;
   // hybrid placement
   std::unique_ptr<cpu::QwenCpuEngine> tail_;

@@ -190,12 +190,13 @@ struct Gate {
   //   if every verify slot is stale (no verification for kStale decisions) T(2) is re-measured once per window with k = 1 — so an inflated first sample (graph capture etc.) cannot block a slot forever.
   //   Loss bound (numbers): one re-measurement = D + T2 − (1 + a)·T1 (a = acceptance 0/1 of that draft). With the serving values above (T1 20, T2 51.9, draft D ~3 ms): a=1 13 ms, a=0 35 ms,
   //   at most once per kStale = 512 decisions (≥ 512 × T1 = 10.2 s) → 0.13–0.34% of decode time. The first exploration with no verify slot measured is unchanged.
-  int choose_k(bool sampled, const float* conf, int n_drafts, int max_k, float conf_min, int remaining, double* e_out = nullptr, double* ms_out = nullptr) const {
+  int choose_k(bool sampled, const float* conf, int n_drafts, int max_k, float conf_min, int remaining, double* e_out = nullptr, double* ms_out = nullptr, bool incl_draft = false) const {
     const double t1 = cost(1);
     if (e_out) *e_out = 1;
     if (ms_out) *ms_out = t1;
     if (!(t1 > 0)) return 0;
-    double best = 1.0 / t1, chain = 1.0, e = 1.0;
+    const double d_add = (incl_draft && draft_ms > 0) ? draft_ms : 0.0;
+    double best = 0.0, chain = 1.0, e = 1.0;
     int k = 0;
     for (int i = 0; i < n_drafts && i < max_k && i < remaining && i + 2 <= kMaxRows; ++i) {
       if (conf[i] < conf_min) break;
@@ -203,7 +204,7 @@ struct Gate {
       e += chain;
       const double tv = vcost(i + 2);
       if (!(tv > 0)) break;
-      if (e / tv > best) { best = e / tv; k = i + 1; if (e_out) *e_out = e; if (ms_out) *ms_out = tv; }
+      if (e / tv > 1.0 / t1 && e / (tv + d_add) > best) { best = e / (tv + d_add); k = i + 1; if (e_out) *e_out = e; if (ms_out) *ms_out = tv; }
     }
     if (k == 1 || clock - follow_at > kFollow) follow_at = -1;   // a k = 1 verify of its own (or an expired window) ends a pending follow-up
     if (k == 0 && n_drafts >= 1 && max_k >= 1 && remaining >= 1 && conf[0] >= conf_min && follow_due()) {   // follow-up verify of a re-measurement (see follow_due)

@@ -1236,6 +1236,8 @@ int main(int argc, char** argv) {
     if (auto sl = daemon.rfind('/'); sl != std::string::npos) daemon = daemon.substr(sl + 1);
 #if defined(HIVE_FAMILY_GLM)
     cfg += hive::glm::dflash2_cache_identity();
+#elif defined(HIVE_FAMILY_QWEN)
+    cfg += hive::qwen::dflash2_cache_identity();
 #elif defined(HIVE_FAMILY_HY4)
     cfg += "\nhy4-kv-ring32-format=" + std::to_string((unsigned)rt.kv_fmt());
 #endif
@@ -3789,9 +3791,10 @@ int main(int argc, char** argv) {
     //   Of B drafts, the leading k above the confidence threshold are verified as [tok, d1..dk] -> a sample t' is drawn from row i's logits and
         //   accepted if it equals d_{i+1} (t' = d); otherwise t' is the next token (correction) — either way emitted tokens follow the target
         //   distribution p(.|prefix) (independent of the draft distribution, lossless). If all are accepted, row k's sample is a bonus.
+    static const int fixed_k_top = [] { const char* v = getenv("HIVE_MTP_FIXED_K"); return v && *v ? std::max(0, atoi(v)) : 0; }();
     if (stepping.size() == 1 && rt.mtp_enabled() && mtp_max > 0 && stepping[0]->S->seq->mtp_hidden_valid && !fake_head &&
-        (mtp_gate2 ? gate2.known() && (gate2.follow_due() || (stepping[0]->g2.want() && (gate2.can_profit(stepping[0]->temperature > 0.f, mtp_max) || gate2.probe_due() || gate2.small_probe_due())))
-                   : stepping[0]->mtp_skip <= 0)) {  // gate 2: a regular step must be measured once (T(1)) before starting
+        (fixed_k_top > 0 || (mtp_gate2 ? gate2.known() && (gate2.follow_due() || (stepping[0]->g2.want() && (gate2.can_profit(stepping[0]->temperature > 0.f, mtp_max) || gate2.probe_due() || gate2.small_probe_due())))
+                                       : stepping[0]->mtp_skip <= 0))) {  // gate 2: a regular step must be measured once (T(1)) before starting
       // If the table says "no prospect" (can_profit false — even the best learned acceptance gives E(k)/T(k+1) <= 1/T(1)) and it is not a
             //   re-measurement window, do not draft — the post-draft decision (choose_k) would be 0 anyway and only the draft cost D would be paid
             //   (with backoff, D every 32 steps; D 3 ms and T1 20 ms = ~0.45% of decode · tests/test_mtp_gate_cpu (8)).
@@ -3833,8 +3836,14 @@ int main(int argc, char** argv) {
       // choose k by expected value
       int k = 0;
       double g2_e = 0, g2_ms = 0;
-      if (mtp_gate2) k = gate2.choose_k(A.temperature > 0.f, conf.data(), (int)std::min(drafts.size(), conf.size()), mtp_max, mtp_conf, A.max_tokens - A.n, &g2_e, &g2_ms);
-      else {
+      static const int fixed_k = [] { const char* v = getenv("HIVE_MTP_FIXED_K"); return v && *v ? std::max(0, atoi(v)) : 0; }();
+      static const bool incl_draft = env_on("HIVE_MTP_GATE_INCL_DRAFT");
+      if (fixed_k > 0) {
+        k = std::min({fixed_k, (int)drafts.size(), mtp_max, A.max_tokens - A.n});
+        g2_e = 1.0; g2_ms = mtp_gate2 ? gate2.vcost(k + 1) : ema_verify_ms[std::min(8, k + 1)];
+      } else if (mtp_gate2) {
+        k = gate2.choose_k(A.temperature > 0.f, conf.data(), (int)std::min(drafts.size(), conf.size()), mtp_max, mtp_conf, A.max_tokens - A.n, &g2_e, &g2_ms, incl_draft);
+      } else {
         double best_rate = 1.0 / ema_single_ms, chain = 1.0, expect = 1.0;
         for (int i = 0; i < (int)drafts.size() && i < mtp_max && A.n + i < A.max_tokens; ++i) {
           if (conf[i] < mtp_conf) break;
@@ -3868,7 +3877,7 @@ int main(int argc, char** argv) {
           //   (pres.pp, not pres.active(): a draft accepted in this very step makes the penalty active for the rows after it.)
           static const bool lazy_on = [] { const char* v = getenv("HIVE_VERIFY_LAZY_ROWS"); return !(v && strcmp(v, "0") == 0); }();   // default on; "0" = always copy as before
           const bool cands_decide = A.temperature <= 0.f || (A.top_k > 0 && A.top_k <= rt.n_cands());
-          lazy_rows = lazy_on && cands_decide && A.pres.pp == 0.f && !want_sd;
+          lazy_rows = lazy_on && cands_decide && A.pres.pp == 0.f;
           if (lazy_rows) rt_set_verify_mode(rt, false, A.temperature > 0.f);
         }
         if (!lazy_rows) rt_set_verify_logits(rt, A.temperature > 0.f || A.pres.active() || A.tool.on);   // presence penalty and the tool-name constraint need the full row even when greedy (2026-10-31 review)
@@ -3902,13 +3911,14 @@ int main(int argc, char** argv) {
         };
         // Sampled drafts (HIVE_MTP_SAMPLE_DRAFTS): draft i was drawn from qd[i]; row i's target distribution p (the same rule, from the device
         //   candidates and the full row) accepts it with probability min(1, p/q), else the correction token comes from norm(max(0, p − q)).
-        const bool sd = want_sd && qd.size() >= (size_t)k && !vrows.empty();
+        const bool sd = want_sd && qd.size() >= (size_t)k && (!vrows.empty() || lazy_rows);
         for (int i = 0; i < k; ++i) {
           int32_t t;
           ++n_cmp;
           if (sd) {
             snapshot_cands(rt, i, rc);
-            const float* rowp = vrows.data() + (size_t)i * V;
+            const float* rowp = vrows.empty() ? nullptr : vrows.data() + (size_t)i * V;
+            if (!rowp && (!rc.valid || A.top_k <= 0 || A.top_k > (int)rc.idx.size())) rowp = rt_verify_row(rt, i);
             const hive::spec::Dist p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
             if (!hive::spec::accept(p, qd[i], drafts[i], A.rng)) { nxt = hive::spec::residual_draw(p, qd[i], A.rng); break; }
             t = drafts[i];

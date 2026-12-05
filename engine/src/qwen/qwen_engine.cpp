@@ -245,11 +245,21 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
   if (qsa_split_ > 1) al(qsa_split_ws_, qsa_attention_split_ws_bytes(kDecRows, qsa_split_));
   moe_ws_bytes_ = std::max(glm::moe_decode_ws_bytes(64 * c.n_act, c.hidden, c.moe_inter), fn_moe_decode_ws_bytes(64 * c.n_act, c.hidden, c.moe_inter));
   al(moe_ws_, moe_ws_bytes_);
+  // DFlash2 drafter (opt-in via HIVE_QWEN_DFLASH2_DIR; replaces native MTP layer)
+  if (const char* dir = dflash2_dir()) {
+    HIVE_CHECK(m.gpu_layers() == c.n_layers, "qwen DFlash2 requires all layers on the GPU");
+    dflash2_ = std::make_unique<QwenDFlash2>(dir, stream_, max_chunk);
+    al(df2_cap_dec_, (size_t)kDecRows * QwenDFlash2Config::layers * c.hidden * 2);
+    mtp_k_ = dflash2_max_drafts();
+    alloc_snapshots(1);
+  }
   // MTP (HIVE_QWEN_MTP_K drafts per step, default 3; 0 = off)
   // default 4 drafts (hived's gate still picks k ≤ 4 per step): c1 600 W hived, 48 requests — k 3 TPOT 4.66 ms / accept 2.50, k 4 4.51 / 2.68,
   //   k 5 4.54 / 2.77 (2026-10-10). Drafts are verified by the full model: outputs do not depend on k
-  mtp_k_ = m_.mtp() ? (getenv("HIVE_QWEN_MTP_K") ? std::max(0, std::min(7, atoi(getenv("HIVE_QWEN_MTP_K")))) : 4) : 0;
-  if (mtp_k_ > 0 && m_.mtp()->nvfp4 && !mtp_dev_) {   // NVFP4 MTP experts run only on the fused device path
+  if (!dflash2_) {
+    mtp_k_ = m_.mtp() ? (getenv("HIVE_QWEN_MTP_K") ? std::max(0, std::min(7, atoi(getenv("HIVE_QWEN_MTP_K")))) : 4) : 0;
+  }
+  if (mtp_k_ > 0 && m_.mtp() && m_.mtp()->nvfp4 && !mtp_dev_) {   // NVFP4 MTP experts run only on the fused device path
     fprintf(stderr, "[qwen] ⚠️MTP off: the checkpoint's NVFP4 MTP experts need the fused decode MoE (HIVE_QWEN_FUSE / HIVE_QWEN_FN_MOE)\n");
     mtp_k_ = 0;
   }
@@ -263,6 +273,8 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
     // the draft chain gathers the embedding of its previous draft on the device: pin + map the host table
     CUDA_CHECK(cudaHostRegister(const_cast<bf16*>(m_.embed_host()), (size_t)c.vocab * c.hidden * 2, cudaHostRegisterMapped));
     alloc_snapshots(1);
+  }
+  if (m_.mtp() || dflash2_) {
     // HIVE_QWEN_DRAFT_VOCAB=FILE (int32 token ids, tools/build_draft_vocab.py): the draft head scores only these lm_head rows (drafts are
     //   proposals; the verify step scores them with the full head, so outputs do not change) — the GLM switch of the same name and reason.
     if (const char* dv = getenv("HIVE_QWEN_DRAFT_VOCAB"); dv && *dv && strcmp(dv, "0") != 0) {
@@ -275,7 +287,7 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
         CUDA_CHECK(cudaMemcpy(draft_rows_.p, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice));
         al(draft_idx_, 16 * 4);
         draft_n_ = (int)rows.size();
-        fprintf(stderr, "[qwen] MTP draft head: %d of %d tokens (%s)\n", draft_n_, c.vocab, dv);
+        fprintf(stderr, "[qwen] %s draft head: %d of %d tokens (%s)\n", dflash2_ ? "DFlash2" : "MTP", draft_n_, c.vocab, dv);
       } else {
         fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_DRAFT_VOCAB=%s: no usable token ids — the draft head scores the whole vocabulary\n", dv);
       }
@@ -291,8 +303,10 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
       draft_gs_ = 128;
       al(draft_q_, (size_t)V * Hd);
       al(draft_s_, use_tc8 ? (size_t)V * ((Hd + 127) / 128) * 4 : (size_t)((V + 127) / 128) * ((Hd + 127) / 128) * 4);
-      al(draft_lg_, (size_t)V * 2 * kDraftRows);
-      al(draft_part_, (size_t)fn_draft_pick_parts(V) * 12 * kDraftRows);
+      if (m_.mtp()) {
+        al(draft_lg_, (size_t)V * 2 * kDraftRows);
+        al(draft_part_, (size_t)fn_draft_pick_parts(V) * 12 * kDraftRows);
+      }
       auto quant_draft = [&](const bf16* src) {
         if (use_tc8) fn_quant8(src, V, Hd, draft_fmt_, draft_gs_, draft_q_.as<uint8_t>(), draft_s_.as<float>(), stream_);
         else fn_quant_fp8b(src, V, Hd, draft_q_.as<uint8_t>(), draft_s_.as<float>(), stream_);
@@ -321,12 +335,12 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
     size_t fr = 0, tot = 0;
     CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
     const size_t delta = free0_ > fr ? free0_ - fr : 0;
-    const size_t exp_b = fp8_ ? fp8_->vram_bytes() : 0;
+    const size_t exp_b = fp8_ ? fp8_->vram_bytes() : (ex_ ? (size_t)ex_->n_slots() * ex_->layout().total : 0);
     base_vram_bytes_ = delta > exp_b ? delta - exp_b : delta;
   }
-  fprintf(stderr, "[qwen] engine: chunk %d · %d linear + %d attention layers · workspace %.0f MiB · PLE %s · device routing %s · VRAM budget %s · MTP k %d\n",
+  fprintf(stderr, "[qwen] engine: chunk %d · %d linear + %d attention layers · workspace %.0f MiB · PLE %s · device routing %s · VRAM budget %s · %s k %d\n",
           max_chunk, n_lin_, n_attn_, ws_bytes_ / 1048576.0, ple_ ? ple_->kind() : "none", device_route_ ? "on" : "off",
-          budget_ ? (std::to_string(budget_ >> 20) + " MiB").c_str() : "none (whole card)", mtp_k_);
+          budget_ ? (std::to_string(budget_ >> 20) + " MiB").c_str() : "none (whole card)", dflash2_ ? "DFlash2" : "MTP", mtp_k_);
 }
 
 QwenEngine::~QwenEngine() {
@@ -341,7 +355,8 @@ QwenEngine::~QwenEngine() {
 
 // ---- memory ----------------------------------------------------------------------------------------------------------------------------
 size_t QwenEngine::own_vram_bytes() const {
-  return base_vram_bytes_ + (fp8_ ? fp8_->vram_bytes() : 0) + (own_kv_fn_ ? own_kv_fn_() : 0);
+  const size_t exp_b = fp8_ ? fp8_->vram_bytes() : (ex_ ? (size_t)ex_->n_slots() * ex_->layout().total : 0);
+  return base_vram_bytes_ + exp_b + (own_kv_fn_ ? own_kv_fn_() : 0);
 }
 
 size_t QwenEngine::vram_avail() const {
@@ -394,6 +409,7 @@ void QwenEngine::init_seq(QwenSeq& s, int64_t cap) {
   s.rope.reserve((size_t)cap * 12);
   if (m_.ple_layer() >= 0) { s.ple_state.alloc((size_t)kPleConvState * c.hcw() * 4); s.device_bytes += s.ple_state.n; }
   if (m_.mtp()) { res(s.mtp); s.h_last.alloc((size_t)c.hcw() * 2); s.device_bytes += s.h_last.n; }
+  if (dflash2_) { s.dflash2 = std::make_unique<QwenDFlash2State>(); s.dflash2->reserve(cap, dflash2_->config()); }
   kv_reserve(s, std::min<int64_t>(kv_base_, cap), false);
   if (tail_) { s.tail = std::make_unique<cpu::CpuSeq>(); tail_->init_seq(*s.tail, cap); }
   reset_seq(s);
@@ -409,6 +425,7 @@ size_t QwenEngine::kv_bytes(const QwenSeq& s, int64_t t) const {
   size_t n = s.rope.grow_cost(T * 12);
   for (const auto& a : s.attn) n += one(a);
   if (s.h_last.p) n += one(s.mtp);
+  if (s.dflash2) n += s.dflash2->grow_cost(t);
   return n;
 }
 
@@ -446,6 +463,7 @@ void QwenEngine::kv_reserve(QwenSeq& s, int64_t tokens, bool reclaim) {
   grow(s.rope, T * 12);
   for (auto& a : s.attn) one(a);
   if (s.h_last.p) one(s.mtp);
+  if (s.dflash2) ok = s.dflash2->ensure(t) && ok;
   if (!ok) {
     kv_trim(s, s.kv_tokens);
     throw std::runtime_error("qwen: no VRAM for the KV cache of " + std::to_string((long long)tokens) + " positions (available " +
@@ -463,6 +481,7 @@ void QwenEngine::kv_trim(QwenSeq& s, int64_t tokens) {
   };
   for (auto& a : s.attn) freed += one(a);
   if (s.h_last.p) freed += one(s.mtp);
+  if (s.dflash2) freed += s.dflash2->trim(tokens);
   s.kv_tokens = tokens;
   if (freed) give_back_room();
 }
@@ -475,6 +494,8 @@ void QwenEngine::reset_seq(QwenSeq& s) {
   kv_trim(s, std::min<int64_t>(kv_base_, s.cap));
   s.pos = 0; s.tokens.clear(); s.broken = false; s.rope_delta = 0;
   s.h_last_valid = false; s.mtp_written = 0;
+  if (s.dflash2) s.dflash2->length = 0;
+  if (df2_cseq_ == &s) df2_cseq_ = nullptr;
   if (tail_ && s.tail) tail_->reset_seq(*s.tail);
 }
 
@@ -489,6 +510,13 @@ QsaRow* QwenEngine::qrows_alloc(int n) {
 
 void QwenEngine::lin(const QMat& W, const bf16* A, int lda, int rows, bf16* C, int ldc) {
   if (rows <= 0) return;
+  // HIVE_QWEN_DENSE8_GEMM_ROWS (opt-in): at large decode/verify batches (e.g. c8 M>=24..32), route dense projections with kept BF16 weights
+  //   directly to cuBLAS BF16 GEMM instead of fn_gemv8 (higher precision & faster compute-bound MMA; excludes lm_head via W.out <= 16384).
+  static const int d8_gemm_rows = getenv("HIVE_QWEN_DENSE8_GEMM_ROWS") ? atoi(getenv("HIVE_QWEN_DENSE8_GEMM_ROWS")) : 0;
+  if (d8_gemm_rows > 0 && rows >= d8_gemm_rows && rows <= kDecRows && W.p() && W.out >= 1024 && W.out <= 16384 && W.in >= 512) {
+    blas_.gemm_bf16_batched_ld(A, lda, 0, W.p(), W.in, 0, C, ldc, 0, rows, W.out, W.in, 1);
+    return;
+  }
   // decode rows: one tensor-core GEMV launch (glm_decode.h) — the bf16 cuBLAS GEMM is not a single rounding at these shapes either
   // HIVE_QWEN_DENSE8: the 8-bit copy (fn_gemv8)
   if (rows <= kDecRows && W.fmt8 && lda % 8 == 0 && ((uintptr_t)A & 15) == 0 && fn_gemv8_ok(W.out, W.in, W.gs8, rows)) {
@@ -936,7 +964,6 @@ void QwenEngine::moe_layer(int l, int rows, bool prefill, const bf16* x, bf16* o
     }
     return;
   }
-  router_logits(w.router, x, rows, lg, ld);
   const int li = l;  // every layer is a MoE layer (GlmExperts' MoE index = layer)
   const bool dev = dr_now_ && !prefill && rows <= 64;
   if (dev && fuse_ && rows <= kDecRows) {   // fused decode MoE (see the constructor): 5 launches
@@ -958,6 +985,7 @@ void QwenEngine::moe_layer(int l, int rows, bool prefill, const bf16* x, bf16* o
     }
     return;
   }
+  router_logits(w.router, x, rows, lg, ld);
   if (prefill && pf_dev_) {   // FN grouped prefill: routing stays on the device, out = Σ_k part·w (fn_moe_pf.cu)
     router_softmax_topk(lg, ld, rows, E, K, c_.norm_topk, rids_.as<int32_t>(), rw_.as<float>(), nullptr, nullptr, stream_);
     moe_shared(w, x, rows, shared_out_.as<bf16>());
@@ -1002,17 +1030,41 @@ void QwenEngine::router_logits(const QMat& W, const bf16* x, int rows, float* lg
   blas_.gemm_bf16_f32out(x, W.p(), lg, rows, ld, W.in);
 }
 
+void QwenEngine::head_logits(const bf16* x, int rows, float* out) {
+  const QMat& W = m_.lm_head();
+  if (W.fmt8 && rows <= kDecRows && fn_gemv8_ok(W.out, W.in, W.gs8, rows))   // HIVE_QWEN_DENSE8_HEAD: the 8-bit copy, fp32 logits
+    fn_gemv8(W.q8.as<uint8_t>(), W.s8.as<float>(), W.fmt8, W.gs8, W.out, W.in, x, c_.hidden, rows, nullptr, c_.vocab, stream_, out);
+  else if (rows <= kDecRows && c_.hidden % 32 == 0)   // bf16 head: batch-invariant GEMV (cuBLAS picked other algorithms per row count)
+    fn_gemv_tc(W.p(), c_.vocab, c_.hidden, x, c_.hidden, rows, nullptr, c_.vocab, out, stream_);
+  else
+    blas_.gemm_bf16_f32out(x, W.p(), out, rows, c_.vocab, c_.hidden);
+}
+
+int QwenEngine::dflash2_head_vocab() const {
+  static const bool use_dv = [] { const char* v = getenv("HIVE_QWEN_DFLASH2_DRAFT_VOCAB"); return v && strcmp(v, "1") == 0; }();
+  return (use_dv && draft_q_.p && draft_fmt_ > 0 && draft_n_ > 0) ? draft_n_ : c_.vocab;
+}
+
+const int32_t* QwenEngine::dflash2_vocab_map() const {
+  static const bool use_dv = [] { const char* v = getenv("HIVE_QWEN_DFLASH2_DRAFT_VOCAB"); return v && strcmp(v, "1") == 0; }();
+  return (use_dv && draft_q_.p && draft_fmt_ > 0 && draft_n_ > 0) ? draft_rows_.as<int32_t>() : nullptr;
+}
+
+void QwenEngine::head_logits_draft(const bf16* x, int rows, float* out) {
+  if (dflash2_vocab_map() && draft_q_.p && draft_fmt_ > 0 && rows <= kDecRows) {
+    const int V = draft_n_;
+    if (fn_gemv8_ok(V, c_.hidden, draft_gs_, rows)) {
+      fn_gemv8(draft_q_.as<uint8_t>(), draft_s_.as<float>(), draft_fmt_, draft_gs_, V, c_.hidden, x, c_.hidden, rows, nullptr, V, stream_, out);
+      return;
+    }
+  }
+  head_logits(x, rows, out);
+}
+
 void QwenEngine::head(const bf16* h, int rows, float* logits_host) {
   HIVE_CHECK(rows >= 1 && rows <= 64, "qwen: head rows");
   hc_mix(m_.mixer(), h, rows, xfin_.as<bf16>());
-  const QMat& W = m_.lm_head();
-  if (W.fmt8 && rows <= kDecRows && fn_gemv8_ok(W.out, W.in, W.gs8, rows))   // HIVE_QWEN_DENSE8_HEAD: the 8-bit copy, fp32 logits
-    fn_gemv8(W.q8.as<uint8_t>(), W.s8.as<float>(), W.fmt8, W.gs8, W.out, W.in, xfin_.as<bf16>(), c_.hidden, rows, nullptr, c_.vocab, stream_,
-             logits_dev_.as<float>());
-  else if (rows <= kDecRows && c_.hidden % 32 == 0)   // bf16 head: batch-invariant GEMV (cuBLAS picked other algorithms per row count)
-    fn_gemv_tc(W.p(), c_.vocab, c_.hidden, xfin_.as<bf16>(), c_.hidden, rows, nullptr, c_.vocab, logits_dev_.as<float>(), stream_);
-  else
-    blas_.gemm_bf16_f32out(xfin_.as<bf16>(), W.p(), logits_dev_.as<float>(), rows, c_.vocab, c_.hidden);
+  head_logits(xfin_.as<bf16>(), rows, logits_dev_.as<float>());
   if (mask_armed_ && mask_flags_d_)
     mask_logits(logits_dev_.as<float>(), rows, c_.vocab, mask_flags_d_, mask_ids_.as<int32_t>(), (int)mask_host_.size(), stream_);
   for (int k = 0; k < 3; ++k)   // the context lists (all lists are disjoint)
@@ -1041,6 +1093,16 @@ void QwenEngine::layer_front(int l, const std::vector<RowInfo>& rows, const int3
   if (L.ple) ple_block(rows, ids, h, prefill);
   hc_mix(L.hc_attn, h, R, x_.as<bf16>(), pre_normed_);   // pre_normed_: the previous layer's combine_mlp produced hn_
   pre_normed_ = false;
+  if (dflash2_) {
+    const auto cm = dflash2_->capture_mode();
+    if (cm == DFlash2CaptureMode::HcMix && l > 0 && dflash2_->capture_slot(l - 1) >= 0) {
+      if (!prefill) dflash2_->capture_mixed_raw(df2_cap_dec_.as<bf16>(), l - 1, x_.as<bf16>(), R);
+      else if (df2_cap_) dflash2_->capture_mixed(*df2_cap_, l - 1, x_.as<bf16>(), R, df2_off_);
+    } else if (cm == DFlash2CaptureMode::HcMixSame && dflash2_->capture_slot(l) >= 0) {
+      if (!prefill) dflash2_->capture_mixed_raw(df2_cap_dec_.as<bf16>(), l, x_.as<bf16>(), R);
+      else if (df2_cap_) dflash2_->capture_mixed(*df2_cap_, l, x_.as<bf16>(), R, df2_off_);
+    }
+  }
   if (L.attn) attn_layer(l, rows, x_.as<bf16>(), y_.as<bf16>());
   else lin_layer(l, rows, prefill, x_.as<bf16>(), y_.as<bf16>());
   // the attention side's combine and the MLP side's input norm in one launch (bit-identical; HIVE_QWEN_HC_FUSE=0: two launches)
@@ -1051,6 +1113,10 @@ void QwenEngine::layer_front(int l, const std::vector<RowInfo>& rows, const int3
   } else {
     hc_combine_(L.hc_attn, h, y_.as<bf16>(), R, dl_.as<bf16>());
     hc_mix(L.hc_mlp, h, R, x_.as<bf16>());   // x_ = MoE input, dl_ = the MLP side's inject logits
+  }
+  if (dflash2_ && dflash2_->capture_mode() == DFlash2CaptureMode::HcMlpMix && dflash2_->capture_slot(l) >= 0) {
+    if (!prefill) dflash2_->capture_mixed_raw(df2_cap_dec_.as<bf16>(), l, x_.as<bf16>(), R);
+    else if (df2_cap_) dflash2_->capture_mixed(*df2_cap_, l, x_.as<bf16>(), R, df2_off_);
   }
 }
 
@@ -1092,10 +1158,23 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     route_bookkeeping();
     ++st_.steps;
-    if (mtp_on()) mtp_after_forward(rows, ids, prefill);
+    if (dflash2_) { if (!verify_) dflash2_after_forward(df2_cap_dec_.as<bf16>(), 0, R, rows, false); }
+    else if (mtp_on()) mtp_after_forward(rows, ids, prefill);
     for (int r = 0; r < R; ++r) { QwenSeq& s = *rows[r].s; s.pos = rows[r].pos + 1; s.tokens.push_back(ids[r]); }
     st_.ms_total += hive::mono_ms() - t0;
     return;
+  }
+  QwenDFlash2::CaptureLease df2_lease;
+  QwenDFlash2::Capture* prev_df2_cap = df2_cap_;
+  int prev_df2_off = df2_off_;
+  struct Df2Restore {
+    QwenEngine& e; QwenDFlash2::Capture* c; int o;
+    ~Df2Restore() { e.df2_cap_ = c; e.df2_off_ = o; }
+  } df2_restore{*this, prev_df2_cap, prev_df2_off};
+  if (prefill && dflash2_) {
+    df2_lease = dflash2_->capture(R, [this](size_t n) { make_room(n); });
+    df2_cap_ = df2_lease.data.get();
+    df2_off_ = 0;
   }
   if (!prefill) upload_ptr_tables();
   set_rope(rows, emb_base_, prefill);
@@ -1109,7 +1188,22 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     moe_layer(l, R, prefill, x_.as<bf16>(), y_.as<bf16>());
     // (prefill with a yielding boundary hook: fused unless the boundary may yield now — measured 2026-10-30, 16K-token prefill: the unfused
     //   combine + separate norm cost 30 ms of 1.12 s of kernels, 118 ms at 64K)
-    combine_mlp(l, h, R, !layer_hook && !layer_inject && !(prefill && layer_boundary && layer_boundary_yields && (!yield_due || yield_due())));
+    const bool df2_mixer_here = dflash2_ && dflash2_->capture_mode() == DFlash2CaptureMode::HcMixer && dflash2_->capture_slot(l) >= 0;
+    combine_mlp(l, h, R, !df2_mixer_here && !layer_hook && !layer_inject && !(prefill && layer_boundary && layer_boundary_yields && (!yield_due || yield_due())));
+    if (dflash2_ && dflash2_->capture_slot(l) >= 0) {
+      const auto cm = dflash2_->capture_mode();
+      if (cm == DFlash2CaptureMode::HcMean) {
+        if (!prefill) dflash2_->capture_mean_raw(df2_cap_dec_.as<bf16>(), l, h, R);
+        else if (df2_cap_) dflash2_->capture_mean(*df2_cap_, l, h, R, 0);
+      } else if (cm == DFlash2CaptureMode::HcStream0) {
+        if (!prefill) dflash2_->capture_stream0_raw(df2_cap_dec_.as<bf16>(), l, h, R);
+        else if (df2_cap_) dflash2_->capture_stream0(*df2_cap_, l, h, R, 0);
+      } else if (cm == DFlash2CaptureMode::HcMixer) {
+        hc_mix(m_.mixer(), h, R, xfin_.as<bf16>());
+        if (!prefill) dflash2_->capture_mixed_raw(df2_cap_dec_.as<bf16>(), l, xfin_.as<bf16>(), R);
+        else if (df2_cap_) dflash2_->capture_mixed(*df2_cap_, l, xfin_.as<bf16>(), R, 0);
+      }
+    }
     if (layer_hook) { CUDA_CHECK(cudaStreamSynchronize(stream_)); layer_hook(l, h, R); }
     if (prefill && layer_boundary && l + 1 < c_.n_layers) {
       const uint64_t y0 = yields_;
@@ -1122,13 +1216,18 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     }
   }
   if (tail_) run_tail(rows, ids, prefill, tail_coords.data(), h);
-  if (mtp_on()) CUDA_CHECK(cudaMemcpyAsync(fh_.p, h, (size_t)R * HC * 2, cudaMemcpyDeviceToDevice, stream_));
+  if (m_.mtp() && mtp_on()) CUDA_CHECK(cudaMemcpyAsync(fh_.p, h, (size_t)R * HC * 2, cudaMemcpyDeviceToDevice, stream_));
   const int r0 = all_logits ? 0 : R - 1, nr = all_logits ? R : 1;
   head(h + (size_t)r0 * HC, nr, logits_host);
   CUDA_CHECK(cudaStreamSynchronize(stream_));
   route_bookkeeping();
   if (!prefill) ++st_.steps;
-  if (mtp_on()) mtp_after_forward(rows, ids, prefill);
+  if (dflash2_) {
+    if (prefill && df2_cap_) dflash2_after_forward(df2_cap_->hidden.as<bf16>(), df2_cap_->first, df2_cap_->rows, rows, true);
+    else if (!prefill && !verify_) dflash2_after_forward(df2_cap_dec_.as<bf16>(), 0, R, rows, false);
+  } else if (mtp_on()) {
+    mtp_after_forward(rows, ids, prefill);
+  }
   for (int r = 0; r < R; ++r) { QwenSeq& s = *rows[r].s; s.pos = rows[r].pos + 1; s.tokens.push_back(ids[r]); }
   st_.ms_total += hive::mono_ms() - t0;
 }
@@ -1278,9 +1377,19 @@ void QwenEngine::graph_body(const std::vector<RowInfo>& rows, const int32_t* ids
   for (int l = 0; l < c_.n_layers; ++l) {
     layer_front(l, rows, ids, false, h);
     moe_layer(l, R, false, x_.as<bf16>(), y_.as<bf16>());
-    combine_mlp(l, h, R, true);
+    const bool df2_mixer_here = dflash2_ && dflash2_->capture_mode() == DFlash2CaptureMode::HcMixer && dflash2_->capture_slot(l) >= 0;
+    combine_mlp(l, h, R, !df2_mixer_here);
+    if (dflash2_ && dflash2_->capture_slot(l) >= 0) {
+      const auto cm = dflash2_->capture_mode();
+      if (cm == DFlash2CaptureMode::HcMean) dflash2_->capture_mean_raw(df2_cap_dec_.as<bf16>(), l, h, R);
+      else if (cm == DFlash2CaptureMode::HcStream0) dflash2_->capture_stream0_raw(df2_cap_dec_.as<bf16>(), l, h, R);
+      else if (cm == DFlash2CaptureMode::HcMixer) {
+        hc_mix(m_.mixer(), h, R, xfin_.as<bf16>());
+        dflash2_->capture_mixed_raw(df2_cap_dec_.as<bf16>(), l, xfin_.as<bf16>(), R);
+      }
+    }
   }
-  if (mtp_on()) CUDA_CHECK(cudaMemcpyAsync(fh_.p, h, (size_t)R * HC * 2, cudaMemcpyDeviceToDevice, stream_));
+  if (m_.mtp() && mtp_on()) CUDA_CHECK(cudaMemcpyAsync(fh_.p, h, (size_t)R * HC * 2, cudaMemcpyDeviceToDevice, stream_));
   const int r0 = all_logits ? 0 : R - 1, nr = all_logits ? R : 1;
   head(h + (size_t)r0 * HC, nr, logits_host);
 }
@@ -1354,6 +1463,8 @@ bool QwenEngine::yield_enter(YieldSave& sv) {
   sv.pf_dev = pf_dev_; sv.dr_now = dr_now_; sv.hyb_now = hyb_now_; sv.map_now = map_now_; sv.nonres_now = nonres_now_; sv.hyb_rows = hyb_rows_;
   sv.pre_normed = pre_normed_; sv.verify = verify_; sv.vdyn = vdyn_; sv.mask_armed = mask_armed_;
   sv.gphase = gphase_; sv.graph_ctx = graph_ctx_; sv.mtp_slot = mtp_slot_; sv.route_rows = route_rows_;
+  sv.df2_cap = df2_cap_; sv.df2_off = df2_off_;
+  df2_cap_ = nullptr; df2_off_ = 0;
   emb_over_.clear(); emb_base_ = 0;
   hcur_ = sv.hcur ? nullptr : hy_.as<bf16>();
   return true;
@@ -1365,6 +1476,7 @@ void QwenEngine::yield_exit(YieldSave& sv) {
   pf_dev_ = sv.pf_dev; dr_now_ = sv.dr_now; hyb_now_ = sv.hyb_now; map_now_ = sv.map_now; nonres_now_ = sv.nonres_now; hyb_rows_ = sv.hyb_rows;
   pre_normed_ = sv.pre_normed; verify_ = sv.verify; vdyn_ = sv.vdyn; mask_armed_ = sv.mask_armed;
   gphase_ = sv.gphase; graph_ctx_ = sv.graph_ctx; mtp_slot_ = sv.mtp_slot; route_rows_ = sv.route_rows;
+  df2_cap_ = sv.df2_cap; df2_off_ = sv.df2_off;
   ++yields_;   // forward() re-checks pf_dev_ against the expert cache (not here: this must not throw)
 }
 

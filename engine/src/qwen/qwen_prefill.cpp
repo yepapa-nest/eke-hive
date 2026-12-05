@@ -58,12 +58,24 @@ void QwenEngine::prefill_layer_major(QwenSeq& s, const int32_t* ids, int T, floa
     CUDA_CHECK(cudaStreamSynchronize(stream_));  // emb_pin_ / rope_pin_ are reused by the next block
   }
   // the PLE reads each block's own n-gram history from s.tokens: keep it in step with the blocks already processed
+  QwenDFlash2::CaptureLease df2_lease;
+  QwenDFlash2::Capture* prev_df2_cap = df2_cap_;
+  int prev_df2_off = df2_off_;
+  struct Df2Restore {
+    QwenEngine& e; QwenDFlash2::Capture* c; int o;
+    ~Df2Restore() { e.df2_cap_ = c; e.df2_off_ = o; }
+  } df2_restore{*this, prev_df2_cap, prev_df2_off};
+  if (dflash2_) {
+    df2_lease = dflash2_->capture(T, [this](size_t n) { make_room(n); });
+    df2_cap_ = df2_lease.data.get();
+  }
   const size_t tok0 = s.tokens.size();
   for (int l = 0; l < c.n_layers; ++l) {
     const LayerW& L = m_.layer(l);
     for (int b = 0; b < nblk; ++b) {
       int r0, n; blk(b, r0, n);
       hcur_ = hall + (size_t)r0 * HC;
+      df2_off_ = r0;
       if (L.ple) { s.tokens.resize(tok0); s.tokens.insert(s.tokens.end(), ids, ids + r0); }
       layer_front(l, brows[b], ids + r0, true, hcur_);
       CUDA_CHECK(cudaMemcpyAsync(xnall + (size_t)r0 * H, x_.p, (size_t)n * H * 2, cudaMemcpyDeviceToDevice, stream_));
@@ -97,12 +109,27 @@ void QwenEngine::prefill_layer_major(QwenSeq& s, const int32_t* ids, int T, floa
       moe_combine(outall + (size_t)r0 * H, shared_out_.as<bf16>(), rlog + (size_t)r0 * LD, LD, E, n, H, y_.as<bf16>(), stream_);
       hc_combine_(L.hc_mlp, hcur_, y_.as<bf16>(), n, dlall + (size_t)r0 * ND);
     }
+    if (dflash2_ && df2_cap_ && dflash2_->capture_slot(l) >= 0) {
+      const auto cm = dflash2_->capture_mode();
+      if (cm == DFlash2CaptureMode::HcMean) dflash2_->capture_mean(*df2_cap_, l, hall, T, 0);
+      else if (cm == DFlash2CaptureMode::HcStream0) dflash2_->capture_stream0(*df2_cap_, l, hall, T, 0);
+      else if (cm == DFlash2CaptureMode::HcMixer) {
+        for (int b = 0; b < nblk; ++b) {
+          int r0, n; blk(b, r0, n);
+          hc_mix(m_.mixer(), hall + (size_t)r0 * HC, n, xfin_.as<bf16>());
+          dflash2_->capture_mixed(*df2_cap_, l, xfin_.as<bf16>(), n, r0);
+        }
+      }
+    }
     if (layer_hook) { CUDA_CHECK(cudaStreamSynchronize(stream_)); layer_hook(l, hall, T); }
     if (layer_boundary && l + 1 < c.n_layers) layer_boundary(l);
   }
-  // head of the last row; MTP entries of every row (the final hidden streams, block by block)
-  const bool mtp = mtp_on();
-  if (mtp) {
+  // head of the last row; MTP / DFlash2 entries of every row
+  if (dflash2_ && df2_cap_) {
+    std::vector<RowInfo> all_rows(1);
+    all_rows[0] = {&s, pos0};
+    dflash2_after_forward(df2_cap_->hidden.as<bf16>(), df2_cap_->first, df2_cap_->rows, all_rows, true);
+  } else if (m_.mtp() && mtp_on()) {
     if (s.h_last_valid && pos0 > 0 && s.mtp_written < pos0) mtp_kv(s, pos0 - 1, 1, s.h_last.as<bf16>(), ids, base0);
     for (int b = 0; b < nblk; ++b) {
       int r0, n; blk(b, r0, n);
