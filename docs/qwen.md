@@ -393,7 +393,7 @@ after the fact; the model writes another token at that position itself):
 | unconditional (`HIVE_QWEN_TOKEN_MASK`): ≥ 2 ideographs, kana | 53,479 | in the answer, **except inside a foreign passage** |
 | `kor` (`HIVE_QWEN_TOKEN_MASK_KOR`): single ideographs, ideograph lead bytes, other scripts | 42,393 | the output is in Korean context |
 | `glue` (`HIVE_QWEN_TOKEN_MASK_GLUE`): Latin word pieces with no leading space, also after `- . _ / , ~ ·` | 44,853 | the last letter or digit of the output is Hangul |
-| `eng` (`HIVE_QWEN_TOKEN_MASK_ENG`): lowercase English words with a leading space; with a capital only closed-class words and derivational suffixes (However, Nobody, Interesting — not Python, Galaxy) | 51,396 | the last letter or digit of the output is Hangul |
+| `eng` (`HIVE_QWEN_TOKEN_MASK_ENG`): lowercase English words with a leading space; with a capital only closed-class words, derivational suffixes and 7-letter `-ing` words (However, Nobody, Interesting, Sitting — not Python, Galaxy, Jinping) | 51,500 | the last letter or digit of the output is Hangul (plus gentle line-start shift after a line break in Korean prose) |
 
 The state is followed token by token from a class byte per token (`HIVE_QWEN_TOKEN_CTX`):
 
@@ -408,6 +408,7 @@ The state is followed token by token from a class byte per token (`HIVE_QWEN_TOK
   Korean sentence again). One level; a line break drops it.
 - **English**: the first word after Korean text pays; the words after it (`git status`, `I am a student`), a unit after a number (`5kg`),
   capitals that may be names, file extensions and domain suffixes do not.
+- **Quotes and paragraph starts (2026-12-05)**: straight double quotes `"` drop `kor_eng` (quoted English stays unshifted) while keeping `kor` active (blocking single ideographs inside Korean dialogue quotes). In Korean prompts (`mask_kor_prompt`), a line break inside Korean prose applies a gentle `HIVE_QWEN_TOKEN_PARA_SHIFT` (default `3.5`) on `glue`/`eng` to prevent English paragraph drift; it turns off automatically inside ```` ``` ```` code fences, after colons/tables/brackets, or once ASCII text starts the line.
 - The shift of the three context lists is `min(Δ, 5)` whatever the request's Δ — a heuristic over the output never removes a token; the
   unconditional list keeps Δ = ∞ as a removal. With MTP each verify row gets the flags of the state after the drafts before it.
 
@@ -422,16 +423,16 @@ readings in parentheses, text after a line break / colon / table bar, and capita
 
 | | filter off | unconditional list only | with the context rules |
 |---|---:|---:|---:|
-| 400 Korean prompts (`tools/hanja_eval.py --n 400 --max-tokens 1500`, a quarter thinking): mixing characters per 10,000 | 161.4 | 95.8 | **1.1** |
-| — ideographs · other scripts · glued English · English after a space (characters) | 3,813 · 113 · 1,239 · 2,311 | 213 · 156 · 1,650 · 2,417 | 14 · 2 · 3 · 33 |
-| — answers with any mixing | 355 | 281 | 14 |
-| — answers with ≥ 10 ideographs in a row | 11 (longest 1,193) | 0 | 1 (10) |
+| 400 Korean prompts (`tools/hanja_eval.py --n 400 --max-tokens 1500`, a quarter thinking): mixing characters per 10,000 | 161.4 | 95.8 | **0.53** |
+| — ideographs · other scripts · glued English · English after a space (characters) | 3,813 · 113 · 1,239 · 2,311 | 213 · 156 · 1,650 · 2,417 | **10 · 0 · 0 · 13** |
+| — answers with any mixing | 355 | 281 | **6** |
+| — answers with ≥ 10 ideographs in a row | 11 (longest 1,193) | 0 | **0** |
 | 10 conversations × 10 turns (`tools/mix_multiturn.py`): per 10,000 | — | 105.7 | **0.2** |
-| 80 technical answers (`tools/mix_tech.py`): expected commands / terms present | — | 125 / 126 | 125 / 126 |
-| — code spans per answer · English after a space, per 10,000 characters | — | 16.8 · 109.6 | 17.6 · 13.3 |
-| Requested Japanese · Chinese · Han in parentheses (`tools/hanja_intent.py`, of 10; three runs) | 9 · 6 · 10 | 7–8 · 4 · 10 | 8–9 · 5 · 10 |
-| Requests where other text is the right answer (`tools/mix_legit.py`, 94) | 84 | 81 | 82 |
-| Six Japanese / Chinese requests × 6 seeds: English words in the answers | 230 | 1,001 | 259 |
+| 80 technical answers (`tools/mix_tech.py`): expected commands / terms present | — | 125 / 126 | **125 / 126** |
+| — code spans per answer · English after a space, per 10,000 characters | — | 16.8 · 109.6 | **17.6 · 10.7** |
+| Requested Japanese · Chinese · Han in parentheses (`tools/hanja_intent.py`, of 10) | 9 · 6 · 10 | 7–8 · 4 · 10 | **9 · 5 · 10** |
+| Requests where other text is the right answer (`tools/mix_legit.py`, 94) | 84 | 81 | **82** |
+| Six Japanese / Chinese requests × 6 seeds: English words in the answers | 230 | 1,001 | **259** |
 
 All of it over 710K characters of answers (the rows above, 40 long answers and three runs of the agent suites): 105.8 → 2.5 mixing
 characters per 10,000, and 103.6 → 1.0 without the technical answers (their remaining English is `push`, `merge`, `cron` written as
@@ -512,7 +513,8 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
   - **32 GB** (`config/profiles/qwen4-32.env`, `30.1–31.4 GiB` VRAM, `63 GiB` RAM, `6,384/10,240 = 62.3%` VRAM experts, MTP on, 128K ctx, batch 8): c1 `150.3` · c2 `196.4` · c4 `207.2` · c8 `267.1 tok/s`, TTFT `0.26 s`, 4K/8K/17K `1.27 / 1.75 / 4.33 s`.
   - **16 GB** (`config/profiles/qwen4-16.env`, `15.1–16.1 GiB` VRAM, `62 GiB` RAM, `1,996/10,240 = 19.5%`, MTP on, 32K ctx, batch 4): c1 `53.3` · c2 `46.0` · c4 `40.3` · c8 `39.5 tok/s`, TTFT `0.63 s`, 4K/8K/17K `3.02 / 5.16 / 13.77 s`.
   - **8 GB** (`config/profiles/qwen4-8.env`, `7.8–8.5 GiB` VRAM, `59 GiB` RAM, `352/10,240 = 3.4%`, MTP off, 32K ctx, batch 1): c1 `23.9 tok/s` (Korean `25.7`), TTFT `0.75 s`, 4K/8K/17K `16.12 / 24.90 / 60.60 s`.
-- Single-request decode after the verify-rows-on-demand and staged-draft changes (same day, previous build → this build in one session; same output): greedy c1 `277.8 → 297.0 tok/s`, thinking low / high / xhigh at temperature 1.0 c1 `259.9 → 282.1` / `260.3 → 288.6` / `266.6 → 290.0`, c2–c8 unchanged within the run-to-run spread.
+- Single-request decode after the verify-rows-on-demand and staged-draft changes (2026-12-04, same output): greedy c1 `277.8 → 297.0 tok/s`, thinking low / high / xhigh at temperature 1.0 c1 `259.9 → 282.1` / `260.3 → 288.6` / `266.6 → 290.0`, c2–c8 unchanged within the run-to-run spread.
+- Multi-block candidate sampling (`HIVE_CANDS_FAST=1`, 32 blocks/row; greedy `42.4 → 5.9 µs`, M=3 sampling `287.8 → 66.0 µs`, 8/8 GPU bit-identical) + pipelined `load_image` H2D with serialized 8-thread `CopyPool` (2026-12-05, 450 W, 2-round avg, language-mixing filter on): thinking `high` `c1 297.0` (code `350.3`) · `c2 436.1` · `c4 638.0` · `c8 911.6 tok/s`, greedy `c1 286.5` (per-stream `293.0`, code `332.1`) · `c2 443.4` · `c4 630.4` · `c8 955.9 tok/s`, 59.5K thinking restore `129.0 → 116.4 ms`.
 - Validation: 40-layer CPU oracle `cos 0.999985..0.999998`; `SCOPE=proj` vs pure BF16 injection `mean_cos 0.999904`, `L39 0.999907`; `quality_eval.py` (6 RULER lengths 4K–100K): QA `77/80`, Code `20/20`, Tool `22/22`, Ops `20/20`, RULER `39/42`, 220K Needle PASS (`13.1 s`); `tools/image_reuse_check.py`: PASS (`0.93 s → 0.15 s` median wall, recall `68/68 = 100 %`).
 
 ## Switches of this family
