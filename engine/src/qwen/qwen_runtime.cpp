@@ -184,22 +184,55 @@ int Runtime::wake_restore(size_t reserve, std::string* why) {
 }
 
 int Runtime::resize_vram_budget(size_t limit_bytes, size_t reserve_bytes, std::string* why) {
-  if (!store_.is_fp8()) {
-    if (why) *why = "dynamic VRAM resize is supported on FP8 expert stores only";
+  if (store_.is_fp8()) {
+    vision_.reset();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    QwenFp8Experts* fp8 = store_.fp8_ptr();
+    const int keys = fp8->n_keys();
+    const size_t rec = fp8->record_bytes();
+    const size_t res = reserve_bytes > 0 ? reserve_bytes : cache_reserve_bytes();
+    const size_t cur_exp = fp8->vram_bytes();
+    const size_t fixed_and_kv = eng_->own_vram_bytes() > cur_exp ? eng_->own_vram_bytes() - cur_exp : 0;
+    size_t fr = 0, tot = 0;
+    CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    const size_t phys_avail = fr + cur_exp > res ? fr + cur_exp - res : 0;
+    int want = keys;
+    if (limit_bytes > 0) {
+      if (limit_bytes < fixed_and_kv + (512ull << 20)) {
+        if (why) {
+          *why = "limit_mb (" + std::to_string((long long)(limit_bytes >> 20)) +
+                 " MiB) is below fixed model+KV footprint (" + std::to_string((long long)(fixed_and_kv >> 20)) + " MiB)";
+        }
+        return -1;
+      }
+      const size_t budget_avail = limit_bytes > fixed_and_kv + res ? limit_bytes - fixed_and_kv - res : 0;
+      want = std::min(keys, (int)(std::min(budget_avail, phys_avail) / rec));
+    } else {
+      want = std::min(keys, (int)(phys_avail / rec));
+    }
+    store_.set_runtime_budget(limit_bytes);
+    eng_->set_vram_budget(limit_bytes);
+    if (fp8->asleep()) return 0;
+    const int got = fp8->resize_vram(want, eng_->stream());
+    eng_->clear_graphs();
+    return got;
+  }
+  GlmExperts* ex = store_.nvfp4_ptr();
+  if (!ex || (!ex->vmm_enabled() && !ex->asleep())) {
+    if (why) *why = "dynamic VRAM resize requires FP8 or VMM-backed NVFP4 expert cache";
     return -1;
   }
   vision_.reset();
   CUDA_CHECK(cudaDeviceSynchronize());
-  QwenFp8Experts* fp8 = store_.fp8_ptr();
-  const int keys = fp8->n_keys();
-  const size_t rec = fp8->record_bytes();
+  const int cap_slots = ex->asleep() ? ex->n_keys() : std::min(ex->n_keys(), ex->max_slots());
+  const size_t rec = ex->layout().total;
   const size_t res = reserve_bytes > 0 ? reserve_bytes : cache_reserve_bytes();
-  const size_t cur_exp = fp8->vram_bytes();
+  const size_t cur_exp = ex->vram_bytes();
   const size_t fixed_and_kv = eng_->own_vram_bytes() > cur_exp ? eng_->own_vram_bytes() - cur_exp : 0;
   size_t fr = 0, tot = 0;
   CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
   const size_t phys_avail = fr + cur_exp > res ? fr + cur_exp - res : 0;
-  int want = keys;
+  int want = cap_slots;
   if (limit_bytes > 0) {
     if (limit_bytes < fixed_and_kv + (512ull << 20)) {
       if (why) {
@@ -209,15 +242,17 @@ int Runtime::resize_vram_budget(size_t limit_bytes, size_t reserve_bytes, std::s
       return -1;
     }
     const size_t budget_avail = limit_bytes > fixed_and_kv + res ? limit_bytes - fixed_and_kv - res : 0;
-    want = std::min(keys, (int)(std::min(budget_avail, phys_avail) / rec));
+    want = std::min(cap_slots, (int)(std::min(budget_avail, phys_avail) / rec));
   } else {
-    want = std::min(keys, (int)(phys_avail / rec));
+    want = std::min(cap_slots, (int)(phys_avail / rec));
   }
   store_.set_runtime_budget(limit_bytes);
   eng_->set_vram_budget(limit_bytes);
-  if (fp8->asleep()) return 0;
-  const int got = fp8->resize_vram(want, eng_->stream());
-  eng_->clear_graphs();
+  if (ex->asleep()) return 0;
+  const int before = ex->n_slots();
+  const int got = ex->resize_vram(want);
+  if (got != before) eng_->clear_graphs();
+  if (got > before || (got >= ex->n_keys() && ex->n_resident() < ex->n_keys())) fill_cache();
   return got;
 }
 

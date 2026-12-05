@@ -676,6 +676,8 @@ class Parser:
             final = {"prefill_tokens": int(m[2]), "prefill_ms": float(m[3]), "decode_tokens": int(m[4]), "decode_ms": float(m[5]),
                      "decode_tok_s": float(m[6]), "batch_at_end": int(m[7]), "decode_hit": int(m[8]), "decode_cpu": int(m[9]),
                      "resident": int(m[10]), "slots": int(m[11])}
+            b["resident_last"] = final["resident"]
+            b["slots_last"] = final["slots"]
             if m[12] is not None:
                 final.update({"mtp_accepted": int(m[12]), "mtp_drafted": int(m[13]), "mtp_steps": int(m[14])})
             if m[16]:  # engine wall clock — used instead of the interpolated time when present

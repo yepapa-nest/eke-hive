@@ -356,7 +356,7 @@ QwenEngine::~QwenEngine() {
 
 // ---- memory ----------------------------------------------------------------------------------------------------------------------------
 size_t QwenEngine::own_vram_bytes() const {
-  const size_t exp_b = fp8_ ? fp8_->vram_bytes() : (ex_ ? (size_t)ex_->n_slots() * ex_->layout().total : 0);
+  const size_t exp_b = fp8_ ? fp8_->vram_bytes() : (ex_ ? ex_->vram_bytes() : 0);
   return base_vram_bytes_ + exp_b + (own_kv_fn_ ? own_kv_fn_() : 0);
 }
 

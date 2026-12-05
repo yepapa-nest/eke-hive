@@ -345,16 +345,28 @@ class Runtime {
   //   before the sleep) and wake_warm refills them from the resident list hived saved before the sleep.
   size_t sleep_release() { vision_.reset(); return store_.sleep_release(); }
   int wake_restore(size_t reserve, std::string* why);  // qwen_runtime.cpp (slot count clamped like at startup)
-  // Runtime dynamic VRAM budget control (FP8 VMM): resizes expert cache and updates engine budget in place.
-  bool supports_vram_resize() const { return store_.is_fp8(); }
+  // Runtime dynamic VRAM budget control (FP8 or NVFP4 VMM): trims idle KV, resizes expert cache and updates engine budget in place.
+  bool supports_vram_resize() const {
+    if (store_.is_fp8()) return true;
+    const GlmExperts* ex = store_.nvfp4_ptr();
+    return ex && (ex->vmm_enabled() || ex->asleep());
+  }
   int resize_vram_budget(size_t limit_bytes, size_t reserve_bytes, std::string* why);
   void set_own_kv_fn(std::function<size_t()> fn) { eng_->set_own_kv_fn(std::move(fn)); }
   size_t seq_vram_bytes(const Seq& s) const { return s.vram_bytes(); }
   size_t vision_vram_bytes() const { return vision_ ? vision_->weight_bytes() : 0; }
   size_t vram_budget() const { return eng_->vram_budget(); }
   size_t own_vram_bytes() const { return eng_->own_vram_bytes(); }
-  size_t experts_vram_bytes() const { return store_.fp8_ptr() ? store_.fp8_ptr()->vram_bytes() : 0; }
-  bool experts_vmm() const { return store_.fp8_ptr() ? store_.fp8_ptr()->vmm_enabled() : false; }
+  size_t experts_vram_bytes() const {
+    if (const QwenFp8Experts* f = store_.fp8_ptr()) return f->vram_bytes();
+    if (const GlmExperts* x = store_.nvfp4_ptr()) return x->vram_bytes();
+    return 0;
+  }
+  bool experts_vmm() const {
+    if (const QwenFp8Experts* f = store_.fp8_ptr()) return f->vmm_enabled();
+    if (const GlmExperts* x = store_.nvfp4_ptr()) return x->vmm_enabled();
+    return false;
+  }
   int wake_warm(const std::vector<int32_t>& keys, const std::function<void(int, int)>& progress = {}) {
     if (store_.asleep()) return 0;
     const int n = warm_from_keys(keys);

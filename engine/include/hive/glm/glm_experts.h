@@ -80,6 +80,9 @@ class GlmExperts {
   //   compute stream first (the copy stream is synchronized here).
   size_t shrink_cache(size_t bytes);
   int regrow_cache(size_t reserve);
+  int resize_vram(int target_slots);
+  bool vmm_enabled() const { return slots_vmm_; }
+  size_t vram_bytes() const { return asleep_ ? 0 : (slots_vmm_ ? slot_buf_.mapped : (size_t)n_slots_ * L_.total); }
   int max_slots() const { return max_slots_; }
   // Extra slot capacity (GlmEngine HIVE_GLM_MTP_LEND — the NextN layer's expert VRAM lent to this cache while several streams decode):
   //   set_va_extra(n) before alloc_cache reserves address space for n more slots (VMM only; no memory). grow_extra maps up to that many more

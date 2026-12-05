@@ -381,6 +381,41 @@ int GlmExperts::regrow_cache(size_t reserve) {
   return n_slots_ - before;
 }
 
+int GlmExperts::resize_vram(int target_slots) {
+  if (!slots_vmm_ || lent_ || asleep_) return n_slots_;
+  const int want = std::max(0, std::min(target_slots, max_slots_));
+  if (want == n_slots_) return n_slots_;
+  const int before = n_slots_;
+  if (want < n_slots_) {
+    CUDA_CHECK(cudaStreamSynchronize(side_));
+    commit_ready();
+    for (int s2 = want; s2 < n_slots_; ++s2) {
+      if (key_of_slot_[s2] >= 0) { slot_of_[key_of_slot_[s2]] = -1; key_of_slot_[s2] = -1; ++stats_.evicted; }
+      pending_[s2] = 0;
+    }
+    n_slots_ = want;
+    const size_t freed = slot_buf_.trim((size_t)want * L_.total);
+    victims_.clear(); vpos_ = 0;
+    fprintf(stderr, "[glm] expert cache resize %d → %d slots (freed %.0f MiB · mapped %.0f MiB)\n",
+            before, n_slots_, freed / 1048576.0, slot_buf_.mapped / 1048576.0);
+    return n_slots_;
+  }
+  const size_t want_bytes = std::min(slot_bytes_mapped(want), slot_buf_.n);
+  while (slot_buf_.mapped < want_bytes) {
+    const size_t next = std::min(slot_buf_.mapped + slot_step_, want_bytes);
+    if (next <= slot_buf_.mapped || !slot_buf_.ensure(next)) break;
+  }
+  const int n2 = std::min(want, (int)(slot_buf_.mapped / L_.total));
+  if (n2 > n_slots_) {
+    for (int s2 = n_slots_; s2 < n2; ++s2) { key_of_slot_[s2] = -1; pending_[s2] = 0; }
+    n_slots_ = n2;
+    victims_.clear(); vpos_ = 0;
+    fprintf(stderr, "[glm] expert cache resize %d → %d slots (mapped %.0f MiB)\n",
+            before, n_slots_, slot_buf_.mapped / 1048576.0);
+  }
+  return n_slots_;
+}
+
 int GlmExperts::grow_extra(size_t reserve) {
   if (!slots_vmm_ || lent_ || asleep_ || va_slots_ <= max_slots_) return 0;
   const int before = n_slots_;

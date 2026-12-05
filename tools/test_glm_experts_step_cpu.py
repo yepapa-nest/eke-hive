@@ -324,11 +324,11 @@ def build(td, name, code):
 def contracts(src):
     # keys leave the cache outside after_step / prefetch only here, and each of these drops the prefetch victim list — what lets
     #   after_step skip building it while every key is resident
-    for start in ('size_t GlmExperts::shrink_cache(', 'uint8_t* GlmExperts::lend_tail_slots(', 'size_t GlmExperts::sleep_release() {'):
+    for start in ('size_t GlmExperts::shrink_cache(', 'int GlmExperts::resize_vram(', 'uint8_t* GlmExperts::lend_tail_slots(', 'size_t GlmExperts::sleep_release() {'):
         body = slice_fn(src, start)
         assert 'victims_.clear()' in body and 'vpos_ = 0' in body, start + ' must clear the prefetch victim list'
     writers = [ln for ln in src.split('\n') if ('slot_of_[' in ln and '= -1' in ln)]
-    assert len(writers) == 5, 'a new place takes keys out of the cache (%d lines set slot_of_ to -1): check that it clears victims_ or runs in after_step / prefetch, then update this count' % len(writers)
+    assert len(writers) == 6, 'a new place takes keys out of the cache (%d lines set slot_of_ to -1): check that it clears victims_ or runs in after_step / prefetch, then update this count' % len(writers)
     pf = slice_fn(src, 'int GlmExperts::prefetch(')
     assert pf.index('if (slot_of_[key] >= 0) continue;') < pf.index('if (cand.empty()) return 0;') < pf.index('next_victim(li)'), 'prefetch must return before next_victim when every predicted key is resident'
     assert src.count('= next_victim(') == 1 and '= next_victim(li)' in pf, 'next_victim has a caller other than prefetch'

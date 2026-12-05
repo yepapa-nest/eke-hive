@@ -4920,6 +4920,57 @@ int main(int argc, char** argv) {
             fr / 1048576.0, offloaded, now_ms() - t0, t0 - drain_t0);
     for (const auto& w : done) ctl_reply(w.fd, rep);
   };
+  // Proactive idle KV reclaim (HIVE_IDLE_KV_RECLAIM_S): when idle (no active/sliced requests), offload long sessions
+  //   (>= HIVE_IDLE_KV_MIN_TOK, default 32768) that have been unused for at least this many seconds to host RAM and trim
+  //   their device KV back to base — prevents giant idle contexts from ballooning VRAM and squeezing co-resident GPU workloads.
+  const double idle_kv_reclaim_ms =
+      (getenv("HIVE_IDLE_KV_RECLAIM_S") && *getenv("HIVE_IDLE_KV_RECLAIM_S") ? std::max(0.0, atof(getenv("HIVE_IDLE_KV_RECLAIM_S"))) : 0.0) * 1000.0;
+  const size_t idle_kv_min_tok =
+      (getenv("HIVE_IDLE_KV_MIN_TOK") && *getenv("HIVE_IDLE_KV_MIN_TOK")) ? (size_t)std::max(0LL, atoll(getenv("HIVE_IDLE_KV_MIN_TOK"))) : 32768ull;
+  double last_idle_kv_sweep_ms = 0.0;
+  if (idle_kv_reclaim_ms > 0.0) {
+    fprintf(stderr, "[hived] idle KV reclaim on: idle >= %.0f s · min %zu tokens → host RAM\n",
+            idle_kv_reclaim_ms / 1000.0, idle_kv_min_tok);
+  }
+  auto reclaim_stale_idle_kv = [&] {
+    if constexpr (RtHasKvReclaim<std::remove_reference_t<decltype(rt)>>) {
+      if (idle_kv_reclaim_ms <= 0.0 || !active.empty() || !sliced.empty()) return;
+      const double tn = now_ms();
+      if (last_idle_kv_sweep_ms > 0.0 && tn - last_idle_kv_sweep_ms < 15000.0) return;
+      last_idle_kv_sweep_ms = tn;
+      int reclaimed = 0;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = sessions.begin(); it != sessions.end();) {
+          Session& V = it->second;
+          if (!V.seq || active_sids.count(it->first) || prefilling_sids.count(it->first) || admitting_sids.count(it->first) ||
+              !rt_kv_reclaimable(rt, *V.seq) || V.tokens.size() < idle_kv_min_tok || (tn - V.last_used) < idle_kv_reclaim_ms) {
+            ++it;
+            continue;
+          }
+          if (!V.tokens.empty() && !V.seq->broken && V.seq->pos == (int64_t)V.tokens.size()) {
+            V.live = std::make_shared<SeqImage>();
+            rt.save_image(*V.seq, *V.live, V.ckpt.get());
+            V.live_sig = V.img_sig;
+          }
+          rt_trim_seq(rt, *V.seq);
+          seq_pool.push_back(std::move(V.seq));
+          const std::string id = it->first;
+          archived[id] = std::move(V);
+          it = sessions.erase(it);
+          ++reclaimed;
+        }
+        if (reclaimed > 0) archive_trim("");
+      }
+      if (reclaimed > 0) {
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        fprintf(stderr, "[hived] idle KV reclaim: %d session(s) moved to host RAM (idle >= %.0f s · >= %zu tok · VRAM free %.0f MiB)\n",
+                reclaimed, idle_kv_reclaim_ms / 1000.0, idle_kv_min_tok, fr / 1048576.0);
+        publish_stats(true);
+      }
+    }
+  };
   // {"op":"flush"}: at the top of the engine loop no prefill is in progress (admit runs a request's chunks to the end), so only decoding
   //   requests can hold session state. With any of them running the request is refused ("not idle", like SGLang's /flush_cache refusal)
   //   instead of waiting — benchmark clients flush between runs, when nothing runs. Sessions keep their pooled device buffers; clearing
@@ -4999,6 +5050,10 @@ int main(int argc, char** argv) {
     if (todo.empty()) return;
     for (auto& c : todo) {
       if (c.kind == kCtlVram) {
+        if (!rt_supports_vram_resize<decltype(rt), Seq>(rt)) {
+          ctl_reply(c.fd, {{"error", "dynamic VRAM resize is not supported on this engine"}, {"state", power_name(power.load())}});
+          continue;
+        }
         if (power.load() == kPowerSleeping) {
           std::string why;
           const int got = rt_resize_vram_budget<decltype(rt), Seq>(rt, c.limit_bytes, c.reserve_bytes, &why);
@@ -5194,7 +5249,7 @@ int main(int argc, char** argv) {
         }
       }
     }
-    if (active.empty()) { rt.release_vision_if_idle(); continue; }
+    if (active.empty()) { rt.release_vision_if_idle(); reclaim_stale_idle_kv(); continue; }
     decode_step();
     rt.release_vision_if_idle();  // release the lazily loaded vision encoder between steps when idle (reclaims VRAM)
   }

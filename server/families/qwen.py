@@ -34,7 +34,8 @@ STOP_IDS: list[int] = []
 EOS_TEXTS: list[str] = []
 
 _TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
-_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>(.*?)</parameter>", re.S)
+# Lookahead ensures a literal `</parameter>` inside a parameter value (e.g. code/XML edits) does not truncate early (HF Qwen4 PR #72).
+_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>(.*?)</parameter>(?=\s*(?:<parameter=|$))", re.S)
 
 
 def init(tok, cfg: dict, ckpt: str | None = None) -> None:
