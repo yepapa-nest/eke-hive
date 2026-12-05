@@ -427,6 +427,7 @@ QwenModel::QwenModel(const std::string& dir, bool load_mtp, int gpu_layers) : cf
     fprintf(stderr, "[qwen] no MTP layer in the checkpoint — speculative decoding off\n");
   }
   make_dense8();
+  CUDA_CHECK(cudaDeviceSynchronize());
   if (mx8_ || f32_rounded_ || f32_kept_)
     fprintf(stderr, "[qwen] checkpoint formats: %d dense matrices kept as MXFP8 (e4m3 + ue8m0 / 32)%s · fp32 norms: %d kept fp32, %d rounded to bf16\n",
             mx8_, mx8_ ? " — decode GEMV and prefill read them as stored" : "", f32_kept_, f32_rounded_);

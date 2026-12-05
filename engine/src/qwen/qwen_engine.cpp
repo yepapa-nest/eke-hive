@@ -284,7 +284,8 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
       rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
       if (!rows.empty() && (int)rows.size() < c.vocab) {
         al(draft_rows_, rows.size() * 4);
-        CUDA_CHECK(cudaMemcpy(draft_rows_.p, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpyAsync(draft_rows_.p, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
         al(draft_idx_, 16 * 4);
         draft_n_ = (int)rows.size();
         fprintf(stderr, "[qwen] %s draft head: %d of %d tokens (%s)\n", dflash2_ ? "DFlash2" : "MTP", draft_n_, c.vocab, dv);
@@ -330,7 +331,7 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
     fprintf(stderr, "[qwen] hybrid placement: layers 0..%d on the GPU, %d..%d on the CPU (%.1f GiB host weights)\n", m_.gpu_layers() - 1,
             m_.gpu_layers(), c.n_layers - 1, tail_->host_bytes() / 1073741824.0);
   }
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  CUDA_CHECK(cudaDeviceSynchronize());
   {
     size_t fr = 0, tot = 0;
     CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
@@ -1141,7 +1142,8 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     std::vector<const uint8_t*> t(ex_->n_keys());
     for (int k = 0; k < ex_->n_keys(); ++k) t[k] = ex_->host_rec(k);
     host_tab_.alloc(t.size() * sizeof(void*));
-    CUDA_CHECK(cudaMemcpy(host_tab_.p, t.data(), t.size() * sizeof(void*), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyAsync(host_tab_.p, t.data(), t.size() * sizeof(void*), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
   }
   hyb_rows_ = R;
   route_rows_ = R;

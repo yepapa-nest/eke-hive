@@ -36,7 +36,7 @@ void require(bool ok, const std::string& message) {
 
 class Weights {
  public:
-  explicit Weights(const std::string& dir) {
+  Weights(const std::string& dir, cudaStream_t stream) : stream_(stream) {
     std::ifstream index(dir + "/model.safetensors.index.json");
     if (index) index_ = std::make_unique<Checkpoint>(dir);
     else single_ = std::make_unique<SafetensorsFile>(dir + "/model.safetensors");
@@ -46,11 +46,14 @@ class Weights {
     require(t && t->dtype == "BF16" && t->shape == std::vector<int64_t>(shape), "missing or invalid BF16 tensor " + name);
     require(t->nbytes == (size_t)t->numel() * sizeof(bf16), "invalid byte count for " + name);
     DevBuf b(t->nbytes);
-    CUDA_CHECK(cudaMemcpy(b.p, t->data, t->nbytes, cudaMemcpyHostToDevice));
+    // Queue H2D on the engine's non-blocking stream so subsequent fn_quant8 / D2D copies on stream_
+    // cannot race with a stream-0 pageable staging DMA under HIVE_SLEEP_VMM=1 (where devmem::alloc does not sync stream 0).
+    CUDA_CHECK(cudaMemcpyAsync(b.p, t->data, t->nbytes, cudaMemcpyHostToDevice, stream_));
     total += t->nbytes;
     return b;
   }
  private:
+  cudaStream_t stream_ = nullptr;
   std::unique_ptr<Checkpoint> index_;
   std::unique_ptr<SafetensorsFile> single_;
 };
@@ -193,7 +196,7 @@ QwenDFlash2::QwenDFlash2(const std::string& dir, cudaStream_t stream, int max_ch
   use_int8_ = !(qenv && strcmp(qenv, "0") == 0);
   const char* genv = getenv("HIVE_QWEN_DFLASH2_GRAPH");
   use_graph_ = !(genv && strcmp(genv, "0") == 0);
-  Weights w(dir);
+  Weights w(dir, stream_);
   auto load = [&](const std::string& n, std::initializer_list<int64_t> s) { return w.load(n, s, weight_bytes_); };
   auto make_mat = [&](DevBuf&& bf, int out, int in, bool keep_bf16) {
     DMat m;
@@ -262,6 +265,8 @@ QwenDFlash2::QwenDFlash2(const std::string& dir, cudaStream_t stream, int max_ch
   selector_projection_ = load_mat("candidate_selector.hidden_projection.weight", Rank, H, false);
   predecessor_ = load("candidate_selector.predecessor_codebook", {cfg_.vocab, Rank});
   successor_ = load("candidate_selector.successor_codebook", {cfg_.vocab, Rank});
+  // Complete all async H2D copies from Weights' mmap before w goes out of scope.
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
 
   context_rows_ = cfg_.window + cfg_.block;
   for (auto* b : {&context_, &context_norm_}) b->alloc((size_t)context_rows_ * H * 2);
