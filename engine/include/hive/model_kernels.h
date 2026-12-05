@@ -246,5 +246,10 @@ void scatter_rows_ptrs(const bf16* src, int M, int n, bf16* const* dst_ptrs, cud
 // ---- GPU sampler helpers: rowmax[m] = max_v logits · rowsum[m] = Σ_v exp((l−max)·inv_temp[m]) · vals[m,j] = logits[m, idx[m,j]] (-1 → -inf)
 void row_max_sumexp(const float* logits, int M, int V, const float* inv_temp, float* rowmax, float* rowsum, cudaStream_t st);
 void gather_vals(const float* logits, const int32_t* idx, int M, int NC, int V, float* vals, cudaStream_t st);
+// Multi-block split-V fused candidate extraction (argmax + row_max + row_sumexp + top-NC idx/val in ascending id order).
+// Sets *fallback_flag = 1 if any row has pathological/flat logits exceeding the fast compaction cap (caller falls back to topk_select_rows + gather_vals).
+size_t sample_cands_ws_bytes(int max_M);
+void sample_cands_fast(const float* logits, int M, int V, int NC, const float* inv_temp, bool argmax_only, void* ws, size_t ws_bytes,
+                       int32_t* out_argmax, float* out_max, float* out_sum, int32_t* out_idx, float* out_val, int32_t* fallback_flag, cudaStream_t st);
 
 }  // namespace hive::k

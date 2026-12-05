@@ -50,6 +50,7 @@ namespace hive::tmask {
 constexpr uint8_t kCtxKor = 1, kCtxEnd = 2, kCtxForeign = 3, kCtxGlue = 4, kCtxHan = 8, kCtxLatin = 16, kCtxOpen = 32, kCtxClose = 64, kCtxLine = 128;
 constexpr int kCtxLists = 3;   // 0 "kor" · 1 "glue" · 2 "eng"
 constexpr float kCtxMaxShift = 5.f;   // the measured operating point (2026-12-04, docs/qwen.md)
+constexpr float kCtxParaShift = 3.5f; // gentle paragraph-start shift against English drift inside Korean answers (2026-12-05)
 
 // Per-request state: whether the request asked for the filter and whether its next token lies inside a thinking span.
 struct State {
@@ -62,8 +63,14 @@ struct State {
   const uint8_t* cls = nullptr;
   int32_t n_cls = 0;
   float eng_cap = 0.f;
+  float para_cap = kCtxParaShift;   // shift cap at a fresh paragraph start after Korean prose (0 = off)
   bool kor = false;       // Korean context (the "kor" list)
   bool kor_eng = false;   // … and no ASCII letter or digit since the last Hangul syllable (the "glue" and "eng" lists)
+  bool kor_prompt = false; // the last user message holds Hangul ("mask_kor_prompt")
+  bool kor_seen = false;  // the answer itself has emitted at least one Hangul syllable
+  bool para_eng = false;  // fresh line start after Korean prose: gentle shift on glue/eng until the first ASCII letter/digit
+  bool para_kor = false;  // fresh line/quote start after Korean prose: keep single-ideograph/other-script shift active
+  bool in_code = false;   // inside a fenced code block (``` ... ```)
   bool foreign = false;   // a foreign passage has begun outside the Korean context
   bool foreign0 = false;  // … the answer begins in one (request "mask_foreign_start")
   uint8_t depth = 0, saved = 0;   // open brackets, and the context the outermost one was opened in (bit 0 kor · 1 kor_eng · 2 foreign)
@@ -71,26 +78,57 @@ struct State {
     if (!on) return;
     if (cls && t >= 0 && t < n_cls) {
       const uint8_t c = cls[t], e = c & 3;
+      const bool is_fence = (e == kCtxEnd) && (c & kCtxHan);
+      const bool is_quote = (e == kCtxEnd) && (c & kCtxGlue) && !is_fence;
+      const bool was_kor = kor || para_kor;
       if (c & kCtxLine) depth = 0;
-      if ((c & kCtxClose) && depth > 0 && --depth == 0) { kor = saved & 1; kor_eng = saved & 2; foreign = saved & 4; }
+      if ((c & kCtxClose) && depth > 0 && --depth == 0) { kor = saved & 1; kor_eng = saved & 2; foreign = saved & 4; para_eng = para_kor = false; }
       if (c & kCtxOpen) { if (depth == 0) saved = (uint8_t)((kor ? 1 : 0) | (kor_eng ? 2 : 0) | (foreign ? 4 : 0)); if (depth < 255) ++depth; }
-      if (e == kCtxKor) { kor = true; foreign = false; kor_eng = !(c & kCtxLatin); }
-      else {
-        if (e == kCtxEnd) kor = kor_eng = false;
-        else if (e == kCtxForeign) { kor = kor_eng = false; foreign = true; }
-        else if ((c & kCtxHan) && !kor) foreign = true;
-        if (c & kCtxLatin) kor_eng = false;
+      if (is_fence) {
+        in_code = !in_code;
+        kor = kor_eng = para_eng = para_kor = false;
+      } else if (e == kCtxKor) {
+        kor = true; kor_seen = true; foreign = false; para_eng = para_kor = false;
+        kor_eng = !(c & kCtxLatin);
+      } else if (is_quote) {
+        kor_eng = false;
+        if (c & kCtxLatin) para_eng = false;
+      } else {
+        if (e == kCtxEnd) {
+          kor = kor_eng = false;
+          if ((c & kCtxLine) && kor_prompt && kor_seen && was_kor && !foreign && !in_code && depth == 0) {
+            para_eng = true;
+            para_kor = true;
+          } else {
+            para_eng = para_kor = false;
+          }
+        } else if (e == kCtxForeign) {
+          kor = kor_eng = para_eng = para_kor = false; foreign = true;
+        } else if ((c & kCtxHan) && !kor && !para_kor) {
+          foreign = true;
+        }
+        if (c & kCtxLatin) { kor_eng = false; para_eng = false; }
       }
     }
-    if (in_think) { if (t == end) { in_think = false; kor = kor_eng = false; foreign = foreign0; depth = 0; } }   // the answer starts outside the context of the thinking text
+    if (in_think) { if (t == end) { in_think = false; kor = kor_eng = kor_seen = para_eng = para_kor = in_code = false; foreign = foreign0; depth = 0; } }   // the answer starts outside the context of the thinking text
     else if (start >= 0 && t == start) in_think = true;
   }
   bool active() const { return on && !in_think; }
   float row() const { return active() && !(foreign && std::isfinite(penalty)) ? penalty : 0.f; }   // the unconditional list's shift (0 = untouched)
   float ctx_shift(float cap = kCtxMaxShift) const { return penalty < cap ? penalty : cap; }
-  float row_kor() const { return active() && kor ? ctx_shift() : 0.f; }
-  float row_glue() const { return active() && kor_eng ? ctx_shift() : 0.f; }
-  float row_eng() const { return active() && kor_eng && eng_cap > 0.f ? ctx_shift(eng_cap) : 0.f; }
+  float row_kor() const { return active() && (kor || para_kor) ? ctx_shift() : 0.f; }
+  float row_glue() const {
+    if (!active()) return 0.f;
+    if (kor_eng) return ctx_shift();
+    if (para_eng && para_cap > 0.f) return ctx_shift(para_cap);
+    return 0.f;
+  }
+  float row_eng() const {
+    if (!active()) return 0.f;
+    if (kor_eng && eng_cap > 0.f) return ctx_shift(eng_cap);
+    if (para_eng && para_cap > 0.f && eng_cap > 0.f) return ctx_shift(para_cap < eng_cap ? para_cap : eng_cap);
+    return 0.f;
+  }
 };
 
 // Row shifts of a verify call: row 0 predicts the token after `inputs[0]` (already fed into s), row i the token after inputs[i] —

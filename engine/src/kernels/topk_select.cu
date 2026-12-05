@@ -82,23 +82,18 @@ __global__ void __launch_bounds__(TPK_THREADS) topk_select_kernel(const float* _
     }
   }
   const uint32_t thr = prefix;
-  // Collect: everything greater than the threshold (one full scan) + (k - count_gt) elements equal to it (in index order)
-  for (int t = tid; t < T; t += TPK_THREADS) {
-    uint32_t u = f2ord(kr[t]);
-    if (u > thr) { int p = atomicAdd(&cursor, 1); if (p < keff) sel[p] = t; }
-  }
-  __syncthreads();
-  const int count_gt = cursor;
-  __syncthreads();
-  // Gather the elements equal to the threshold in parallel (capped at EQ_CAP) and pick the want smallest indices — a sequential scan by one thread took 5 ms at T=200K
+  // Collect: elements strictly greater than the threshold + elements equal to it in ONE pass (avoids scanning T twice).
   __shared__ int eq_cursor;
   __shared__ int eqbuf[1024];
   if (tid == 0) eq_cursor = 0;
   __syncthreads();
   for (int t = tid; t < T; t += TPK_THREADS) {
-    if (f2ord(kr[t]) == thr) { int p = atomicAdd(&eq_cursor, 1); if (p < 1024) eqbuf[p] = t; }
+    uint32_t u = f2ord(kr[t]);
+    if (u > thr) { int p = atomicAdd(&cursor, 1); if (p < keff) sel[p] = t; }
+    else if (u == thr) { int p = atomicAdd(&eq_cursor, 1); if (p < 1024) eqbuf[p] = t; }
   }
   __syncthreads();
+  const int count_gt = cursor;
   if (tid == 0) {
     int want = keff - count_gt;
     int p = count_gt;

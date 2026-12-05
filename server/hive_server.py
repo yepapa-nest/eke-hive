@@ -452,6 +452,16 @@ def hanja_foreign_start(messages) -> bool:
     return False
 
 
+def hanja_korean_prompt(messages) -> bool:
+    """The last user message holds a Hangul syllable: enables gentle line-start continuation inside Korean prose (hive/token_mask.h)."""
+    for m in reversed(messages if isinstance(messages, list) else []):
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            text = c if isinstance(c, str) else " ".join(p.get("text", "") for p in c if isinstance(p, dict) and isinstance(p.get("text"), str)) if isinstance(c, list) else ""
+            return bool(_HANJA_HANGUL.search(text))
+    return False
+
+
 def hanja_filter_wanted(body: dict, headers) -> bool:
     return hanja_filter_mode(body, headers)[0] == "on"
 
@@ -1066,7 +1076,7 @@ class TemplateCache:
             return None
         eff_drop = thinking_mode == "thinking" and not has_tools
         last_u = self._last_user_idx(messages) if eff_drop else n
-        for P in range(n - 1, max(0, n - 12), -1):
+        for P in range(n - 1, max(0, n - 24), -1):
             if eff_drop and P > last_u:
                 continue
             prev, nxt = messages[P - 1], messages[P]
@@ -1131,7 +1141,7 @@ class TemplateCache:
         m0_sig = self._msg_sig(messages[0])
         t_sig = self._tools_sig(tools)
         eff_drop = thinking_mode == "thinking" and not has_tools
-        for P in range(n - 1, max(0, n - 12), -1):
+        for P in range(n - 1, max(0, n - 24), -1):
             key = (P, self._msg_sig(messages[P - 1]), m0_sig, t_sig, thinking_mode, effort, has_tools)
             with self.lock:
                 entry = self.entries.get(key)
@@ -1169,7 +1179,7 @@ class TemplateCache:
                 if n < 2:
                     return False
                 found = False
-                for P in range(min(cut, n - 1), max(0, n - 12), -1):
+                for P in range(min(cut, n - 1), max(0, n - 24), -1):
                     key = (P, self._msg_sig(messages[P - 1]), m0_sig, t_sig, thinking_mode, effort, has_tools)
                     entry = self.entries.get(key)
                     if entry is None:
@@ -2347,10 +2357,28 @@ RENDER_POOL = RenderPool()
 
 
 def render_probes_start(messages: list, prompt: str, jobs: list, tools, thinking_mode: str, effort):
-    """Hand every probe render of a request to RENDER_POOL — jobs = (cut, suffix) for encode_prompt(messages[:cut] + suffix) — when the
-    pool is usable and there is more than one. Skips the pool when TemplateCache can answer every probe inline (~0.2 ms each)."""
+    """Hand uncached probe renders of a request to RENDER_POOL — jobs = (cut, suffix) for encode_prompt(messages[:cut] + suffix).
+    Jobs that TemplateCache can answer inline (~0.2 ms each) are rendered immediately without pickling the whole conversation to memfd;
+    only the remaining misses go to RENDER_POOL when more than one remains."""
+    pre_out: list = [None] * len(jobs)
+    pre_done: list = [False] * len(jobs)
+    miss_idx: list = []
+    if jobs and encode_prompt is _ENCODE_PROMPT and TEMPLATE_CACHE.usable():
+        for i, (cut, suffix) in enumerate(jobs):
+            try:
+                probe_msgs = list(messages[:cut]) + suffix
+                got = TEMPLATE_CACHE.render(probe_msgs, tools, thinking_mode, effort, store=False)
+                if got is not None:
+                    pre_out[i] = _probe_result(got[0], got[1], prompt)
+                    pre_done[i] = True
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            miss_idx.append(i)
+    else:
+        miss_idx = list(range(len(jobs)))
     futs, fd = [], -1
-    if len(jobs) > 1 and RENDER_POOL.usable() and not TEMPLATE_CACHE.can_hit_jobs(messages, jobs, tools, thinking_mode, effort):
+    if len(miss_idx) > 1 and RENDER_POOL.usable():
         ex = RENDER_POOL.executor()
         try:
             if ex is not None:
@@ -2361,17 +2389,17 @@ def render_probes_start(messages: list, prompt: str, jobs: list, tools, thinking
                 while view:
                     view = view[os.write(fd, view):]
                 path, seq = f"/proc/{os.getpid()}/fd/{fd}", RENDER_POOL.next_seq()
-                futs = [ex.submit(_render_worker_task, path, seq, cut, suffix) for cut, suffix in jobs]
+                futs = [(idx, ex.submit(_render_worker_task, path, seq, jobs[idx][0], jobs[idx][1])) for idx in miss_idx]
         except Exception as e:  # noqa: BLE001 — e.g. a pool broken since the last request, unpicklable input
             RENDER_POOL.fail(f"submit: {type(e).__name__}")
             futs = []
-    return messages, prompt, jobs, tools, thinking_mode, effort, futs, fd
+    return messages, prompt, jobs, tools, thinking_mode, effort, futs, fd, pre_out, pre_done
 
 
 def render_probes_drop(pending) -> None:
     """A render_probes_start batch whose results are not needed: the workers still read the memfd, so wait for them before closing it."""
     futs, fd = pending[6], pending[7]
-    for f in futs:
+    for _, f in futs:
         try:
             f.result()
         except Exception as e:  # noqa: BLE001
@@ -2381,16 +2409,14 @@ def render_probes_drop(pending) -> None:
 
 
 def render_probes_finish(pending) -> list:
-    """The renders of a render_probes_start batch: per job a _probe_result tuple, or None where the render raised. Jobs the pool did not
-    return (no pool, pool off, a failure) render here one after the other, as before."""
-    messages, prompt, jobs, tools, thinking_mode, effort, futs, fd = pending
-    out: list = [None] * len(jobs)
-    done = [False] * len(jobs)
+    """The renders of a render_probes_start batch: per job a _probe_result tuple, or None where the render raised. Jobs already answered
+    inline by TemplateCache keep their results; remaining misses from the pool (or rendered inline on fallback) fill the rest."""
+    messages, prompt, jobs, tools, thinking_mode, effort, futs, fd, out, done = pending
     try:
-        for i, f in enumerate(futs):
+        for idx, f in futs:
             try:
-                out[i] = f.result()
-                done[i] = True
+                out[idx] = f.result()
+                done[idx] = True
             except Exception as e:  # noqa: BLE001 — the pool failed, not the render (a raising render comes back as None)
                 RENDER_POOL.fail(f"{type(e).__name__}")
         if futs:
@@ -4308,6 +4334,7 @@ async def chat(request: Request):
         ctx_off = _flag(body.get("hanja_context", kw_h.get("hanja_context"))) is False   # "hanja_context": false = the unconditional list only
         sampling.update({"token_mask": True, **({"mask_penalty": hanja_mode[1]} if math.isfinite(hanja_mode[1]) else {}),
                          **({"mask_context": False} if ctx_off else {}), **({"mask_foreign_start": True} if hanja_foreign_start(messages) else {}),
+                         **({"mask_kor_prompt": True} if hanja_korean_prompt(messages) else {}),
                          **({"mask_think_end": t_end, "mask_in_think": think_open_at_end(ids, t_start)} if t_end is not None else {}),
                          **({"mask_think_start": t_start} if t_start is not None else {})})
     allowed_names = allowed_tool_names(body, tools, messages)

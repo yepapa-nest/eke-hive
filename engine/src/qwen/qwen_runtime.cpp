@@ -195,9 +195,11 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   for (int i = 0; i < rows_cap_; ++i) cand_it_h_[i] = 1.f;
   cand_idx_h_ = pinned<int32_t>((size_t)rows_cap_ * NC); cand_val_h_ = pinned<float>((size_t)rows_cap_ * NC);
   cand_max_h_ = pinned<float>(rows_cap_); cand_sum_h_ = pinned<float>(rows_cap_); next_h_ = pinned<int32_t>(rows_cap_);
+  cand_fb_h_ = pinned<int32_t>(1);
   logits_pin_ = pinned<float>((size_t)rows_cap_ * model_.qm().cfg().vocab);
   cand_idx_.alloc((size_t)rows_cap_ * NC * 4); cand_val_.alloc((size_t)rows_cap_ * NC * 4);
   cand_max_.alloc((size_t)rows_cap_ * 4); cand_sum_.alloc((size_t)rows_cap_ * 4); next_d_.alloc((size_t)rows_cap_ * 4);
+  cand_ws_.alloc(k::sample_cands_ws_bytes(rows_cap_)); cand_fb_d_.alloc(sizeof(int32_t));
   // HIVE_LAYER_YIELD: hc-stream rows for the forwards run inside a yield while a chunked prefill keeps its rows in h_ — the largest of them
   //   is a short request hived admits there (below prefill_threshold rows) or a decode / verify step
   if (ly::parse_period(getenv("HIVE_LAYER_YIELD")) > 0) {
@@ -210,7 +212,7 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
 }
 
 Runtime::~Runtime() {
-  for (void* p : {(void*)cand_it_h_, (void*)cand_idx_h_, (void*)cand_val_h_, (void*)cand_max_h_, (void*)cand_sum_h_, (void*)next_h_, (void*)logits_pin_})
+  for (void* p : {(void*)cand_it_h_, (void*)cand_idx_h_, (void*)cand_val_h_, (void*)cand_max_h_, (void*)cand_sum_h_, (void*)next_h_, (void*)cand_fb_h_, (void*)logits_pin_})
     if (p) cudaFreeHost(p);
   if (ckpt_thr_.joinable()) {
     { std::lock_guard<std::mutex> lk(ckpt_mu_); ckpt_stop_ = true; }
@@ -253,17 +255,78 @@ void Runtime::reset_seq(Seq& s) const {
 //   the next admission's path when the pool evicts). Two pinned 16 MiB staging buffers: the DMA of chunk i+1 overlaps the host copy of chunk i.
 // host copy of a staging chunk on 4 threads (one thread ran ~8-10 GB/s incl. first-touch faults of the image buffers — a 64K prompt-end
 //   checkpoint is ~2 GB, copied while the request decodes)
-static void par_memcpy(void* dst, const void* src, size_t n) {
-  constexpr int kT = 4;
-  if (n < ((size_t)2 << 20)) { std::memcpy(dst, src, n); return; }
-  std::thread th[kT - 1];
-  const size_t part = (n / kT + 4095) / 4096 * 4096;
-  for (int t = 1; t < kT; ++t) {
-    const size_t o = std::min(n, part * t), e = std::min(n, part * (t + 1));
-    th[t - 1] = std::thread([=] { if (e > o) std::memcpy(static_cast<uint8_t*>(dst) + o, static_cast<const uint8_t*>(src) + o, e - o); });
+// Persistent worker pool (+ calling thread = up to 8 threads) for staged host copies: avoids spawning/joining OS threads per chunk.
+namespace {
+class CopyPool {
+ public:
+  static constexpr int kMaxT = 8;
+  void copy(void* dst, const void* src, size_t n) {
+    if (n < ((size_t)1 << 20)) { std::memcpy(dst, src, n); return; }
+    std::lock_guard<std::mutex> call_lk(call_mu_);
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!started_) {
+      started_ = true;
+      const int hw = (int)std::thread::hardware_concurrency();
+      nt_ = std::max(1, std::min(kMaxT, hw >= 16 ? 8 : (hw >= 8 ? 4 : 2)));
+      for (int t = 1; t < nt_; ++t) workers_[t - 1] = std::thread([this, t] { loop(t); });
+    }
+    if (nt_ <= 1) { lk.unlock(); std::memcpy(dst, src, n); return; }
+    dst_ = static_cast<uint8_t*>(dst);
+    src_ = static_cast<const uint8_t*>(src);
+    n_ = n;
+    part_ = (n / (size_t)nt_ + 4095) / 4096 * 4096;
+    rem_ = nt_ - 1;
+    ++gen_;
+    lk.unlock();
+    cv_.notify_all();
+    const size_t n0 = std::min(n, part_);
+    if (n0) std::memcpy(dst_, src_, n0);
+    lk.lock();
+    done_cv_.wait(lk, [&] { return rem_ == 0; });
   }
-  std::memcpy(dst, src, std::min(n, part));
-  for (auto& x : th) x.join();
+  ~CopyPool() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!started_) return;
+      stop_ = true;
+      ++gen_;
+    }
+    cv_.notify_all();
+    for (int i = 0; i < nt_ - 1; ++i) if (workers_[i].joinable()) workers_[i].join();
+  }
+ private:
+  void loop(int t) {
+    uint64_t seen = 0;
+    for (;;) {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] { return gen_ != seen; });
+      seen = gen_;
+      if (stop_) return;
+      uint8_t* dst = dst_;
+      const uint8_t* src = src_;
+      const size_t n = n_, part = part_;
+      lk.unlock();
+      const size_t o = std::min(n, part * (size_t)t), e = std::min(n, part * (size_t)(t + 1));
+      if (e > o) std::memcpy(dst + o, src + o, e - o);
+      lk.lock();
+      if (--rem_ == 0) done_cv_.notify_one();
+    }
+  }
+  std::mutex call_mu_, mu_;
+  std::condition_variable cv_, done_cv_;
+  std::thread workers_[kMaxT - 1];
+  int nt_ = 1;
+  bool started_ = false, stop_ = false;
+  uint64_t gen_ = 0;
+  uint8_t* dst_ = nullptr;
+  const uint8_t* src_ = nullptr;
+  size_t n_ = 0, part_ = 0;
+  int rem_ = 0;
+};
+}  // namespace
+static void par_memcpy(void* dst, const void* src, size_t n) {
+  static CopyPool pool;
+  pool.copy(dst, src, n);
 }
 void Runtime::stage_d2h(void* dst, const void* src, size_t n) const {
   constexpr size_t kChunk = (size_t)16 << 20;
@@ -283,18 +346,54 @@ void Runtime::stage_d2h(void* dst, const void* src, size_t n) const {
     par_memcpy(static_cast<uint8_t*>(dst) + off, stage_[c & 1], len);
   }
 }
-void Runtime::stage_h2d(void* dst, const void* src, size_t n) const {
+void Runtime::stage_h2d_begin() const {
   constexpr size_t kChunk = (size_t)16 << 20;
   if (!stage_[0]) for (int i = 0; i < 2; ++i) { CUDA_CHECK(cudaMallocHost(&stage_[i], kChunk)); CUDA_CHECK(cudaEventCreateWithFlags(&stage_ev_[i], cudaEventDisableTiming)); }
+  stage_slot_ = 0;
+  stage_used_ = 0;
+  stage_inflight_[0] = stage_inflight_[1] = false;
+}
+void Runtime::stage_h2d_push(void* dst, const void* src, size_t n) const {
+  constexpr size_t kChunk = (size_t)16 << 20;
   cudaStream_t st = eng_->stream();
-  for (size_t off = 0, c = 0; off < n; off += kChunk, ++c) {
-    const size_t len = std::min(kChunk, n - off);
-    if (c >= 2) CUDA_CHECK(cudaEventSynchronize(stage_ev_[c & 1]));   // the DMA that last read this buffer is done
-    par_memcpy(stage_[c & 1], static_cast<const uint8_t*>(src) + off, len);
-    CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + off, stage_[c & 1], len, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaEventRecord(stage_ev_[c & 1], st));
+  auto* d = static_cast<uint8_t*>(dst);
+  const auto* s = static_cast<const uint8_t*>(src);
+  while (n > 0) {
+    if (stage_used_ == 0 && stage_inflight_[stage_slot_]) {
+      CUDA_CHECK(cudaEventSynchronize(stage_ev_[stage_slot_]));
+      stage_inflight_[stage_slot_] = false;
+    }
+    const size_t room = kChunk - stage_used_;
+    const size_t take = std::min(n, room);
+    uint8_t* p = static_cast<uint8_t*>(stage_[stage_slot_]) + stage_used_;
+    par_memcpy(p, s, take);
+    CUDA_CHECK(cudaMemcpyAsync(d, p, take, cudaMemcpyHostToDevice, st));
+    d += take;
+    s += take;
+    n -= take;
+    stage_used_ += (take + 15) & ~size_t(15);
+    if (stage_used_ + 16 > kChunk) {
+      CUDA_CHECK(cudaEventRecord(stage_ev_[stage_slot_], st));
+      stage_inflight_[stage_slot_] = true;
+      stage_slot_ ^= 1;
+      stage_used_ = 0;
+    }
+  }
+}
+void Runtime::stage_h2d_end() const {
+  cudaStream_t st = eng_->stream();
+  if (stage_used_ > 0) {
+    CUDA_CHECK(cudaEventRecord(stage_ev_[stage_slot_], st));
+    stage_inflight_[stage_slot_] = true;
+    stage_used_ = 0;
   }
   CUDA_CHECK(cudaStreamSynchronize(st));
+  stage_inflight_[0] = stage_inflight_[1] = false;
+}
+void Runtime::stage_h2d(void* dst, const void* src, size_t n) const {
+  stage_h2d_begin();
+  stage_h2d_push(dst, src, n);
+  stage_h2d_end();
 }
 
 // device snapshot slot for a job's per-step buffers (2 slots; waits for a free one)
@@ -457,12 +556,13 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   if (img.fence) img.fence->wait();   // its copies finished
   s.ckpt_fence->wait();               // no copy still reads this sequence's rows (they are rewritten below)
   eng_->kv_reserve(s, std::min<int64_t>(s.cap, img.pos + QwenEngine::kKvSlack));
+  stage_h2d_begin();
   size_t k = 0;
   auto put = [&](void* p, size_t cap) {
     HIVE_CHECK(k < img.bufs.size() && img.bufs[k].size() <= cap, "qwen image layout mismatch");
     size_t off = 0;
     for (const auto& sg : img.bufs[k].segments) {
-      stage_h2d(static_cast<uint8_t*>(p) + off, sg.data.get(), sg.n);
+      stage_h2d_push(static_cast<uint8_t*>(p) + off, sg.data.get(), sg.n);
       off += sg.n;
     }
     ++k;
@@ -472,6 +572,7 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   put(s.rope.p, s.rope.mapped);
   for (AttnCache& a : s.attn) { put(a.k.p, a.k.mapped); put(a.v.p, a.v.mapped); put(a.ik.p, a.ik.mapped); put(a.gk.p, a.gk.mapped); }
   if (s.h_last.p) { put(s.mtp.k.p, s.mtp.k.mapped); put(s.mtp.v.p, s.mtp.v.mapped); put(s.mtp.ik.p, s.mtp.ik.mapped); put(s.mtp.gk.p, s.mtp.gk.mapped); put(s.h_last.p, s.h_last.n); }
+  stage_h2d_end();
   HIVE_CHECK(k == img.bufs.size(), "qwen image layout mismatch (count)");
   HIVE_CHECK(!s.tail == img.tail.empty(), "qwen image layout mismatch (CPU-tail state)");
   if (s.tail) s.tail->load_bytes(img.tail);
@@ -587,6 +688,7 @@ void Runtime::cache_line(int M, const GlmCacheStats& b, double t0) {
 const std::vector<int32_t>* Runtime::token_mask() const { return eng_->token_mask().empty() ? nullptr : &eng_->token_mask(); }
 const std::vector<uint8_t>* Runtime::token_ctx() const { return eng_->token_ctx().empty() ? nullptr : &eng_->token_ctx(); }
 float Runtime::token_eng_cap() const { return eng_->token_eng_cap(); }
+float Runtime::token_para_cap() const { return eng_->token_para_cap(); }
 void Runtime::arm_mask(int rows) {
   if (eng_->token_mask().empty()) { row_mask_.clear(); for (auto& v : row_ctx_) v.clear(); return; }
   const size_t n = (size_t)rows;
@@ -602,6 +704,29 @@ void Runtime::cands_dev(int M, bool argmax_only) {
   const int NC = opt_.sampler_cands, V = model_.qm().cfg().vocab;
   cudaStream_t st = eng_->stream();
   const float* lg = eng_->logits_dev();
+  static const bool fast = !(getenv("HIVE_CANDS_FAST") && strcmp(getenv("HIVE_CANDS_FAST"), "0") == 0);
+  if (fast && V >= 4096 && NC <= 2048 && M <= rows_cap_) {
+    k::sample_cands_fast(lg, M, V, NC, cand_it_d_, argmax_only_, cand_ws_.p, cand_ws_.n,
+                         next_d_.as<int32_t>(), cand_max_.as<float>(), cand_sum_.as<float>(),
+                         cand_idx_.as<int32_t>(), cand_val_.as<float>(), cand_fb_d_.as<int32_t>(), st);
+    CUDA_CHECK(cudaMemcpyAsync(next_h_, next_d_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
+    if (NC > 0 && !argmax_only_) {
+      CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, cand_idx_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaMemcpyAsync(cand_val_h_, cand_val_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaMemcpyAsync(cand_max_h_, cand_max_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaMemcpyAsync(cand_sum_h_, cand_sum_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaMemcpyAsync(cand_fb_h_, cand_fb_d_.p, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    if (NC > 0 && !argmax_only_ && *cand_fb_h_ != 0) {
+      k::topk_select_rows(lg, M, V, NC, V, cand_idx_.as<int32_t>(), NC, st);
+      k::gather_vals(lg, cand_idx_.as<int32_t>(), M, NC, V, cand_val_.as<float>(), st);
+      CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, cand_idx_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaMemcpyAsync(cand_val_h_, cand_val_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaStreamSynchronize(st));
+    }
+    return;
+  }
   k::argmax_rows(lg, M, V, next_d_.as<int32_t>(), st);
   CUDA_CHECK(cudaMemcpyAsync(next_h_, next_d_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
   if (NC > 0 && !argmax_only_) {
