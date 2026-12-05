@@ -1714,6 +1714,312 @@ void gather_vals(const float* logits, const int32_t* idx, int M, int NC, int V, 
   gather_vals_kernel<<<grid1d((size_t)M * NC), 256, 0, st>>>(logits, idx, M, NC, V, vals);
 }
 
+// ---- Multi-block split-V fused sampler candidate extraction ------------------------------------------------------------------------------
+namespace {
+constexpr int kScBlocks = 32;
+constexpr int kScHist = 512;   // bins 0..510 cover [mx - 31.875, mx] at 0.0625 width; bin 511 = overflow
+constexpr int kScCap = 4096;
+
+struct ScLayout {
+  size_t off_pval, off_pid, off_psum, off_phist, off_bidx, off_bval, off_cut, off_cnt, total;
+};
+static inline ScLayout sc_layout(int max_M) {
+  auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
+  ScLayout L{};
+  size_t p = 0;
+  L.off_pval = p; p = al(p + (size_t)max_M * kScBlocks * sizeof(float));
+  L.off_pid = p; p = al(p + (size_t)max_M * kScBlocks * sizeof(int32_t));
+  L.off_psum = p; p = al(p + (size_t)max_M * kScBlocks * sizeof(float));
+  L.off_phist = p; p = al(p + (size_t)max_M * kScBlocks * kScHist * sizeof(int32_t));
+  L.off_bidx = p; p = al(p + (size_t)max_M * kScCap * sizeof(int32_t));
+  L.off_bval = p; p = al(p + (size_t)max_M * kScCap * sizeof(float));
+  L.off_cut = p; p = al(p + (size_t)max_M * sizeof(int32_t));
+  L.off_cnt = p; p = al(p + (size_t)max_M * sizeof(int32_t));
+  L.total = p;
+  return L;
+}
+
+__device__ inline int sc_bin_of(float mx, float x) {
+  float d = mx - x;
+  return (d <= 0.f) ? 0 : (d < 31.9375f ? (int)(d * 16.f) : (kScHist - 1));
+}
+
+__global__ void __launch_bounds__(256) sc_argmax_part_kernel(const float* __restrict__ logits, int V, float* __restrict__ part_val,
+                                                             int32_t* __restrict__ part_id) {
+  const int b = blockIdx.x, m = blockIdx.y, tid = threadIdx.x;
+  const int v0 = (int)(((int64_t)V * b) / kScBlocks);
+  const int v1 = (int)(((int64_t)V * (b + 1)) / kScBlocks);
+  const float* row = logits + (size_t)m * V;
+  float best = -INFINITY;
+  int besti = v0 < v1 ? v0 : 0;
+  auto upd = [&](float x, int idx) {
+    if (x > best || (x == best && idx < besti)) { best = x; besti = idx; }
+  };
+  const int a0 = (v0 + 3) & ~3;
+  const int a1 = v1 & ~3;
+  if (a0 < a1 && (((uintptr_t)(row + a0)) & 15u) == 0u) {
+    for (int v = v0 + tid; v < a0; v += 256) upd(row[v], v);
+    const float4* r4 = reinterpret_cast<const float4*>(row + a0);
+    const int n4 = (a1 - a0) >> 2;
+    for (int i = tid; i < n4; i += 256) {
+      float4 q = r4[i];
+      const int v = a0 + (i << 2);
+      upd(q.x, v); upd(q.y, v + 1); upd(q.z, v + 2); upd(q.w, v + 3);
+    }
+    for (int v = a1 + tid; v < v1; v += 256) upd(row[v], v);
+  } else {
+    for (int v = v0 + tid; v < v1; v += 256) upd(row[v], v);
+  }
+  // Warp reduction
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = __shfl_down_sync(0xffffffffu, best, off);
+    int oi = __shfl_down_sync(0xffffffffu, besti, off);
+    if (ov > best || (ov == best && oi < besti)) { best = ov; besti = oi; }
+  }
+  __shared__ float sv[8];
+  __shared__ int si[8];
+  if ((tid & 31) == 0) { sv[tid >> 5] = best; si[tid >> 5] = besti; }
+  __syncthreads();
+  if (tid < 8) {
+    best = sv[tid]; besti = si[tid];
+    for (int off = 4; off > 0; off >>= 1) {
+      float ov = __shfl_down_sync(0xffu, best, off);
+      int oi = __shfl_down_sync(0xffu, besti, off);
+      if (ov > best || (ov == best && oi < besti)) { best = ov; besti = oi; }
+    }
+    if (tid == 0) { part_val[m * kScBlocks + b] = best; part_id[m * kScBlocks + b] = besti; }
+  }
+}
+
+__global__ void __launch_bounds__(32) sc_argmax_final_kernel(const float* __restrict__ part_val, const int32_t* __restrict__ part_id,
+                                                             int32_t* __restrict__ out_argmax, float* __restrict__ out_max) {
+  const int m = blockIdx.x, lane = threadIdx.x;
+  float best = part_val[m * kScBlocks + lane];
+  int besti = part_id[m * kScBlocks + lane];
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = __shfl_down_sync(0xffffffffu, best, off);
+    int oi = __shfl_down_sync(0xffffffffu, besti, off);
+    if (ov > best || (ov == best && oi < besti)) { best = ov; besti = oi; }
+  }
+  if (lane == 0) {
+    out_argmax[m] = besti;
+    if (out_max) out_max[m] = best;
+  }
+}
+
+__global__ void __launch_bounds__(256) sc_sumexp_hist_part_kernel(const float* __restrict__ logits, int V, const float* __restrict__ rowmax,
+                                                                  const float* __restrict__ inv_temp, float* __restrict__ part_sum,
+                                                                  int32_t* __restrict__ part_hist) {
+  const int b = blockIdx.x, m = blockIdx.y, tid = threadIdx.x;
+  const int v0 = (int)(((int64_t)V * b) / kScBlocks);
+  const int v1 = (int)(((int64_t)V * (b + 1)) / kScBlocks);
+  const float* row = logits + (size_t)m * V;
+  const float mx = rowmax[m];
+  const float it = inv_temp[m];
+  __shared__ int sh[kScHist];
+  for (int i = tid; i < kScHist; i += 256) sh[i] = 0;
+  __syncthreads();
+  float s = 0.f;
+  auto proc = [&](float x) {
+    s += expf((x - mx) * it);
+    if (x == x && x > -INFINITY) atomicAdd(&sh[sc_bin_of(mx, x)], 1);
+  };
+  const int a0 = (v0 + 3) & ~3;
+  const int a1 = v1 & ~3;
+  if (a0 < a1 && (((uintptr_t)(row + a0)) & 15u) == 0u) {
+    for (int v = v0 + tid; v < a0; v += 256) proc(row[v]);
+    const float4* r4 = reinterpret_cast<const float4*>(row + a0);
+    const int n4 = (a1 - a0) >> 2;
+    for (int i = tid; i < n4; i += 256) {
+      float4 q = r4[i];
+      proc(q.x); proc(q.y); proc(q.z); proc(q.w);
+    }
+    for (int v = a1 + tid; v < v1; v += 256) proc(row[v]);
+  } else {
+    for (int v = v0 + tid; v < v1; v += 256) proc(row[v]);
+  }
+  __shared__ float ssum[8];
+  s = warp_sum(s);
+  if ((tid & 31) == 0) ssum[tid >> 5] = s;
+  __syncthreads();
+  if (tid == 0) {
+    float tot = 0.f;
+    for (int w = 0; w < 8; ++w) tot += ssum[w];
+    part_sum[m * kScBlocks + b] = tot;
+  }
+  int32_t* ph = part_hist + ((size_t)m * kScBlocks + b) * kScHist;
+  for (int i = tid; i < kScHist; i += 256) ph[i] = sh[i];
+}
+
+__global__ void __launch_bounds__(256) sc_sumexp_hist_final_kernel(const float* __restrict__ part_sum, const int32_t* __restrict__ part_hist,
+                                                                   const float* __restrict__ rowmax, int NC, float* __restrict__ out_sum,
+                                                                   int32_t* __restrict__ row_cut, int32_t* __restrict__ row_cnt,
+                                                                   int32_t* __restrict__ fallback_flag) {
+  const int m = blockIdx.x, tid = threadIdx.x;
+  __shared__ int tot[kScHist];
+  for (int bin = tid; bin < kScHist; bin += 256) {
+    int c = 0;
+    const int32_t* base = part_hist + (size_t)m * kScBlocks * kScHist + bin;
+    for (int b = 0; b < kScBlocks; ++b) c += base[(size_t)b * kScHist];
+    tot[bin] = c;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float s = 0.f;
+    for (int b = 0; b < kScBlocks; ++b) s += part_sum[m * kScBlocks + b];
+    out_sum[m] = s;
+    row_cnt[m] = 0;
+    const float mx = rowmax[m];
+    if (!(mx == mx) || mx == -INFINITY) {
+      row_cut[m] = -1;
+      atomicExch(fallback_flag, 1);
+      return;
+    }
+    int cum = 0, cut = -1;
+    for (int bin = 0; bin < kScHist - 1; ++bin) {
+      cum += tot[bin];
+      if (cum >= NC) { cut = bin; break; }
+    }
+    if (cut >= 0 && cum <= kScCap) {
+      row_cut[m] = cut;
+    } else {
+      row_cut[m] = -1;
+      atomicExch(fallback_flag, 1);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) sc_gather_part_kernel(const float* __restrict__ logits, int V, const float* __restrict__ rowmax,
+                                                             const int32_t* __restrict__ row_cut, int32_t* __restrict__ row_cnt,
+                                                             int32_t* __restrict__ buf_idx, float* __restrict__ buf_val) {
+  const int b = blockIdx.x, m = blockIdx.y, tid = threadIdx.x;
+  const int cut = row_cut[m];
+  if (cut < 0) return;
+  const float mx = rowmax[m];
+  const int v0 = (int)(((int64_t)V * b) / kScBlocks);
+  const int v1 = (int)(((int64_t)V * (b + 1)) / kScBlocks);
+  const float* row = logits + (size_t)m * V;
+  int32_t* bi = buf_idx + (size_t)m * kScCap;
+  float* bv = buf_val + (size_t)m * kScCap;
+  auto emit = [&](float x, int v) {
+    if (x == x && x > -INFINITY && sc_bin_of(mx, x) <= cut) {
+      int p = atomicAdd(&row_cnt[m], 1);
+      if (p < kScCap) { bi[p] = v; bv[p] = x; }
+    }
+  };
+  const int a0 = (v0 + 3) & ~3;
+  const int a1 = v1 & ~3;
+  if (a0 < a1 && (((uintptr_t)(row + a0)) & 15u) == 0u) {
+    for (int v = v0 + tid; v < a0; v += 256) emit(row[v], v);
+    const float4* r4 = reinterpret_cast<const float4*>(row + a0);
+    const int n4 = (a1 - a0) >> 2;
+    for (int i = tid; i < n4; i += 256) {
+      float4 q = r4[i];
+      const int v = a0 + (i << 2);
+      emit(q.x, v); emit(q.y, v + 1); emit(q.z, v + 2); emit(q.w, v + 3);
+    }
+    for (int v = a1 + tid; v < v1; v += 256) emit(row[v], v);
+  } else {
+    for (int v = v0 + tid; v < v1; v += 256) emit(row[v], v);
+  }
+}
+
+__global__ void __launch_bounds__(512) sc_select_final_kernel(const int32_t* __restrict__ row_cut, const int32_t* __restrict__ row_cnt,
+                                                              const int32_t* __restrict__ buf_idx, const float* __restrict__ buf_val, int NC,
+                                                              int32_t* __restrict__ out_idx, float* __restrict__ out_val,
+                                                              int32_t* __restrict__ fallback_flag) {
+  const int m = blockIdx.x, tid = threadIdx.x;
+  if (row_cut[m] < 0) return;
+  const int n = row_cnt[m];
+  if (n < NC || n > kScCap) {
+    if (tid == 0) atomicExch(fallback_flag, 1);
+    return;
+  }
+  __shared__ float sval[kScCap];
+  __shared__ int32_t sidx[kScCap];
+  int N2 = 1;
+  while (N2 < n) N2 <<= 1;
+  const int32_t* bi = buf_idx + (size_t)m * kScCap;
+  const float* bv = buf_val + (size_t)m * kScCap;
+  for (int i = tid; i < N2; i += 512) {
+    if (i < n) { sval[i] = bv[i]; sidx[i] = bi[i]; }
+    else { sval[i] = -INFINITY; sidx[i] = 0x7FFFFFFF; }
+  }
+  __syncthreads();
+  // Bitonic sort by (val DESC, idx ASC)
+  for (int size = 2; size <= N2; size <<= 1) {
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      for (int i = tid; i < N2; i += 512) {
+        int j = i ^ stride;
+        if (j > i) {
+          bool up = ((i & size) == 0);
+          float va = sval[i], vb = sval[j];
+          int32_t ia = sidx[i], ib = sidx[j];
+          bool a_better = (va > vb) || (va == vb && ia < ib);
+          if (a_better != up) { sval[i] = vb; sval[j] = va; sidx[i] = ib; sidx[j] = ia; }
+        }
+      }
+      __syncthreads();
+    }
+  }
+  // Keep top NC, sort by idx ASC
+  int K2 = 1;
+  while (K2 < NC) K2 <<= 1;
+  for (int i = tid; i < K2; i += 512) {
+    if (i >= NC) { sval[i] = -INFINITY; sidx[i] = 0x7FFFFFFF; }
+  }
+  __syncthreads();
+  for (int size = 2; size <= K2; size <<= 1) {
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      for (int i = tid; i < K2; i += 512) {
+        int j = i ^ stride;
+        if (j > i) {
+          bool up = ((i & size) == 0);
+          int32_t ia = sidx[i], ib = sidx[j];
+          if ((ia > ib) == up) {
+            float va = sval[i]; sval[i] = sval[j]; sval[j] = va;
+            sidx[i] = ib; sidx[j] = ia;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+  int32_t* oi = out_idx + (size_t)m * NC;
+  float* ov = out_val + (size_t)m * NC;
+  for (int i = tid; i < NC; i += 512) {
+    const int32_t id = sidx[i];
+    oi[i] = (id == 0x7FFFFFFF) ? -1 : id;
+    ov[i] = (id == 0x7FFFFFFF) ? -INFINITY : sval[i];
+  }
+}
+}  // namespace
+
+size_t sample_cands_ws_bytes(int max_M) { return sc_layout(std::max(max_M, 1)).total; }
+
+void sample_cands_fast(const float* logits, int M, int V, int NC, const float* inv_temp, bool argmax_only, void* ws, size_t ws_bytes,
+                       int32_t* out_argmax, float* out_max, float* out_sum, int32_t* out_idx, float* out_val, int32_t* fallback_flag, cudaStream_t st) {
+  const ScLayout L = sc_layout(M);
+  HIVE_CHECK(L.total <= ws_bytes, "sample_cands_fast workspace too small");
+  uint8_t* base = static_cast<uint8_t*>(ws);
+  auto* part_val = reinterpret_cast<float*>(base + L.off_pval);
+  auto* part_id = reinterpret_cast<int32_t*>(base + L.off_pid);
+  auto* part_sum = reinterpret_cast<float*>(base + L.off_psum);
+  auto* part_hist = reinterpret_cast<int32_t*>(base + L.off_phist);
+  auto* buf_idx = reinterpret_cast<int32_t*>(base + L.off_bidx);
+  auto* buf_val = reinterpret_cast<float*>(base + L.off_bval);
+  auto* row_cut = reinterpret_cast<int32_t*>(base + L.off_cut);
+  auto* row_cnt = reinterpret_cast<int32_t*>(base + L.off_cnt);
+  sc_argmax_part_kernel<<<dim3(kScBlocks, M), 256, 0, st>>>(logits, V, part_val, part_id);
+  sc_argmax_final_kernel<<<M, 32, 0, st>>>(part_val, part_id, out_argmax, argmax_only ? nullptr : out_max);
+  if (argmax_only || NC <= 0) return;
+  CUDA_CHECK(cudaMemsetAsync(fallback_flag, 0, sizeof(int32_t), st));
+  sc_sumexp_hist_part_kernel<<<dim3(kScBlocks, M), 256, 0, st>>>(logits, V, out_max, inv_temp, part_sum, part_hist);
+  sc_sumexp_hist_final_kernel<<<M, 256, 0, st>>>(part_sum, part_hist, out_max, NC, out_sum, row_cut, row_cnt, fallback_flag);
+  sc_gather_part_kernel<<<dim3(kScBlocks, M), 256, 0, st>>>(logits, V, out_max, row_cut, row_cnt, buf_idx, buf_val);
+  sc_select_final_kernel<<<M, 512, 0, st>>>(row_cut, row_cnt, buf_idx, buf_val, NC, out_idx, out_val, fallback_flag);
+}
+
 void hc_mean_rows(const bf16* h, int hc, int dim, int row0, int n, bf16* dst, int dst_stride, int col_off, cudaStream_t st) {
   if (n <= 0) return;
   hc_mean_rows_kernel<<<grid1d((size_t)n * dim), 256, 0, st>>>(h, hc, dim, row0, n, dst, dst_stride, col_off);

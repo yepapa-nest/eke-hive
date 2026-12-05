@@ -18,30 +18,46 @@ def load(prefix, base, eng=True):
     return dict(A=ld(base), K=ld(prefix + ".kor.bin"), G=ld(prefix + ".glue.bin"), E=ld(prefix + ".eng.bin") if eng else set(), C=open(prefix + ".ctx.bin", "rb").read())
 
 
-def replay(L, ids, foreign0=False):
+def replay(L, ids, foreign0=False, kor_prompt=False):
     A, K, G, E, C = L["A"], L["K"], L["G"], L["E"], L["C"]
-    kor = ke = False; fo = foreign0; depth = 0; saved = (False, False, False); tags = []
+    kor = ke = kseen = peng = pkor = in_code = False; fo = foreign0; depth = 0; saved = (False, False, False); tags = []
     for t in ids:
         if t in A: tag = "A" if not fo else "a:foreign-passage"
-        elif t in K: tag = "K" if kor else "k:not-korean-context"
-        elif t in E: tag = "E" if ke else "e:after-letter-or-digit"
-        elif t in G: tag = "G" if ke else "g:after-letter-or-digit"
+        elif t in K: tag = "K" if (kor or pkor) else "k:not-korean-context"
+        elif t in E: tag = "E" if (ke or peng) else "e:after-letter-or-digit"
+        elif t in G: tag = "G" if (ke or peng) else "g:after-letter-or-digit"
         else: tag = "-:unlisted"
         tags.append(tag)
         c = C[t]; e = c & 3
+        is_fence = (e == 2) and bool(c & 8)
+        is_quote = (e == 2) and bool(c & 4) and not is_fence
+        was_kor = kor or pkor
         if c & 128: depth = 0
         if c & 64 and depth > 0:
             depth -= 1
-            if depth == 0: kor, ke, fo = saved
+            if depth == 0: kor, ke, fo = saved; peng = pkor = False
         if c & 32:
             if depth == 0: saved = (kor, ke, fo)
             depth += 1
-        if e == 1: kor = True; fo = False; ke = not (c & 16)
+        if is_fence:
+            in_code = not in_code; kor = ke = peng = pkor = False
+        elif e == 1:
+            kor = True; kseen = True; fo = False; peng = pkor = False; ke = not (c & 16)
+        elif is_quote:
+            ke = False
+            if c & 16: peng = False
         else:
-            if e == 2: kor = ke = False
-            elif e == 3: kor = ke = False; fo = True
-            elif (c & 8) and not kor: fo = True
-            if c & 16: ke = False
+            if e == 2:
+                kor = ke = False
+                if (c & 128) and kor_prompt and kseen and was_kor and not fo and not in_code and depth == 0:
+                    peng = pkor = True
+                else:
+                    peng = pkor = False
+            elif e == 3:
+                kor = ke = peng = pkor = False; fo = True
+            elif (c & 8) and not kor and not pkor:
+                fo = True
+            if c & 16: ke = peng = False
     return tags
 
 

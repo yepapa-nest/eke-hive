@@ -110,6 +110,7 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
       if (FILE* f = fopen(cx, "rb")) { ctx_host_.assign((size_t)c.vocab, 0); const size_t got = fread(ctx_host_.data(), 1, ctx_host_.size(), f); fclose(f); if (got == 0) ctx_host_.clear(); }
       static const char* const envs[3] = {"HIVE_QWEN_TOKEN_MASK_KOR", "HIVE_QWEN_TOKEN_MASK_GLUE", "HIVE_QWEN_TOKEN_MASK_ENG"};
       if (const char* e = getenv("HIVE_QWEN_TOKEN_ENG_SHIFT"); e && *e) { const float v = (float)atof(e); eng_cap_ = v > 0.f && std::isfinite(v) ? v : 0.f; }
+      if (const char* e = getenv("HIVE_QWEN_TOKEN_PARA_SHIFT"); e && *e) { const float v = (float)atof(e); para_cap_ = v > 0.f && std::isfinite(v) ? v : 0.f; }
       for (int k = 0; k < 3 && !ctx_host_.empty(); ++k) {
         const char* fn = getenv(envs[k]);
         if (!(fn && *fn && strcmp(fn, "0") != 0)) continue;

@@ -177,6 +177,34 @@ int main() {
       f1.feed(0); f1.feed(9); EXPECT(f1.active() && f1.foreign && !f1.kor && f1.row() == 0.f, "foreign start: restored at </think> whatever the thinking text was");
       tmask::State f2 = f0; f2.penalty = INFINITY; f2.kor = false; f2.foreign = true; EXPECT(std::isinf(f2.row()), "foreign start: Δ = ∞ stays a removal");
     }
+    // Korean-prompt paragraph continuation, dialogue quotes, and fenced code blocks (2026-12-05)
+    {
+      // tokens: 0 Hangul (1|4) · 1 "\n\n" (2|128) · 2 "The" (16) · 3 '"' (2|4=6) · 4 "```" (2|8=10) · 5 ":" (2) · 6 "啥" (8) · 7 "...." (0)
+      const uint8_t pb[8] = {1 | 4, 2 | 128, 16, 2 | 4, 2 | 8, 2, 8, 0};
+      tmask::State p; p.on = true; p.penalty = 5.f; p.cls = pb; p.n_cls = 8; p.eng_cap = 5.f; p.para_cap = 3.5f; p.kor_prompt = true;
+      p.feed(0); p.feed(1);
+      EXPECT(p.para_eng && p.para_kor && p.row_glue() == 3.5f && p.row_eng() == 3.5f && p.row_kor() == 5.f, "para: fresh line after Korean prose shifts glue/eng/kor");
+      p.feed(2);
+      EXPECT(!p.para_eng && p.row_glue() == 0.f && p.row_eng() == 0.f, "para: first ASCII word turns off para_eng");
+      // dialogue quote keeps kor/para_kor across newline
+      p.feed(0); p.feed(3); EXPECT(p.kor && !p.kor_eng && p.row_kor() == 5.f && p.row_glue() == 0.f, "quote: keeps kor for ideographs, drops kor_eng");
+      p.feed(1); p.feed(3); p.feed(7);
+      EXPECT(p.para_kor && p.row_kor() == 5.f, "quote: ideograph at start of dialogue after newline stays shifted");
+      // fenced code block suppresses paragraph shift
+      p.feed(0); p.feed(1); p.feed(4); p.feed(1);
+      EXPECT(p.in_code && !p.para_eng && !p.para_kor && p.row_glue() == 0.f && p.row_kor() == 0.f, "fence: code block suppresses para shift");
+      p.feed(4); EXPECT(!p.in_code, "fence: closing fence exits code block");
+      // colon before newline disables para continuation
+      p.feed(0); p.feed(5); p.feed(1);
+      EXPECT(!p.para_eng && !p.para_kor, "colon: hard reset before newline disables para continuation");
+      // verify_flags_ctx matches sequential feed
+      tmask::State pv; pv.on = true; pv.penalty = 5.f; pv.cls = pb; pv.n_cls = 8; pv.eng_cap = 5.f; pv.para_cap = 3.5f; pv.kor_prompt = true; pv.feed(0);
+      const int32_t pin[5] = {0, 1, 3, 7, 2};
+      std::vector<float> pa, pc[tmask::kCtxLists]; tmask::verify_flags(pv, pin, 5, pa); tmask::verify_flags_ctx(pv, pin, 5, pc);
+      tmask::State pq = pv; bool pok = true;
+      for (int i = 0; i < 5; ++i) { if (i > 0) pq.feed(pin[i]); pok = pok && pq.row() == pa[i] && pq.row_kor() == pc[0][i] && pq.row_glue() == pc[1][i] && pq.row_eng() == pc[2][i]; }
+      EXPECT(pok, "para: verify_flags_ctx == sequential feed");
+    }
     printf("token_mask context lists: state and verify rows ok\n");
   }
   if (fails) { fprintf(stderr, "test_token_mask_cpu: %d failure(s)\n", fails); return 1; }

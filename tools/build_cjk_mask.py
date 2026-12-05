@@ -94,11 +94,14 @@ def context_class(text: str, han_lead: bool = False) -> int:
     """hive/token_mask.h class byte of a token (han_lead: the token ends in the lead byte of an ideograph — text is its complete part).
     bits 0–1: 1 the token leaves the output in Korean context (a Hangul syllable, and nothing after it that ends the context) · 2 it
     ends the context (RESET) · 3 it ends the context and begins a foreign passage (kana, a letter of another script, an ideograph after a
-    RESET) · 0 it keeps the state; bit 2 (4): its last character is a Hangul syllable; bit 3 (8): it holds an ideograph and nothing else
-    that decides (keeps a Korean context, begins a foreign passage outside one); bit 4 (16): a Latin letter or a digit after its last Hangul;
-    bit 5 (32): it opens a bracket that it does not close; bit 6 (64): it closes a bracket it did not open — the engine then restores the
-    context the bracket was opened in, so only the characters after the closing bracket count; bit 7 (128): it holds a line break."""
+    RESET) · 0 it keeps the state; bit 2 (4): its last character is a Hangul syllable (when st==1), or straight double-quote end (when st==2);
+    bit 3 (8): it holds an ideograph and nothing else that decides (when st==0), or toggles a ``` code fence (when st==2); bit 4 (16): a
+    Latin letter or a digit after its last Hangul; bit 5 (32): it opens a bracket that it does not close; bit 6 (64): it closes a bracket
+    it did not open — the engine then restores the context the bracket was opened in, so only the characters after the closing bracket count;
+    bit 7 (128): it holds a line break."""
     st, han, latin, depth, close, line = 0, False, False, 0, False, False
+    fence = "```" in text
+    quote_only = False
     for c in list(text) + (["\u4e00"] if han_lead else []):
         if c == "\ufffd":
             continue
@@ -108,26 +111,32 @@ def context_class(text: str, han_lead: bool = False) -> int:
             if depth > 0:
                 depth -= 1   # a pair inside the token: what it held stays decided as scanned (rare; "(a)" style pieces)
             else:
-                close, st, han, latin = True, 0, False, False
+                close, st, han, latin, quote_only = True, 0, False, False, False
             continue
         if c in OPENERS:
             depth += 1
         if is_hangul(c):
-            st, latin = 1, False
+            st, latin, quote_only = 1, False, False
         elif _in(c, KANA) or other_script(c):
-            st = 3
+            st, quote_only = 3, False
         elif _in(c, HAN):
             if st == 2:
-                st = 3
+                st, quote_only = 3, False
             elif st == 0:
                 han = True
         elif c in RESET:
             if st != 3:
-                st = 2
+                if c == '"' and not line and st != 2:
+                    st, quote_only = 2, True
+                else:
+                    st, quote_only = 2, False
         elif is_latin(c) or (c.isascii() and c.isdigit()):
             latin = True
-    return (st | (4 if text and is_hangul(text[-1]) and not han_lead else 0) | (8 if st == 0 and han else 0) | (16 if latin else 0)
-            | (32 if depth > 0 else 0) | (64 if close else 0) | (128 if line else 0))
+    if fence:
+        return (2 | 8 | (16 if latin else 0) | (128 if line else 0))
+    b2 = 4 if ((st == 1 and text and is_hangul(text[-1]) and not han_lead) or (st == 2 and quote_only)) else 0
+    b3 = 8 if (st == 0 and han) else 0
+    return (st | b2 | b3 | (16 if latin else 0) | (32 if depth > 0 else 0) | (64 if close else 0) | (128 if line else 0))
 
 
 # file extensions and domain suffixes written right after a name ("보고서.pdf", "naver.com"): not English words glued into a sentence
@@ -178,13 +187,14 @@ lots yes yeah okay sure""".split())
 ENG_SUFFIX_ADV = ("ally", "ably", "ibly", "ously", "ively", "ently", "antly", "ingly", "edly")
 ENG_SUFFIX = ("tion", "sion", "ment", "ness", "ful", "less", "ous", "ive", "able", "ible", "ity", "ance", "ence", "ing")
 ENG_NAMES = {"beijing", "nanjing", "chongqing", "sterling", "fleming", "browning", "hawking", "darjeeling", "kipling", "pershing", "spalding",
-             "wyoming", "reading", "manning", "harding", "downing", "keating", "activision", "progressive", "renaissance", "perseverance"}
+             "wyoming", "reading", "manning", "harding", "downing", "keating", "activision", "progressive", "renaissance", "perseverance",
+             "jinping", "lansing", "rowling"}
 
 
 def eng_word(text: str) -> bool:
     """an English word (or its first piece) with a leading space, three letters or more. Lowercase: " basically", " later", " yester",
     " período". With a capital only what is not a name: a closed-class word (" However", " Nobody") or a word with a derivational suffix
-    (" Basically", " Interesting", " Information"); " Python", " Galaxy", " Apple", " I", " API" are left alone. Two-letter pieces (" kg",
+    (" Basically", " Interesting", " Information", " Sitting"); " Python", " Galaxy", " Apple", " I", " API" are left alone. Two-letter pieces (" kg",
     " cm", " ls"), units and pieces with digits or symbols are left alone as well."""
     w = text[1:]
     if text[:1] != " " or len(w) < 3 or not w.isalpha() or not all(is_latin(c) for c in w):
@@ -195,7 +205,7 @@ def eng_word(text: str) -> bool:
         lw = w.lower()
         if lw in ENG_NAMES:
             return False
-        return lw in ENG_FUNC or (len(w) >= 7 and lw.endswith(ENG_SUFFIX_ADV)) or (len(w) >= 8 and lw.endswith(ENG_SUFFIX))
+        return lw in ENG_FUNC or (len(w) >= 7 and (lw.endswith(ENG_SUFFIX_ADV) or lw.endswith("ing"))) or (len(w) >= 8 and lw.endswith(ENG_SUFFIX))
     return False
 
 

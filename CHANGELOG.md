@@ -1,6 +1,21 @@
 # Changelog
 
 
+## 2026-12-05 — Qwen runtime & server: multi-block candidate extraction (+5.2 % thinking c1, +6.4 % greedy c8), pipelined host-image restore, boundary-hint cache, and paragraph-start language-mixing rules (1.1 → 0.53 / 10K)
+
+- **Multi-block split-V candidate extraction (`HIVE_CANDS_FAST`, default on; `0` = legacy path):** `Runtime::cands_dev` previously ran three sequential single-block-per-row kernels (`argmax_rows`, `row_max_sumexp`, `topk_select_rows`) plus `gather_vals` — up to 10 full vocabulary scans on 1–5 blocks (`~288 µs/step` on Qwen4-35B-A3B). `hive::k::sample_cands_fast` splits the vocabulary across 32 blocks per row with coalesced `float4` loads, computes exact `argmax` + `row_max` + `row_sumexp` + 512-bin relative histogram + compacted bitonic top-K in one workspace (`~6.3 MiB`), with automatic exact fallback for flat/degenerate logits. GPU unit test (8/8 cases including ties, `-inf` masks, and all-equal fallback): bit-identical `argmax`/`row_max`/`cand_idx`/`cand_val`, greedy `42.4 → 5.9 µs` (`7.2×`), sampled `M=3` `287.8 → 66.0 µs` (`4.36×`, `-222 µs/step`).
+- **Single-pass top-K collection (`engine/src/kernels/topk_select.cu`):** Fused the `u > thr` and `u == thr` collection scans into one pass (bit-identical; saves a full pass for QSA long-context selection and fallback callers).
+- **Pipelined `load_image` H2D & persistent `CopyPool` (`engine/src/qwen/qwen_runtime.cpp`):** Replaced per-segment `cudaStreamSynchronize` inside `load_image` with continuous streaming through the 2 × 16 MiB pinned staging ring (one sync at the end) and a thread-safe persistent up-to-8-thread host copy pool (`~59.5K` token thinking restore `129.0 → 116.4 ms`, `-10 %`).
+- **Boundary-hint probe caching (`server/hive_server.py`):** Expanded `TemplateCache` lookup window (`12 → 24` messages) and answered cache-hitting probe renders inline before dispatching remaining misses to `RENDER_POOL`, avoiding full-conversation `memfd` pickling on multi-turn tool loops.
+- **Language-mixing filter refinement (`hive/token_mask.h`, `tools/build_cjk_mask.py`, `server/hive_server.py`):**
+  - Added `mask_kor_prompt` (user message holds Hangul) with gentle paragraph-start continuation (`HIVE_QWEN_TOKEN_PARA_SHIFT`, default `3.5`) after line breaks inside Korean prose (suppressed inside ```` ``` ```` fenced code blocks, after colons/tables/brackets, or once any ASCII letter/digit starts a line), preventing Korean-heading → English-body paragraph drift.
+  - Straight double quotes (`"`) drop `kor_eng` (preserving quoted English) while keeping `kor` active so single ideographs inside Korean dialogue quotes (`"....啥?"`) remain shifted.
+  - Added 7-letter capitalized `-ing` words (`Sitting`, `Running`, `Waiting`, …; +104 tokens, excluding proper nouns `Jinping`/`Lansing`/`Rowling`) to `config/qwen-mix.eng.bin` (`51,396 → 51,500`).
+- **Measured (Qwen4-35B-A3B FP8, RTX PRO 6000 96 GB, 450 W, same prompts/seeds):**
+  - `tools/bench_chat.py` (2-round average): Thinking `high` c1 `282.4 → 297.0 tok/s` (`+5.2 %`, code `350.3`) · c2 `428.1 → 436.1` · c4 `631.0 → 638.0` · c8 `917.6 → 911.6`; Greedy c1 `291.5 → 286.5` (per-stream `293.0`) · c2 `438.4 → 443.4` · c4 `615.8 → 630.4` · c8 `898.2 → 955.9 tok/s` (`+6.4 %`).
+  - Language mixing: 400 Korean prompts (`tools/hanja_eval.py`) **`1.1 → 0.53` mixing characters per 10,000** (23 chars across 435K chars; 6 of 400 answers; `0` other-script, `0` glued English); `tools/mix_legit.py` `82 / 94` (unchanged); `tools/mix_tech.py` `125 / 126` expected terms (`14.9 → 10.7` mixing chars/10K); `tools/hanja_intent.py` Japanese `9/10`, Chinese `5/10`, annotation `10/10`. Determinism (same seed, greedy + sampled `T=1.0`): `16 / 16` identical.
+
+
 ## 2026-12-04 — Qwen runtime: language-mixing filter with context rules (Korean answers: 95.8 → 1.1 mixing characters per 10,000)
 
 The answer-span token filter of `hived_qwen` (`hanja_filter`, `hive/token_mask.h`) shifted one fixed list — multi-ideograph and kana

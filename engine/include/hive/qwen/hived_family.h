@@ -257,6 +257,7 @@ class Runtime {
   // context lists (hive/token_mask.h): the engine's token class table (nullptr = none loaded) and the rows' shifts of the "kor" / "glue" lists
   const std::vector<uint8_t>* token_ctx() const;
   float token_eng_cap() const;
+  float token_para_cap() const;
   void set_row_mask_ctx(const std::vector<float>* rows) { for (int k = 0; k < hive::tmask::kCtxLists; ++k) row_ctx_[k] = rows[k]; }
  private:
   bool verify_logits_ = true, verify_full_cands_ = true;
@@ -282,7 +283,13 @@ class Runtime {
   int ckpt_slot(size_t bytes) const;
   mutable void* stage_[2] = {nullptr, nullptr};   // pinned staging for save_image / load_image
   mutable cudaEvent_t stage_ev_[2] = {nullptr, nullptr};
+  mutable int stage_slot_ = 0;
+  mutable size_t stage_used_ = 0;
+  mutable bool stage_inflight_[2] = {false, false};
   void stage_d2h(void* dst, const void* src, size_t n) const;
+  void stage_h2d_begin() const;
+  void stage_h2d_push(void* dst, const void* src, size_t n) const;
+  void stage_h2d_end() const;
   void stage_h2d(void* dst, const void* src, size_t n) const;
  public:
   // hived's idle-session reclaim (one session per call, false when none): run before KV growth lends expert-cache slots
@@ -430,7 +437,8 @@ class Runtime {
   float* cand_it_h_ = nullptr; float* cand_it_d_ = nullptr;
   int32_t* cand_idx_h_ = nullptr; float* cand_val_h_ = nullptr; float* cand_max_h_ = nullptr; float* cand_sum_h_ = nullptr;
   int32_t* next_h_ = nullptr;
-  DevBuf cand_idx_, cand_val_, cand_max_, cand_sum_, next_d_;
+  int32_t* cand_fb_h_ = nullptr;
+  DevBuf cand_idx_, cand_val_, cand_max_, cand_sum_, next_d_, cand_ws_, cand_fb_d_;
   // logits of the last decode / verify step, pinned: a copy into pageable memory that hived had just allocated took ~4.5 ms per verify step
   //   (CUPTI timeline, real chat c1: 66 gaps of 4.47 ms in 3 s between the head GEMM and the candidate kernels — ~10 % of the step time)
   float* logits_pin_ = nullptr;

@@ -571,6 +571,8 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
 | `HIVE_QWEN_TOKEN_MASK` | unset (`qwen4.env`: `config/fn-cjk-mask.bin`) | unconditional token list of the answer-span language-mixing filter (requests: `hanja_filter`, server default `HIVE_HANJA_FILTER_DEFAULT` / `HIVE_HANJA_PENALTY_DEFAULT`) |
 | `HIVE_QWEN_TOKEN_CTX` · `HIVE_QWEN_TOKEN_MASK_KOR` · `_GLUE` · `_ENG` | unset (`qwen4.env`: `config/qwen-mix.*`) | the filter's context rules: one class byte per token and the three lists shifted inside Korean text (`tools/build_cjk_mask.py --context`); need the unconditional list; a request turns them off with `"hanja_context": false` |
 | `HIVE_QWEN_TOKEN_ENG_SHIFT` | `5` | shift cap of the English-word list (`0` = that list off) |
+| `HIVE_QWEN_TOKEN_PARA_SHIFT` | `3.5` | gentle line-start continuation shift on `glue`/`eng` after a line break inside Korean prose (`mask_kor_prompt`; off inside ```` ``` ```` code fences or after hard resets; `0` = off) |
+| `HIVE_CANDS_FAST` | on | multi-block split-V fused candidate extraction (`sample_cands_fast`, 32 blocks/row with exact fallback); `0` = legacy 1-block-per-row kernels |
 
 `HIVE_GLM_NUMA_SPLIT`, `HIVE_GLM_SPIN_US`, `HIVE_GLM_PROMOTE` and the prefill switches of `GlmExperts` (`HIVE_GLM_PREFILL_CPU`,
 `HIVE_GLM_PREFILL_ADAPT`) apply to this family's expert store as well. `HIVE_GLM_DEFER` and `HIVE_GLM_PREFETCH` do not (the engine

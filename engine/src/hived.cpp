@@ -222,8 +222,10 @@ template <class R> const std::vector<int32_t>* rt_token_mask(R& r) { if constexp
 template <class R> void rt_set_row_mask(R& r, const std::vector<float>& f) { if constexpr (RtHasRowMask<R>) r.set_row_mask(f); }
 // context lists (hive/token_mask.h — the Qwen runtime): the token class table (nullptr = none loaded) and the rows' shifts of the two lists
 template <class R> concept RtHasCtxMask = requires(R& r, const std::vector<float>* f) { r.set_row_mask_ctx(f); { r.token_ctx() } -> std::convertible_to<const std::vector<uint8_t>*>; { r.token_eng_cap() } -> std::convertible_to<float>; };
+template <class R> concept RtHasParaCap = requires(R& r) { { r.token_para_cap() } -> std::convertible_to<float>; };
 template <class R> const std::vector<uint8_t>* rt_token_ctx(R& r) { if constexpr (RtHasCtxMask<R>) return r.token_ctx(); else return nullptr; }
 template <class R> float rt_token_eng_cap(R& r) { if constexpr (RtHasCtxMask<R>) return r.token_eng_cap(); else return 0.f; }
+template <class R> float rt_token_para_cap(R& r) { if constexpr (RtHasParaCap<R>) return r.token_para_cap(); else return 0.f; }
 template <class R> void rt_set_row_mask_ctx(R& r, const std::vector<float>* rows) { if constexpr (RtHasCtxMask<R>) r.set_row_mask_ctx(rows); }
 // The calls themselves go through these templates as well: a discarded if-constexpr branch in a non-template function is still checked.
 template <class R, class S> void rt_trim_seq(R& r, S& q) { if constexpr (RtHasTrimSeq<R, S>) r.trim_seq(q); }
@@ -2425,8 +2427,11 @@ int main(int argc, char** argv) {
           const auto ic = q.find("mask_context");
           if (!(ic != q.end() && ic->is_boolean() && !ic->get<bool>())) {
             A->mstate.cls = cx->data(); A->mstate.n_cls = (int32_t)cx->size(); A->mstate.eng_cap = rt_token_eng_cap(rt);
+            A->mstate.para_cap = rt_token_para_cap(rt);
             const auto ifs = q.find("mask_foreign_start");   // the answer begins in a foreign passage (the user wrote in Chinese / Japanese)
             A->mstate.foreign = A->mstate.foreign0 = ifs != q.end() && ifs->is_boolean() && ifs->get<bool>();
+            const auto ikp = q.find("mask_kor_prompt");      // the last user message holds Hangul (gentle line-start continuation)
+            A->mstate.kor_prompt = ikp != q.end() && ikp->is_boolean() && ikp->get<bool>();
           }
         }
         const auto ie = q.find("mask_think_end"), is = q.find("mask_think_start"), io = q.find("mask_in_think");

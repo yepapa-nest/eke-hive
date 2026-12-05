@@ -88,6 +88,7 @@ class QwenEngine {
   //   token_eng_cap(): the "eng" list's shift cap — HIVE_QWEN_TOKEN_ENG_SHIFT (default 5; 0 or no list = off).
   const std::vector<uint8_t>& token_ctx() const { return ctx_host_; }
   float token_eng_cap() const { return cond_host_[2].empty() ? 0.f : eng_cap_; }
+  float token_para_cap() const { return para_cap_; }
   void arm_mask(const float* pen, int rows, const float* const* ctx = nullptr);
   void disarm_mask() { mask_armed_ = false; }
   const int32_t* route_ids_dev() const { return rids_.as<int32_t>(); }   // the last MoE layer's top-k ids [rows, k] (validation)
@@ -245,6 +246,7 @@ class QwenEngine {
   float* cond_flags_[3] = {nullptr, nullptr, nullptr};
   float* cond_flags_d_[3] = {nullptr, nullptr, nullptr};
   float eng_cap_ = 5.f;
+  float para_cap_ = 3.5f;
   bool mask_armed_ = false;
   size_t ws_bytes_ = 0;
   // PLE
