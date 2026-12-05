@@ -554,6 +554,8 @@ and the reasoning-cap counters when a cap was requested).
 | --- | --- | --- |
 | `POST /release_memory_occupation` (alias `/admin/sleep`) | optional `{"level": 2\|3, "timeout_s": N}` | Sleep after running requests finish. HTTP 400 `not idle` if `timeout_s` passes first |
 | `POST /resume_memory_occupation` (alias `/admin/wake`) | `{}` | Wake; HTTP 503 if VRAM is still taken (stays asleep) |
+| `GET /admin/vram` | — | Current dynamic VRAM budget state (`vram_budget`: `limit_mb`, `own_vram_mib`, `experts_vram_mib`, `slots`, `slots_total`, `partial`, `vmm`) plus device VRAM stats (Qwen4 FP8) |
+| `POST /admin/vram` | `{"limit_mb": N, "reserve_mb": M, "timeout_s": T}` | Resize the runtime VRAM budget in place without restarting (`limit_mb: 0` removes the cap). Drains running requests while queueing new arrivals, offloads idle session KV to RAM via delta images, unmaps/remaps CUDA VMM expert slots (`0 B` copied on shrink, async pinned H2D of missing slots only on expand), and resumes the queue. HTTP 400 `not idle` on `timeout_s`, `below fixed` if `limit_mb` is smaller than the fixed model+KV footprint |
 | `POST /flush_cache` | — | Drop every reusable prompt state (session checkpoints and history, archived sessions, boundary snapshots) so the next request of any conversation is prefilled from scratch; the expert cache is kept. HTTP 400 `not idle` while a request is decoding (retry when idle). For benchmarks between runs |
 | `GET /health` | — | `loading` (503), `ready`, `draining`, `sleeping`, `waking`, plus VRAM use |
 | `GET /live` | — | Liveness of the API server |

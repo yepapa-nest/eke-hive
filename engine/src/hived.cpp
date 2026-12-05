@@ -245,6 +245,30 @@ template <class R, class S, class F>
 void rt_draft_batch(R& r, std::vector<S*>& v, std::vector<int32_t>& t, std::vector<std::vector<int32_t>>& d, std::vector<std::vector<float>>& c, F* f) {
   if constexpr (RtHasDraftBatch<R, S, F>) r.mtp_draft_batch(v, t, d, c, f);
 }
+// Runtime dynamic VRAM budget control (Qwen4 FP8 VMM): resizes expert cache and tracks process-owned VRAM across co-resident GPU workloads.
+template <class R, class S> concept RtHasVramResize = requires(R& r, const S& q, std::function<size_t()> fn, std::string* why) {
+  { r.supports_vram_resize() } -> std::convertible_to<bool>;
+  { r.resize_vram_budget(size_t{}, size_t{}, why) } -> std::convertible_to<int>;
+  r.set_own_kv_fn(fn);
+  { r.seq_vram_bytes(q) } -> std::convertible_to<size_t>;
+  { r.vision_vram_bytes() } -> std::convertible_to<size_t>;
+  { r.vram_budget() } -> std::convertible_to<size_t>;
+  { r.own_vram_bytes() } -> std::convertible_to<size_t>;
+  { r.experts_vram_bytes() } -> std::convertible_to<size_t>;
+  { r.experts_vmm() } -> std::convertible_to<bool>;
+};
+template <class R, class S> bool rt_supports_vram_resize(const R& r) { if constexpr (RtHasVramResize<R, S>) return r.supports_vram_resize(); else return false; }
+template <class R, class S> int rt_resize_vram_budget(R& r, size_t lim, size_t res, std::string* why) {
+  if constexpr (RtHasVramResize<R, S>) return r.resize_vram_budget(lim, res, why);
+  else { if (why) *why = "dynamic VRAM resize not supported by this model family"; return -1; }
+}
+template <class R, class S> void rt_set_own_kv_fn(R& r, std::function<size_t()> fn) { if constexpr (RtHasVramResize<R, S>) r.set_own_kv_fn(std::move(fn)); }
+template <class R, class S> size_t rt_seq_vram_bytes(const R& r, const S& q) { if constexpr (RtHasVramResize<R, S>) return r.seq_vram_bytes(q); else return 0; }
+template <class R, class S> size_t rt_vision_vram_bytes(const R& r) { if constexpr (RtHasVramResize<R, S>) return r.vision_vram_bytes(); else return 0; }
+template <class R, class S> size_t rt_vram_budget(const R& r) { if constexpr (RtHasVramResize<R, S>) return r.vram_budget(); else return 0; }
+template <class R, class S> size_t rt_own_vram_bytes(const R& r) { if constexpr (RtHasVramResize<R, S>) return r.own_vram_bytes(); else return 0; }
+template <class R, class S> size_t rt_experts_vram_bytes(const R& r) { if constexpr (RtHasVramResize<R, S>) return r.experts_vram_bytes(); else return 0; }
+template <class R, class S> bool rt_experts_vmm(const R& r) { if constexpr (RtHasVramResize<R, S>) return r.experts_vmm(); else return false; }
 
 double now_ms() { return hive::mono_ms(); }
 // Project convention (same as env_on in runtime.cpp): unset / "" / "0" = off
@@ -1096,9 +1120,10 @@ int main(int argc, char** argv) {
   std::mutex mu;
   std::condition_variable cv;
   std::deque<Request> queue;
-  // Control requests (sleep/wake) — queued by the receiver thread, handled by the engine thread, which answers on that fd. deadline = the
-    // sleep's timeout_s (0 = wait until done)
-  struct Ctl { int fd; bool sleep; double deadline; int level; };
+  // Control requests (sleep/wake/vram) — queued by the receiver thread, handled by the engine thread, which answers on that fd. deadline = the
+    // request's timeout_s (0 = wait until done)
+  enum { kCtlWake = 0, kCtlSleep = 1, kCtlVram = 2 };
+  struct Ctl { int fd; int kind; double deadline; int level; size_t limit_bytes = 0; size_t reserve_bytes = 0; };
   std::deque<Ctl> ctl_q;
   std::vector<int> flush_q;  // {"op":"flush"} connections waiting for the engine thread (handled at the top of the loop, never mid-request)
   // {"op":"load"} (the "where / load" block below): connections queued for the loader thread · images it read, waiting for the engine thread
@@ -1540,6 +1565,14 @@ int main(int argc, char** argv) {
     }
     s["vram"] = vram_json;
     s["host_memory"] = host_mem_json;
+    if (rt_supports_vram_resize<decltype(rt), Seq>(rt)) {
+      const int res_n = store.n_resident(), tot_n = store.n_slots();
+      s["vram_budget"] = {{"limit_mb", rt_vram_budget<decltype(rt), Seq>(rt) / 1048576.0},
+                          {"own_vram_mib", rt_own_vram_bytes<decltype(rt), Seq>(rt) / 1048576.0},
+                          {"experts_vram_mib", rt_experts_vram_bytes<decltype(rt), Seq>(rt) / 1048576.0},
+                          {"slots", res_n}, {"slots_total", tot_n}, {"partial", res_n < tot_n},
+                          {"vmm", rt_experts_vmm<decltype(rt), Seq>(rt)}};
+    }
     if (power.load() == kPowerDraining) s["draining_running"] = drain_running;
     if (!sleep_info.empty()) s["sleep"] = sleep_info;
     if (!wake_info.empty()) s["wake"] = wake_info;
@@ -1769,8 +1802,25 @@ int main(int argc, char** argv) {
         const int level = lv >= 3 ? 3 : lv >= 2 ? 2 : 1;
         {
           std::lock_guard<std::mutex> lk(mu);
-          ctl_q.push_back({fd, op == "sleep", timeout_s > 0 ? now_ms() + timeout_s * 1000.0 : 0.0, level});
+          ctl_q.push_back({fd, op == "sleep" ? kCtlSleep : kCtlWake, timeout_s > 0 ? now_ms() + timeout_s * 1000.0 : 0.0, level, 0, 0});
           if (op == "sleep") sleep_asked.store(true);
+        }
+        incoming.erase(fd);
+        cv.notify_all();
+        continue;
+      }
+      // Runtime VRAM budget resize: {"op":"vram","limit_mb":N[,"reserve_mb":M,"timeout_s":T]} (limit_mb=0 removes the budget).
+      if (op == "vram") {
+        double timeout_s = 0;
+        if (j.contains("timeout_s") && j["timeout_s"].is_number()) { const double v = j["timeout_s"].get<double>(); if (std::isfinite(v) && v > 0) timeout_s = std::min(v, 1e7); }
+        double lim_mb = 0, res_mb = 0;
+        if (j.contains("limit_mb") && j["limit_mb"].is_number()) { const double v = j["limit_mb"].get<double>(); if (std::isfinite(v) && v >= 0) lim_mb = v; }
+        if (j.contains("reserve_mb") && j["reserve_mb"].is_number()) { const double v = j["reserve_mb"].get<double>(); if (std::isfinite(v) && v > 0) res_mb = v; }
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          ctl_q.push_back({fd, kCtlVram, timeout_s > 0 ? now_ms() + timeout_s * 1000.0 : 0.0, 0,
+                           (size_t)(lim_mb * 1048576.0), (size_t)(res_mb * 1048576.0)});
+          sleep_asked.store(true);
         }
         incoming.erase(fd);
         cv.notify_all();
@@ -2157,6 +2207,18 @@ int main(int argc, char** argv) {
       archive_trim("");
       fprintf(stderr, "[hived] KV reclaim: idle session %.16s moved to a host image (sequence trimmed)\n", id.c_str());
       return true;
+    });
+  }
+  std::atomic<size_t> cached_own_kv_bytes{0};
+  if constexpr (RtHasVramResize<std::remove_reference_t<decltype(rt)>, Seq>) {
+    rt_set_own_kv_fn<std::remove_reference_t<decltype(rt)>, Seq>(rt, [&]() -> size_t {
+      std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+      if (!lk.owns_lock()) return cached_own_kv_bytes.load();
+      size_t total = rt_vision_vram_bytes<std::remove_reference_t<decltype(rt)>, Seq>(rt);
+      for (const auto& [id, V] : sessions) if (V.seq) total += rt_seq_vram_bytes<std::remove_reference_t<decltype(rt)>, Seq>(rt, *V.seq);
+      for (const auto& s : seq_pool) if (s) total += rt_seq_vram_bytes<std::remove_reference_t<decltype(rt)>, Seq>(rt, *s);
+      cached_own_kv_bytes.store(total);
+      return total;
     });
   }
   // HIVE_LAYER_YIELD: prompt id count of sessions being prefilled (the "sid:rows" layer-yield header line — lets a monitor tell >= 16K prefill
@@ -4576,14 +4638,16 @@ int main(int argc, char** argv) {
   }
   struct SleepWaiter { int fd; double deadline; int level; };
   std::vector<SleepWaiter> sleep_waiters;
+  struct VramWaiter { int fd; double deadline; size_t limit_bytes; size_t reserve_bytes; };
+  std::vector<VramWaiter> vram_waiters;
   double drain_t0 = 0;
   std::string wake_why;
   auto ctl_reply = [&](int fd, const json& j) { send_json(fd, j); finish_socket(fd); };
   auto recompute_sleep_asked = [&] {
     std::lock_guard<std::mutex> lk(mu);
     bool pending = false;
-    for (const auto& c : ctl_q) pending = pending || c.sleep;
-    sleep_asked.store(power.load() != kPowerReady || pending);
+    for (const auto& c : ctl_q) pending = pending || c.kind == kCtlSleep || c.kind == kCtlVram;
+    sleep_asked.store(power.load() != kPowerReady || pending || !vram_waiters.empty() || !sleep_waiters.empty());
   };
   // level 2: session KV to RAM images — the same code as pool eviction (capture the last state as a live image, Seq back to the pool), then
     //   free every Seq in the pool. The next request continues exactly via the "session returning from outside the pool" path (load_image —
@@ -4776,6 +4840,76 @@ int main(int argc, char** argv) {
     publish_stats(true);
     return true;
   };
+  auto do_vram_resize = [&] {
+    if (vram_waiters.empty()) return;
+    const double t0 = now_ms();
+    const VramWaiter req = vram_waiters.back();
+    int offloaded = 0;
+    std::string why;
+    int got_slots = -1;
+    if (!rt_supports_vram_resize<decltype(rt), Seq>(rt)) {
+      why = "dynamic VRAM resize is supported on FP8 expert stores only";
+    } else {
+      // Save idle sessions via delta image and trim their device KV back to base without tearing down seq_pool.
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = sessions.begin(); it != sessions.end();) {
+          Session& V = it->second;
+          if (!V.seq) { ++it; continue; }
+          if (!V.tokens.empty() && !V.seq->broken && V.seq->pos == (int64_t)V.tokens.size()) {
+            V.live = std::make_shared<SeqImage>();
+            rt.save_image(*V.seq, *V.live, V.ckpt.get());
+            V.live_sig = V.img_sig;
+          }
+          rt_trim_seq(rt, *V.seq);
+          seq_pool.push_back(std::move(V.seq));
+          const std::string id = it->first;
+          archived[id] = std::move(V);
+          it = sessions.erase(it);
+          ++offloaded;
+        }
+        if (offloaded > 0) archive_trim("");
+      }
+      try {
+        got_slots = rt_resize_vram_budget<decltype(rt), Seq>(rt, req.limit_bytes, req.reserve_bytes, &why);
+      } catch (const std::exception& e) {
+        why = e.what();
+        got_slots = -1;
+      }
+    }
+    if (sleep_waiters.empty()) power.store(kPowerReady);
+    const std::vector<VramWaiter> done = std::move(vram_waiters);
+    vram_waiters.clear();
+    recompute_sleep_asked();
+    publish_stats(true);
+    if (got_slots < 0) {
+      fprintf(stderr, "[hived] vram resize failed: %s\n", why.c_str());
+      for (const auto& w : done) ctl_reply(w.fd, {{"error", why}, {"state", power_name(power.load())}});
+      return;
+    }
+    size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
+    const json rep = {
+      {"ok", true},
+      {"state", power_name(power.load())},
+      {"ms", now_ms() - t0},
+      {"drain_ms", t0 - drain_t0},
+      {"sessions_offloaded", offloaded},
+      {"limit_mb", req.limit_bytes / 1048576.0},
+      {"own_vram_mib", rt_own_vram_bytes<decltype(rt), Seq>(rt) / 1048576.0},
+      {"experts_vram_mib", rt_experts_vram_bytes<decltype(rt), Seq>(rt) / 1048576.0},
+      {"slots", got_slots},
+      {"slots_total", store.n_slots()},
+      {"partial", got_slots < store.n_slots()},
+      {"vmm", rt_experts_vmm<decltype(rt), Seq>(rt)},
+      {"device_free_mib", fr / 1048576.0},
+      {"device_used_mib", vram_used_mib(tot, fr)},
+    };
+    fprintf(stderr, "[hived] vram resize: limit %.0f MiB · slots %d/%d · own %.0f MiB · device free %.0f MiB · %d sessions offloaded · %.1f ms (drain %.1f ms)\n",
+            req.limit_bytes / 1048576.0, got_slots, store.n_slots(), rt_own_vram_bytes<decltype(rt), Seq>(rt) / 1048576.0,
+            fr / 1048576.0, offloaded, now_ms() - t0, t0 - drain_t0);
+    for (const auto& w : done) ctl_reply(w.fd, rep);
+  };
   // {"op":"flush"}: at the top of the engine loop no prefill is in progress (admit runs a request's chunks to the end), so only decoding
   //   requests can hold session state. With any of them running the request is refused ("not idle", like SGLang's /flush_cache refusal)
   //   instead of waiting — benchmark clients flush between runs, when nothing runs. Sessions keep their pooled device buffers; clearing
@@ -4854,11 +4988,31 @@ int main(int argc, char** argv) {
     { std::lock_guard<std::mutex> lk(mu); todo.swap(ctl_q); }
     if (todo.empty()) return;
     for (auto& c : todo) {
-      if (!c.sleep) {
+      if (c.kind == kCtlVram) {
+        if (power.load() == kPowerSleeping) {
+          std::string why;
+          const int got = rt_resize_vram_budget<decltype(rt), Seq>(rt, c.limit_bytes, c.reserve_bytes, &why);
+          publish_stats(true);
+          if (got < 0) ctl_reply(c.fd, {{"error", why}, {"state", "sleeping"}});
+          else ctl_reply(c.fd, {{"ok", true}, {"state", "sleeping"}, {"limit_mb", c.limit_bytes / 1048576.0}, {"slots", got}, {"slots_total", store.n_slots()}});
+          continue;
+        }
+        vram_waiters.push_back({c.fd, c.deadline, c.limit_bytes, c.reserve_bytes});
+        if (power.load() == kPowerReady) {
+          power.store(kPowerDraining);
+          drain_t0 = now_ms();
+          size_t qn = 0;
+          { std::lock_guard<std::mutex> lk(mu); qn = queue.size(); }
+          fprintf(stderr, "[hived] vram resize requested (%.0f MiB): draining %zu in-flight request(s) · %zu queued\n",
+                  c.limit_bytes / 1048576.0, active.size(), qn);
+        }
+        continue;
+      }
+      if (c.kind == kCtlWake) {
         if (power.load() == kPowerDraining) {  // a wake withdraws a sleep in progress (in-flight requests continue)
           for (auto& w : sleep_waiters) ctl_reply(w.fd, {{"error", "sleep cancelled by a wake request"}, {"state", "ready"}});
           sleep_waiters.clear();
-          power.store(kPowerReady);
+          if (vram_waiters.empty()) power.store(kPowerReady);
           fprintf(stderr, "[hived] sleep withdrawn by a wake request\n");
         }
         if (power.load() == kPowerSleeping && !do_wake()) {
@@ -4925,6 +5079,8 @@ int main(int argc, char** argv) {
         for (auto& c : ctl) ctl_reply(c.fd, {{"error", "daemon shutting down"}, {"state", power_name(power.load())}});
         for (auto& w : sleep_waiters) ctl_reply(w.fd, {{"error", "daemon shutting down"}, {"state", power_name(power.load())}});
         sleep_waiters.clear();
+        for (auto& w : vram_waiters) ctl_reply(w.fd, {{"error", "daemon shutting down"}, {"state", power_name(power.load())}});
+        vram_waiters.clear();
         std::vector<int> fl;
         { std::lock_guard<std::mutex> lk(mu); fl.swap(flush_q); }
         for (int fd : fl) ctl_reply(fd, {{"error", "daemon shutting down"}});
@@ -4957,18 +5113,26 @@ int main(int argc, char** argv) {
         if (it->deadline > 0 && tn >= it->deadline) { late.push_back(it->fd); it = sleep_waiters.erase(it); }
         else ++it;
       }
-      if (sleep_waiters.empty()) {  // every pending sleep passed its deadline: withdraw the sleep and reopen intake
+      for (auto it = vram_waiters.begin(); it != vram_waiters.end();) {
+        if (it->deadline > 0 && tn >= it->deadline) { late.push_back(it->fd); it = vram_waiters.erase(it); }
+        else ++it;
+      }
+      if (sleep_waiters.empty() && vram_waiters.empty()) {  // every pending control passed its deadline: withdraw and reopen intake
         power.store(kPowerReady);
         recompute_sleep_asked();
-        fprintf(stderr, "[hived] sleep withdrawn: still %zu in-flight request(s) at the caller's timeout\n", active.size());
+        fprintf(stderr, "[hived] control drain withdrawn: still %zu in-flight request(s) at the caller's timeout\n", active.size());
       }
       for (int fd : late) ctl_reply(fd, {{"error", "not idle"}, {"state", power_name(power.load())}, {"running", active.size()}, {"retryable", true}});
       if (!late.empty()) publish_stats(true);
       if (power.load() == kPowerDraining) {
-        if (!sliced.empty()) { continue_sliced(0); continue; }  // in-flight: a sliced prefill finishes before the sleep (it holds a session's KV)
-        if (active.empty()) { do_sleep(); continue; }
+        if (!sliced.empty()) { continue_sliced(0); continue; }  // in-flight: a sliced prefill finishes before control runs (it holds a session's KV)
+        if (active.empty()) {
+          if (!vram_waiters.empty()) do_vram_resize();
+          if (!sleep_waiters.empty()) do_sleep();
+          continue;
+        }
         drain_running = (int)active.size();
-        sweep_cancelled_queue();  // requests cancelled in the queue while waiting to sleep also finish at once (not held until wake)
+        sweep_cancelled_queue();  // requests cancelled in the queue while waiting also finish at once
         decode_step();
         rt.release_vision_if_idle();
         continue;

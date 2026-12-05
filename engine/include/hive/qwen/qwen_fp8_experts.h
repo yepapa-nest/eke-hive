@@ -10,6 +10,7 @@
 
 #include "hive/common.h"
 #include "hive/devbuf.h"
+#include "hive/grow_buf.h"
 #include "hive/glm/fp8b.h"
 #include "hive/glm/glm_experts.h"
 #include "hive/safetensors.h"
@@ -31,6 +32,8 @@ struct QwenFp8Experts {
 
   void load_all(int threads);
   int upload_vram(int max_slots = -1);
+  int resize_vram(int target_slots, cudaStream_t st = nullptr);
+  size_t shrink_cache(size_t bytes, cudaStream_t st = nullptr);
   size_t sleep_release();
   bool wake_restore(int max_slots = -1, std::string* why = nullptr);
 
@@ -44,6 +47,8 @@ struct QwenFp8Experts {
   int n_resident() const { return asleep_ || !ready_ ? 0 : n_resident_; }
   bool ready() const { return !asleep_ && ready_; }
   bool is_partial() const { return !asleep_ && ready_ && n_resident_ < n_keys(); }
+  bool vmm_enabled() const { return vmm_; }
+  size_t vram_bytes() const { return (asleep_ || !ready_) ? 0 : (arena_.mapped + table_dev_.n); }
   size_t record_bytes() const { return L_.total; }
   size_t total_bytes() const { return (size_t)n_layers_ * E_ * L_.total; }
   size_t host_bytes() const { return host_pinned_ ? total_bytes() : host_.size(); }
@@ -66,12 +71,14 @@ struct QwenFp8Experts {
   bool loaded_ = false;
   bool asleep_ = false;
   bool ready_ = false;
+  bool vmm_ = false;
+  size_t slot_step_ = 0;
   int n_resident_ = 0;
   int slots_before_sleep_ = -1;
   std::vector<uint8_t> host_;
   uint8_t* host_pinned_ = nullptr;
   uint8_t* host_dev_ = nullptr;
-  DevBuf arena_;
+  GrowBuf arena_;
   DevBuf table_dev_;
   std::vector<glm::Fp8BMat> htab_;
   std::vector<int> key_to_slot_;

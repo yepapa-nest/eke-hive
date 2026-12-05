@@ -61,6 +61,13 @@ struct QwenSeq {
   bool h_last_valid = false;
   int64_t mtp_written = 0;
   std::unique_ptr<cpu::CpuSeq> tail;  // hybrid placement: the state of the CPU-tail layers (host memory)
+  size_t vram_bytes() const {
+    auto ab = [](const AttnCache& a) { return a.k.mapped + a.v.mapped + a.ik.mapped + a.gk.mapped; };
+    size_t n = device_bytes + rope.mapped;
+    for (const auto& a : attn) n += ab(a);
+    if (h_last.p) n += ab(mtp);
+    return n;
+  }
 };
 
 struct QwenForwardStats {
@@ -103,7 +110,11 @@ class QwenEngine {
   // Device memory for `bytes` within the budget and the reserve (expert-cache tail slots are given back first); give_back_room() regrows.
   void make_room(size_t bytes);
   void give_back_room();
-  size_t vram_avail() const;          // min(free VRAM, budget − used) — what the engine may still allocate
+  size_t vram_avail() const;          // min(free VRAM, budget − own_used) — what the engine may still allocate
+  size_t own_vram_bytes() const;      // process-owned VRAM estimate (immune to co-resident GPU processes)
+  size_t vram_budget() const { return budget_; }
+  void set_vram_budget(size_t bytes) { budget_ = bytes; }
+  void set_own_kv_fn(std::function<size_t()> fn) { own_kv_fn_ = std::move(fn); }
   void prefill(QwenSeq& s, const int32_t* ids, int T, float* logits_last);
   void decode(QwenSeq* const* seqs, const int32_t* ids, int M, float* logits);
   // MTP (hived contract, as GlmEngine)
@@ -224,7 +235,9 @@ class QwenEngine {
   std::vector<int> lin_index_, attn_index_;
   int64_t kv_base_ = 0, kv_step_ = 4096;
   size_t kv_headroom_ = 0;
-  size_t budget_ = 0, free0_ = 0;     // HIVE_QWEN_VRAM_MB (0 = none) · free VRAM before the model was loaded (see vram_avail)
+  size_t budget_ = 0, free0_ = 0;     // HIVE_QWEN_VRAM_MB or runtime budget (0 = none) · free VRAM before the model was loaded
+  size_t base_vram_bytes_ = 0;        // fixed model + MTP + engine workspace VRAM measured at startup
+  std::function<size_t()> own_kv_fn_; // callback returning live KV + vision VRAM owned by this daemon
   // hidden stream rows: the work buffer h_, a block of the layer-major buffer, or hy_ (inner forwards of a layer yield)
   bf16* hcur_ = nullptr;
   bf16* hb() const { return hcur_ ? hcur_ : h_.as<bf16>(); }

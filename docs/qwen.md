@@ -54,12 +54,43 @@ first 64 of 256 dims; image tokens take (t, h, w) coordinates and move the text 
 
 ## What the three goals are in the code
 
-### 1. VRAM budget — startup only
+### 1. VRAM budget — startup and runtime dynamic resize
 
 `HIVE_QWEN_VRAM_MB` (unset = the whole card) is the most device memory the process may use. Everything that sizes itself from free
 VRAM counts against `min(free VRAM, budget − used)`: the expert cache at startup (`fam::ExpertStore::alloc_cache`), KV growth
 (`QwenEngine::kv_reserve`) and the vision encoder (`make_room`). Experts that do not fit stay in pinned RAM and are computed by the
-CPU when routed (the GLM family's path, with promotion of the most used ones into free slots).
+CPU (NVFP4 store) or streamed over PCIe (FP8 store) when routed, with promotion of the most used ones into free slots.
+
+#### Runtime dynamic VRAM resize (`/admin/vram`, Qwen4 FP8 VMM)
+
+On checkpoints using `QwenFp8Experts` (e.g. `Qwen4-35B-A3B-FP8`), the routed-expert arena is backed by CUDA Virtual Memory
+Management (`GrowBuf`, default on; `HIVE_QWEN_FP8_VMM=0` disables it). Combined with process-owned VRAM accounting
+(`QwenEngine::own_vram_bytes`, so co-resident GPU processes do not trigger false budget exhaustion), the daemon can shrink and
+re-expand its VRAM budget live without restarting or dropping in-flight requests:
+
+```bash
+# Inspect current budget, process-owned footprint, and resident expert slots
+curl -s http://127.0.0.1:8434/admin/vram
+
+# Shrink to a 32 GiB budget (drains in-flight requests, queues new ones, offloads idle KV via delta images, unmaps tail VMM slots with 0 B copied)
+curl -s -X POST http://127.0.0.1:8434/admin/vram \
+  -H "Content-Type: application/json" \
+  -d '{"limit_mb": 32768, "reserve_mb": 4096, "timeout_s": 90}'
+
+# Restore to 64 GiB (or 0 for the whole card): remaps tail VMM slots and streams only the missing experts via async pinned H2D
+curl -s -X POST http://127.0.0.1:8434/admin/vram \
+  -H "Content-Type: application/json" \
+  -d '{"limit_mb": 65536, "reserve_mb": 3000, "timeout_s": 90}'
+```
+
+- **`HIVE_QWEN_FP8_PIN_AHEAD=1`**: allocates the host expert copy directly in pinned+mapped RAM (`cudaHostAllocMapped`) during
+  startup so the first shrink pays zero host-pinning latency.
+- **KV growth under a tight budget**: `QwenEngine::kv_reserve` first evicts idle sessions to RAM (`kv_reclaim_`) and, if still
+  short, calls `QwenFp8Experts::shrink_cache` to lend additional tail VMM slots without failing the request.
+- **Measured (Qwen4-35B-A3B-FP8, RTX PRO 6000 96 GB, `HIVE_QWEN_FP8_PIN_AHEAD=1`):**
+  - `64 GiB → 32 GiB` shrink (`10,240 → 4,247` slots, freeing ~18 GiB of experts + KV): **`108 ms`** (0 B expert copy).
+  - `32 GiB → 64 GiB` restore (`4,247 → 10,240` slots, streaming ~18 GiB over PCIe): **`1.05 s`** (KV stays lazily restored per session on next turn).
+  - Concurrent traffic test (`24 GiB ↔ 16 GiB`, `63.7 ms` shrink / `332.6 ms` expand): seeded outputs identical, `0` dropped in-flight or queued requests.
 
 With the whole card every routed expert fits (24,576 records), the runtime loads them all at startup, and decode / verify steps
 **route on the device**: the router's top-10 goes straight into a device table of record pointers and the experts run without a host
@@ -521,7 +552,9 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
 
 | Switch | Default | Meaning |
 |---|---|---|
-| `HIVE_QWEN_VRAM_MB` | unset (whole card) | device memory budget of the process (startup) |
+| `HIVE_QWEN_VRAM_MB` | unset (whole card) | device memory budget of the process (startup; resizable at runtime on FP8 stores via `POST /admin/vram`) |
+| `HIVE_QWEN_FP8_VMM` | on | back the FP8 routed-expert arena with CUDA VMM (`GrowBuf`) so `/admin/vram` and KV growth can unmap/remap tail slots in place (`0` = plain `cudaMalloc`) |
+| `HIVE_QWEN_FP8_PIN_AHEAD` | off | load FP8 routed experts directly into pinned+mapped host memory at startup (eliminates first-shrink pinning latency) |
 | `HIVE_QWEN_GPU_LAYERS` | unset (all, or chosen under `HIVE_VRAM_LIMIT_MB`) | layers 0..N−1 on the GPU, the rest on the CPU (§1b) |
 | `HIVE_QWEN_PLAN_CACHE_MB` | 256 | expert cache the automatic layer choice leaves room for (§1b) |
 | `HIVE_QWEN_DEVICE_ROUTE` | on | route decode / verify on the device while every expert is resident; `0` = always the host path |
