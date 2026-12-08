@@ -587,6 +587,10 @@ void QwenEngine::hc_mix(const HcW& w, const bf16* h, int rows, bf16* x, bool nor
   if (fuse_ && rows <= kDecRows && !w.up.fmt8 && c_.hc == 4 && rk % 32 == 0 && H % 16 == 0 && ((uintptr_t)hs_.p & 15) == 0 &&
       ((uintptr_t)w.up.p() & 15) == 0) {
     fn_hc_up_mix_out(w.up.p(), H, rk, hs_.as<bf16>(), hn_.as<bf16>(), rows, x, stream_);
+  } else if (fuse_ && rows > kDecRows && !w.up.fmt8 && c_.hc == 4 && rk > 0 && rk <= 256 && rk % 64 == 0 && H % 64 == 0 &&
+             ((uintptr_t)hs_.p & 15) == 0 && ((uintptr_t)w.up.p() & 15) == 0 && ((uintptr_t)hn_.p & 15) == 0 && ((uintptr_t)x & 15) == 0 &&
+             !env_off("HIVE_QWEN_HC_UP_PF")) {
+    fn_hc_up_mix_out_pf(w.up.p(), H, rk, hs_.as<bf16>(), hn_.as<bf16>(), rows, x, stream_);
   } else {
     lin(w.up, hs_.as<bf16>(), rk, rows, hu_.as<bf16>(), HC);
     hc_mix_out(hu_.as<bf16>(), hn_.as<bf16>(), rows, c_.hc, H, x, stream_);
@@ -623,7 +627,23 @@ void QwenEngine::apply_embed_override(bf16* x_dev, int64_t base, int rows) {
 
 void QwenEngine::embed(const std::vector<RowInfo>& rows, const int32_t* ids, int64_t base, bf16* h) {
   const int R = (int)rows.size(), H = c_.hidden;
-  if (gphase_ != 2) for (int r = 0; r < R; ++r) std::memcpy(emb_pin_ + (size_t)r * H, m_.embed_host() + (size_t)ids[r] * H, (size_t)H * 2);
+  if (gphase_ != 2) {
+    if (R >= 512) {
+      const int nt = std::min(16, R / 256);
+      std::vector<std::thread> th;
+      th.reserve(nt);
+      const bf16* src_e = m_.embed_host();
+      for (int k = 0; k < nt; ++k) {
+        const int a = (int)((int64_t)R * k / nt), b = (int)((int64_t)R * (k + 1) / nt);
+        th.emplace_back([&, a, b] {
+          for (int r = a; r < b; ++r) std::memcpy(emb_pin_ + (size_t)r * H, src_e + (size_t)ids[r] * H, (size_t)H * 2);
+        });
+      }
+      for (auto& t : th) t.join();
+    } else {
+      for (int r = 0; r < R; ++r) std::memcpy(emb_pin_ + (size_t)r * H, m_.embed_host() + (size_t)ids[r] * H, (size_t)H * 2);
+    }
+  }
   if (gphase_ == 1) return;
   bool over = false;
   for (const EmbedOverride& o : emb_over_) over = over || (o.row < base + R && o.row + o.n > base);
@@ -665,19 +685,27 @@ void QwenEngine::ple_block(const std::vector<RowInfo>& rows, const int32_t* ids,
   const QwenConfig& c = c_;
   const int R = (int)rows.size(), H = c.hidden, HC = c.hcw();
   const PleW& w = m_.layer(m_.ple_layer()).plew;
-  ple_ids_.resize((size_t)R * kPleHeads);
-  // n-gram rows: consecutive rows of one sequence share their history; each starts from its sequence's processed tokens
-  for (int r = 0; r < R && gphase_ != 2;) {
-    QwenSeq& s = *rows[r].s;
-    int n = 1;
-    while (r + n < R && rows[r + n].s == &s && rows[r + n].pos == rows[r].pos + n) ++n;
-    const int64_t p0 = rows[r].pos;
-    HIVE_CHECK((int64_t)s.tokens.size() >= p0, "qwen PLE: token history shorter than the position");
-    const int32_t prev1 = p0 >= 1 ? s.tokens[p0 - 1] : -1, prev2 = p0 >= 2 ? s.tokens[p0 - 2] : -1;
-    ple_hash_.rows_of(ids + r, n, prev2, prev1, ple_ids_.data() + (size_t)r * kPleHeads);
-    r += n;
+  bool gathered = false;
+  if (ple_prefetch_fut_.valid()) {
+    ple_prefetch_fut_.get();
+    gathered = prefill && ple_prefetch_ready_ && yields_ == ple_prefetch_yields_;
+    ple_prefetch_ready_ = false;
   }
-  if (gphase_ != 2) ple_->gather(ple_ids_.data(), R, ple_rows_pin_);
+  if (!gathered) {
+    ple_ids_.resize((size_t)R * kPleHeads);
+    // n-gram rows: consecutive rows of one sequence share their history; each starts from its sequence's processed tokens
+    for (int r = 0; r < R && gphase_ != 2;) {
+      QwenSeq& s = *rows[r].s;
+      int n = 1;
+      while (r + n < R && rows[r + n].s == &s && rows[r + n].pos == rows[r].pos + n) ++n;
+      const int64_t p0 = rows[r].pos;
+      HIVE_CHECK((int64_t)s.tokens.size() >= p0, "qwen PLE: token history shorter than the position");
+      const int32_t prev1 = p0 >= 1 ? s.tokens[p0 - 1] : -1, prev2 = p0 >= 2 ? s.tokens[p0 - 2] : -1;
+      ple_hash_.rows_of(ids + r, n, prev2, prev1, ple_ids_.data() + (size_t)r * kPleHeads);
+      r += n;
+    }
+    if (gphase_ != 2) ple_->gather(ple_ids_.data(), R, ple_rows_pin_);
+  }
   if (gphase_ != 2 && !prefill) {   // the decode rows' / verify parts' state pointers (read by the kernels through ptr_dev_)
     if (verify_) for (size_t pi = 0; pi < vparts_.size(); ++pi) ple_ptr_pin_[pi] = vparts_[pi].s->ple_state.as<float>();
     else for (int r = 0; r < R; ++r) ple_ptr_pin_[r] = rows[r].s->ple_state.as<float>();
@@ -689,8 +717,15 @@ void QwenEngine::ple_block(const std::vector<RowInfo>& rows, const int32_t* ids,
   bf16* val = y_.as<bf16>();
   bf16* gv = hn_.as<bf16>();
   bf16* gvn = proj_.as<bf16>();
-  if (ple_nv_) ple_dequant_nvfp4(ple_rows_pin_, R, ple_scale_, e, stream_, c.ple_head_dim());   // pinned rows read directly (UVA)
-  else ple_dequant(ple_rows_pin_, R, ple_scale_, e, stream_, c.ple_dim);
+  if (prefill && R >= 64) {
+    const size_t nbytes = (size_t)R * (ple_nv_ ? (size_t)kPleHeads * c.ple_head_dim() : (size_t)c.ple_dim);
+    CUDA_CHECK(cudaMemcpyAsync(hu_.p, ple_rows_pin_, nbytes, cudaMemcpyHostToDevice, stream_));
+    if (ple_nv_) ple_dequant_nvfp4(hu_.as<uint8_t>(), R, ple_scale_, e, stream_, c.ple_head_dim());
+    else ple_dequant(hu_.as<uint8_t>(), R, ple_scale_, e, stream_, c.ple_dim);
+  } else {
+    if (ple_nv_) ple_dequant_nvfp4(ple_rows_pin_, R, ple_scale_, e, stream_, c.ple_head_dim());   // pinned rows read directly (UVA)
+    else ple_dequant(ple_rows_pin_, R, ple_scale_, e, stream_, c.ple_dim);
+  }
   lin(w.key, e, c.ple_dim, R, key, HC);
   lin(w.value, e, c.ple_dim, R, val, H);
   if (w.norm_key.f32) ple_gate(key, h, w.norm_key.buf.as<float>(), w.norm_query.buf.as<float>(), val, R, c.hc, H, c.rms_eps, gv, stream_);
@@ -1184,6 +1219,26 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
   if (tail_) tail_coords.assign(rope_pin_, rope_pin_ + (size_t)R * 3);
   bf16* h = hb();
   embed(rows, ids, emb_base_, h);
+  struct PleJoinGuard {
+    std::future<void>& f; bool& ready;
+    ~PleJoinGuard() { if (f.valid()) { try { f.get(); } catch (...) {} } ready = false; }
+  } ple_guard{ple_prefetch_fut_, ple_prefetch_ready_};
+  if (prefill && ple_ && m_.ple_layer() > 0 && R >= 64 && !env_off("HIVE_QWEN_PLE_ASYNC")) {
+    ple_ids_.resize((size_t)R * kPleHeads);
+    for (int r = 0; r < R;) {
+      QwenSeq& s = *rows[r].s;
+      int n = 1;
+      while (r + n < R && rows[r + n].s == &s && rows[r + n].pos == rows[r].pos + n) ++n;
+      const int64_t p0 = rows[r].pos;
+      HIVE_CHECK((int64_t)s.tokens.size() >= p0, "qwen PLE: token history shorter than the position");
+      const int32_t prev1 = p0 >= 1 ? s.tokens[p0 - 1] : -1, prev2 = p0 >= 2 ? s.tokens[p0 - 2] : -1;
+      ple_hash_.rows_of(ids + r, n, prev2, prev1, ple_ids_.data() + (size_t)r * kPleHeads);
+      r += n;
+    }
+    ple_prefetch_yields_ = yields_;
+    ple_prefetch_ready_ = true;
+    ple_prefetch_fut_ = std::async(std::launch::async, [this, R] { ple_->gather(ple_ids_.data(), R, ple_rows_pin_); });
+  }
   for (int l = 0; l < m_.gpu_layers(); ++l) {
     if (l > 0 && layer_inject) { CUDA_CHECK(cudaStreamSynchronize(stream_)); layer_inject(l, h, R); }
     layer_front(l, rows, ids, prefill, h);
@@ -1209,6 +1264,7 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     if (layer_hook) { CUDA_CHECK(cudaStreamSynchronize(stream_)); layer_hook(l, h, R); }
     if (prefill && layer_boundary && l + 1 < c_.n_layers) {
       const uint64_t y0 = yields_;
+      if (ple_prefetch_fut_.valid()) { ple_prefetch_fut_.get(); }
       layer_boundary(l);
       // 2026-11-11: other forwards ran inside this boundary (yield_exit restored this forward's flags). Their KV growth may have lent expert
       //   slots and their steps promote / evict, and a mapped or hybrid step re-uploads rec_tab_ with host or null records — so the grouped

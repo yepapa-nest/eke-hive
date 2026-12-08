@@ -52,5 +52,7 @@ void fn_gemv_tc(const __nv_bfloat16* W, int N, int K, const __nv_bfloat16* x, in
 //   x[m, d] = bf16( (1/4) · Σ_{c=0..3} bf16( bf16(sigmoid(bf16((s · W_upᵀ)[m, c·dim + d]))) · hn[m, c·dim + d] ) )
 void fn_hc_up_mix_out(const __nv_bfloat16* W_up, int dim, int rank, const __nv_bfloat16* s, const __nv_bfloat16* hn, int M,
                       __nv_bfloat16* x, cudaStream_t st);
+void fn_hc_up_mix_out_pf(const __nv_bfloat16* W_up, int dim, int rank, const __nv_bfloat16* s, const __nv_bfloat16* hn, int M,
+                         __nv_bfloat16* x, cudaStream_t st);
 
 }  // namespace hive::qwen

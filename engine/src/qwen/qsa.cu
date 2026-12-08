@@ -695,20 +695,29 @@ __global__ void __launch_bounds__(128) qsa_attn_tc_kernel(const QsaRow* __restri
 //                     registers (both warps of an m tile compute the same S), masked, online softmax in registers (FA2 layout: the S
 //                     accumulators become the P operand), O += P·V for the warp's 128 dims. Same math as the per-row kernel; the fp32
 //                     sums run in another order and P is rounded to bf16 against another running max.
-constexpr int kMrRows = 4, kMrM = kMrRows * kHeadsPerKv;   // 48 mma rows
-constexpr int kMrCap = kMrRows * (kQsaTopBlocks + 1);       // union groups per row group (a dense row selects ≤ 513 groups)
 constexpr int kMrTT = 32, kMrG = kMrTT / kQsaRatio;          // tokens / groups per tile
-constexpr int kMrThreads = 192;
+template <int QH> struct MrCfg;
+template <> struct MrCfg<24> {
+  static constexpr int Hpk = 12, Rows = 4, M = 48, Threads = 192, Cap = 4 * (kQsaTopBlocks + 1);
+};
+template <> struct MrCfg<16> {
+  static constexpr int Hpk = 8, Rows = 8, M = 64, Threads = 256, Cap = 8 * (kQsaTopBlocks + 1);
+};
+constexpr int kMrRows = 4, kMrCap = 4 * (kQsaTopBlocks + 1);   // workspace sizing invariant: Rows * 513 per Rows rows
+
+template <int M>
 struct MrSmem {
   bf16 k[2][kMrTT * kQS];
   bf16 v[2][kMrTT * kQS];
   int grp[2][kMrG];
   unsigned msk[2][kMrG];
-  float sx[kMrM / 16][16][kMrTT + 4];   // S of an m tile: each warp of the pair computes half of the tile's tokens and reads the other half
+  float sx[M / 16][16][kMrTT + 4];   // S of an m tile: each warp of the pair computes half of the tile's tokens and reads the other half
 };
-static_assert(sizeof(bf16) * kMrM * kQS <= sizeof(bf16) * 2 * kMrTT * kQS * 2, "Q staging fits the K / V buffers");
+static_assert(sizeof(bf16) * MrCfg<24>::M * kQS <= sizeof(bf16) * 2 * kMrTT * kQS * 2, "Q staging fits the K / V buffers (24)");
+static_assert(sizeof(bf16) * MrCfg<16>::M * kQS <= sizeof(bf16) * 2 * kMrTT * kQS * 2, "Q staging fits the K / V buffers (16)");
 
-// block = row group (rows r0 .. r0 + kMrRows − 1 of one sequence); dynamic smem: bitmap + prefix (2 · W words) + masks (kMrCap words)
+// block = row group (rows r0 .. r0 + Rows − 1 of one sequence); dynamic smem: bitmap + prefix (2 · W words) + masks (Cap words)
+template <int Rows, int Cap>
 __global__ void __launch_bounds__(256) qsa_union_kernel(const QsaRow* __restrict__ rows, int n, const int32_t* __restrict__ idx, int W,
                                                         int32_t* __restrict__ ulist, uint8_t* __restrict__ umask, int32_t* __restrict__ ucnt) {
   extern __shared__ unsigned un_sm[];
@@ -716,16 +725,15 @@ __global__ void __launch_bounds__(256) qsa_union_kernel(const QsaRow* __restrict
   unsigned* pre = un_sm + W;
   unsigned* ms = un_sm + 2 * W;
   __shared__ unsigned wsum[8];
-  const int rg = blockIdx.x, r0 = rg * kMrRows, nr = min(kMrRows, n - r0), tid = threadIdx.x;
+  const int rg = blockIdx.x, r0 = rg * Rows, nr = min(Rows, n - r0), tid = threadIdx.x;
   for (int w = tid; w < W; w += blockDim.x) bm[w] = 0u;
-  for (int i = tid; i < kMrCap; i += blockDim.x) ms[i] = 0u;
+  for (int i = tid; i < Cap; i += blockDim.x) ms[i] = 0u;
   __syncthreads();
   for (int i = tid; i < nr * kQsaSel; i += blockDim.x) {
     const int p = idx[(size_t)(r0 + i / kQsaSel) * kQsaSel + i % kQsaSel];
     if (p >= 0) { const int G = p / kQsaRatio; atomicOr(&bm[G >> 5], 1u << (G & 31)); }
   }
   __syncthreads();
-  // exclusive prefix of the popcounts: each thread a contiguous run of words, then the 256 run totals
   const int per = (W + blockDim.x - 1) / blockDim.x, w0 = tid * per, w1 = min(W, w0 + per);
   unsigned run = 0;
   for (int w = w0; w < w1; ++w) run += __popc(bm[w]);
@@ -741,7 +749,7 @@ __global__ void __launch_bounds__(256) qsa_union_kernel(const QsaRow* __restrict
   for (int w = w0; w < w1; ++w) { pre[w] = acc; acc += __popc(bm[w]); }
   __syncthreads();
   if (tid == blockDim.x - 1) ucnt[rg] = (int)acc;
-  int32_t* ul = ulist + (size_t)rg * kMrCap;
+  int32_t* ul = ulist + (size_t)rg * Cap;
   for (int w = tid; w < W; w += blockDim.x) {
     unsigned b = bm[w], k = pre[w];
     while (b) { const int bit = __ffs(b) - 1; b &= b - 1; ul[k++] = w * 32 + bit; }
@@ -755,45 +763,46 @@ __global__ void __launch_bounds__(256) qsa_union_kernel(const QsaRow* __restrict
   }
   __syncthreads();
   const int cnt = (int)(pre[W - 1] + __popc(bm[W - 1]));
-  for (int i = tid; i < cnt; i += blockDim.x) umask[(size_t)rg * kMrCap + i] = (uint8_t)ms[i];
+  for (int i = tid; i < cnt; i += blockDim.x) umask[(size_t)rg * Cap + i] = (uint8_t)ms[i];
 }
 
-__global__ void __launch_bounds__(kMrThreads, 1) qsa_attn_mr_kernel(const QsaRow* __restrict__ rows, int n, const bf16* __restrict__ q,
-                                                                   const bf16* __restrict__ proj, int ld, const int32_t* __restrict__ ulist,
-                                                                   const uint8_t* __restrict__ umask, const int32_t* __restrict__ ucnt,
-                                                                   bf16* __restrict__ out) {
+template <int QH>
+__global__ void __launch_bounds__(MrCfg<QH>::Threads, 1) qsa_attn_mr_kernel(const QsaRow* __restrict__ rows, int n, const bf16* __restrict__ q,
+                                                                            const bf16* __restrict__ proj, int ld, const int32_t* __restrict__ ulist,
+                                                                            const uint8_t* __restrict__ umask, const int32_t* __restrict__ ucnt,
+                                                                            bf16* __restrict__ out) {
+  using Cfg = MrCfg<QH>;
   extern __shared__ __align__(16) unsigned char mr_raw[];
-  MrSmem& S = *reinterpret_cast<MrSmem*>(mr_raw);
+  MrSmem<Cfg::M>& S = *reinterpret_cast<MrSmem<Cfg::M>*>(mr_raw);
   const int rg = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int r0 = rg * kMrRows, nr = min(kMrRows, n - r0);
+  const int r0 = rg * Cfg::Rows, nr = min(Cfg::Rows, n - r0);
   const int mt = warp >> 1, dh = warp & 1;
   const QsaRow row0 = rows[r0];
-  int pos[kMrRows];
+  int pos[Cfg::Rows];
   int maxpos = 0;
 #pragma unroll
-  for (int i = 0; i < kMrRows; ++i) { pos[i] = i < nr ? rows[r0 + i].pos : -1; maxpos = max(maxpos, pos[i]); }
+  for (int i = 0; i < Cfg::Rows; ++i) { pos[i] = i < nr ? rows[r0 + i].pos : -1; maxpos = max(maxpos, pos[i]); }
   const bf16* kb = row0.c.k + (size_t)g * D;
   const bf16* vb = row0.c.v + (size_t)g * D;
-  // Q staging (in the K buffers): mma row f = ρ·12 + h
   bf16* qs = &S.k[0][0];
-  for (int i = tid; i < kMrM * (D / 8); i += kMrThreads) {
-    const int f = i / (D / 8), c = (i % (D / 8)) * 8, rho = f / kHeadsPerKv, h = f % kHeadsPerKv;
+  for (int i = tid; i < Cfg::M * (D / 8); i += Cfg::Threads) {
+    const int f = i / (D / 8), c = (i % (D / 8)) * 8, rho = f / Cfg::Hpk, h = f % Cfg::Hpk;
     uint4 v = make_uint4(0, 0, 0, 0);
-    if (rho < nr) v = *reinterpret_cast<const uint4*>(q + ((size_t)(r0 + rho) * kQsaHeads + g * kHeadsPerKv + h) * D + c);
+    if (rho < nr) v = *reinterpret_cast<const uint4*>(q + ((size_t)(r0 + rho) * QH + g * Cfg::Hpk + h) * D + c);
     *reinterpret_cast<uint4*>(qs + f * kQS + c) = v;
   }
   __syncthreads();
   unsigned qa[16][4];
 #pragma unroll
   for (int ks = 0; ks < 16; ++ks) tc_ldm4(qa[ks], qs + (mt * 16 + (lane & 15)) * kQS + ks * 16 + (lane >> 4) * 8);
-  __syncthreads();   // the staging area becomes K / V tiles
+  __syncthreads();
   const int cnt = ucnt[rg], ntiles = (cnt + kMrG - 1) / kMrG;
-  const int32_t* ul = ulist + (size_t)rg * kMrCap;
-  const uint8_t* um = umask + (size_t)rg * kMrCap;
+  const int32_t* ul = ulist + (size_t)rg * Cfg::Cap;
+  const uint8_t* um = umask + (size_t)rg * Cfg::Cap;
   auto issue = [&](int t, int buf) {
     const int k0 = t * kMrG;
     if (tid < kMrG) { const int k = k0 + tid; S.grp[buf][tid] = k < cnt ? ul[k] : -1; S.msk[buf][tid] = k < cnt ? um[k] : 0u; }
-    for (int i = tid; i < kMrTT * 64; i += kMrThreads) {
+    for (int i = tid; i < kMrTT * 64; i += Cfg::Threads) {
       const int tok = i >> 6, part = (i >> 5) & 1, c = (i & 31) * 8, k = k0 + tok / kQsaRatio;
       const int G = k < cnt ? __ldg(ul + k) : -1, p = G * kQsaRatio + tok % kQsaRatio;
       const bool ok = G >= 0 && p <= maxpos;
@@ -802,8 +811,8 @@ __global__ void __launch_bounds__(kMrThreads, 1) qsa_attn_mr_kernel(const QsaRow
     asm volatile("cp.async.commit_group;\n" ::);
   };
   const int gq = lane >> 2, tq = lane & 3;
-  const int f0 = mt * 16 + gq, f1 = f0 + 8, rho0 = f0 / kHeadsPerKv, rho1 = f1 / kHeadsPerKv;
-  const int p0 = pos[rho0], p1 = pos[rho1];   // −1: a padding row (no valid token)
+  const int f0 = mt * 16 + gq, f1 = f0 + 8, rho0 = f0 / Cfg::Hpk, rho1 = f1 / Cfg::Hpk;
+  const int p0 = pos[rho0], p1 = pos[rho1];
   float o[16][4];
 #pragma unroll
   for (int a = 0; a < 16; ++a)
@@ -816,7 +825,6 @@ __global__ void __launch_bounds__(kMrThreads, 1) qsa_attn_mr_kernel(const QsaRow
     if (t + 1 < ntiles) { issue(t + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;\n" ::); }
     else asm volatile("cp.async.wait_group 0;\n" ::);
     __syncthreads();
-    // S = Q·Kᵀ: this warp computes tokens 16·dh … +15 of the tile, the other warp of its m tile the rest (exchanged through sx)
     float sc[4][4];
 #pragma unroll
     for (int h2 = 0; h2 < 2; ++h2) {
@@ -834,7 +842,7 @@ __global__ void __launch_bounds__(kMrThreads, 1) qsa_attn_mr_kernel(const QsaRow
       *reinterpret_cast<float2*>(&S.sx[mt][gq][nt * 8 + tq * 2]) = make_float2(sc[nt][0], sc[nt][1]);
       *reinterpret_cast<float2*>(&S.sx[mt][gq + 8][nt * 8 + tq * 2]) = make_float2(sc[nt][2], sc[nt][3]);
     }
-    asm volatile("bar.sync %0, %1;\n" ::"r"(1 + mt), "r"(64));   // the pair's halves are written (the next tile's writes follow the block barrier)
+    asm volatile("bar.sync %0, %1;\n" ::"r"(1 + mt), "r"(64));
 #pragma unroll
     for (int h2 = 0; h2 < 2; ++h2) {
       const int nt = (1 - dh) * 2 + h2;
@@ -842,7 +850,6 @@ __global__ void __launch_bounds__(kMrThreads, 1) qsa_attn_mr_kernel(const QsaRow
       const float2 w = *reinterpret_cast<const float2*>(&S.sx[mt][gq + 8][nt * 8 + tq * 2]);
       sc[nt][0] = u.x; sc[nt][1] = u.y; sc[nt][2] = w.x; sc[nt][3] = w.y;
     }
-    // mask + scale; row maxima
     float mx0 = -INFINITY, mx1 = -INFINITY;
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
@@ -883,18 +890,18 @@ __global__ void __launch_bounds__(kMrThreads, 1) qsa_attn_mr_kernel(const QsaRow
         tc_mma(o[np * 2 + 1], pa[ks], b[2], b[3]);
       }
     }
-    __syncthreads();   // the buffer is refilled by the issue two tiles on
+    __syncthreads();
   }
   l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
   l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
 #pragma unroll
   for (int hh = 0; hh < 2; ++hh) {
-    const int f = hh ? f1 : f0, rho = f / kHeadsPerKv;
+    const int f = hh ? f1 : f0, rho = f / Cfg::Hpk;
     if (rho >= nr) continue;
     const float L = hh ? l1 : l0, inv = L > 0.f ? 1.0f / L : 0.f;
-    const int h = g * kHeadsPerKv + f % kHeadsPerKv, r = r0 + rho;
+    const int h = g * Cfg::Hpk + f % Cfg::Hpk, r = r0 + rho;
     const bf16* gate = proj + (size_t)r * ld + (size_t)h * 2 * D + D;
-    bf16* dst = out + ((size_t)r * kQsaHeads + h) * D;
+    bf16* dst = out + ((size_t)r * QH + h) * D;
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) {
       const int d = dh * 128 + nt * 8 + tq * 2;
@@ -1036,30 +1043,43 @@ void qsa_attention(const QsaRow* rows, int n, const bf16* q, const bf16* proj, i
 
 // several rows per block (qsa_attn_mr_kernel): ws = union lists [row groups][kMrCap] int32 + masks uint8 + counts
 size_t qsa_attention_mr_ws_bytes(int n) {
-  const size_t g = (size_t)(n + kMrRows - 1) / kMrRows;
-  return g * kMrCap * 4 + (g * kMrCap + 255) / 256 * 256 + g * 4 + 256;
+  const size_t g24 = (size_t)(n + MrCfg<24>::Rows - 1) / MrCfg<24>::Rows;
+  const size_t g16 = (size_t)(n + MrCfg<16>::Rows - 1) / MrCfg<16>::Rows;
+  const size_t b24 = g24 * MrCfg<24>::Cap * 4 + (g24 * MrCfg<24>::Cap + 255) / 256 * 256 + g24 * 4 + 256;
+  const size_t b16 = g16 * MrCfg<16>::Cap * 4 + (g16 * MrCfg<16>::Cap + 255) / 256 * 256 + g16 * 4 + 256;
+  return std::max(b24, b16);
+}
+template <int QH>
+bool qsa_attention_mr_impl(const QsaRow* rows, int n, int max_pos, const bf16* q, const bf16* proj, int ld, const int32_t* idx, bf16* out, void* ws,
+                           size_t ws_bytes, cudaStream_t st) {
+  using Cfg = MrCfg<QH>;
+  const int W = max_pos / kQsaRatio / 32 + 1;
+  const size_t un_smem = (size_t)(2 * W + Cfg::Cap) * 4;
+  const int ng = (n + Cfg::Rows - 1) / Cfg::Rows;
+  const size_t need = (size_t)ng * Cfg::Cap * 4 + ((size_t)ng * Cfg::Cap + 255) / 256 * 256 + (size_t)ng * 4 + 256;
+  if (n <= 64 || need > ws_bytes || un_smem > 96 * 1024) return false;
+  static bool attr = false;
+  if (!attr) {
+    CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_mr_kernel<QH>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(MrSmem<Cfg::M>)));
+    CUDA_CHECK(cudaFuncSetAttribute(qsa_union_kernel<Cfg::Rows, Cfg::Cap>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+    attr = true;
+  }
+  uint8_t* w8 = static_cast<uint8_t*>(ws);
+  int32_t* ulist = reinterpret_cast<int32_t*>(w8);
+  uint8_t* umask = w8 + (size_t)ng * Cfg::Cap * 4;
+  int32_t* ucnt = reinterpret_cast<int32_t*>(umask + ((size_t)ng * Cfg::Cap + 255) / 256 * 256);
+  qsa_union_kernel<Cfg::Rows, Cfg::Cap><<<ng, 256, un_smem, st>>>(rows, n, idx, W, ulist, umask, ucnt);
+  qsa_attn_mr_kernel<QH><<<dim3(ng, kQsaKvHeads), Cfg::Threads, sizeof(MrSmem<Cfg::M>), st>>>(rows, n, q, proj, ld, ulist, umask, ucnt, out);
+  CUDA_CHECK(cudaGetLastError());
+  return true;
 }
 bool qsa_attention_mr(const QsaRow* rows, int n, int max_pos, const bf16* q, const bf16* proj, int ld, const int32_t* idx, bf16* out, void* ws,
                       size_t ws_bytes, cudaStream_t st, int n_heads) {
-  static const bool on = getenv("HIVE_QWEN_QSA_MR") && atoi(getenv("HIVE_QWEN_QSA_MR")) > 0;
-  const int W = max_pos / kQsaRatio / 32 + 1;   // bitmap words over the groups 0 .. max_pos / 4
-  const size_t un_smem = (size_t)(2 * W + kMrCap) * 4;
-  if (!on || n_heads != kQsaHeads || n <= 64 || qsa_attention_mr_ws_bytes(n) > ws_bytes || un_smem > 96 * 1024) return false;
-  static bool attr = false;
-  if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_mr_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(MrSmem)));
-    CUDA_CHECK(cudaFuncSetAttribute(qsa_union_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
-    attr = true;
-  }
-  const int ng = (n + kMrRows - 1) / kMrRows;
-  uint8_t* w8 = static_cast<uint8_t*>(ws);
-  int32_t* ulist = reinterpret_cast<int32_t*>(w8);
-  uint8_t* umask = w8 + (size_t)ng * kMrCap * 4;
-  int32_t* ucnt = reinterpret_cast<int32_t*>(umask + ((size_t)ng * kMrCap + 255) / 256 * 256);
-  qsa_union_kernel<<<ng, 256, un_smem, st>>>(rows, n, idx, W, ulist, umask, ucnt);
-  qsa_attn_mr_kernel<<<dim3(ng, kQsaKvHeads), kMrThreads, sizeof(MrSmem), st>>>(rows, n, q, proj, ld, ulist, umask, ucnt, out);
-  CUDA_CHECK(cudaGetLastError());
-  return true;
+  static const bool on = !(getenv("HIVE_QWEN_QSA_MR") && atoi(getenv("HIVE_QWEN_QSA_MR")) == 0);
+  if (!on) return false;
+  if (n_heads == 16) return qsa_attention_mr_impl<16>(rows, n, max_pos, q, proj, ld, idx, out, ws, ws_bytes, st);
+  if (n_heads == 24) return qsa_attention_mr_impl<24>(rows, n, max_pos, q, proj, ld, idx, out, ws, ws_bytes, st);
+  return false;
 }
 
 size_t qsa_attention_split_ws_bytes(int n, int splits) { return (size_t)n * kQsaKvHeads * splits * (32 + 16 * D) * 4; }

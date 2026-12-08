@@ -151,6 +151,44 @@ __global__ void hc_combine_norm_kernel(bf16* __restrict__ h, const bf16* __restr
   for (int i = threadIdx.x; i < dim; i += blockDim.x) o[i] = __float2bfloat16(__bfloat162float(hr[i]) * r * (1.f + wf(wg[i])));
 }
 
+// Vectorized 1-pass (uint2, 4 bf16/thread, 512 threads = 2048 dims): eliminates second HBM read of h while matching 512-thread reduction
+template <typename WT>
+__global__ void __launch_bounds__(512) hc_combine_norm4_2048_kernel(bf16* __restrict__ h, const bf16* __restrict__ y, int ldy,
+                                                                    const bf16* __restrict__ dl, int ld, int rank, int hc, float inv_hc,
+                                                                    const WT* __restrict__ w, float eps, bf16* __restrict__ hn) {
+  pdl_trigger();
+  pdl_wait();
+  __shared__ float red[16];
+  const int m = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
+  const float g = rbf(__bfloat162float(dl[(size_t)m * ld + rank + c]) * inv_hc);
+  const float s2 = 2.f * rbf(sigm(g));
+  const int off = tid * 4;
+  bf16* hr = h + ((size_t)m * hc + c) * 2048 + off;
+  const bf16* yr = y + (size_t)m * ldy + off;
+  uint2 hv = *reinterpret_cast<const uint2*>(hr);
+  const uint2 yv = *reinterpret_cast<const uint2*>(yr);
+  bf16* he = reinterpret_cast<bf16*>(&hv);
+  const bf16* ye = reinterpret_cast<const bf16*>(&yv);
+  float nv_f[4];
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const bf16 nv = __float2bfloat16(__bfloat162float(he[j]) + rbf(__bfloat162float(ye[j]) * s2));
+    he[j] = nv;
+    const float v = __bfloat162float(nv);
+    nv_f[j] = v;
+    ss = fmaf(v, v, ss);
+  }
+  *reinterpret_cast<uint2*>(hr) = hv;
+  const float r = rsqrtf(block_sum(ss, red) / 2048.f + eps);
+  const WT* wg = w + (size_t)c * 2048 + off;
+  uint2 ov;
+  bf16* oe = reinterpret_cast<bf16*>(&ov);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) oe[j] = __float2bfloat16(nv_f[j] * r * (1.f + wf(wg[j])));
+  *reinterpret_cast<uint2*>(hn + ((size_t)m * hc + c) * 2048 + off) = ov;
+}
+
 __global__ void hc_expand_kernel(const bf16* __restrict__ x, int M, int hc, int dim, bf16* __restrict__ h) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)M * hc * dim) return;
@@ -320,15 +358,21 @@ void hc_combine(bf16* h, const bf16* y, int ldy, const bf16* dl, int ld, int ran
 void hc_combine_norm(bf16* h, const bf16* y, int ldy, const bf16* dl, int ld, int rank, int M, int hc, int dim, const bf16* w, float eps, bf16* hn,
                      cudaStream_t st) {
   if (M <= 0) return;
-  launch_pdl(hc_combine_norm_kernel<bf16>, dim3(M, hc), dim3(dim >= 1024 ? 512 : 256), 0, st, h, y, ldy, dl, ld, rank, hc, dim, 1.f / hc, w, eps, hn);
+  if (M >= 64 && dim == 2048 && ldy % 8 == 0 && ((uintptr_t)h & 15) == 0 && ((uintptr_t)y & 15) == 0 && ((uintptr_t)hn & 15) == 0)
+    launch_pdl(hc_combine_norm4_2048_kernel<bf16>, dim3(M, hc), dim3(512), 0, st, h, y, ldy, dl, ld, rank, hc, 1.f / hc, w, eps, hn);
+  else
+    launch_pdl(hc_combine_norm_kernel<bf16>, dim3(M, hc), dim3(dim >= 1024 ? 512 : 256), 0, st, h, y, ldy, dl, ld, rank, hc, dim, 1.f / hc, w, eps, hn);
   CUDA_CHECK(cudaGetLastError());
 }
 void hc_combine_norm(bf16* h, const bf16* y, int ldy, const bf16* dl, int ld, int rank, int M, int hc, int dim, const NormW& w, float eps, bf16* hn,
                      cudaStream_t st) {
   if (!w.f32) { hc_combine_norm(h, y, ldy, dl, ld, rank, M, hc, dim, w.buf.as<bf16>(), eps, hn, st); return; }
   if (M <= 0) return;
-  launch_pdl(hc_combine_norm_kernel<float>, dim3(M, hc), dim3(dim >= 1024 ? 512 : 256), 0, st, h, y, ldy, dl, ld, rank, hc, dim, 1.f / hc,
-             w.buf.as<float>(), eps, hn);
+  if (M >= 64 && dim == 2048 && ldy % 8 == 0 && ((uintptr_t)h & 15) == 0 && ((uintptr_t)y & 15) == 0 && ((uintptr_t)hn & 15) == 0)
+    launch_pdl(hc_combine_norm4_2048_kernel<float>, dim3(M, hc), dim3(512), 0, st, h, y, ldy, dl, ld, rank, hc, 1.f / hc, w.buf.as<float>(), eps, hn);
+  else
+    launch_pdl(hc_combine_norm_kernel<float>, dim3(M, hc), dim3(dim >= 1024 ? 512 : 256), 0, st, h, y, ldy, dl, ld, rank, hc, dim, 1.f / hc,
+               w.buf.as<float>(), eps, hn);
   CUDA_CHECK(cudaGetLastError());
 }
 

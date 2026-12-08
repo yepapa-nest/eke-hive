@@ -42,6 +42,56 @@ struct Shards {
   size_t shard_of(int64_t r) const { return (size_t)(std::upper_bound(start.begin(), start.end(), r) - start.begin()) - 1; }
 };
 
+
+// Persistent thread pool for PLE RAM gathers (avoids per-chunk std::thread spawn/join overhead)
+class PlePool {
+ public:
+  explicit PlePool(int nt) : nt_(std::max(1, nt)) {
+    for (int i = 0; i < nt_; ++i) workers_.emplace_back([this, i] { loop(i); });
+  }
+  ~PlePool() {
+    { std::lock_guard<std::mutex> lk(mu_); stop_ = true; ++gen_; }
+    cv_.notify_all();
+    for (auto& t : workers_) t.join();
+  }
+  void run(int n, const std::function<void(int, int)>& fn) {
+    if (n < 512 || nt_ <= 1) { fn(0, n); return; }
+    std::unique_lock<std::mutex> lk(mu_);
+    fn_ = &fn; n_ = n; err_.clear(); done_ = 0; ++gen_;
+    cv_.notify_all();
+    cv_done_.wait(lk, [&] { return done_ == nt_; });
+    if (!err_.empty()) throw std::runtime_error(err_);
+  }
+ private:
+  void loop(int k) {
+    uint64_t g = 0;
+    for (;;) {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] { return gen_ != g; });
+      if (stop_) return;
+      g = gen_;
+      const int n = n_;
+      const auto* fn = fn_;
+      lk.unlock();
+      std::string e;
+      try {
+        (*fn)((int)((int64_t)n * k / nt_), (int)((int64_t)n * (k + 1) / nt_));
+      } catch (const std::exception& ex) { e = ex.what(); }
+      lk.lock();
+      if (!e.empty() && err_.empty()) err_ = std::move(e);
+      if (++done_ == nt_) cv_done_.notify_one();
+    }
+  }
+  int nt_ = 1, n_ = 0, done_ = 0;
+  uint64_t gen_ = 0;
+  bool stop_ = false;
+  const std::function<void(int, int)>* fn_ = nullptr;
+  std::string err_;
+  std::mutex mu_;
+  std::condition_variable cv_, cv_done_;
+  std::vector<std::thread> workers_;
+};
+
 // ---- RAM ----------------------------------------------------------------------------------------------------------------------------------
 class PleRam final : public PleTable {
  public:
@@ -70,14 +120,7 @@ class PleRam final : public PleTable {
           std::memcpy(dst + ((size_t)i * kPleHeads + j) * hd_, data_ + (size_t)r * hd_, hd_);
         }
     };
-    if (n < 4096) { run(0, n); return; }
-    const int nt = std::min(16, n / 2048);
-    std::vector<std::thread> th;
-    std::vector<std::string> err(nt);
-    for (int k = 0; k < nt; ++k)
-      th.emplace_back([&, k] { try { run((int)((int64_t)n * k / nt), (int)((int64_t)n * (k + 1) / nt)); } catch (const std::exception& e) { err[k] = e.what(); } });
-    for (auto& x : th) x.join();
-    for (auto& e : err) if (!e.empty()) throw std::runtime_error(e);
+    pool_.run(n, run);
   }
   size_t host_bytes() const override { return bytes_; }
   const char* kind() const override { return "ram"; }
@@ -88,6 +131,7 @@ class PleRam final : public PleTable {
   int hd_ = kPleHeadDim;
   size_t bytes_ = 0;
   uint8_t* data_ = nullptr;
+  PlePool pool_{std::min(16, std::max(4, (int)std::thread::hardware_concurrency() / 2))};
 };
 
 // ---- RAM, NVFP4 (FP4-Local) ----------------------------------------------------------------------------------------------------------------
@@ -126,14 +170,7 @@ class PleRamNv final : public PleTable {
           std::memcpy(d + nv_data_, scale_ + (size_t)r * nv_scale_, nv_scale_);
         }
     };
-    if (n < 4096) { run(0, n); return; }
-    const int nt = std::min(16, n / 2048);
-    std::vector<std::thread> th;
-    std::vector<std::string> err(nt);
-    for (int k = 0; k < nt; ++k)
-      th.emplace_back([&, k] { try { run((int)((int64_t)n * k / nt), (int)((int64_t)n * (k + 1) / nt)); } catch (const std::exception& e) { err[k] = e.what(); } });
-    for (auto& x : th) x.join();
-    for (auto& e : err) if (!e.empty()) throw std::runtime_error(e);
+    pool_.run(n, run);
   }
   size_t host_bytes() const override { return bytes_; }
   const char* kind() const override { return "ram"; }
@@ -145,6 +182,7 @@ class PleRamNv final : public PleTable {
   size_t bytes_ = 0;
   uint8_t* data_ = nullptr;
   uint8_t* scale_ = nullptr;
+  PlePool pool_{std::min(16, std::max(4, (int)std::thread::hardware_concurrency() / 2))};
 };
 
 // ---- SSD ----------------------------------------------------------------------------------------------------------------------------------

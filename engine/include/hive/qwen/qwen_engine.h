@@ -14,6 +14,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <future>
 #include <memory>
 #include <vector>
 
@@ -286,7 +287,10 @@ class QwenEngine {
   std::unique_ptr<PleTable> ple_;
   PleHash ple_hash_;
   float ple_scale_ = 1.f;
-  bool ple_nv_ = false;               // NVFP4 table (FP4-Local): rows = 80 data + 10 scale bytes per 160-byte slot
+  bool ple_nv_ = false;
+  std::future<void> ple_prefetch_fut_;
+  bool ple_prefetch_ready_ = false;
+  uint64_t ple_prefetch_yields_ = 0;               // NVFP4 table (FP4-Local): rows = 80 data + 10 scale bytes per 160-byte slot
   // attention row tables: a ring in pinned memory (a call's table stays untouched until the stream passed it — qrows_alloc)
   QsaRow* qrows_pin_ = nullptr;
   int qrows_cap_ = 0;
