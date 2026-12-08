@@ -230,5 +230,74 @@ for text, want in [("您的", "han"), (" 贵公司", "han"), ("開", None), (" �
                    ("개항", None), ("(開港)", None), ("hello", None), ("中a", None), ("\ufffd", None)]:
     ok(cm.classify(text) == want, f"cjk mask class {text!r} -> {cm.classify(text)}")
 
+# ---- media URL byte cache & streaming video frame thinning equivalence ----
+qwen._URL_CACHE.clear()
+qwen._VIDEO_CACHE.clear()
+fetch_calls = 0
+
+
+class _FakeResp:
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    def read(self) -> bytes:
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+_orig_urlopen = qwen.urllib.request.urlopen
+try:
+    def _fake_urlopen(url, timeout=60):
+        global fetch_calls
+        fetch_calls += 1
+        return _FakeResp(b"img-bytes-" + url.encode())
+
+    qwen.urllib.request.urlopen = _fake_urlopen
+    b1 = qwen._fetch("https://example.invalid/a.png")
+    b2 = qwen._fetch("https://example.invalid/a.png")
+    ok(b1 == b2 and fetch_calls == 1, f"remote URL cache hits on second fetch (calls={fetch_calls})")
+finally:
+    qwen.urllib.request.urlopen = _orig_urlopen
+    qwen._URL_CACHE.clear()
+
+# Streaming _thin_kept_frames must pick the exact same frames as sample_frame_indices across varied durations/fps
+for fps_t, n_f in [(24.0, 12), (30.0, 180), (60.0, 2400), (10.0, 5)]:
+    times_t = [i / fps_t for i in range(n_f)]
+    ref_idxs = qwen.sample_frame_indices(times_t, fps_t)
+    kept_f, kept_t, nxt = [], [], 0.0
+    for i, t in enumerate(times_t):
+        if t >= nxt:
+            kept_f.append(i)
+            kept_t.append(t)
+            nxt += 1.0 / qwen._VID_FPS
+    got_f, got_t = qwen._thin_kept_frames(kept_f, kept_t, times_t[-1], fps_t)
+    ok(got_f == ref_idxs and got_t == [times_t[i] for i in ref_idxs],
+       f"streaming video thinning matches sample_frame_indices (fps={fps_t}, n={n_f})")
+
+# Video BF16 span cache hits on repeated bytes and skips decoding
+vid_calls = 0
+_orig_video_spans = qwen._video_spans
+_orig_bf16 = qwen._bf16_bytes
+try:
+    def _fake_video_spans(data: bytes):
+        global vid_calls
+        vid_calls += 1
+        return [((b"patch-a", 4, 4), 0.25), ((b"patch-b", 4, 4), 0.75)]
+
+    qwen._video_spans = _fake_video_spans
+    qwen._bf16_bytes = lambda x: x if isinstance(x, bytes) else bytes(x)
+    s1 = qwen._video_spans_bf16(b"fake-mp4-bytes")
+    s2 = qwen._video_spans_bf16(b"fake-mp4-bytes")
+    ok(s1 == s2 and vid_calls == 1, f"video BF16 span cache hits on reuse (calls={vid_calls})")
+finally:
+    qwen._video_spans = _orig_video_spans
+    qwen._bf16_bytes = _orig_bf16
+    qwen._VIDEO_CACHE.clear()
+
 print("ALL OK" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

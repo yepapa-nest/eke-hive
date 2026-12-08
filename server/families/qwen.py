@@ -17,12 +17,16 @@ Tool calls (the template's own instruction):
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import math
 import os
 import re
+import threading
+import time
 import urllib.request
+from collections import OrderedDict
 from typing import Any
 
 TOK = None          # set by init()
@@ -350,13 +354,88 @@ def _part_url(p: dict) -> str:
     return v
 
 
+class _ByteLruCache:
+    """Thread-safe byte-budgeted LRU cache with optional TTL (0 MiB disables caching)."""
+
+    def __init__(self, mb_env: str, default_mb: int, ttl_env: str | None = None, default_ttl_s: float = 0.0) -> None:
+        self._mb_env = mb_env
+        self._default_mb = default_mb
+        self._ttl_env = ttl_env
+        self._default_ttl_s = default_ttl_s
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[Any, tuple[float, int, Any]] = OrderedDict()
+        self._bytes = 0
+
+    def _budget(self) -> int:
+        try:
+            mb = int(os.environ.get(self._mb_env, str(self._default_mb)) or self._default_mb)
+        except ValueError:
+            mb = self._default_mb
+        return max(0, mb) * 1024 * 1024
+
+    def _ttl(self) -> float:
+        if not self._ttl_env:
+            return self._default_ttl_s
+        try:
+            return max(0.0, float(os.environ.get(self._ttl_env, str(self._default_ttl_s)) or self._default_ttl_s))
+        except ValueError:
+            return self._default_ttl_s
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+
+    def get(self, key: Any) -> Any | None:
+        budget = self._budget()
+        if budget <= 0:
+            return None
+        ttl = self._ttl()
+        now = time.monotonic()
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            ts, nbytes, val = item
+            if ttl > 0.0 and (now - ts) > ttl:
+                self._entries.pop(key, None)
+                self._bytes = max(0, self._bytes - nbytes)
+                return None
+            self._entries.move_to_end(key)
+            return val
+
+    def put(self, key: Any, val: Any, nbytes: int) -> None:
+        budget = self._budget()
+        if budget <= 0 or nbytes <= 0 or nbytes > budget:
+            return
+        now = time.monotonic()
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._bytes = max(0, self._bytes - old[1])
+            while self._entries and (self._bytes + nbytes) > budget:
+                _, (_, ev_bytes, _) = self._entries.popitem(last=False)
+                self._bytes = max(0, self._bytes - ev_bytes)
+            self._entries[key] = (now, nbytes, val)
+            self._bytes += nbytes
+
+
+_URL_CACHE = _ByteLruCache("HIVE_MEDIA_URL_CACHE_MB", 128, "HIVE_MEDIA_URL_CACHE_TTL_S", 600.0)
+_VIDEO_CACHE = _ByteLruCache("HIVE_VIDEO_CACHE_MB", 128)
+
+
 def _fetch(url: str) -> bytes:
     if url.startswith("data:"):
         head, _, data = url.partition(",")
         return base64.b64decode(data) if head.endswith(";base64") else data.encode()
     if url.startswith(("http://", "https://")) and os.environ.get("HIVE_IMAGE_FETCH", "1") not in ("", "0"):
+        cached = _URL_CACHE.get(url)
+        if cached is not None:
+            return cached
         with urllib.request.urlopen(url, timeout=60) as r:
-            return r.read()
+            raw = r.read()
+        _URL_CACHE.put(url, raw, len(raw))
+        return raw
     raise ValueError("media URL must be a data: URL" + (" or an http(s) URL" if os.environ.get("HIVE_IMAGE_FETCH", "1") not in ("", "0") else ""))
 
 
@@ -419,21 +498,60 @@ def sample_frame_indices(times: list[float], fps: float) -> list[int]:
     return picked
 
 
+def _thin_kept_frames(kept_frames: list, kept_times: list[float], last_t: float, fps: float) -> tuple[list, list[float]]:
+    """Apply the exact thinning and even-padding tail of sample_frame_indices to frames kept at 1/_VID_FPS steps."""
+    duration = max(last_t + 1.0 / fps, 1.0 / fps)
+    want = max(1, int(duration * _VID_FPS))
+    idxs = list(range(len(kept_frames)))
+    if len(idxs) > want:
+        step = len(idxs) / want
+        idxs = [idxs[int(j * step)] for j in range(want)]
+    if len(idxs) > _VID_MAX_FRAMES:
+        step = len(idxs) / _VID_MAX_FRAMES
+        idxs = [idxs[int(j * step)] for j in range(_VID_MAX_FRAMES)]
+    while len(idxs) < _VID_MIN_FRAMES or len(idxs) % 2:
+        idxs.append(idxs[-1])
+    return [kept_frames[i] for i in idxs], [kept_times[i] for i in idxs]
+
+
 def _video_frames(data: bytes):
-    """Sampled frames (PIL RGB) and their times in seconds. Needs PyAV."""
+    """Sampled frames (PIL RGB) and their times in seconds. Needs PyAV.
+    Streams decode in a single pass, retaining only frames on the 1/_VID_FPS grid so full 30/60fps
+    videos never materialize every decoded frame in RAM; result matches sample_frame_indices identically."""
     try:
         import av  # noqa
     except ImportError as e:
         raise ValueError("video input needs PyAV (pip install av) in the server image") from e
+    kept_frames, kept_times = [], []
+    first_frame, first_time = None, 0.0
+    last_t = 0.0
+    n_decoded = 0
+    nxt = 0.0
     with av.open(io.BytesIO(data)) as box:
         st = box.streams.video[0]
+        try:
+            st.thread_type = "AUTO"
+        except Exception:
+            pass
         fps = float(st.average_rate or st.guessed_rate or 24)
-        frames = [f for f in box.decode(st)]
-    if not frames:
+        for i, f in enumerate(box.decode(st)):
+            n_decoded += 1
+            t = float(f.time) if f.time is not None else i / fps
+            last_t = t
+            if i == 0:
+                first_time = t
+            if t >= nxt:
+                kept_frames.append(f.to_image().convert("RGB"))
+                kept_times.append(t)
+                nxt += 1.0 / _VID_FPS
+            elif i == 0:
+                first_frame = f.to_image().convert("RGB")
+    if n_decoded == 0:
         raise ValueError("video has no frames")
-    times = [float(f.time) if f.time is not None else i / fps for i, f in enumerate(frames)]
-    picked = sample_frame_indices(times, fps)
-    return [frames[i].to_image().convert("RGB") for i in picked], [times[i] for i in picked]
+    if not kept_frames and first_frame is not None:
+        kept_frames.append(first_frame)
+        kept_times.append(first_time)
+    return _thin_kept_frames(kept_frames, kept_times, last_t, fps)
 
 
 def video_frame_max_pixels(n_frames: int) -> int:
@@ -448,6 +566,19 @@ def _video_spans(data: bytes):
     th, tw = smart_size(h, w, _VID_MIN_PX, video_frame_max_pixels(len(frames)))
     x = _normalize(frames, th, tw)
     return [(patchify(np.ascontiguousarray(x[i:i + 2])), (times[i] + times[i + 1]) / 2.0) for i in range(0, len(frames), 2)]
+
+
+def _video_spans_bf16(data: bytes):
+    """Preprocess video into BF16 patch spans with SHA-256 LRU caching for multi-turn reuse."""
+    key = (hashlib.sha256(data).digest(), _VID_FPS, _VID_MIN_FRAMES, _VID_MAX_FRAMES, _VID_TOTAL_PX)
+    cached = _VIDEO_CACHE.get(key)
+    if cached is not None:
+        return cached
+    spans = _video_spans(data)
+    out = [((_bf16_bytes(patches), gh, gw), t) for (patches, gh, gw), t in spans]
+    nbytes = sum(len(raw) for (raw, _, _), _ in out)
+    _VIDEO_CACHE.put(key, out, nbytes)
+    return out
 
 
 def expand_prompt(prompt: str, spans_by_part: list) -> str:
@@ -516,7 +647,7 @@ def prepare_inputs(prompt: str, media: list[dict], tok):
     for p in media:
         data = _fetch(_part_url(p))
         video = p.get("type") in ("video", "video_url")
-        spans = _video_spans(data) if video else _image_spans(data)
+        spans = _video_spans_bf16(data) if video else _image_spans(data)
         spans_by_part.append(spans)
         kinds += [vid_id if video else img_id] * len(spans)
     ids = tok.encode(expand_prompt(prompt, spans_by_part))
@@ -524,7 +655,7 @@ def prepare_inputs(prompt: str, media: list[dict], tok):
     metas = span_metas(ids, flat, kinds)
     blobs = []
     for m, ((patches, _, _), _) in zip(metas, flat):
-        raw = _bf16_bytes(patches)
+        raw = patches if isinstance(patches, (bytes, bytearray)) else _bf16_bytes(patches)
         m["nbytes"] = len(raw)
         blobs.append(raw)
     return ids, metas, b"".join(blobs)
