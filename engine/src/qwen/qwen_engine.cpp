@@ -1263,8 +1263,8 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     }
     if (layer_hook) { CUDA_CHECK(cudaStreamSynchronize(stream_)); layer_hook(l, h, R); }
     if (prefill && layer_boundary && l + 1 < c_.n_layers) {
-      const uint64_t y0 = yields_;
       if (ple_prefetch_fut_.valid()) { ple_prefetch_fut_.get(); }
+      const uint64_t y0 = yields_;
       layer_boundary(l);
       // 2026-11-11: other forwards ran inside this boundary (yield_exit restored this forward's flags). Their KV growth may have lent expert
       //   slots and their steps promote / evict, and a mapped or hybrid step re-uploads rec_tab_ with host or null records — so the grouped
