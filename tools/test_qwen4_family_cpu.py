@@ -106,4 +106,66 @@ ok(m3.get("reasoning_content") == "think here" and len(m3.get("tool_calls", []))
    and json.loads(m3["tool_calls"][0]["function"]["arguments"]) == {"a": "hello"},
    f"parse thinking + tool_call ({m3!r})")
 
+# ---- incremental TemplateCache parity for qwen4_moe ----
+import hive_server as hs  # noqa: E402
+
+
+class FakeQwen4TemplateTok(FakeTok):
+    def apply_chat_template(self, msgs, **kw):
+        if not msgs:
+            raise ValueError("Cannot apply chat template to an empty conversation.")
+        eff = kw.get("reasoning_effort", "high")
+        tools = kw.get("tools")
+        out = [f"<|im_start|>system\nReasoning effort is set to {eff}."]
+        if tools:
+            out.append("\n\n<tools>" + json.dumps(tools, sort_keys=True) + "</tools>")
+        out.append("<|im_end|>\n")
+        for m in msgs:
+            out.append(f"<|im_start|>{m['role']}\n")
+            if m.get("reasoning_content"):
+                out.append(f"<think>\n{m['reasoning_content']}\n</think>\n")
+            if m.get("content"):
+                out.append(str(m["content"]))
+            if m.get("tool_calls"):
+                out.append("<tool_call>" + json.dumps(m["tool_calls"], sort_keys=True) + "</tool_call>")
+            out.append("<|im_end|>\n")
+        if kw.get("add_generation_prompt"):
+            out.append("<|im_start|>assistant\n<think>\n" if kw.get("enable_thinking", True) else "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        return "".join(out)
+
+
+ftok = FakeQwen4TemplateTok()
+prev_state = (hs.FAMILY, hs.ENC, hs.TOK, qwen4.TOK)
+try:
+    hs.FAMILY = "qwen4_moe"
+    hs.ENC = qwen4
+    hs.TOK = ftok
+    qwen4.TOK = ftok
+    tc = hs.TemplateCache()
+    ok(tc.usable(), "TemplateCache usable for qwen4_moe")
+    conv = [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "turn 1"},
+        {"role": "assistant", "reasoning_content": "plan 1", "content": "reply 1"},
+        {"role": "user", "content": "turn 2"},
+    ]
+    full1, _ = hs._encode_prompt_full(conv, tools, "thinking", "high")
+    tc.observe(conv, tools, "thinking", "high", full1, [])
+    conv2 = conv + [
+        {"role": "assistant", "reasoning_content": "plan 2", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": '{"a":"1"}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": '{"ok":true}'},
+        {"role": "user", "content": "turn 3"},
+    ]
+    got2 = tc.render(conv2, tools, "thinking", "high", store=True)
+    full2, _ = hs._encode_prompt_full(conv2, tools, "thinking", "high")
+    ok(got2 is not None and got2[0] == full2 and tc.hits == 1, "TemplateCache qwen4 incremental == full (with tools + reasoning)")
+    # Effort switch must miss cleanly and never reuse the old effort's header
+    got_low = tc.render(conv2, tools, "thinking", "low", store=False)
+    ok(got_low is None, "TemplateCache qwen4 misses on effort change")
+    # Inline boundary-hint probes must hit the cache
+    ok(tc.can_hit_jobs(conv2, [(len(conv2) - 1, [{"role": "user", "content": "probe"}])], tools, "thinking", "high"),
+       "TemplateCache qwen4 can_hit_jobs inline")
+finally:
+    hs.FAMILY, hs.ENC, hs.TOK, qwen4.TOK = prev_state
+
 sys.exit(1 if fails else 0)

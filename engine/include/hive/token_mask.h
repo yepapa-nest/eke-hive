@@ -74,43 +74,61 @@ struct State {
   bool foreign = false;   // a foreign passage has begun outside the Korean context
   bool foreign0 = false;  // … the answer begins in one (request "mask_foreign_start")
   uint8_t depth = 0, saved = 0;   // open brackets, and the context the outermost one was opened in (bit 0 kor · 1 kor_eng · 2 foreign)
+  uint8_t kor_u8 = 0;             // remaining UTF-8 continuation bytes to complete a split Hangul syllable (e==0 && kCtxGlue fragments)
   void feed(int32_t t) {
     if (!on) return;
     if (cls && t >= 0 && t < n_cls) {
       const uint8_t c = cls[t], e = c & 3;
-      const bool is_fence = (e == kCtxEnd) && (c & kCtxHan);
-      const bool is_quote = (e == kCtxEnd) && (c & kCtxGlue) && !is_fence;
-      const bool was_kor = kor || para_kor;
-      if (c & kCtxLine) depth = 0;
-      if ((c & kCtxClose) && depth > 0 && --depth == 0) { kor = saved & 1; kor_eng = saved & 2; foreign = saved & 4; para_eng = para_kor = false; }
-      if (c & kCtxOpen) { if (depth == 0) saved = (uint8_t)((kor ? 1 : 0) | (kor_eng ? 2 : 0) | (foreign ? 4 : 0)); if (depth < 255) ++depth; }
-      if (is_fence) {
-        in_code = !in_code;
-        kor = kor_eng = para_eng = para_kor = false;
-      } else if (e == kCtxKor) {
-        kor = true; kor_seen = true; foreign = false; para_eng = para_kor = false;
-        kor_eng = !(c & kCtxLatin);
-      } else if (is_quote) {
-        kor_eng = false;
-        if (c & kCtxLatin) para_eng = false;
-      } else {
-        if (e == kCtxEnd) {
-          kor = kor_eng = false;
-          if ((c & kCtxLine) && kor_prompt && kor_seen && was_kor && !foreign && !in_code && depth == 0) {
-            para_eng = true;
-            para_kor = true;
-          } else {
-            para_eng = para_kor = false;
+      const bool is_kor_frag = (e == 0) && (c & kCtxGlue);
+      if (is_kor_frag) {
+        if (c & kCtxLatin) {
+          // Hangul UTF-8 lead fragment (1-byte EA..ED -> 2 continuation bytes left; 2-byte -> 1 byte left)
+          kor_u8 = (c & kCtxHan) ? 1 : 2;
+        } else if (kor_u8 > 0) {
+          // Pure UTF-8 continuation bytes (1 or 2 bytes) completing a split Hangul syllable
+          const uint8_t step = (c & kCtxHan) ? 2 : 1;
+          kor_u8 = (kor_u8 <= step) ? 0 : (uint8_t)(kor_u8 - step);
+          if (kor_u8 == 0) {
+            kor = true; kor_seen = true; foreign = false; para_eng = para_kor = false;
+            kor_eng = true;
           }
-        } else if (e == kCtxForeign) {
-          kor = kor_eng = para_eng = para_kor = false; foreign = true;
-        } else if ((c & kCtxHan) && !kor && !para_kor) {
-          foreign = true;
         }
-        if (c & kCtxLatin) { kor_eng = false; para_eng = false; }
+      } else {
+        kor_u8 = 0;
+        const bool is_fence = (e == kCtxEnd) && (c & kCtxHan);
+        const bool is_quote = (e == kCtxEnd) && (c & kCtxGlue) && !is_fence;
+        const bool was_kor = kor || para_kor;
+        if (c & kCtxLine) depth = 0;
+        if ((c & kCtxClose) && depth > 0 && --depth == 0) { kor = saved & 1; kor_eng = saved & 2; foreign = saved & 4; para_eng = para_kor = false; }
+        if (c & kCtxOpen) { if (depth == 0) saved = (uint8_t)((kor ? 1 : 0) | (kor_eng ? 2 : 0) | (foreign ? 4 : 0)); if (depth < 255) ++depth; }
+        if (is_fence) {
+          in_code = !in_code;
+          kor = kor_eng = para_eng = para_kor = false;
+        } else if (e == kCtxKor) {
+          kor = true; kor_seen = true; foreign = false; para_eng = para_kor = false;
+          kor_eng = !(c & kCtxLatin);
+        } else if (is_quote) {
+          kor_eng = false;
+          if (c & kCtxLatin) para_eng = false;
+        } else {
+          if (e == kCtxEnd) {
+            kor = kor_eng = false;
+            if ((c & kCtxLine) && kor_prompt && kor_seen && was_kor && !foreign && !in_code && depth == 0) {
+              para_eng = true;
+              para_kor = true;
+            } else {
+              para_eng = para_kor = false;
+            }
+          } else if (e == kCtxForeign) {
+            kor = kor_eng = para_eng = para_kor = false; foreign = true;
+          } else if ((c & kCtxHan) && !kor && !para_kor) {
+            foreign = true;
+          }
+          if (c & kCtxLatin) { kor_eng = false; para_eng = false; }
+        }
       }
     }
-    if (in_think) { if (t == end) { in_think = false; kor = kor_eng = kor_seen = para_eng = para_kor = in_code = false; foreign = foreign0; depth = 0; } }   // the answer starts outside the context of the thinking text
+    if (in_think) { if (t == end) { in_think = false; kor = kor_eng = kor_seen = para_eng = para_kor = in_code = false; foreign = foreign0; depth = 0; kor_u8 = 0; } }   // the answer starts outside the context of the thinking text
     else if (start >= 0 && t == start) in_think = true;
   }
   bool active() const { return on && !in_think; }

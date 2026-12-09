@@ -243,57 +243,113 @@ __global__ void qsa_expand_kernel(const QsaRow* __restrict__ rows, int r0, int n
 }
 
 struct SelLayout { size_t score, trows, top, total; int Gs; };
-// Decode / verify scoring (≤ 8 rows of one sequence): thread = (group, indexer head) — 32 groups × 4 heads per block; the rows' queries in
-//   shared memory, the group key streamed in 16-byte pieces once for every row; head sums by two shuffles. The warp-per-group kernel left
-//   122-173 µs per call at 64K context (a warp walking its groups one after another; nsys 2026-10-10). The dot products add in a different
-//   order than that kernel: only near-equal groups at the top-512 boundary can trade places.
-constexpr int kSdG = 32;
+// Decode / verify scoring (<= 8 rows of one sequence): SM120 Tensor Core (mma.m16n8k16) + 100% coalesced cp.async over 32 group keys per block.
+//   4 warps x 8 groups/warp; nt <= 4 runs one m16 tile (16 = 4 rows x 4 heads), nt = 5..8 runs two m16 tiles (32 = 8 rows x 4 heads).
+//   Same BF16xBF16->FP32 MMA and (h0+h1)+(h2+h3) head reduction as qsa_score_tc_kernel.
+constexpr int kSdG = 32, kSdS = DI + 8;
 __global__ void __launch_bounds__(128) qsa_score_dec_kernel(const QsaRow* __restrict__ rows, int r0, int nb, const bf16* __restrict__ iq,
                                                             float* __restrict__ score, int Gs) {
   pdl_trigger();
   pdl_wait();
-  __shared__ float sq[kScoreRows][kQsaIdxHeads][DI];
+  __shared__ __align__(16) bf16 sa[kScoreRows * kQsaIdxHeads * kSdS];
+  __shared__ __align__(16) bf16 sb[kSdG * kSdS];
   __shared__ int sV[kScoreRows];
-  const int tid = threadIdx.x, nt = min(kScoreRows, nb);
-  for (int i = tid; i < nt * kQsaIdxHeads * DI; i += blockDim.x) (&sq[0][0][0])[i] = __bfloat162float(iq[(size_t)r0 * kQsaIdxHeads * DI + i]);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int nt = min(kScoreRows, nb);
+  const int g0 = blockIdx.x * kSdG;
   if (tid < kScoreRows) {
     int V = 0;
     if (tid < nt) { V = (rows[r0 + tid].pos + 1) / kQsaRatio; V = V > kQsaTopBlocks ? V : 0; }
     sV[tid] = V;
   }
   __syncthreads();
-  const int h = tid & 3, G = blockIdx.x * kSdG + (tid >> 2);
   int vmax = 0;
-  for (int t = 0; t < nt; ++t) vmax = max(vmax, sV[t]);
-  if (G >= vmax) return;
-  const bf16* gk = rows[r0].c.gk + (size_t)G * DI;
-  float acc[kScoreRows];
 #pragma unroll
-  for (int t = 0; t < kScoreRows; ++t) acc[t] = 0.f;
-#pragma unroll 4
-  for (int d = 0; d < DI; d += 8) {
-    const uint4 kv = *reinterpret_cast<const uint4*>(gk + d);
-    const bf16* ke = reinterpret_cast<const bf16*>(&kv);
-    float kf[8];
+  for (int t = 0; t < kScoreRows; ++t) if (t < nt) vmax = max(vmax, sV[t]);
+  if (g0 >= vmax) return;
+
+  // 100% coalesced 16B cp.async of 32 group keys (512 uint4 / 128 threads = 4 per thread; warp reads 2 full 256B rows contiguously).
+  const bf16* gk = rows[r0].c.gk;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) kf[j] = __bfloat162float(ke[j]);
+  for (int p = 0; p < 4; ++p) {
+    const int i = tid + p * 128;
+    const int gr = i >> 4, c = (i & 15) * 8, G = g0 + gr;
+    const unsigned dst = (unsigned)__cvta_generic_to_shared(sb + gr * kSdS + c);
+    const bf16* src = gk + (size_t)(G < vmax ? G : g0) * DI + c;
+    const int nbytes = G < vmax ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(nbytes));
+  }
+  asm volatile("cp.async.commit_group;\n" ::);
+
+  // Stage query rows into sa[0 .. (mt_cnt*16 - 1)] while gk cp.async is in flight.
+  const int m_rows = nt > 4 ? 32 : 16;
+  const int q_chunks = m_rows * (DI / 8);
+  for (int i = tid; i < q_chunks; i += 128) {
+    const int r = i >> 4, c = (i & 15) * 8;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (r < nt * kQsaIdxHeads) v = *reinterpret_cast<const uint4*>(iq + ((size_t)r0 * kQsaIdxHeads + r) * DI + c);
+    *reinterpret_cast<uint4*>(sa + r * kSdS + c) = v;
+  }
+  asm volatile("cp.async.wait_group 0;\n" ::);
+  __syncthreads();
+
+  float c0[4] = {0.f, 0.f, 0.f, 0.f};
+  float c1[4] = {0.f, 0.f, 0.f, 0.f};
+  const bf16* sb_w = sb + (warp * 8 + (lane & 7)) * kSdS;
+  const int a_row = lane & 15, a_col = (lane >> 4) * 8;
+  const int b_koff = (lane >> 4), b_coff = ((lane >> 3) & 1) * 8;
 #pragma unroll
-    for (int t = 0; t < kScoreRows; ++t) {
-      if (t >= nt) break;
-      float a = acc[t];
+  for (int ks = 0; ks < 8; ks += 2) {
+    unsigned b[4];
+    const unsigned bp = (unsigned)__cvta_generic_to_shared(sb_w + (ks + b_koff) * 16 + b_coff);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(bp));
 #pragma unroll
-      for (int j = 0; j < 8; ++j) a = fmaf(sq[t][h][d + j], kf[j], a);
-      acc[t] = a;
+    for (int kk = 0; kk < 2; ++kk) {
+      unsigned a0[4];
+      const unsigned ap0 = (unsigned)__cvta_generic_to_shared(sa + a_row * kSdS + (ks + kk) * 16 + a_col);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(a0[0]), "=r"(a0[1]), "=r"(a0[2]), "=r"(a0[3]) : "r"(ap0));
+      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                   : "+f"(c0[0]), "+f"(c0[1]), "+f"(c0[2]), "+f"(c0[3])
+                   : "r"(a0[0]), "r"(a0[1]), "r"(a0[2]), "r"(a0[3]), "r"(b[kk * 2]), "r"(b[kk * 2 + 1]));
+      if (nt > 4) {
+        unsigned a1[4];
+        const unsigned ap1 = (unsigned)__cvta_generic_to_shared(sa + (16 + a_row) * kSdS + (ks + kk) * 16 + a_col);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(a1[0]), "=r"(a1[1]), "=r"(a1[2]), "=r"(a1[3]) : "r"(ap1));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(c1[0]), "+f"(c1[1]), "+f"(c1[2]), "+f"(c1[3])
+                     : "r"(a1[0]), "r"(a1[1]), "r"(a1[2]), "r"(a1[3]), "r"(b[kk * 2]), "r"(b[kk * 2 + 1]));
+      }
     }
   }
+
+  const int g = lane >> 2, q2 = (lane & 3) * 2;
+  auto emit_tile = [&](float (&c)[4], int row_base) {
 #pragma unroll
-  for (int t = 0; t < kScoreRows; ++t) {
-    if (t >= nt) break;
-    float v = fmaxf(acc[t], 0.f);
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    if (h == 0 && G < sV[t]) score[(size_t)t * Gs + G] = v / kIdxScale;
-  }
+    for (int j = 0; j < 4; ++j) {
+      float v = fmaxf(c[j], 0.f);
+      v += __shfl_xor_sync(0xffffffffu, v, 4);
+      v += __shfl_xor_sync(0xffffffffu, v, 8);
+      c[j] = v;
+    }
+    if ((g & 3) == 0) {
+#pragma unroll
+      for (int hi = 0; hi < 2; ++hi) {
+        const int rr = row_base + (g >> 2) + hi * 2;
+        if (rr >= nt) continue;
+        const int V = sV[rr];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int G = g0 + warp * 8 + q2 + j;
+          if (G < V) score[(size_t)rr * Gs + G] = c[hi * 2 + j] / kIdxScale;
+        }
+      }
+    }
+  };
+  emit_tile(c0, 0);
+  if (nt > 4) emit_tile(c1, 4);
 }
 
 // Tensor-core scoring (prefill: 16 rows per block, all of one sequence): A = the 16 rows' indexer queries as 64 rows (row·4 + head) × 128,

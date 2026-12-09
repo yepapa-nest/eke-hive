@@ -7,7 +7,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from build_cjk_mask import byte_table, classify, context_class, eng_word, glue_piece, han_lead_at, other_script  # noqa: E402
+from build_cjk_mask import byte_table, classify, context_class, eng_word, glue_piece, han_lead_at, kor_u8_frag_class, other_script  # noqa: E402
 
 fails = 0
 
@@ -94,6 +94,12 @@ expect(context_class("", han_lead=True) == 8 and context_class("다", han_lead=T
 # incomplete pieces: E4–E9 lead bytes begin an ideograph; Hangul lead bytes, complete characters and continuation bytes do not
 expect(han_lead_at("漢".encode()[:1]) == 0 and han_lead_at("漢".encode()[:2]) == 0 and han_lead_at("다".encode() + "漢".encode()[:1]) == 3, "han_lead_at: ideograph lead")
 expect(han_lead_at("한".encode()[:2]) == -1 and han_lead_at("漢".encode()) == -1 and han_lead_at("漢".encode()[1:]) == -1 and han_lead_at(b"a") == -1 and han_lead_at("あ".encode()[:1]) == -1, "han_lead_at: others")
+# Hangul UTF-8 byte fragments (U+AC00..U+D7A3 = EA B0 80 .. ED 9E A3)
+ton = "톤".encode("utf-8")  # ed 86 a4
+expect(kor_u8_frag_class(b" " + ton[:1]) == (4 | 16), "kor_u8_frag_class: 1B Hangul lead")
+expect(kor_u8_frag_class(b" " + ton[:2]) == (4 | 8 | 16), "kor_u8_frag_class: 2B Hangul lead")
+expect(kor_u8_frag_class(ton[1:2]) == 4 and kor_u8_frag_class(ton[1:]) == (4 | 8), "kor_u8_frag_class: 1B/2B cont")
+expect(kor_u8_frag_class("漢".encode()[:1]) == 0 and kor_u8_frag_class("漢".encode()[:2]) == 0 and kor_u8_frag_class("あ".encode()[:2]) == 0, "kor_u8_frag_class: non-Hangul leads stay 0")
 tb = byte_table()
 expect(len(tb) == 256 and tb["a"] == 0x61 and tb["Ġ"] == 0x20 and sorted(tb.values()) == list(range(256)), "byte_table: the byte-level BPE alphabet")
 # letters of formulas, units, Greek, jamo, full-width forms are not another script; Cyrillic, Thai, Arabic, Devanagari, Hebrew are

@@ -999,20 +999,30 @@ class TemplateCache:
         self.disabled = False
         self.hits = 0
         self.misses = 0
+        self._qwen4_hdrs: dict = {}
 
     @staticmethod
     def enabled() -> bool:
         return os.environ.get("HIVE_TEMPLATE_CACHE", "1") != "0"
 
+    @staticmethod
+    def _is_qwen4() -> bool:
+        return FAMILY == "qwen4_moe"
+
     def usable(self) -> bool:
-        if self.disabled or not self.enabled() or adapter_family() or ENC is None or TOK is None:
+        if self.disabled or not self.enabled() or ENC is None or TOK is None:
+            return False
+        if adapter_family() and not self._is_qwen4():
             return False
         if not hasattr(ENC, "encode_messages"):
             return False
-        b = (ENC, TOK, os.environ.get("HIVE_PLAIN_SPELLINGS", "1"))
+        if self._is_qwen4() and not hasattr(TOK, "apply_chat_template"):
+            return False
+        b = (FAMILY, ENC, TOK, os.environ.get("HIVE_PLAIN_SPELLINGS", "1"))
         with self.lock:
             if self.bind is None or any(x is not y for x, y in zip(b, self.bind)):
                 self.entries.clear()
+                self._qwen4_hdrs.clear()
                 self.size = 0
                 self.bind = b
         return True
@@ -1057,8 +1067,39 @@ class TemplateCache:
                 return i
         return -1
 
-    @staticmethod
-    def _render_tail(tail: list[dict], has_tools: bool, thinking_mode: str, effort) -> tuple[str, list[dict]]:
+    def _qwen4_empty_hdr(self, thinking_mode: str, effort) -> str:
+        eff = "off" if thinking_mode == "chat" else (effort if effort in ("low", "high", "xhigh") else "high")
+        ck = (thinking_mode == "chat", eff)
+        with self.lock:
+            hdr = self._qwen4_hdrs.get(ck)
+        if hdr is None:
+            # transformers refuses empty conversations ([]), so probe with one user message and take the prefix before it.
+            sentinel = "__HIVE_QWEN4_HDR_PROBE__"
+            probe, _ = ENC.encode_messages(
+                [{"role": "user", "content": sentinel}],
+                thinking_mode=thinking_mode, reasoning_effort=effort, return_multi_modal_data=True,
+            )
+            marker = "<|im_start|>user\n" + sentinel
+            pos = probe.find(marker) if isinstance(probe, str) else -1
+            if pos <= 0:
+                raise ValueError("qwen4 empty header unavailable")
+            hdr = probe[:pos]
+            with self.lock:
+                self._qwen4_hdrs[ck] = hdr
+        return hdr
+
+    def _render_tail(self, tail: list[dict], has_tools: bool, thinking_mode: str, effort) -> tuple[str, list[dict]]:
+        if self._is_qwen4():
+            if any(m.get("role") in ("system", "developer") or m.get("tools") for m in tail):
+                raise ValueError("qwen4 tail contains system/tools")
+            t_msgs, _ = inert_image_placeholders(tail, None)
+            t_msgs, _ = plain_control_spellings(t_msgs, None)
+            t_msgs = [dict(m) for m in t_msgs]
+            hdr = self._qwen4_empty_hdr(thinking_mode, effort)
+            txt, media = ENC.encode_messages(t_msgs, thinking_mode=thinking_mode, reasoning_effort=effort, return_multi_modal_data=True)
+            if not txt.startswith(hdr):
+                raise ValueError("qwen4 tail header mismatch")
+            return txt[len(hdr):], (media or {}).get("images") or []
         t_msgs, _ = inert_image_placeholders(tail, None)
         t_msgs, _ = plain_control_spellings(t_msgs, None)
         t_msgs = [dict(m) for m in t_msgs]
@@ -1074,13 +1115,16 @@ class TemplateCache:
         n = len(messages)
         if n < 3:
             return None
-        eff_drop = thinking_mode == "thinking" and not has_tools
+        q4 = self._is_qwen4()
+        eff_drop = thinking_mode == "thinking" and not has_tools and not q4
         last_u = self._last_user_idx(messages) if eff_drop else n
         for P in range(n - 1, max(0, n - 24), -1):
             if eff_drop and P > last_u:
                 continue
             prev, nxt = messages[P - 1], messages[P]
             pr, nr = prev.get("role"), nxt.get("role")
+            if q4 and nr in ("system", "developer"):
+                continue
             if pr == "assistant":
                 if prev.get("tool_calls") and nr == "tool":
                     continue
@@ -1093,6 +1137,8 @@ class TemplateCache:
                 if eff_drop and P - 1 >= last_u:
                     continue
                 return P, True
+            elif q4 and pr == "tool" and nr == "user":
+                return P, False
         return None
 
     def _store_from_prompt(self, messages: list[dict], tools, thinking_mode: str, effort, has_tools: bool, prompt: str,
@@ -1140,7 +1186,8 @@ class TemplateCache:
             return None
         m0_sig = self._msg_sig(messages[0])
         t_sig = self._tools_sig(tools)
-        eff_drop = thinking_mode == "thinking" and not has_tools
+        q4 = self._is_qwen4()
+        eff_drop = thinking_mode == "thinking" and not has_tools and not q4
         for P in range(n - 1, max(0, n - 24), -1):
             key = (P, self._msg_sig(messages[P - 1]), m0_sig, t_sig, thinking_mode, effort, has_tools)
             with self.lock:
@@ -1159,6 +1206,8 @@ class TemplateCache:
                     continue
             if not all(self._is_plain_msg(m) for m in tail):
                 continue
+            if q4 and any(m.get("role") in ("system", "developer") or m.get("tools") for m in tail):
+                continue
             if eff_drop and not any(m.get("role") in ("user", "tool", "system") for m in tail):
                 continue
             if tools == tools_snap and messages[:P] == msgs_snap:
@@ -1172,7 +1221,8 @@ class TemplateCache:
         has_tools = bool(tools) or any(isinstance(m, dict) and m.get("tools") for m in messages)
         m0_sig = self._msg_sig(messages[0])
         t_sig = self._tools_sig(tools)
-        eff_drop = thinking_mode == "thinking" and not has_tools
+        q4 = self._is_qwen4()
+        eff_drop = thinking_mode == "thinking" and not has_tools and not q4
         with self.lock:
             for cut, suffix in jobs:
                 n = cut + len(suffix)
@@ -1190,6 +1240,10 @@ class TemplateCache:
                         continue
                     if not next_asst and first_tail.get("role") == "tool":
                         continue
+                    if q4:
+                        tail_msgs = messages[P:cut] + list(suffix)
+                        if any(m.get("role") in ("system", "developer") or m.get("tools") for m in tail_msgs):
+                            continue
                     if eff_drop:
                         tail_roles = [messages[i].get("role") for i in range(P, cut)] + [m.get("role") for m in suffix]
                         if not any(r in ("user", "tool", "system") for r in tail_roles):

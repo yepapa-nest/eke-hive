@@ -20,7 +20,7 @@ def load(prefix, base, eng=True):
 
 def replay(L, ids, foreign0=False, kor_prompt=False):
     A, K, G, E, C = L["A"], L["K"], L["G"], L["E"], L["C"]
-    kor = ke = kseen = peng = pkor = in_code = False; fo = foreign0; depth = 0; saved = (False, False, False); tags = []
+    kor = ke = kseen = peng = pkor = in_code = False; fo = foreign0; depth = 0; saved = (False, False, False); kor_u8 = 0; tags = []
     for t in ids:
         if t in A: tag = "A" if not fo else "a:foreign-passage"
         elif t in K: tag = "K" if (kor or pkor) else "k:not-korean-context"
@@ -29,6 +29,16 @@ def replay(L, ids, foreign0=False, kor_prompt=False):
         else: tag = "-:unlisted"
         tags.append(tag)
         c = C[t]; e = c & 3
+        if e == 0 and (c & 4):
+            if c & 16:
+                kor_u8 = 1 if (c & 8) else 2
+            elif kor_u8 > 0:
+                step = 2 if (c & 8) else 1
+                kor_u8 = 0 if kor_u8 <= step else kor_u8 - step
+                if kor_u8 == 0:
+                    kor = kseen = ke = True; fo = peng = pkor = False
+            continue
+        kor_u8 = 0
         is_fence = (e == 2) and bool(c & 8)
         is_quote = (e == 2) and bool(c & 4) and not is_fence
         was_kor = kor or pkor

@@ -4963,44 +4963,77 @@ int main(int argc, char** argv) {
   // Proactive idle KV reclaim (HIVE_IDLE_KV_RECLAIM_S): when idle (no active/sliced requests), offload long sessions
   //   (>= HIVE_IDLE_KV_MIN_TOK, default 32768) that have been unused for at least this many seconds to host RAM and trim
   //   their device KV back to base — prevents giant idle contexts from ballooning VRAM and squeezing co-resident GPU workloads.
+  //   When HIVE_IDLE_KV_RECLAIM_FREE_MB > 0, reclaim runs only while effective free VRAM (min of device free and budget headroom)
+  //   is below that threshold, evicting oldest-idle sessions one at a time until headroom is restored.
   const double idle_kv_reclaim_ms =
       (getenv("HIVE_IDLE_KV_RECLAIM_S") && *getenv("HIVE_IDLE_KV_RECLAIM_S") ? std::max(0.0, atof(getenv("HIVE_IDLE_KV_RECLAIM_S"))) : 0.0) * 1000.0;
   const size_t idle_kv_min_tok =
       (getenv("HIVE_IDLE_KV_MIN_TOK") && *getenv("HIVE_IDLE_KV_MIN_TOK")) ? (size_t)std::max(0LL, atoll(getenv("HIVE_IDLE_KV_MIN_TOK"))) : 32768ull;
+  const size_t idle_kv_reclaim_free_bytes =
+      (getenv("HIVE_IDLE_KV_RECLAIM_FREE_MB") && *getenv("HIVE_IDLE_KV_RECLAIM_FREE_MB"))
+          ? (size_t)std::max(0LL, atoll(getenv("HIVE_IDLE_KV_RECLAIM_FREE_MB"))) * 1048576ull
+          : 0ull;
   double last_idle_kv_sweep_ms = 0.0;
   if (idle_kv_reclaim_ms > 0.0) {
-    fprintf(stderr, "[hived] idle KV reclaim on: idle >= %.0f s · min %zu tokens → host RAM\n",
-            idle_kv_reclaim_ms / 1000.0, idle_kv_min_tok);
+    if (idle_kv_reclaim_free_bytes > 0) {
+      fprintf(stderr, "[hived] idle KV reclaim on: idle >= %.0f s · min %zu tokens · when free < %.0f MiB → host RAM\n",
+              idle_kv_reclaim_ms / 1000.0, idle_kv_min_tok, idle_kv_reclaim_free_bytes / 1048576.0);
+    } else {
+      fprintf(stderr, "[hived] idle KV reclaim on: idle >= %.0f s · min %zu tokens → host RAM\n",
+              idle_kv_reclaim_ms / 1000.0, idle_kv_min_tok);
+    }
   }
+  auto effective_free_vram = [&]() -> size_t {
+    size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
+    const size_t lim = rt_vram_budget<decltype(rt), Seq>(rt);
+    if (lim > 0) {
+      const size_t own = rt_own_vram_bytes<decltype(rt), Seq>(rt);
+      const size_t bfree = lim > own ? (lim - own) : 0;
+      if (bfree < fr) fr = bfree;
+    }
+    return fr;
+  };
   auto reclaim_stale_idle_kv = [&] {
     if constexpr (RtHasKvReclaim<std::remove_reference_t<decltype(rt)>>) {
       if (idle_kv_reclaim_ms <= 0.0 || !active.empty() || !sliced.empty()) return;
       const double tn = now_ms();
       if (last_idle_kv_sweep_ms > 0.0 && tn - last_idle_kv_sweep_ms < 15000.0) return;
       last_idle_kv_sweep_ms = tn;
+      if (idle_kv_reclaim_free_bytes > 0 && effective_free_vram() >= idle_kv_reclaim_free_bytes) return;
       int reclaimed = 0;
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        for (auto it = sessions.begin(); it != sessions.end();) {
-          Session& V = it->second;
-          if (!V.seq || active_sids.count(it->first) || prefilling_sids.count(it->first) || admitting_sids.count(it->first) ||
-              !rt_kv_reclaimable(rt, *V.seq) || V.tokens.size() < idle_kv_min_tok || (tn - V.last_used) < idle_kv_reclaim_ms) {
-            ++it;
-            continue;
+      while (true) {
+        if (idle_kv_reclaim_free_bytes > 0 && reclaimed > 0 && effective_free_vram() >= idle_kv_reclaim_free_bytes) break;
+        bool evicted_one = false;
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          auto victim = sessions.end();
+          for (auto it = sessions.begin(); it != sessions.end(); ++it) {
+            Session& V = it->second;
+            if (!V.seq || active_sids.count(it->first) || prefilling_sids.count(it->first) || admitting_sids.count(it->first) ||
+                !rt_kv_reclaimable(rt, *V.seq) || V.tokens.size() < idle_kv_min_tok || (tn - V.last_used) < idle_kv_reclaim_ms) {
+              continue;
+            }
+            if (victim == sessions.end() || V.last_used < victim->second.last_used) victim = it;
           }
-          if (!V.tokens.empty() && !V.seq->broken && V.seq->pos == (int64_t)V.tokens.size()) {
-            V.live = std::make_shared<SeqImage>();
-            rt.save_image(*V.seq, *V.live, V.ckpt.get());
-            V.live_sig = V.img_sig;
+          if (victim != sessions.end()) {
+            Session& V = victim->second;
+            if (!V.tokens.empty() && !V.seq->broken && V.seq->pos == (int64_t)V.tokens.size()) {
+              V.live = std::make_shared<SeqImage>();
+              rt.save_image(*V.seq, *V.live, V.ckpt.get());
+              V.live_sig = V.img_sig;
+            }
+            rt_trim_seq(rt, *V.seq);
+            seq_pool.push_back(std::move(V.seq));
+            const std::string id = victim->first;
+            archived[id] = std::move(V);
+            sessions.erase(victim);
+            archive_trim("");
+            ++reclaimed;
+            evicted_one = true;
           }
-          rt_trim_seq(rt, *V.seq);
-          seq_pool.push_back(std::move(V.seq));
-          const std::string id = it->first;
-          archived[id] = std::move(V);
-          it = sessions.erase(it);
-          ++reclaimed;
         }
-        if (reclaimed > 0) archive_trim("");
+        if (!evicted_one) break;
       }
       if (reclaimed > 0) {
         size_t fr = 0, tot = 0;

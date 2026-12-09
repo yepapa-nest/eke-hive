@@ -703,31 +703,29 @@ __global__ void __launch_bounds__(256, 3) down8_tc_kernel(const glm::MoePair* __
     part[(size_t)gr.p[a] * H + n] = __bfloat162float(__float2bfloat16(v)) * pairs[gr.p[a]].w;
   }
 }
-__device__ __forceinline__ void scales64_moe(uint16_t s2, uint32_t& s_lo, uint32_t& s_hi) {
+__device__ __forceinline__ void scales_e2m1_moe(uint16_t s2, uint32_t& s_lo, uint32_t& s_hi) {
   uint32_t sc;
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sc) : "h"(s2));
-  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(sc) : "r"(sc), "r"(0x54005400u));  // × 64 (exact)
   s_lo = __byte_perm(sc, 0, 0x1010);
   s_hi = __byte_perm(sc, 0, 0x3232);
 }
-__device__ __forceinline__ void decode8h_moe(uint32_t w, uint32_t sc, uint32_t (&h)[4]) {
-  const uint32_t ev = ((w << 4) & 0x80808080u) | ((w << 2) & 0x1C1C1C1Cu);
-  const uint32_t od = (w & 0x80808080u) | ((w >> 2) & 0x1C1C1C1Cu);
-  asm("{\n.reg .b16 a, b, c, d;\nmov.b32 {a, b}, %4;\nmov.b32 {c, d}, %5;\ncvt.rn.f16x2.e4m3x2 %0, a;\ncvt.rn.f16x2.e4m3x2 %1, b;\n"
-      "cvt.rn.f16x2.e4m3x2 %2, c;\ncvt.rn.f16x2.e4m3x2 %3, d;\n}"
-      : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3]) : "r"(ev), "r"(od));
+__device__ __forceinline__ void decode8h_e2m1_moe(uint32_t w, uint32_t sc, uint32_t (&h)[4]) {
 #pragma unroll
-  for (int k = 0; k < 4; ++k) asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h[k]) : "r"(sc));
+  for (int k = 0; k < 4; ++k) {
+    const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)((w >> (8 * k)) & 0xFFu), __NV_E2M1);
+    uint32_t v = *reinterpret_cast<const uint32_t*>(&hr);
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(v) : "r"(sc));
+    h[k] = v;
+  }
 }
 __device__ __forceinline__ void x8_to_h_moe(const uint4 xv, uint32_t (&b)[4]) {
   const uint32_t u[4] = {xv.x, xv.y, xv.z, xv.w};
-  float f[8];
 #pragma unroll
-  for (int k = 0; k < 4; ++k) { f[2 * k] = __uint_as_float(u[k] << 16); f[2 * k + 1] = __uint_as_float(u[k] & 0xFFFF0000u); }
-  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(b[0]) : "f"(f[0]), "f"(f[2]));
-  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(b[1]) : "f"(f[4]), "f"(f[6]));
-  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(b[2]) : "f"(f[1]), "f"(f[3]));
-  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(b[3]) : "f"(f[5]), "f"(f[7]));
+  for (int k = 0; k < 4; ++k) {
+    const float f0 = __uint_as_float(u[k] << 16);
+    const float f1 = __uint_as_float(u[k] & 0xFFFF0000u);
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(b[k]) : "f"(f0), "f"(f1));
+  }
 }
 __device__ __forceinline__ void mma_f16_moe(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
@@ -736,20 +734,20 @@ __device__ __forceinline__ void mma_f16_moe(float (&c)[4], uint32_t a0, uint32_t
 }
 __device__ __forceinline__ void mma32_nvfp4(float (&c)[4], const uint4 qa, uint16_t sa, const uint4 qb, uint16_t sb, const uint4 (&xv)[4]) {
   uint32_t al, ah, bl, bh;
-  scales64_moe(sa, al, ah);
-  scales64_moe(sb, bl, bh);
+  scales_e2m1_moe(sa, al, ah);
+  scales_e2m1_moe(sb, bl, bh);
   const uint32_t wa[4] = {qa.x, qa.y, qa.z, qa.w}, wb[4] = {qb.x, qb.y, qb.z, qb.w};
 #pragma unroll
   for (int t = 0; t < 4; ++t) {
     uint32_t ha[4], hb[4], xb[4];
-    decode8h_moe(wa[t], t < 2 ? al : ah, ha);
-    decode8h_moe(wb[t], t < 2 ? bl : bh, hb);
+    decode8h_e2m1_moe(wa[t], t < 2 ? al : ah, ha);
+    decode8h_e2m1_moe(wb[t], t < 2 ? bl : bh, hb);
     x8_to_h_moe(xv[t], xb);
     mma_f16_moe(c, ha[0], hb[0], ha[1], hb[1], xb[0], xb[1]);
     mma_f16_moe(c, ha[2], hb[2], ha[3], hb[3], xb[2], xb[3]);
   }
 }
-// SM120 zero-shuffle 64B-coalesced hardware e2m1->e4m3->f16x2 tensor-core NVFP4 gate+up:
+// SM120 zero-shuffle 64B-coalesced hardware e2m1->f16x2 tensor-core NVFP4 gate+up:
 // block = (I/8, max_g), 8 warps split H into 8 x (H/8) segments; mma rows 0..7 = gate, 8..15 = up (x loaded/converted ONCE for both!).
 __global__ void __launch_bounds__(256, 3) gu4_e4m3tc_kernel(glm::ExpertRecLayout L, const glm::MoePair* __restrict__ pairs,
                                                             const Group* __restrict__ groups, const int* __restrict__ n_groups,
@@ -809,7 +807,7 @@ __global__ void __launch_bounds__(256, 3) gu4_e4m3tc_kernel(glm::ExpertRecLayout
     }
   }
 }
-// SM120 zero-shuffle 64B-coalesced hardware e2m1->e4m3->f16x2 tensor-core NVFP4 down:
+// SM120 zero-shuffle 64B-coalesced hardware e2m1->f16x2 tensor-core NVFP4 down:
 // block = (H/64, max_g), 8 warps = 4 row-tiles of 16 rows x 2 K-splits of I/2.
 __global__ void __launch_bounds__(256, 3) down4_e4m3tc_kernel(glm::ExpertRecLayout L, const glm::MoePair* __restrict__ pairs,
                                                               const Group* __restrict__ groups, const int* __restrict__ n_groups,

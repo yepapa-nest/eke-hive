@@ -233,6 +233,23 @@ def han_lead_at(raw: bytes) -> int:
     return -1
 
 
+def kor_u8_frag_class(raw: bytes) -> int:
+    """Class byte for incomplete UTF-8 Hangul byte fragments (U+AC00..U+D7A3 = EA B0 80 .. ED 9E A3) using the unused e==0 & kCtxGlue(4) space:
+      0x04 = pure 1-byte continuation (80..BF) · 0x0C = pure 2-byte continuation ·
+      0x14 = trailing 1-byte Hangul lead (EA..ED, 2 bytes left) · 0x1C = trailing 2-byte Hangul lead (1 byte left); else 0."""
+    if not raw:
+        return 0
+    if len(raw) in (1, 2) and all(0x80 <= b <= 0xBF for b in raw):
+        return 4 if len(raw) == 1 else (4 | 8)
+    if len(raw) >= 1 and 0xEA <= raw[-1] <= 0xED:
+        return 4 | 16
+    if len(raw) >= 2 and 0xEA <= raw[-2] <= 0xED and 0x80 <= raw[-1] <= 0xBF:
+        b0, b1 = raw[-2], raw[-1]
+        if (b0 == 0xEA and b1 >= 0xB0) or (b0 in (0xEB, 0xEC)) or (b0 == 0xED and b1 <= 0x9E):
+            return 4 | 8 | 16
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
@@ -270,18 +287,26 @@ def main():
             cnt[k] += 1
         if args.context:
             lead = -1
-            if "\ufffd" in t0:   # an incomplete UTF-8 piece: does it begin an ideograph? (the token's bytes, checked against its decoding)
+            raw = None
+            if "\ufffd" in t0:   # an incomplete UTF-8 piece: ideograph lead or split Hangul byte fragment
                 try:
                     raw = bytes(table[ch] for ch in tok.convert_ids_to_tokens(i))
                     if raw.decode("utf-8", "replace") == t0:
                         lead = han_lead_at(raw)
+                    else:
+                        raw = None
                 except (KeyError, TypeError):
-                    pass
+                    raw = None
             if lead >= 0:
                 ctx[i] = context_class(unicodedata.normalize("NFC", raw[:lead].decode("utf-8", "ignore")), han_lead=True)
                 kor.append(i)
                 leads += 1
                 continue
+            if raw is not None:
+                fc = kor_u8_frag_class(raw)
+                if fc:
+                    ctx[i] = fc
+                    continue
             ctx[i] = context_class(t)
             if not k and t and "\ufffd" not in t:
                 if classify(t, True) == "han1" or any(other_script(c) for c in t):

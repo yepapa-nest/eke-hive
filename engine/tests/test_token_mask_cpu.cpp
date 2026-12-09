@@ -205,6 +205,20 @@ int main() {
       for (int i = 0; i < 5; ++i) { if (i > 0) pq.feed(pin[i]); pok = pok && pq.row() == pa[i] && pq.row_kor() == pc[0][i] && pq.row_glue() == pc[1][i] && pq.row_eng() == pc[2][i]; }
       EXPECT(pok, "para: verify_flags_ctx == sequential feed");
     }
+    // split Hangul UTF-8 byte fragments (e==0 && kCtxGlue): completing a 3-byte syllable restores kor & kor_eng after ASCII letters
+    {
+      // 0: Hangul · 1: "ACES" (Latin) · 2: trail_kor_1B (0x14, 2 bytes left) · 3: pure_cont_1B (0x04) · 4: pure_cont_2B (0x0C) · 5: trail_kor_2B (0x1C, 1 byte left) · 6: Han lead (0x08)
+      const uint8_t fb[7] = {1 | 4, 16, 4 | 16, 4, 4 | 8, 4 | 8 | 16, 8};
+      tmask::State f; f.on = true; f.penalty = 5.f; f.cls = fb; f.n_cls = 7; f.eng_cap = 5.f;
+      f.feed(0); f.feed(1); EXPECT(f.kor && !f.kor_eng && f.row_glue() == 0.f, "u8-frag: ASCII ends kor_eng");
+      f.feed(2); EXPECT(!f.kor_eng && f.kor_u8 == 2, "u8-frag: 1B Hangul lead sets kor_u8=2");
+      f.feed(3); EXPECT(!f.kor_eng && f.kor_u8 == 1, "u8-frag: first cont byte decrements kor_u8=1");
+      f.feed(3); EXPECT(f.kor && f.kor_eng && f.kor_u8 == 0 && f.row_glue() == 5.f && f.row_eng() == 5.f, "u8-frag: second cont byte completes Hangul and restores kor_eng");
+      f.feed(1); f.feed(5); EXPECT(!f.kor_eng && f.kor_u8 == 1, "u8-frag: 2B Hangul lead sets kor_u8=1");
+      f.feed(3); EXPECT(f.kor && f.kor_eng && f.kor_u8 == 0 && f.row_glue() == 5.f, "u8-frag: 2B+1B completes Hangul");
+      f.feed(1); f.feed(2); f.feed(4); EXPECT(f.kor && f.kor_eng && f.kor_u8 == 0 && f.row_glue() == 5.f, "u8-frag: 1B+2B completes Hangul");
+      f.feed(1); f.feed(6); f.feed(3); f.feed(3); EXPECT(!f.kor_eng && f.kor_u8 == 0 && f.row_glue() == 0.f, "u8-frag: ideograph lead + cont bytes stays non-Hangul");
+    }
     printf("token_mask context lists: state and verify rows ok\n");
   }
   if (fails) { fprintf(stderr, "test_token_mask_cpu: %d failure(s)\n", fails); return 1; }

@@ -462,10 +462,12 @@ __device__ __forceinline__ void cp4(void* dst, const void* src) {
   const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(src));
 }
-__device__ __forceinline__ unsigned e2m1x2_bf16x2(uint8_t b, float s) {
+__device__ __forceinline__ unsigned e2m1x2_bf16x2_h2(uint8_t b, uint32_t sh2) {
   const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)b, __NV_E2M1);
-  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hr));
-  return pack_bf2(f.x * s, f.y * s);
+  uint32_t h = *reinterpret_cast<const uint32_t*>(&hr);
+  asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h) : "r"(sh2));
+  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+  return pack_bf2(f.x, f.y);
 }
 template <bool GU, int BMT>
 __global__ void __launch_bounds__(256, 1) w16v2_gemm_kernel(glm::ExpertRecLayout L, const uint8_t* const* __restrict__ tab, const PfTile* __restrict__ tiles,
@@ -515,7 +517,10 @@ __global__ void __launch_bounds__(256, 1) w16v2_gemm_kernel(glm::ExpertRecLayout
       }
       uint8_t* Bb = Bs + (size_t)st * BN * W2_BB;
 #pragma unroll
-      for (int i = 0; i < CB; ++i) { const int c = tid + 256 * i; cp16(Bb + (size_t)(c >> 1) * W2_BB + (c & 1) * 16, bsrc[i] + kt * (W2_BK / 2)); }
+      for (int i = 0; i < CB; ++i) {
+        const int c = tid + 256 * i, row = c >> 1;
+        cp16(Bb + (size_t)row * W2_BB + ((c & 1) ^ ((row >> 2) & 1)) * 16, bsrc[i] + kt * (W2_BK / 2));
+      }
       uint8_t* Sb = Ss + (size_t)st * BN * 4;
 #pragma unroll
       for (int i = 0; i < CS; ++i) cp4(Sb + (size_t)(tid + 256 * i) * 4, ssrc[i] + kt * (W2_BK / 16));
@@ -543,9 +548,14 @@ __global__ void __launch_bounds__(256, 1) w16v2_gemm_kernel(glm::ExpertRecLayout
     const uint8_t* Ab = As + (size_t)st * BMT * W2_AB;
     const uint8_t* Bb = Bs + (size_t)st * BN * W2_BB;
     const uint8_t* Sb = Ss + (size_t)st * BN * 4;
-    unsigned sc[NT];
+    uint32_t sh01[NT], sh23[NT];
 #pragma unroll
-    for (int nt = 0; nt < NT; ++nt) sc[nt] = *reinterpret_cast<const unsigned*>(Sb + (size_t)(wn * WCOLS + nt * 8 + g) * 4);
+    for (int nt = 0; nt < NT; ++nt) {
+      const uint32_t sc4 = *reinterpret_cast<const uint32_t*>(Sb + (size_t)(wn * WCOLS + nt * 8 + g) * 4);
+      asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sh01[nt]) : "h"(static_cast<uint16_t>(sc4 & 0xFFFFu)));
+      asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sh23[nt]) : "h"(static_cast<uint16_t>(sc4 >> 16)));
+    }
+    const int b_sw = (g >> 2) << 1;
 #pragma unroll
     for (int ks = 0; ks < W2_BK / 16; ++ks) {
       unsigned af[MT][4];
@@ -556,10 +566,11 @@ __global__ void __launch_bounds__(256, 1) w16v2_gemm_kernel(glm::ExpertRecLayout
       }
 #pragma unroll
       for (int nt = 0; nt < NT; ++nt) {
-        const uint2 q = *reinterpret_cast<const uint2*>(Bb + (size_t)(wn * WCOLS + nt * 8 + g) * W2_BB + ks * 8);
-        const float s = e4m3f((uint8_t)(sc[nt] >> (8 * ks)));
-        const unsigned b0 = e2m1x2_bf16x2((uint8_t)(q.x >> (8 * t)), s);   // k 2t, 2t + 1
-        const unsigned b1 = e2m1x2_bf16x2((uint8_t)(q.y >> (8 * t)), s);   // k 2t + 8, 2t + 9
+        const uint2 q = *reinterpret_cast<const uint2*>(Bb + (size_t)(wn * WCOLS + nt * 8 + g) * W2_BB + (ks ^ b_sw) * 8);
+        const uint32_t sp = ks < 2 ? sh01[nt] : sh23[nt];
+        const uint32_t sh2 = (ks & 1) ? __byte_perm(sp, 0, 0x3232) : __byte_perm(sp, 0, 0x1010);
+        const unsigned b0 = e2m1x2_bf16x2_h2((uint8_t)(q.x >> (8 * t)), sh2);   // k 2t, 2t + 1
+        const unsigned b1 = e2m1x2_bf16x2_h2((uint8_t)(q.y >> (8 * t)), sh2);   // k 2t + 8, 2t + 9
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) mma16816(acc[mt][nt], af[mt], b0, b1);
       }

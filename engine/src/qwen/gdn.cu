@@ -99,15 +99,16 @@ __device__ __forceinline__ float2 prep_value(const bf16* __restrict__ row, int h
 __device__ __forceinline__ float gdn_step(float (&s)[32], const float* __restrict__ q, const float* __restrict__ k, float v, float beta,
                                           float decay, float kq) {
   float kv0 = 0.f, kv1 = 0.f, kv2 = 0.f, kv3 = 0.f, so0 = 0.f, so1 = 0.f, so2 = 0.f, so3 = 0.f;
+  float4 ks[8];
 #pragma unroll
   for (int j4 = 0; j4 < 8; ++j4) {
-    const float4 k4 = *reinterpret_cast<const float4*>(k + 4 * j4);
+    ks[j4] = *reinterpret_cast<const float4*>(k + 4 * j4);
     const float4 q4 = *reinterpret_cast<const float4*>(q + 4 * j4);
     s[4 * j4 + 0] *= decay; s[4 * j4 + 1] *= decay; s[4 * j4 + 2] *= decay; s[4 * j4 + 3] *= decay;
-    kv0 = fmaf(s[4 * j4 + 0], k4.x, kv0); so0 = fmaf(s[4 * j4 + 0], q4.x, so0);
-    kv1 = fmaf(s[4 * j4 + 1], k4.y, kv1); so1 = fmaf(s[4 * j4 + 1], q4.y, so1);
-    kv2 = fmaf(s[4 * j4 + 2], k4.z, kv2); so2 = fmaf(s[4 * j4 + 2], q4.z, so2);
-    kv3 = fmaf(s[4 * j4 + 3], k4.w, kv3); so3 = fmaf(s[4 * j4 + 3], q4.w, so3);
+    kv0 = fmaf(s[4 * j4 + 0], ks[j4].x, kv0); so0 = fmaf(s[4 * j4 + 0], q4.x, so0);
+    kv1 = fmaf(s[4 * j4 + 1], ks[j4].y, kv1); so1 = fmaf(s[4 * j4 + 1], q4.y, so1);
+    kv2 = fmaf(s[4 * j4 + 2], ks[j4].z, kv2); so2 = fmaf(s[4 * j4 + 2], q4.z, so2);
+    kv3 = fmaf(s[4 * j4 + 3], ks[j4].w, kv3); so3 = fmaf(s[4 * j4 + 3], q4.w, so3);
   }
   float kv = (kv0 + kv1) + (kv2 + kv3), so = (so0 + so1) + (so2 + so3);
   kv += __shfl_xor_sync(0xffffffffu, kv, 8);
@@ -117,11 +118,10 @@ __device__ __forceinline__ float gdn_step(float (&s)[32], const float* __restric
   const float delta = (v - kv) * beta;
 #pragma unroll
   for (int j4 = 0; j4 < 8; ++j4) {
-    const float4 k4 = *reinterpret_cast<const float4*>(k + 4 * j4);
-    s[4 * j4 + 0] = fmaf(k4.x, delta, s[4 * j4 + 0]);
-    s[4 * j4 + 1] = fmaf(k4.y, delta, s[4 * j4 + 1]);
-    s[4 * j4 + 2] = fmaf(k4.z, delta, s[4 * j4 + 2]);
-    s[4 * j4 + 3] = fmaf(k4.w, delta, s[4 * j4 + 3]);
+    s[4 * j4 + 0] = fmaf(ks[j4].x, delta, s[4 * j4 + 0]);
+    s[4 * j4 + 1] = fmaf(ks[j4].y, delta, s[4 * j4 + 1]);
+    s[4 * j4 + 2] = fmaf(ks[j4].z, delta, s[4 * j4 + 2]);
+    s[4 * j4 + 3] = fmaf(ks[j4].w, delta, s[4 * j4 + 3]);
   }
   return fmaf(delta, kq, so);
 }
@@ -240,15 +240,17 @@ template <int WARPS>
 struct RecurSmem {
   static constexpr int kCols = 8 * WARPS;
   static constexpr int kStageFloats = kSB * (2 * kRowS + kCols + 4);
-  static constexpr size_t kBytes = 2 * (size_t)kStageFloats * sizeof(float);
+  static constexpr size_t kOutBytes = (size_t)kSB * kCols * sizeof(bf16);
+  static constexpr size_t kBytes = 2 * (size_t)kStageFloats * sizeof(float) + kOutBytes;
 };
 
 template <int HV, int WARPS>
-__global__ void __launch_bounds__(32 * WARPS) gdn_recur_kernel(PrefillArgs a) {
+__global__ void __launch_bounds__(32 * WARPS, 2) gdn_recur_kernel(PrefillArgs a) {
   using G = GdnGeom<HV>;
   constexpr int kCols = 8 * WARPS;
   constexpr int kStage = RecurSmem<WARPS>::kStageFloats;
   extern __shared__ __align__(16) float sm[];
+  bf16* sm_out = reinterpret_cast<bf16*>(sm + 2 * (size_t)kStage);
   const int h = blockIdx.y, kh = h / G::kGroup, tile = blockIdx.x;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int ksub = lane >> 3, colw = warp * 8 + (lane & 7), col = tile * kCols + colw;
@@ -292,9 +294,18 @@ __global__ void __launch_bounds__(32 * WARPS) gdn_recur_kernel(PrefillArgs a) {
       const float v = base[2 * kSB * kRowS + tok * kCols + colw];
       const float4 r = *reinterpret_cast<const float4*>(base + 2 * kSB * kRowS + kSB * kCols + 4 * tok);
       const float o = gdn_step(s, q, k, v, r.x, r.y, r.z);
-      if (ksub == 0) a.ow[(size_t)(tb + tok) * G::kVWidth + h * D + col] = __float2bfloat16(o);
+      if (ksub == 0) sm_out[tok * kCols + colw] = __float2bfloat16(o);
     }
     __syncthreads();
+    // Coalesced 16-byte (8 bf16) stores of sm_out[cnt][kCols] -> a.ow (bit-identical, eliminates 2B strided stores).
+    // The sync above protects sm[b&1] before the next iteration's issue() and makes sm_out visible; the next iteration's
+    // sync after cp_async_wait<1>() completes these stores before sm_out is overwritten.
+    constexpr int och = kCols / 8;
+    for (int idx = tid; idx < cnt * och; idx += 32 * WARPS) {
+      const int tok = idx / och, ch = idx % och;
+      *reinterpret_cast<uint4*>(a.ow + (size_t)(tb + tok) * G::kVWidth + h * D + tile * kCols + ch * 8) =
+          *reinterpret_cast<const uint4*>(sm_out + tok * kCols + ch * 8);
+    }
   }
 #pragma unroll
   for (int j = 0; j < 32; ++j) st[(size_t)(ksub + 4 * j) * D + col] = s[j];
@@ -1157,7 +1168,7 @@ WsLayout ws_layout(int n, int v_heads) {
   L.kp = take_r((size_t)n * kGdnKWidth * sizeof(float));
   L.vw = take_r((size_t)n * vw * sizeof(float));
   L.ow = take_r((size_t)n * vw * sizeof(bf16));
-  // Chunk layout (bf16 qp_b/kp_b/vw_b/W_b/o_inter_b — smaller than recurrence layout!)
+  // Chunkwise layout (bf16 qp_b/kp_b/vw_b/W_b/o_inter_b) — overlaps recurrence buffers (disjoint modes)
   size_t off_c = 0;
   auto take_c = [&](size_t bytes) { const size_t o = off_c; off_c = align_up(off_c + bytes, 256); return o; };
   L.qp_b = take_c((size_t)n * kGdnKWidth * sizeof(bf16));
@@ -1180,7 +1191,7 @@ void gdn_forward_seq_impl(const GdnParams& p, const bf16* proj, int ld, int T, f
   HIVE_CHECK(((uintptr_t)workspace & 255) == 0, "gdn_forward_seq: workspace must be 256-byte aligned");
   HIVE_CHECK(ld >= G::kProjWidth && ld % 8 == 0, "gdn_forward_seq: projection row stride");
   static const int warps = [] { const char* e = getenv("HIVE_QWEN_GDN_WARPS"); const int w = e ? atoi(e) : kRecurWarps; return w == 2 || w == 8 ? w : 4; }();
-  static const bool use_chunk = getenv("HIVE_QWEN_GDN_CHUNK") && atoi(getenv("HIVE_QWEN_GDN_CHUNK")) > 0;
+  static const int chunk_cfg = [] { const char* e = getenv("HIVE_QWEN_GDN_CHUNK"); return e && *e ? atoi(e) : 0; }();
   static bool attr_set = false;
   if (!attr_set) {
     CUDA_CHECK(cudaFuncSetAttribute(gdn_recur_kernel<HV, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)RecurSmem<8>::kBytes));
@@ -1201,10 +1212,10 @@ void gdn_forward_seq_impl(const GdnParams& p, const bf16* proj, int ld, int T, f
   for (int t0 = 0; t0 < T; t0 += kChunk) {
     a.t0 = t0;
     a.n = std::min(kChunk, T - t0);
-    const bool do_chunk = use_chunk && a.n >= 64;
-    a.chunk_mode = do_chunk ? 1 : 0;
+    const int cm = (chunk_cfg > 0 && a.n >= 64) ? 1 : 0;
+    a.chunk_mode = cm;
     gdn_prep_kernel<HV><<<dim3((a.n + kPrepBlk - 1) / kPrepBlk, HK + HV), D, 0, st>>>(a);
-    if (do_chunk) {
+    if (cm) {
       const int nchunks = (a.n + kGC - 1) / kGC;
       gdn_chunk_wy_kernel<HV><<<dim3(nchunks, HV), 256, sizeof(WySmem), st>>>(a);
       gdn_chunk_state_kernel<HV><<<dim3(D / 32, HV), 256, sizeof(StateSmem), st>>>(a);
