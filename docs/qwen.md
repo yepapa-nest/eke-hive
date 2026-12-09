@@ -592,7 +592,8 @@ Updated `RadixArk/Qwen4-35B-A3B-NVFP4` (revision `b5e5f103`+, syncing Qwen's 202
 | Variant | Greedy c1 / c2 / c4 / c8 | Think `high` (`T=1.0`) c1 / c2 / c4 / c8 | 17K / 43K Decode | Tool Med Lat | Quality 150q (vs AS-IS) |
 | --- | --- | --- | --- | --- | --- |
 | AS-IS (`NVFP4` + `DFlash2` `k=7`) | 350.2 / 484.7 / 722.1 / 1,102.8 | 363.5 (356.0/st) / 539.4 / 763.9 / 1,086.0 | 359.2 / 302.4 | 0.144 s | 145/150 (baseline) |
-| **TO-BE (`NVFP4-mtp1207` Native MTP `k=4` + `T>0` SD + THP)** | **366.5 / 542.5 / 781.5 / 1,143.4** *(1st: 372.2 / 552.2 / 788.4 / 1,188.9)* | **362.2 (363.7/st) / 561.7 / 814.3 / 1,118.1** | **423.8 / 422.3** *(1st: 429.5)* | **0.113 s (-21.5%)** | **145/150 (`out≠ 0`, McNemar `p=1.0000`)** |
+| **TO-BE (`NVFP4-mtp1207` `K=4→7` `EXT>=0.90` + `T>0` SD + THP)** | **361.2 / 535.9 / 765.5 / 1,147.9** *(struct JSON/Table/Code: **635 / 557 / 679**)* | **372.8 (381.5/st) / 553.8 / 825.4 / 1,148.9** | **397.5 / 445.1** *(64K RULER up to **625.4**)* | **0.101 s (-29.9%)** | **145/150 (`out≠ 0`, McNemar `p=1.0000`)** |
+| `NVFP4-mtp1207` fixed `K=4` + `T>0` SD + THP | 366.5 / 542.5 / 781.5 / 1,143.4 *(struct: 583 / 502 / 611)* | 362.2 (363.7/st) / 561.7 / 814.3 / 1,118.1 | 423.8 / 422.3 | 0.113 s (-21.5%) | 145/150 (`out≠ 0`) |
 | `THP + DFlash2 mask-pin` | 349.8 / 502.8 / 738.5 / 1,173.1 | 369.4 / 552.8 / 797.1 / 1,109.3 | 361.0 / 324.6 | 0.144 s | 145/150 (`out≠ 0`) |
 | `Piggy12 DMTP` (`OLD` / `1207`) | 318.1 / 363.8 / 604.1 / 910.5 | 291.3 / 469.8 / 678.7 / 891.9 | 323.2 / 281.1 | 0.101 s | 145/150 (`out≠ 0`) |
 
@@ -622,7 +623,9 @@ Updated `RadixArk/Qwen4-35B-A3B-NVFP4` (revision `b5e5f103`+, syncing Qwen's 202
 | `HIVE_QWEN_PLE_SSD_CACHE_MB` | 2048 | SSD mode row cache |
 | `HIVE_QWEN_PLE_SSD_THREADS` | 64 | SSD mode readers (= queue depth) |
 | `HIVE_QWEN_PREFILL_TILES` | 4 | max_chunk blocks per layer-major prefill call (used only while some expert is not resident) |
-| `HIVE_QWEN_MTP_K` | 4 | MTP drafts per step (0 = off) |
+| `HIVE_QWEN_MTP_K` | `4` (`qwen4.env`: `7`) | maximum MTP drafts per step on single requests (`0` = off, up to `7`) |
+| `HIVE_QWEN_MTP_BATCH_K` | `4` | maximum batched native MTP drafts per sequence (`S ≥ 2`) so high single-stream `MTP_K` does not slow multi-stream batches |
+| `HIVE_MTP_EXTEND_FROM` · `HIVE_MTP_EXTEND_CONF` | `4` · `0.90` | conditional high-confidence tail extension: beyond `EXTEND_FROM` drafts, extend one step at a time only while every draft so far has probability `≥ EXTEND_CONF` |
 | `HIVE_QWEN_DRAFT_VOCAB` | qwen.env: `config/q27-draft-vocab-64k.bin` | draft head over a token list (as `HIVE_GLM_DRAFT_VOCAB`) |
 | `HIVE_QWEN_KV_BASE` / `HIVE_QWEN_KV_STEP` | max_chunk / 4096 | KV positions every sequence keeps / growth step |
 | `HIVE_QWEN_PROF` | off | per-call-kind timing lines `[qwen-prof]` |

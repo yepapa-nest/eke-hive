@@ -217,6 +217,26 @@ int rt_mtp_draft_stage(R& r, S& q, int32_t tok, int k0, int k1, std::vector<int3
   if constexpr (RtHasDraftStage<R, S, F>) return r.mtp_draft_stage(q, tok, k0, k1, d, c, f);
   else return 0;
 }
+template <class R, class S, class F>
+concept RtHasDraftStageSd = requires(R& r, S& q, std::vector<int32_t>& d, std::vector<float>& c, F* f, const typename R::DraftSampling* sd,
+                                     std::vector<hive::spec::Dist>* qd) {
+  { r.mtp_draft_stage(q, 0, 0, 1, d, c, f, sd, qd) } -> std::convertible_to<int>;
+};
+template <class R, class S, class F>
+int rt_mtp_draft_stage_sd(R& r, S& q, int32_t tok, int k0, int k1, std::vector<int32_t>& d, std::vector<float>& c, F* f,
+                          bool sample, float temp, float top_p, int top_k, float min_p, std::mt19937_64& rng, std::vector<hive::spec::Dist>& qd) {
+  if constexpr (RtHasDraftStageSd<R, S, F>) {
+    if (sample) {
+      typename R::DraftSampling sd{temp, top_p, top_k, min_p, &rng};
+      return r.mtp_draft_stage(q, tok, k0, k1, d, c, f, &sd, &qd);
+    }
+    return r.mtp_draft_stage(q, tok, k0, k1, d, c, f, nullptr, nullptr);
+  } else if constexpr (RtHasDraftStage<R, S, F>) {
+    return sample ? 0 : r.mtp_draft_stage(q, tok, k0, k1, d, c, f);
+  } else {
+    return 0;
+  }
+}
 template <class R> concept RtHasRowMask = requires(R& r, const std::vector<float>& f) { r.set_row_mask(f); { r.token_mask() } -> std::convertible_to<const std::vector<int32_t>*>; };
 template <class R> const std::vector<int32_t>* rt_token_mask(R& r) { if constexpr (RtHasRowMask<R>) return r.token_mask(); else return nullptr; }
 template <class R> void rt_set_row_mask(R& r, const std::vector<float>& f) { if constexpr (RtHasRowMask<R>) r.set_row_mask(f); }
@@ -3816,14 +3836,34 @@ int main(int argc, char** argv) {
       bool staged = false;
       if constexpr (RtHasDraftStage<std::remove_reference_t<decltype(rt)>, Seq, ForwardStats>) {
         static const int stage0 = [] { const char* v = getenv("HIVE_MTP_DRAFT_STAGE"); return v && *v ? atoi(v) : 0; }();
+        // High-confidence conditional tail extension (HIVE_MTP_EXTEND_FROM, default 4; HIVE_MTP_EXTEND_CONF probability, default 0.90):
+        //   drafts 1..extend_from follow gate2.wants_more as usual; beyond extend_from (5..7), continue one draft at a time only while
+        //   every draft made so far exceeds extend_conf (structured JSON / repetitive code spans) — zero overhead on ordinary prose/chat.
+        static const int ext_from = [] { const char* v = getenv("HIVE_MTP_EXTEND_FROM"); return v && *v ? atoi(v) : 4; }();
+        static const float ext_logit = [] {
+          const char* v = getenv("HIVE_MTP_EXTEND_CONF");
+          const float p = v && *v ? std::clamp((float)atof(v), 0.01f, 0.9999f) : 0.90f;
+          return std::log(p / (1.f - p));
+        }();
         const int top = std::min(rt.mtp_block(), mtp_max);
-        if (mtp_gate2 && !want_sd && stage0 > 0 && stage0 < top) {
-          staged = true;
-          int n = rt_mtp_draft_stage(rt, seq, tok, 0, stage0, drafts, conf, &dst);
-          while (n >= stage0 && n < top && gate2.wants_more(A.temperature > 0.f, conf.data(), n, mtp_max, mtp_conf, A.max_tokens - A.n)) {
-            const int m = rt_mtp_draft_stage(rt, seq, tok, n, n + 1, drafts, conf, &dst);
-            if (m <= n) break;
-            n = m;
+        const bool can_stage = !want_sd || RtHasDraftStageSd<std::remove_reference_t<decltype(rt)>, Seq, ForwardStats>;
+        if (mtp_gate2 && can_stage && stage0 > 0 && stage0 < top) {
+          int n = rt_mtp_draft_stage_sd(rt, seq, tok, 0, stage0, drafts, conf, &dst,
+                                        want_sd, A.temperature, A.top_p, A.top_k, A.min_p, A.rng, qd);
+          if (n > 0) {
+            staged = true;
+            auto tail_ok = [&](int nd) {
+              if (ext_from <= 0 || nd < ext_from) return true;
+              for (int i = 0; i < nd; ++i) if (conf[i] < ext_logit) return false;
+              return true;
+            };
+            while (n >= stage0 && n < top && tail_ok(n) &&
+                   gate2.wants_more(A.temperature > 0.f, conf.data(), n, mtp_max, mtp_conf, A.max_tokens - A.n)) {
+              const int m = rt_mtp_draft_stage_sd(rt, seq, tok, n, n + 1, drafts, conf, &dst,
+                                                  want_sd, A.temperature, A.top_p, A.top_k, A.min_p, A.rng, qd);
+              if (m <= n) break;
+              n = m;
+            }
           }
         }
       }

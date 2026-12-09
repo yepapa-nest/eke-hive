@@ -268,7 +268,11 @@ ExpertStore::CacheStats ExpertStore::cache_stats() const {
 Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOptions& opt) : model_(model), store_(store), opt_(opt) {
   store_.ensure_loaded();
   eng_ = std::make_unique<QwenEngine>(model_.qm(), store_.nvfp4_ptr(), store_.fp8_ptr(), std::max(opt_.max_chunk, 64));
-  const int per_seq = eng_->dflash2_on() ? 8 : std::max(4, eng_->mtp_k() + 1);
+  static const int batch_k_cap = [] {
+    const char* v = getenv("HIVE_QWEN_MTP_BATCH_K");
+    return v && *v ? std::max(1, std::min(7, atoi(v))) : 4;
+  }();
+  const int per_seq = eng_->dflash2_on() ? 8 : std::max(4, std::min(batch_k_cap, eng_->mtp_k()) + 1);
   opt_.max_batch = std::max(1, std::min(opt_.max_batch, kDecRows / per_seq));  // decode / verify kernels take kDecRows (64) rows
   rows_cap_ = std::max(opt_.max_batch, eng_->mtp_on() ? eng_->mtp_k() + 1 : 1);
   // HIVE_MTP_BATCH (same switch as DeepSeek): hived verifies the drafts of several sequences in one step (forward_verify_batch) —
@@ -1026,21 +1030,64 @@ void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std
   stats_delta(stats, before);
 }
 
-int Runtime::mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats) {
+int Runtime::mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats,
+                             const DraftSampling* sd, std::vector<hive::spec::Dist>* qd) {
   const GlmCacheStats before = store_.stats();
   k1 = std::min(k1, eng_->mtp_k());
   verify_rows_ = 0;
-  if (k0 == 0) { drafts.clear(); conf.clear(); }
+  const bool do_sd = sd && qd && sd->temperature > 0.f && sd->rng;
+  if (do_sd && eng_->dflash2_on()) return 0;   // DFlash2/DMTP runs in one pass via mtp_draft
+  if (k0 == 0) { drafts.clear(); conf.clear(); if (qd) qd->clear(); }
   if (k1 <= k0 || (int)drafts.size() != k0) return (int)drafts.size();
   int32_t d[8] = {0}; float c[8] = {0};
+  int32_t q_ids[7 * 16] = {};
+  float q_probs[7 * 16] = {};
   const QwenForwardStats e0 = eng_->stats();
   const double t0 = hive::mono_ms();
-  const int n = eng_->mtp_draft(seq, tok, k1, d, c, k0);
+  int n = 0;
+  if (do_sd) {
+    Df2SampleSpec spec{};
+    if (k0 == 0) {
+      spec.temperature = sd->temperature;
+      spec.top_p = sd->top_p;
+      spec.top_k = sd->top_k;
+      spec.min_p = sd->min_p;
+      std::uniform_real_distribution<float> U(0.f, 1.f);
+      for (int i = 0; i < 7; ++i) spec.u[i] = U(*sd->rng);
+    }
+    n = eng_->mtp_draft_sampled(seq, tok, k1, spec, d, c, q_ids, q_probs, k0);
+  } else {
+    n = eng_->mtp_draft(seq, tok, k1, d, c, k0);
+  }
   if (prof_on()) prof_add("draft k=" + std::to_string(k0) + ".." + std::to_string(k1), hive::mono_ms() - t0, e0, eng_->stats(), before, store_.stats());
+  const int V = model_.qm().cfg().vocab;
   for (int i = k0; i < n; ++i) {
     drafts.push_back(d[i]);
     const float p = std::min(std::max(c[i], 1e-6f), 1.f - 1e-6f);   // as mtp_draft: log(p / (1 − p)) for the gate's buckets
     conf.push_back(std::log(p / (1.f - p)));
+    if (do_sd) {
+      hive::spec::Dist dist;
+      dist.dense = false;
+      dist.V = V;
+      dist.kept.reserve(16);
+      dist.total = 0.0;
+      float best_p = -1.f;
+      int32_t arg = -1;
+      for (int j = 0; j < 16; ++j) {
+        const int32_t id = q_ids[i * 16 + j];
+        const float pr = q_probs[i * 16 + j];
+        if (id >= 0 && pr > 0.f) {
+          dist.kept.push_back({id, pr});
+          dist.total += pr;
+          if (pr > best_p) { best_p = pr; arg = id; }
+        }
+      }
+      dist.argmax = arg;
+      std::sort(dist.kept.begin(), dist.kept.end(), [](const std::pair<int32_t, float>& a, const std::pair<int32_t, float>& b) {
+        return a.first < b.first;
+      });
+      qd->push_back(std::move(dist));
+    }
   }
   stats_delta(stats, before);
   return (int)drafts.size();

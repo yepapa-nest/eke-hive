@@ -141,7 +141,7 @@ class QwenEngine {
   // Sampled native MTP draft for temperature > 0 (HIVE_MTP_SAMPLE_DRAFTS): runs the k-step chain in a single CUDA graph,
   //   sampling each draft from the top-16 filtered distribution and returning (q_ids, q_probs) for exact lossless min(1, p/q) verification.
   int mtp_draft_sampled(QwenSeq& s, int32_t tok, int k, const Df2SampleSpec& spec, int32_t* drafts, float* conf,
-                        int32_t* q_ids_out, float* q_probs_out);
+                        int32_t* q_ids_out, float* q_probs_out, int k0 = 0);
   // Sampled DFlash2 draft for temperature > 0 (HIVE_MTP_SAMPLE_DRAFTS): draws tokens from the top-16 selector distribution and writes
   //   q_ids[i*16..i*16+15], q_probs[i*16..i*16+15] for exact lossless min(1, p/q) verification.
   int dflash2_draft_sampled(QwenSeq& s, int32_t tok, int k, const Df2SampleSpec& spec, int32_t* drafts, float* conf,
@@ -412,6 +412,7 @@ class QwenEngine {
   const QwenSeq* chain_seq_ = nullptr;     // mtp_draft: the sequence, entry and steps done of the last single-sequence chain (continuation)
   int64_t chain_pos_ = -1;
   int chain_n_ = 0;
+  bool chain_sd_ = false;
   DevBuf mtpb_h_, mtpb_ids_d_, mtpb_conf_d_;   // batched drafts: hidden rows [3][S][HC] (input, ping, pong), ids / conf [step][S]
   void mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int32_t* toks, const int64_t* pos, const bf16* h_in, bf16* h_out);
   DevBuf draft_q_, draft_s_, draft_lg_, draft_part_;   // 8-bit draft head (HIVE_QWEN_DRAFT_FP8), its bf16 logits, fn_draft_pick partials

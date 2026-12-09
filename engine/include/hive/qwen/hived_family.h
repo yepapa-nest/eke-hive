@@ -410,7 +410,8 @@ class Runtime {
                  const DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* qd = nullptr);
   // Steps k0 .. k1−1 of the draft chain (k0 = 0 starts it and clears drafts / conf; k0 > 0 continues the chain this sequence's last call
   //   left and appends). Returns the drafts made in all. hived's gate looks at the confidences between the stages (mtp_gate.h wants_more).
-  int mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats);
+  int mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats,
+                      const DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* qd = nullptr);
   // drafts for several sequences in one MTP chain of S rows (hived's spec-batch block; same drafts as S mtp_draft calls). seqs without a
   //   hidden state get no drafts (drafts[s] empty)
   void mtp_draft_batch(const std::vector<Seq*>& seqs, const std::vector<int32_t>& toks, std::vector<std::vector<int32_t>>& drafts,
