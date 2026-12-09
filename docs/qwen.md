@@ -578,6 +578,27 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
 - `450 W` vs `600 W` A/B (`NVFP4 + DFlash2`): `c1` `335.1` vs `341.6`, `c8` `1,097.6` vs `1,099.9`, coding peak `547.3` vs `545.4 tok/s` (`450 W` retains 99%+ of `600 W` throughput).
 - **Quality validation (`RadixArk/Qwen4-35B-A3B-NVFP4` + final Phase 5 binary):** HumanEval / HE+ **`95.7% / 89.0%`** (FP8 `96.3% / 87.8%`), GSM8K:100 **`99.0%`** (FP8 `98.0%`), IFEval strict **`84.29% / 89.57%`** (FP8 `81.33% / 87.53%`), `quality_eval.py` QA **`77/80`**, Code **`20/20`**, Tool **`22/22`**, Ops **`20/20`**, RULER 4K–100K **`34/35 (97.1%, 100K 7/7)`**, tool calling `32/32` normal & `32/32` streaming, Korean language mixing `0.96 / 10K` (400 prompts), speculative parity (`det.py` DFlash2 vs MTP) **`22/22 exact`**.
 
+## Qwen4-35B-A3B-NVFP4 Native MTP + Lossless Optimizations (2026-12-09)
+
+Updated `RadixArk/Qwen4-35B-A3B-NVFP4` (revision `b5e5f103`+, syncing Qwen's 2026-12-07 improved native MTP weights into shards 10–11 while keeping all 40-layer backbone shards bit-identical) paired with Eke Hive's lossless native MTP `T>0` sampled drafting and 2 MB THP PLE allocation outperforms the external RadixArk DFlash2 drafter across greedy, thinking, long-context decode, tool latency, startup time, and VRAM — using a **single checkpoint** (`huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir /models/Qwen4-35B-A3B-NVFP4`).
+
+**Key lossless improvements (`config/qwen4.env` defaults):**
+- **CUDA-graphed native MTP `T>0` speculative sampling (`HIVE_MTP_SAMPLE_DRAFTS=1`, `engine/src/qwen/qwen_mtp.cpp`):** `mtp_draft_sampled` runs all `k` draft steps inside a single CUDA graph (`fn_gemv8` 64K draft head → `df2::topk16` → `df2::sample_t1_sparse`), feeding each sampled token directly into the next step's GPU `embed_rows` with zero inter-step host syncs and exporting exact top-16 sparse `hive::spec::Dist` to `hived.cpp`'s lossless `min(1, p/q)` verifier.
+- **2 MB Transparent Huge Pages for host PLE tables (`HIVE_QWEN_PLE_THP=1`, default on, `engine/src/qwen/ple.cpp`):** `PleRam` / `PleRamNv` allocate the 19.1 GiB CPU-read PLE table via `mmap(MAP_PRIVATE|MAP_ANONYMOUS)` + `madvise(MADV_HUGEPAGE)` instead of 4 KB `cudaHostAlloc`, cutting cold startup (`42.1 → 28.2–33.4 s` at 128K ctx; `166.5 → 138.7 s` at 1M ctx) and eliminating L2 TLB thrashing during random PLE lookups.
+- **DFlash2 mask-pin & opt-in DMTP support (`engine/src/qwen/qwen_dflash2.{h,cpp,cu}`):** Pre-fills the pinned DFlash2 mask embedding buffer once at startup and adds opt-in support for `Piggy12/Qwen4-35B-A3B-dmtp` (5-layer Qwen-HC, `head_dim=256`, `rope_dim=64`, `output_gate_proj`, 4×SWA + 1×full attention, `FrozenT1LowRankResidualConditioner`).
+
+**Measured standalone A/B (RTX PRO 6000 Blackwell 96 GB, 450 W, 100% VRAM resident `10,240/10,240`, exclusive GPU, `tools/bench_chat.py` + `tools/quality_eval.py` 150q `seed=20261001`):**
+
+| Variant | Greedy c1 / c2 / c4 / c8 | Think `high` (`T=1.0`) c1 / c2 / c4 / c8 | 17K / 43K Decode | Tool Med Lat | Quality 150q (vs AS-IS) |
+| --- | --- | --- | --- | --- | --- |
+| AS-IS (`NVFP4` + `DFlash2` `k=7`) | 350.2 / 484.7 / 722.1 / 1,102.8 | 363.5 (356.0/st) / 539.4 / 763.9 / 1,086.0 | 359.2 / 302.4 | 0.144 s | 145/150 (baseline) |
+| **TO-BE (`NVFP4-mtp1207` Native MTP `k=4` + `T>0` SD + THP)** | **366.5 / 542.5 / 781.5 / 1,143.4** *(1st: 372.2 / 552.2 / 788.4 / 1,188.9)* | **362.2 (363.7/st) / 561.7 / 814.3 / 1,118.1** | **423.8 / 422.3** *(1st: 429.5)* | **0.113 s (-21.5%)** | **145/150 (`out≠ 0`, McNemar `p=1.0000`)** |
+| `THP + DFlash2 mask-pin` | 349.8 / 502.8 / 738.5 / 1,173.1 | 369.4 / 552.8 / 797.1 / 1,109.3 | 361.0 / 324.6 | 0.144 s | 145/150 (`out≠ 0`) |
+| `Piggy12 DMTP` (`OLD` / `1207`) | 318.1 / 363.8 / 604.1 / 910.5 | 291.3 / 469.8 / 678.7 / 891.9 | 323.2 / 281.1 | 0.101 s | 145/150 (`out≠ 0`) |
+
+- Native MTP retains full 1M-context QSA attention (vs DFlash2's 2,048-token sliding window), lifting 43K decode from `302.4 → 422.3–429.5 tok/s` (+39.6–42.0%) while saving `0.55 GiB+` of drafter VRAM.
+- Tested and rejected: `HIVE_QWEN_MTP_K=5/6` (extra sequential draft latency outweighed tail acceptance), 2-limb BF16 Tensor-Core chunkwise GDN (`cos 1.000000` vs FP64 reference, but `4.077 ms` vs recurrence `2.564 ms` at `T=8192` — reverted).
+
 ## Switches of this family
 
 | Switch | Default | Meaning |
@@ -597,6 +618,7 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
 | `HIVE_QWEN_GRAPH_CAP` | 32 with a partial cache, else no cap | captured decode / verify graphs kept (least recently used dropped) |
 | `HIVE_QWEN_GRAPH_ROWS` | 0 = any (`fn-48.env`, `fn-32.env`: 8) | forwards with more rows run eagerly |
 | `HIVE_QWEN_PLE` | `ram` | PLE table placement: `ram` or `ssd` |
+| `HIVE_QWEN_PLE_THP` | on (`1`) | allocate host PLE RAM table via `mmap` + `MADV_HUGEPAGE` (2 MB THP; `0` = legacy `cudaHostAlloc`) |
 | `HIVE_QWEN_PLE_SSD_CACHE_MB` | 2048 | SSD mode row cache |
 | `HIVE_QWEN_PLE_SSD_THREADS` | 64 | SSD mode readers (= queue depth) |
 | `HIVE_QWEN_PREFILL_TILES` | 4 | max_chunk blocks per layer-major prefill call (used only while some expert is not resident) |
@@ -638,7 +660,8 @@ reference predates a `qsa_prep` change; it needs regenerating, not the kernels.
 | `HIVE_QWEN_TOKEN_ENG_SHIFT` | `5` | shift cap of the English-word list (`0` = that list off) |
 | `HIVE_QWEN_TOKEN_PARA_SHIFT` | `3.5` | gentle line-start continuation shift on `glue`/`eng` after a line break inside Korean prose (`mask_kor_prompt`; off inside ```` ``` ```` code fences or after hard resets; `0` = off) |
 | `HIVE_CANDS_FAST` | on | multi-block split-V fused candidate extraction (`sample_cands_fast`, 32 blocks/row with exact fallback); `0` = legacy 1-block-per-row kernels |
-| `HIVE_QWEN_DFLASH2_DIR` | unset | path to a `DFlash2DraftModel` checkpoint (replaces native MTP; 5 causal GQA layers, block 8, rank-256 top-16 selector) |
+| `HIVE_QWEN_DFLASH2_DIR` | unset | optional path to a `DFlash2DraftModel` or `DMTP` checkpoint (DFlash2 replaces native MTP; DMTP combines native MTP T1 with 5-layer Qwen-HC tail) |
+| `HIVE_QWEN_DMTP_FULL_CAP` | `16384` | maximum full-attention KV cache positions for DMTP full-attention layers (`window+8..65536`) |
 | `HIVE_QWEN_DFLASH2_CAPTURE` | `hc_mix` | target feature capture point for `target_layer_ids`: `hc_mix` (`layer[l+1].hc_attn` mix, default), `hc_mean`, `hc_mix_same`, `hc_mlp_mix`, `hc_mixer`, `hc_stream0` |
 | `HIVE_QWEN_DFLASH2_INT8` | on | group-128 INT8 copies of DFlash2 linear weights (`0` = BF16) |
 | `HIVE_QWEN_DFLASH2_GRAPH` | on | CUDA graph capture for single (`draft_single_graphed`) and batched (`draft_batch_graphed`) DFlash2 drafts (`0` = eager) |
