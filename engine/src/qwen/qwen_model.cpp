@@ -238,7 +238,7 @@ QwenModel::QwenModel(const std::string& dir, bool load_mtp, int gpu_layers) : cf
   const QwenConfig& c = cfg_;
   { size_t fr = 0, tot = 0; CUDA_CHECK(cudaMemGetInfo(&fr, &tot)); free_at_load_ = fr; }
   gpu_layers_ = gpu_layers < 0 || gpu_layers > c.n_layers ? c.n_layers : gpu_layers;
-  if (gpu_layers_ < c.n_layers || dflash2_dir()) load_mtp = false;   // DFlash2 replaces NextN MTP; CPU tail has no MTP
+  if (gpu_layers_ < c.n_layers || (dflash2_dir() && !dflash2_needs_mtp())) load_mtp = false;   // DFlash2 replaces NextN MTP (DMTP keeps both); CPU tail has no MTP
   layers_.resize(c.n_layers);
   for (int l = 0; l < c.n_layers; ++l) layers_[l].attn = c.is_attn[l];
   if (!c.ple_layer_ids.empty()) ple_layer_ = c.ple_layer_ids[0] - 1;

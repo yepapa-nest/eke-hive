@@ -245,13 +245,17 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
   if (qsa_split_ > 1) al(qsa_split_ws_, qsa_attention_split_ws_bytes(kDecRows, qsa_split_));
   moe_ws_bytes_ = std::max(glm::moe_decode_ws_bytes(64 * c.n_act, c.hidden, c.moe_inter), fn_moe_decode_ws_bytes(64 * c.n_act, c.hidden, c.moe_inter));
   al(moe_ws_, moe_ws_bytes_);
-  // DFlash2 drafter (opt-in via HIVE_QWEN_DFLASH2_DIR; replaces native MTP layer)
+  // DFlash2 / DMTP drafter (opt-in via HIVE_QWEN_DFLASH2_DIR; DFlash2 replaces native MTP, DMTP combines both)
   if (const char* dir = dflash2_dir()) {
     HIVE_CHECK(m.gpu_layers() == c.n_layers, "qwen DFlash2 requires all layers on the GPU");
     dflash2_ = std::make_unique<QwenDFlash2>(dir, stream_, max_chunk);
     al(df2_cap_dec_, (size_t)kDecRows * QwenDFlash2Config::layers * c.hidden * 2);
+    df2_emb_pin_ = pinned<bf16>(64 * H);
+    const int mask_id = dflash2_->config().mask;
+    for (int r = 0; r < 64; ++r)
+      std::memcpy(df2_emb_pin_ + (size_t)r * H, m_.embed_host() + (size_t)mask_id * H, (size_t)H * 2);
     mtp_k_ = dflash2_max_drafts();
-    alloc_snapshots(1);
+    if (!m_.mtp()) alloc_snapshots(1);
   }
   // MTP (HIVE_QWEN_MTP_K drafts per step, default 3; 0 = off)
   // default 4 drafts (hived's gate still picks k ≤ 4 per step): c1 600 W hived, 48 requests — k 3 TPOT 4.66 ms / accept 2.50, k 4 4.51 / 2.68,
@@ -269,6 +273,19 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
     al(mtp_emb_, R * H * 2); al(mtp_en_, R * H * 2); al(mtp_fc_, R * H * 2); al(mtp_hn_, R * HC * 2); al(mtp_h_, R * HC * 2);
     al(mtp_hout_, 3 * HC * 2); al(mtp_ids_d_, 16 * 4); al(mtp_conf_d_, 32 * 4);   // rows 0 / 1: step outputs (ping, pong) · row 2: the chain's input (mtp_draft)
     al(mtpb_h_, (size_t)3 * kDraftRows * HC * 2); al(mtpb_ids_d_, (size_t)8 * kDraftRows * 4); al(mtpb_conf_d_, (size_t)16 * kDraftRows * 4);
+    const int tkp = df2::topk16_parts(c.vocab);
+    al(mtp_sd_params_d_, sizeof(Df2StepParams));
+    al(mtp_sd_tval_, (size_t)tkp * 16 * 4);
+    al(mtp_sd_tidx_, (size_t)tkp * 16 * 4);
+    al(mtp_sd_cand_, 16 * 4);
+    al(mtp_sd_conf_d_, 8 * 4);
+    al(mtp_sd_qids_d_, (size_t)8 * 16 * 4);
+    al(mtp_sd_qprobs_d_, (size_t)8 * 16 * 4);
+    mtp_sd_params_pin_ = pinned<Df2StepParams>(1);
+    mtp_sd_ids_pin_ = pinned<int32_t>(8);
+    mtp_sd_conf_pin_ = pinned<float>(8);
+    mtp_sd_qids_pin_ = pinned<int32_t>(8 * 16);
+    mtp_sd_qprobs_pin_ = pinned<float>(8 * 16);
     one_f_.alloc(16); { const float one = 1.f; CUDA_CHECK(cudaMemcpy(one_f_.p, &one, 4, cudaMemcpyHostToDevice)); }
     // the draft chain gathers the embedding of its previous draft on the device: pin + map the host table
     CUDA_CHECK(cudaHostRegister(const_cast<bf16*>(m_.embed_host()), (size_t)c.vocab * c.hidden * 2, cudaHostRegisterMapped));
@@ -341,14 +358,17 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
   }
   fprintf(stderr, "[qwen] engine: chunk %d · %d linear + %d attention layers · workspace %.0f MiB · PLE %s · device routing %s · VRAM budget %s · %s k %d\n",
           max_chunk, n_lin_, n_attn_, ws_bytes_ / 1048576.0, ple_ ? ple_->kind() : "none", device_route_ ? "on" : "off",
-          budget_ ? (std::to_string(budget_ >> 20) + " MiB").c_str() : "none (whole card)", dflash2_ ? "DFlash2" : "MTP", mtp_k_);
+          budget_ ? (std::to_string(budget_ >> 20) + " MiB").c_str() : "none (whole card)",
+          dflash2_ ? (dflash2_->is_dmtp() ? "DMTP" : "DFlash2") : "MTP", mtp_k_);
 }
 
 QwenEngine::~QwenEngine() {
   clear_graphs();
   if (mtp_tab_) glm::glm_moe_fp8_table_free(mtp_tab_);
   for (void* p : {(void*)emb_pin_, (void*)ple_rows_pin_, (void*)rope_pin_, (void*)rope_dst_pin_, (void*)qrows_pin_, (void*)gdn_ptr_pin_,
-                  (void*)ple_ptr_pin_, (void*)rids_h_, (void*)rw_h_, (void*)snap_ptr_pin_, (void*)mtp_emb_pin_, (void*)tail_pin_, (void*)hyb_x_, (void*)hyb_y_, (void*)mask_flags_, (void*)cond_flags_[0], (void*)cond_flags_[1], (void*)cond_flags_[2]})
+                  (void*)ple_ptr_pin_, (void*)rids_h_, (void*)rw_h_, (void*)snap_ptr_pin_, (void*)mtp_emb_pin_, (void*)df2_emb_pin_,
+                  (void*)tail_pin_, (void*)hyb_x_, (void*)hyb_y_, (void*)mask_flags_, (void*)cond_flags_[0], (void*)cond_flags_[1], (void*)cond_flags_[2],
+                  (void*)mtp_sd_params_pin_, (void*)mtp_sd_ids_pin_, (void*)mtp_sd_conf_pin_, (void*)mtp_sd_qids_pin_, (void*)mtp_sd_qprobs_pin_})
     if (p) cudaFreeHost(p);
   for (auto e : hyb_ev_) cudaEventDestroy(e);
   if (hyb_st_) cudaStreamDestroy(hyb_st_);
@@ -1196,7 +1216,7 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     route_bookkeeping();
     ++st_.steps;
     if (dflash2_) { if (!verify_) dflash2_after_forward(df2_cap_dec_.as<bf16>(), 0, R, rows, false); }
-    else if (mtp_on()) mtp_after_forward(rows, ids, prefill);
+    if (m_.mtp() && mtp_on()) mtp_after_forward(rows, ids, prefill);
     for (int r = 0; r < R; ++r) { QwenSeq& s = *rows[r].s; s.pos = rows[r].pos + 1; s.tokens.push_back(ids[r]); }
     st_.ms_total += hive::mono_ms() - t0;
     return;
@@ -1245,7 +1265,9 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     moe_layer(l, R, prefill, x_.as<bf16>(), y_.as<bf16>());
     // (prefill with a yielding boundary hook: fused unless the boundary may yield now — measured 2026-10-30, 16K-token prefill: the unfused
     //   combine + separate norm cost 30 ms of 1.12 s of kernels, 118 ms at 64K)
-    const bool df2_mixer_here = dflash2_ && dflash2_->capture_mode() == DFlash2CaptureMode::HcMixer && dflash2_->capture_slot(l) >= 0;
+    const bool df2_mixer_here = dflash2_ && dflash2_->capture_slot(l) >= 0 &&
+                                (dflash2_->capture_mode() == DFlash2CaptureMode::HcMixer ||
+                                 (dflash2_->capture_mode() == DFlash2CaptureMode::HcMix && l == c_.n_layers - 1));
     combine_mlp(l, h, R, !df2_mixer_here && !layer_hook && !layer_inject && !(prefill && layer_boundary && layer_boundary_yields && (!yield_due || yield_due())));
     if (dflash2_ && dflash2_->capture_slot(l) >= 0) {
       const auto cm = dflash2_->capture_mode();
@@ -1255,10 +1277,14 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
       } else if (cm == DFlash2CaptureMode::HcStream0) {
         if (!prefill) dflash2_->capture_stream0_raw(df2_cap_dec_.as<bf16>(), l, h, R);
         else if (df2_cap_) dflash2_->capture_stream0(*df2_cap_, l, h, R, 0);
-      } else if (cm == DFlash2CaptureMode::HcMixer) {
-        hc_mix(m_.mixer(), h, R, xfin_.as<bf16>());
-        if (!prefill) dflash2_->capture_mixed_raw(df2_cap_dec_.as<bf16>(), l, xfin_.as<bf16>(), R);
-        else if (df2_cap_) dflash2_->capture_mixed(*df2_cap_, l, xfin_.as<bf16>(), R, 0);
+      } else if (cm == DFlash2CaptureMode::HcMixer || (cm == DFlash2CaptureMode::HcMix && l == c_.n_layers - 1)) {
+        if (!prefill) {
+          hc_mix(m_.mixer(), h, R, xfin_.as<bf16>());
+          dflash2_->capture_mixed_raw(df2_cap_dec_.as<bf16>(), l, xfin_.as<bf16>(), R);
+        } else if (df2_cap_) {
+          hc_mix(m_.mixer(), h + (size_t)df2_cap_->first * HC, df2_cap_->rows, xfin_.as<bf16>());
+          dflash2_->capture_mixed(*df2_cap_, l, xfin_.as<bf16>(), df2_cap_->rows, df2_cap_->first);
+        }
       }
     }
     if (layer_hook) { CUDA_CHECK(cudaStreamSynchronize(stream_)); layer_hook(l, h, R); }
@@ -1283,7 +1309,8 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
   if (dflash2_) {
     if (prefill && df2_cap_) dflash2_after_forward(df2_cap_->hidden.as<bf16>(), df2_cap_->first, df2_cap_->rows, rows, true);
     else if (!prefill && !verify_) dflash2_after_forward(df2_cap_dec_.as<bf16>(), 0, R, rows, false);
-  } else if (mtp_on()) {
+  }
+  if (m_.mtp() && mtp_on()) {
     mtp_after_forward(rows, ids, prefill);
   }
   for (int r = 0; r < R; ++r) { QwenSeq& s = *rows[r].s; s.pos = rows[r].pos + 1; s.tokens.push_back(ids[r]); }
@@ -1435,13 +1462,15 @@ void QwenEngine::graph_body(const std::vector<RowInfo>& rows, const int32_t* ids
   for (int l = 0; l < c_.n_layers; ++l) {
     layer_front(l, rows, ids, false, h);
     moe_layer(l, R, false, x_.as<bf16>(), y_.as<bf16>());
-    const bool df2_mixer_here = dflash2_ && dflash2_->capture_mode() == DFlash2CaptureMode::HcMixer && dflash2_->capture_slot(l) >= 0;
+    const bool df2_mixer_here = dflash2_ && dflash2_->capture_slot(l) >= 0 &&
+                                (dflash2_->capture_mode() == DFlash2CaptureMode::HcMixer ||
+                                 (dflash2_->capture_mode() == DFlash2CaptureMode::HcMix && l == c_.n_layers - 1));
     combine_mlp(l, h, R, !df2_mixer_here);
     if (dflash2_ && dflash2_->capture_slot(l) >= 0) {
       const auto cm = dflash2_->capture_mode();
       if (cm == DFlash2CaptureMode::HcMean) dflash2_->capture_mean_raw(df2_cap_dec_.as<bf16>(), l, h, R);
       else if (cm == DFlash2CaptureMode::HcStream0) dflash2_->capture_stream0_raw(df2_cap_dec_.as<bf16>(), l, h, R);
-      else if (cm == DFlash2CaptureMode::HcMixer) {
+      else if (cm == DFlash2CaptureMode::HcMixer || (cm == DFlash2CaptureMode::HcMix && l == c_.n_layers - 1)) {
         hc_mix(m_.mixer(), h, R, xfin_.as<bf16>());
         dflash2_->capture_mixed_raw(df2_cap_dec_.as<bf16>(), l, xfin_.as<bf16>(), R);
       }

@@ -10,6 +10,9 @@
 #include "hive/qwen/ple.h"
 
 #include <fcntl.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -93,11 +96,50 @@ class PlePool {
 };
 
 // ---- RAM ----------------------------------------------------------------------------------------------------------------------------------
+bool ple_use_thp() {
+#ifdef __linux__
+  const char* e = getenv("HIVE_QWEN_PLE_THP");
+  return !(e && std::strcmp(e, "0") == 0);
+#else
+  return false;
+#endif
+}
+
+uint8_t* alloc_ple_host(size_t bytes, bool want_thp, bool& mapped_out) {
+  mapped_out = false;
+#ifdef __linux__
+  if (want_thp) {
+    void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) {
+      (void)::madvise(p, bytes, MADV_HUGEPAGE);
+      mapped_out = true;
+      return static_cast<uint8_t*>(p);
+    }
+    fprintf(stderr, "[qwen] PLE THP mmap(%.1f GiB) failed — falling back to pinned host memory\n", bytes / 1073741824.0);
+  }
+#else
+  (void)want_thp;
+#endif
+  uint8_t* p = nullptr;
+  CUDA_CHECK(cudaHostAlloc(&p, bytes, cudaHostAllocDefault));
+  return p;
+}
+
+void free_ple_host(uint8_t* p, size_t bytes, bool mapped) {
+  if (!p) return;
+#ifdef __linux__
+  if (mapped) { ::munmap(p, bytes); return; }
+#else
+  (void)bytes; (void)mapped;
+#endif
+  cudaFreeHost(p);
+}
+
 class PleRam final : public PleTable {
  public:
   explicit PleRam(const Shards& s) : rows_(s.rows), hd_(s.head_dim) {
     bytes_ = (size_t)rows_ * hd_;
-    CUDA_CHECK(cudaHostAlloc(&data_, bytes_, cudaHostAllocDefault));
+    data_ = alloc_ple_host(bytes_, ple_use_thp(), mapped_);
     const double t0 = hive::mono_ms();
     std::atomic<size_t> next{0};
     const int nt = std::max(8, std::min(32, (int)std::thread::hardware_concurrency()));
@@ -108,9 +150,10 @@ class PleRam final : public PleTable {
           std::memcpy(data_ + (size_t)s.start[i] * hd_, s.t[i]->data, s.t[i]->nbytes);
       });
     for (auto& x : th) x.join();
-    fprintf(stderr, "[qwen] PLE table in RAM: %lld rows × %d B · %.1f GiB pinned in %.1f s\n", (long long)rows_, hd_, bytes_ / 1073741824.0, (hive::mono_ms() - t0) / 1000);
+    fprintf(stderr, "[qwen] PLE table in RAM: %lld rows × %d B · %.1f GiB %s in %.1f s\n", (long long)rows_, hd_, bytes_ / 1073741824.0,
+            mapped_ ? "THP" : "pinned", (hive::mono_ms() - t0) / 1000);
   }
-  ~PleRam() override { if (data_) cudaFreeHost(data_); }
+  ~PleRam() override { free_ple_host(data_, bytes_, mapped_); }
   void gather(const int64_t* rows, int n, uint8_t* dst) override {
     auto run = [&](int a, int b) {
       for (int i = a; i < b; ++i)
@@ -131,18 +174,22 @@ class PleRam final : public PleTable {
   int hd_ = kPleHeadDim;
   size_t bytes_ = 0;
   uint8_t* data_ = nullptr;
+  bool mapped_ = false;
   PlePool pool_{std::min(16, std::max(4, (int)std::thread::hardware_concurrency() / 2))};
 };
 
 // ---- RAM, NVFP4 (FP4-Local) ----------------------------------------------------------------------------------------------------------------
-//   two pinned arrays (data [rows, hd/2] · scales [rows, hd/16]) copied shard by shard; a lookup copies hd/2 + hd/16 bytes into the row's
+//   two host arrays (data [rows, hd/2] · scales [rows, hd/16]) copied shard by shard; a lookup copies hd/2 + hd/16 bytes into the row's
 //   hd-byte slot (ple_dequant_nvfp4 reads them there)
 class PleRamNv final : public PleTable {
  public:
   explicit PleRamNv(const Shards& s) : rows_(s.rows), hd_(s.head_dim), nv_data_(s.head_dim / 2), nv_scale_(s.head_dim / 16) {
-    bytes_ = (size_t)rows_ * (nv_data_ + nv_scale_);
-    CUDA_CHECK(cudaHostAlloc(&data_, (size_t)rows_ * nv_data_, cudaHostAllocDefault));
-    CUDA_CHECK(cudaHostAlloc(&scale_, (size_t)rows_ * nv_scale_, cudaHostAllocDefault));
+    data_bytes_ = (size_t)rows_ * nv_data_;
+    scale_bytes_ = (size_t)rows_ * nv_scale_;
+    bytes_ = data_bytes_ + scale_bytes_;
+    const bool thp = ple_use_thp();
+    data_ = alloc_ple_host(data_bytes_, thp, data_mapped_);
+    scale_ = alloc_ple_host(scale_bytes_, thp, scale_mapped_);
     const double t0 = hive::mono_ms();
     std::atomic<size_t> next{0};
     const int nt = std::max(8, std::min(32, (int)std::thread::hardware_concurrency()));
@@ -155,10 +202,13 @@ class PleRamNv final : public PleTable {
         }
       });
     for (auto& x : th) x.join();
-    fprintf(stderr, "[qwen] PLE table in RAM (NVFP4): %lld rows × %d · %.1f GiB pinned in %.1f s\n", (long long)rows_, hd_, bytes_ / 1073741824.0,
-            (hive::mono_ms() - t0) / 1000);
+    fprintf(stderr, "[qwen] PLE table in RAM (NVFP4): %lld rows × %d · %.1f GiB %s in %.1f s\n", (long long)rows_, hd_, bytes_ / 1073741824.0,
+            (data_mapped_ && scale_mapped_) ? "THP" : "pinned", (hive::mono_ms() - t0) / 1000);
   }
-  ~PleRamNv() override { if (data_) cudaFreeHost(data_); if (scale_) cudaFreeHost(scale_); }
+  ~PleRamNv() override {
+    free_ple_host(data_, data_bytes_, data_mapped_);
+    free_ple_host(scale_, scale_bytes_, scale_mapped_);
+  }
   void gather(const int64_t* rows, int n, uint8_t* dst) override {
     auto run = [&](int a, int b) {
       for (int i = a; i < b; ++i)
@@ -179,9 +229,10 @@ class PleRamNv final : public PleTable {
  private:
   int64_t rows_;
   int hd_ = kPleHeadDim, nv_data_ = kPleHeadDim / 2, nv_scale_ = kPleHeadDim / 16;
-  size_t bytes_ = 0;
+  size_t data_bytes_ = 0, scale_bytes_ = 0, bytes_ = 0;
   uint8_t* data_ = nullptr;
   uint8_t* scale_ = nullptr;
+  bool data_mapped_ = false, scale_mapped_ = false;
   PlePool pool_{std::min(16, std::max(4, (int)std::thread::hardware_concurrency() / 2))};
 };
 

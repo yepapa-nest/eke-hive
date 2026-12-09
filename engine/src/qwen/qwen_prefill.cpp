@@ -113,7 +113,7 @@ void QwenEngine::prefill_layer_major(QwenSeq& s, const int32_t* ids, int T, floa
       const auto cm = dflash2_->capture_mode();
       if (cm == DFlash2CaptureMode::HcMean) dflash2_->capture_mean(*df2_cap_, l, hall, T, 0);
       else if (cm == DFlash2CaptureMode::HcStream0) dflash2_->capture_stream0(*df2_cap_, l, hall, T, 0);
-      else if (cm == DFlash2CaptureMode::HcMixer) {
+      else if (cm == DFlash2CaptureMode::HcMixer || (cm == DFlash2CaptureMode::HcMix && l == c.n_layers - 1)) {
         for (int b = 0; b < nblk; ++b) {
           int r0, n; blk(b, r0, n);
           hc_mix(m_.mixer(), hall + (size_t)r0 * HC, n, xfin_.as<bf16>());
@@ -129,7 +129,8 @@ void QwenEngine::prefill_layer_major(QwenSeq& s, const int32_t* ids, int T, floa
     std::vector<RowInfo> all_rows(1);
     all_rows[0] = {&s, pos0};
     dflash2_after_forward(df2_cap_->hidden.as<bf16>(), df2_cap_->first, df2_cap_->rows, all_rows, true);
-  } else if (m_.mtp() && mtp_on()) {
+  }
+  if (m_.mtp() && mtp_on()) {
     if (s.h_last_valid && pos0 > 0 && s.mtp_written < pos0) mtp_kv(s, pos0 - 1, 1, s.h_last.as<bf16>(), ids, base0);
     for (int b = 0; b < nblk; ++b) {
       int r0, n; blk(b, r0, n);

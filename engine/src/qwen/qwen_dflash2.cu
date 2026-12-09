@@ -8,11 +8,9 @@
 namespace hive::qwen::df2 {
 namespace {
 constexpr int H = QwenDFlash2Config::hidden;        // 2048
-constexpr int KV = QwenDFlash2Config::kv_dim;       // 256
 constexpr int Heads = QwenDFlash2Config::heads;     // 16
 constexpr int KvHeads = QwenDFlash2Config::kv_heads; // 2
 constexpr int GqaRatio = Heads / KvHeads;           // 8
-constexpr int D = QwenDFlash2Config::head_dim;      // 128
 constexpr int ConvProj = QwenDFlash2Config::conv_proj; // 512
 constexpr int ConvGroups = H / 16;                  // 128
 constexpr int Tile = 256;
@@ -42,14 +40,18 @@ __global__ void copy_stream0_kernel(const bf16* h, bf16* out, int n, int slot) {
   out[(size_t)r * 5 * H + slot * H + d] = h[(size_t)r * 4 * H + d];
 }
 
-// Qwen3RMSNorm casts the normalized value to BF16 before multiplying weight.
+// Qwen3RMSNorm (gemma=false) or GemmaRMSNorm (gemma=true: (1 + w)).
+template <bool GEMMA>
 __global__ void norm_kernel(const bf16* x, const bf16* w, bf16* y, int width, float eps) {
   __shared__ float red[8];
   const size_t base = (size_t)blockIdx.x * width;
   float sum = 0;
   for (int d = threadIdx.x; d < width; d += 256) { const float v = bf2f(x[base + d]); sum += v * v; }
   const float rs = rsqrtf(cu::block_allreduce<8>(sum, red, 0.f) / width + eps);
-  for (int d = threadIdx.x; d < width; d += 256) y[base + d] = f2bf(rounded(bf2f(x[base + d]) * rs) * bf2f(w[d]));
+  for (int d = threadIdx.x; d < width; d += 256) {
+    if constexpr (GEMMA) y[base + d] = f2bf(bf2f(x[base + d]) * rs * (1.f + bf2f(w[d])));
+    else y[base + d] = f2bf(rounded(bf2f(x[base + d]) * rs) * bf2f(w[d]));
+  }
 }
 
 // Split-half NeoX RoPE (full head_dim=128, 64 rotary pairs).
@@ -57,7 +59,7 @@ __global__ void rope_kernel(bf16* x, int count, int heads, int64_t start, float 
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
   const int pair = i % 64, head = i / 64;
-  const size_t base = (size_t)head * D + pair;
+  const size_t base = (size_t)head * 128 + pair;
   const float frequency = 1.f / powf(theta, (float)pair / 64.f);
   const float angle = (float)(start + head / heads) * frequency;
   const float cs = rounded(cosf(angle)), sn = rounded(sinf(angle));
@@ -95,68 +97,107 @@ __global__ void silu_gu_kernel(const bf16* __restrict__ gu, bf16* __restrict__ o
   out[i] = f2bf(rounded(g / (1.f + expf(-g))) * u);
 }
 
-// Fused QKV split + RMSNorm(q_norm/k_norm) + Split-Half NeoX RoPE in 1 launch (grid = rows * (Heads + KvHeads + 1), 128 threads).
+__global__ void mul_sigmoid_gate_kernel(bf16* x, const bf16* gate, int count) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) {
+    const float g = bf2f(gate[i]);
+    const float s = 1.f / (1.f + expf(-g));
+    x[i] = f2bf(bf2f(x[i]) * s);
+  }
+}
+
+__global__ void clamp_bf16_kernel(bf16* x, int count, float limit) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) {
+    const float v = bf2f(x[i]);
+    x[i] = f2bf(fminf(limit, fmaxf(-limit, v)));
+  }
+}
+
+__global__ void add_t1_residual_kernel(bf16* emb_blocks, const bf16* delta, int S, int block_rows, int width) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= S * width) return;
+  const int b = i / width, d = i % width;
+  const size_t idx = (size_t)(b * block_rows + 1) * width + d;
+  emb_blocks[idx] = f2bf(bf2f(emb_blocks[idx]) + bf2f(delta[i]));
+}
+
+// Fused QKV split + RMSNorm(q_norm/k_norm) + Split-Half NeoX RoPE in 1 launch (grid = rows * (Heads + KvHeads + 1), block = D_HEAD).
+template <int D_HEAD, int ROPE_DIM, bool GEMMA>
 __global__ void qkv_split_norm_rope_kernel(const bf16* __restrict__ qkv, const bf16* __restrict__ q_norm, const bf16* __restrict__ k_norm,
                                            bf16* __restrict__ q_out, bf16* __restrict__ k_out, bf16* __restrict__ v_out,
                                            int rows, int64_t start_arg, const Df2StepParams* params, float eps, float theta) {
-  __shared__ float red[4];
-  __shared__ float tmp[128];
-  const int QKV = H + 2 * KV;
+  constexpr int NW = D_HEAD / 32;
+  constexpr int HALF = ROPE_DIM / 2;
+  constexpr int Q_DIM = Heads * D_HEAD;
+  constexpr int KV_DIM = KvHeads * D_HEAD;
+  constexpr int QKV = Q_DIM + 2 * KV_DIM;
+  __shared__ float red[NW];
+  __shared__ float tmp[D_HEAD];
   const int blk = blockIdx.x, t = threadIdx.x;
   const int q_blocks = rows * Heads;
   const int k_blocks = rows * KvHeads;
   const int64_t start = params ? params->length : start_arg;
   if (blk < q_blocks) {
     const int r = blk / Heads, h = blk % Heads;
-    const bf16* src = qkv + (size_t)r * QKV + h * D;
+    const bf16* src = qkv + (size_t)r * QKV + h * D_HEAD;
     const float v = bf2f(src[t]);
-    const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
-    const float rs = rsqrtf(sum / D + eps);
-    tmp[t] = rounded(rounded(v * rs) * bf2f(q_norm[t]));
+    const float sum = cu::block_allreduce<NW>(v * v, red, 0.f);
+    const float rs = rsqrtf(sum / D_HEAD + eps);
+    tmp[t] = GEMMA ? rounded(v * rs * (1.f + bf2f(q_norm[t]))) : rounded(rounded(v * rs) * bf2f(q_norm[t]));
     __syncthreads();
-    if (t < 64) {
-      const float freq = 1.f / powf(theta, (float)t / 64.f);
+    bf16* dst = q_out + ((size_t)r * Heads + h) * D_HEAD;
+    if (t < HALF) {
+      const float freq = 1.f / powf(theta, (float)t / (float)HALF);
       const float ang = (float)(start + r) * freq;
       const float cs = rounded(cosf(ang)), sn = rounded(sinf(ang));
-      const float a = tmp[t], b = tmp[t + 64];
-      bf16* dst = q_out + ((size_t)r * Heads + h) * D;
+      const float a = tmp[t], b = tmp[t + HALF];
       dst[t] = f2bf(rounded(a * cs) + rounded(-b * sn));
-      dst[t + 64] = f2bf(rounded(b * cs) + rounded(a * sn));
+      dst[t + HALF] = f2bf(rounded(b * cs) + rounded(a * sn));
+    } else if (t >= ROPE_DIM) {
+      dst[t] = f2bf(tmp[t]);
     }
   } else if (blk < q_blocks + k_blocks) {
     const int kb = blk - q_blocks;
     const int r = kb / KvHeads, kh = kb % KvHeads;
-    const bf16* src = qkv + (size_t)r * QKV + H + kh * D;
+    const bf16* src = qkv + (size_t)r * QKV + Q_DIM + kh * D_HEAD;
     const float v = bf2f(src[t]);
-    const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
-    const float rs = rsqrtf(sum / D + eps);
-    tmp[t] = rounded(rounded(v * rs) * bf2f(k_norm[t]));
+    const float sum = cu::block_allreduce<NW>(v * v, red, 0.f);
+    const float rs = rsqrtf(sum / D_HEAD + eps);
+    tmp[t] = GEMMA ? rounded(v * rs * (1.f + bf2f(k_norm[t]))) : rounded(rounded(v * rs) * bf2f(k_norm[t]));
     __syncthreads();
-    if (t < 64) {
-      const float freq = 1.f / powf(theta, (float)t / 64.f);
+    bf16* dst = k_out + ((size_t)r * KvHeads + kh) * D_HEAD;
+    if (t < HALF) {
+      const float freq = 1.f / powf(theta, (float)t / (float)HALF);
       const float ang = (float)(start + r) * freq;
       const float cs = rounded(cosf(ang)), sn = rounded(sinf(ang));
-      const float a = tmp[t], b = tmp[t + 64];
-      bf16* dst = k_out + ((size_t)r * KvHeads + kh) * D;
+      const float a = tmp[t], b = tmp[t + HALF];
       dst[t] = f2bf(rounded(a * cs) + rounded(-b * sn));
-      dst[t + 64] = f2bf(rounded(b * cs) + rounded(a * sn));
+      dst[t + HALF] = f2bf(rounded(b * cs) + rounded(a * sn));
+    } else if (t >= ROPE_DIM) {
+      dst[t] = f2bf(tmp[t]);
     }
   } else {
     const int r = blk - (q_blocks + k_blocks);
-    const bf16* src = qkv + (size_t)r * QKV + H + KV;
-    bf16* dst = v_out + (size_t)r * KV;
+    const bf16* src = qkv + (size_t)r * QKV + Q_DIM + KV_DIM;
+    bf16* dst = v_out + (size_t)r * KV_DIM;
     dst[t] = src[t];
-    dst[t + 128] = src[t + 128];
+    dst[t + D_HEAD] = src[t + D_HEAD];
   }
 }
 
-// Batched QKV split + RMSNorm + RoPE for S sequences in 1 launch (grid = S * block_rows * (Heads + KvHeads + 1), block = 128).
+// Batched QKV split + RMSNorm + RoPE for S sequences in 1 launch (grid = S * block_rows * (Heads + KvHeads + 1), block = D_HEAD).
+template <int D_HEAD, int ROPE_DIM, bool GEMMA>
 __global__ void qkv_split_norm_rope_batch_kernel(const bf16* __restrict__ qkv, const bf16* __restrict__ q_norm, const bf16* __restrict__ k_norm,
                                                  bf16* __restrict__ q_out, bf16* __restrict__ k_out, bf16* __restrict__ v_out,
                                                  int S, int block_rows, const Df2BatchParams* params, float eps, float theta) {
-  __shared__ float red[4];
-  __shared__ float tmp[128];
-  const int QKV = H + 2 * KV;
+  constexpr int NW = D_HEAD / 32;
+  constexpr int HALF = ROPE_DIM / 2;
+  constexpr int Q_DIM = Heads * D_HEAD;
+  constexpr int KV_DIM = KvHeads * D_HEAD;
+  constexpr int QKV = Q_DIM + 2 * KV_DIM;
+  __shared__ float red[NW];
+  __shared__ float tmp[D_HEAD];
   const int rows = S * block_rows;
   const int blk = blockIdx.x, t = threadIdx.x;
   const int q_blocks = rows * Heads;
@@ -165,84 +206,94 @@ __global__ void qkv_split_norm_rope_batch_kernel(const bf16* __restrict__ qkv, c
     const int row = blk / Heads, h = blk % Heads;
     const int b = row / block_rows, r = row % block_rows;
     const int64_t start = params->length[b];
-    const bf16* src = qkv + (size_t)row * QKV + h * D;
+    const bf16* src = qkv + (size_t)row * QKV + h * D_HEAD;
     const float v = bf2f(src[t]);
-    const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
-    const float rs = rsqrtf(sum / D + eps);
-    tmp[t] = rounded(rounded(v * rs) * bf2f(q_norm[t]));
+    const float sum = cu::block_allreduce<NW>(v * v, red, 0.f);
+    const float rs = rsqrtf(sum / D_HEAD + eps);
+    tmp[t] = GEMMA ? rounded(v * rs * (1.f + bf2f(q_norm[t]))) : rounded(rounded(v * rs) * bf2f(q_norm[t]));
     __syncthreads();
-    if (t < 64) {
-      const float freq = 1.f / powf(theta, (float)t / 64.f);
+    bf16* dst = q_out + ((size_t)row * Heads + h) * D_HEAD;
+    if (t < HALF) {
+      const float freq = 1.f / powf(theta, (float)t / (float)HALF);
       const float ang = (float)(start + r) * freq;
       const float cs = rounded(cosf(ang)), sn = rounded(sinf(ang));
-      const float a = tmp[t], b2 = tmp[t + 64];
-      bf16* dst = q_out + ((size_t)row * Heads + h) * D;
+      const float a = tmp[t], b2 = tmp[t + HALF];
       dst[t] = f2bf(rounded(a * cs) + rounded(-b2 * sn));
-      dst[t + 64] = f2bf(rounded(b2 * cs) + rounded(a * sn));
+      dst[t + HALF] = f2bf(rounded(b2 * cs) + rounded(a * sn));
+    } else if (t >= ROPE_DIM) {
+      dst[t] = f2bf(tmp[t]);
     }
   } else if (blk < q_blocks + k_blocks) {
     const int kb = blk - q_blocks;
     const int row = kb / KvHeads, kh = kb % KvHeads;
     const int b = row / block_rows, r = row % block_rows;
     const int64_t start = params->length[b];
-    const bf16* src = qkv + (size_t)row * QKV + H + kh * D;
+    const bf16* src = qkv + (size_t)row * QKV + Q_DIM + kh * D_HEAD;
     const float v = bf2f(src[t]);
-    const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
-    const float rs = rsqrtf(sum / D + eps);
-    tmp[t] = rounded(rounded(v * rs) * bf2f(k_norm[t]));
+    const float sum = cu::block_allreduce<NW>(v * v, red, 0.f);
+    const float rs = rsqrtf(sum / D_HEAD + eps);
+    tmp[t] = GEMMA ? rounded(v * rs * (1.f + bf2f(k_norm[t]))) : rounded(rounded(v * rs) * bf2f(k_norm[t]));
     __syncthreads();
-    if (t < 64) {
-      const float freq = 1.f / powf(theta, (float)t / 64.f);
+    bf16* dst = k_out + ((size_t)row * KvHeads + kh) * D_HEAD;
+    if (t < HALF) {
+      const float freq = 1.f / powf(theta, (float)t / (float)HALF);
       const float ang = (float)(start + r) * freq;
       const float cs = rounded(cosf(ang)), sn = rounded(sinf(ang));
-      const float a = tmp[t], b2 = tmp[t + 64];
-      bf16* dst = k_out + ((size_t)row * KvHeads + kh) * D;
+      const float a = tmp[t], b2 = tmp[t + HALF];
       dst[t] = f2bf(rounded(a * cs) + rounded(-b2 * sn));
-      dst[t + 64] = f2bf(rounded(b2 * cs) + rounded(a * sn));
+      dst[t + HALF] = f2bf(rounded(b2 * cs) + rounded(a * sn));
+    } else if (t >= ROPE_DIM) {
+      dst[t] = f2bf(tmp[t]);
     }
   } else {
     const int row = blk - (q_blocks + k_blocks);
-    const bf16* src = qkv + (size_t)row * QKV + H + KV;
-    bf16* dst = v_out + (size_t)row * KV;
+    const bf16* src = qkv + (size_t)row * QKV + Q_DIM + KV_DIM;
+    bf16* dst = v_out + (size_t)row * KV_DIM;
     dst[t] = src[t];
-    dst[t + 128] = src[t + 128];
+    dst[t + D_HEAD] = src[t + D_HEAD];
   }
 }
 
 // Fused KV append: k_norm + RoPE + ring-buffer write for K, plus ring-buffer write for V, in 1 launch.
-// Grid = rows * (KvHeads + 1), block = 128.
+// Grid = rows * (KvHeads + 1), block = D_HEAD.
+template <int D_HEAD, int ROPE_DIM, bool GEMMA>
 __global__ void kv_norm_rope_cache_kernel(const bf16* __restrict__ kv, const bf16* __restrict__ k_norm,
                                           bf16* __restrict__ cache_k, bf16* __restrict__ cache_v,
                                           int rows, int64_t start, int capacity, float eps, float theta) {
-  __shared__ float red[4];
-  __shared__ float tmp[128];
+  constexpr int NW = D_HEAD / 32;
+  constexpr int HALF = ROPE_DIM / 2;
+  constexpr int KV_DIM = KvHeads * D_HEAD;
+  __shared__ float red[NW];
+  __shared__ float tmp[D_HEAD];
   const int blk = blockIdx.x, t = threadIdx.x;
   const int k_blocks = rows * KvHeads;
   if (blk < k_blocks) {
     const int r = blk / KvHeads, kh = blk % KvHeads;
-    const bf16* src = kv + (size_t)r * (2 * KV) + kh * D;
+    const bf16* src = kv + (size_t)r * (2 * KV_DIM) + kh * D_HEAD;
     const float v = bf2f(src[t]);
-    const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
-    const float rs = rsqrtf(sum / D + eps);
-    tmp[t] = rounded(rounded(v * rs) * bf2f(k_norm[t]));
+    const float sum = cu::block_allreduce<NW>(v * v, red, 0.f);
+    const float rs = rsqrtf(sum / D_HEAD + eps);
+    tmp[t] = GEMMA ? rounded(v * rs * (1.f + bf2f(k_norm[t]))) : rounded(rounded(v * rs) * bf2f(k_norm[t]));
     __syncthreads();
-    if (t < 64) {
-      const float freq = 1.f / powf(theta, (float)t / 64.f);
+    const int64_t slot = (start + r) % capacity;
+    bf16* dst = cache_k + ((size_t)slot * KvHeads + kh) * D_HEAD;
+    if (t < HALF) {
+      const float freq = 1.f / powf(theta, (float)t / (float)HALF);
       const float ang = (float)(start + r) * freq;
       const float cs = rounded(cosf(ang)), sn = rounded(sinf(ang));
-      const float a = tmp[t], b = tmp[t + 64];
-      const int64_t slot = (start + r) % capacity;
-      bf16* dst = cache_k + ((size_t)slot * KvHeads + kh) * D;
+      const float a = tmp[t], b = tmp[t + HALF];
       dst[t] = f2bf(rounded(a * cs) + rounded(-b * sn));
-      dst[t + 64] = f2bf(rounded(b * cs) + rounded(a * sn));
+      dst[t + HALF] = f2bf(rounded(b * cs) + rounded(a * sn));
+    } else if (t >= ROPE_DIM) {
+      dst[t] = f2bf(tmp[t]);
     }
   } else {
     const int r = blk - k_blocks;
     const int64_t slot = (start + r) % capacity;
-    const bf16* src = kv + (size_t)r * (2 * KV) + KV;
-    bf16* dst = cache_v + (size_t)slot * KV;
+    const bf16* src = kv + (size_t)r * (2 * KV_DIM) + KV_DIM;
+    bf16* dst = cache_v + (size_t)slot * KV_DIM;
     dst[t] = src[t];
-    dst[t + 128] = src[t + 128];
+    dst[t + D_HEAD] = src[t + D_HEAD];
   }
 }
 
@@ -253,57 +304,67 @@ __global__ void scale_kernel(const bf16* in, bf16* out, int count, float scale) 
 
 __global__ void cache_kernel(const bf16* in, bf16* out, int count, int64_t start, int capacity) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < count) out[(size_t)((start + i / KV) % capacity) * KV + i % KV] = in[i];
+  if (i < count) out[(size_t)((start + i / 256) % capacity) * 256 + i % 256] = in[i];
 }
 
 // GQA-shared online-softmax FlashAttention partition: 1 CTA = 1 KV head x 1 row x all 8 GQA query heads (256 threads = 8 warps).
-// Vectorized uint4 cooperative load of 16-key K/V tiles into shared memory cuts global K/V traffic 8x vs per-head blocks.
+// Vectorized uint4 cooperative load of K_TILE-key K/V tiles into shared memory cuts global K/V traffic 8x vs per-head blocks.
+template <int D_HEAD>
 __global__ void __launch_bounds__(256) attention_part_gqa(
     const bf16* __restrict__ q, const bf16* __restrict__ bk, const bf16* __restrict__ bv,
     const bf16* __restrict__ ck_arg, const bf16* __restrict__ cv_arg,
     const Df2StepParams* __restrict__ params, int layer,
     int rows, int64_t start_arg, int capacity_arg, int window, bool is_causal,
     int parts, float* __restrict__ partial) {
-  __shared__ bf16 sk[16][136];
-  __shared__ bf16 sv[16][136];
+  constexpr int KV_DIM = KvHeads * D_HEAD;
+  constexpr int K_TILE = D_HEAD == 256 ? 8 : 16;
+  constexpr int E_PER_LANE = D_HEAD / 32;  // 4 (D=128) or 8 (D=256)
+  constexpr float kScale = D_HEAD == 256 ? 0.0625f : 0.08838834764831845f;
+  __shared__ bf16 sk[K_TILE][D_HEAD + 8];
+  __shared__ bf16 sv[K_TILE][D_HEAD + 8];
   const int part = blockIdx.x, kh = blockIdx.y, row = blockIdx.z;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int h = kh * GqaRatio + warp;
 
   const int64_t start = params ? params->length : start_arg;
-  const int capacity = params ? params->capacity : capacity_arg;
+  const int capacity = params ? (params->capacity_l[layer] > 0 ? params->capacity_l[layer] : params->capacity) : capacity_arg;
   const bf16* ck = params ? params->ck[layer] : ck_arg;
   const bf16* cv = params ? params->cv[layer] : cv_arg;
-  const int64_t first = max((int64_t)0, start - (int64_t)(window - 1));
+  const int64_t first = window > 0 ? max((int64_t)0, start - (int64_t)(window - 1))
+                                   : max((int64_t)0, start - (int64_t)(capacity - 8));
   const int context = (int)(start - first);
   const int keys = context + rows;
   const int begin = part * Tile;
   const int end = min(keys, begin + Tile);
 
-  float* dst = partial + (((size_t)row * Heads + h) * parts + part) * (D + 2);
+  float* dst = partial + (((size_t)row * Heads + h) * parts + part) * (D_HEAD + 2);
   if (begin >= keys) {
-    dst[lane * 4 + 0] = 0.f; dst[lane * 4 + 1] = 0.f; dst[lane * 4 + 2] = 0.f; dst[lane * 4 + 3] = 0.f;
-    if (lane == 0) { dst[D] = -INFINITY; dst[D + 1] = 0.f; }
+#pragma unroll
+    for (int j = 0; j < E_PER_LANE; ++j) dst[lane * E_PER_LANE + j] = 0.f;
+    if (lane == 0) { dst[D_HEAD] = -INFINITY; dst[D_HEAD + 1] = 0.f; }
     return;
   }
 
-  const bf16* qp = q + ((size_t)row * Heads + h) * D + lane * 4;
-  const float q0 = bf2f(qp[0]), q1 = bf2f(qp[1]), q2 = bf2f(qp[2]), q3 = bf2f(qp[3]);
-  float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+  const bf16* qp = q + ((size_t)row * Heads + h) * D_HEAD + lane * E_PER_LANE;
+  float qv[E_PER_LANE], acc[E_PER_LANE];
+#pragma unroll
+  for (int j = 0; j < E_PER_LANE; ++j) { qv[j] = bf2f(qp[j]); acc[j] = 0.f; }
   float mx = -INFINITY, sum = 0.f;
 
   const int64_t qpos = start + row;
-  const int kk_load = tid >> 4;
-  const int g_load = tid & 15;
+  constexpr int G_SHIFT = D_HEAD == 256 ? 5 : 4;  // 32 or 16 groups of 8 bf16 per row
+  constexpr int G_MASK = (1 << G_SHIFT) - 1;
+  const int kk_load = tid >> G_SHIFT;
+  const int g_load = tid & G_MASK;
 
-  for (int base = begin; base < end; base += 16) {
-    const int n_tile = min(16, end - base);
+  for (int base = begin; base < end; base += K_TILE) {
+    const int n_tile = min(K_TILE, end - base);
     if (kk_load < n_tile) {
       const int key = base + kk_load;
-      const bf16* src_k = key < context ? ck + (size_t)((first + key) % capacity) * KV + kh * D
-                                        : bk + (size_t)(key - context) * KV + kh * D;
-      const bf16* src_v = key < context ? cv + (size_t)((first + key) % capacity) * KV + kh * D
-                                        : bv + (size_t)(key - context) * KV + kh * D;
+      const bf16* src_k = key < context ? ck + (size_t)((first + key) % capacity) * KV_DIM + kh * D_HEAD
+                                        : bk + (size_t)(key - context) * KV_DIM + kh * D_HEAD;
+      const bf16* src_v = key < context ? cv + (size_t)((first + key) % capacity) * KV_DIM + kh * D_HEAD
+                                        : bv + (size_t)(key - context) * KV_DIM + kh * D_HEAD;
       *reinterpret_cast<uint4*>(&sk[kk_load][g_load * 8]) = *reinterpret_cast<const uint4*>(src_k + g_load * 8);
       *reinterpret_cast<uint4*>(&sv[kk_load][g_load * 8]) = *reinterpret_cast<const uint4*>(src_v + g_load * 8);
     }
@@ -312,81 +373,89 @@ __global__ void __launch_bounds__(256) attention_part_gqa(
     for (int kk = 0; kk < n_tile; ++kk) {
       const int key = base + kk;
       const int64_t pos = key < context ? first + key : start + key - context;
-      const bool visible = (qpos - pos) < window && (is_causal ? (pos <= qpos) : ((pos - qpos) < window));
+      const bool visible = (window <= 0 || (qpos - pos) < window) && (is_causal ? (pos <= qpos) : (window <= 0 || (pos - qpos) < window));
       if (!visible) continue;
-      const bf16* kp = &sk[kk][lane * 4];
-      float dot = fmaf(q0, bf2f(kp[0]), fmaf(q1, bf2f(kp[1]), fmaf(q2, bf2f(kp[2]), q3 * bf2f(kp[3]))));
-      dot = cu::warp_allreduce(dot) * 0.08838834764831845f;
+      const bf16* kp = &sk[kk][lane * E_PER_LANE];
+      float dot = 0.f;
+#pragma unroll
+      for (int j = 0; j < E_PER_LANE; ++j) dot = fmaf(qv[j], bf2f(kp[j]), dot);
+      dot = cu::warp_allreduce(dot) * kScale;
       const float m_new = fmaxf(mx, dot);
       const float alpha = mx == -INFINITY ? 0.f : expf(mx - m_new);
       const float p = expf(dot - m_new);
       sum = sum * alpha + p;
       mx = m_new;
-      const bf16* vp = &sv[kk][lane * 4];
-      acc0 = fmaf(p, bf2f(vp[0]), acc0 * alpha);
-      acc1 = fmaf(p, bf2f(vp[1]), acc1 * alpha);
-      acc2 = fmaf(p, bf2f(vp[2]), acc2 * alpha);
-      acc3 = fmaf(p, bf2f(vp[3]), acc3 * alpha);
+      const bf16* vp = &sv[kk][lane * E_PER_LANE];
+#pragma unroll
+      for (int j = 0; j < E_PER_LANE; ++j) acc[j] = fmaf(p, bf2f(vp[j]), acc[j] * alpha);
     }
     __syncthreads();
   }
 
-  dst[lane * 4 + 0] = acc0;
-  dst[lane * 4 + 1] = acc1;
-  dst[lane * 4 + 2] = acc2;
-  dst[lane * 4 + 3] = acc3;
-  if (lane == 0) { dst[D] = mx; dst[D + 1] = sum; }
+#pragma unroll
+  for (int j = 0; j < E_PER_LANE; ++j) dst[lane * E_PER_LANE + j] = acc[j];
+  if (lane == 0) { dst[D_HEAD] = mx; dst[D_HEAD + 1] = sum; }
 }
 
 // Batched GQA online-softmax FlashAttention partition across S sequences in 1 launch (grid = (parts, KvHeads, S * block_rows)).
+template <int D_HEAD>
 __global__ void __launch_bounds__(256) attention_part_gqa_batch(
     const bf16* __restrict__ q, const bf16* __restrict__ bk, const bf16* __restrict__ bv,
     const Df2BatchParams* __restrict__ params, int layer,
     int block_rows, int window, bool is_causal,
     int parts, float* __restrict__ partial) {
-  __shared__ bf16 sk[16][136];
-  __shared__ bf16 sv[16][136];
+  constexpr int KV_DIM = KvHeads * D_HEAD;
+  constexpr int K_TILE = D_HEAD == 256 ? 8 : 16;
+  constexpr int E_PER_LANE = D_HEAD / 32;
+  constexpr float kScale = D_HEAD == 256 ? 0.0625f : 0.08838834764831845f;
+  __shared__ bf16 sk[K_TILE][D_HEAD + 8];
+  __shared__ bf16 sv[K_TILE][D_HEAD + 8];
   const int part = blockIdx.x, kh = blockIdx.y, global_row = blockIdx.z;
   const int b = global_row / block_rows, row = global_row % block_rows;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int h = kh * GqaRatio + warp;
 
   const int64_t start = params->length[b];
-  const int capacity = params->capacity[b];
+  const int capacity = params->capacity_l[b][layer] > 0 ? params->capacity_l[b][layer] : params->capacity[b];
   const bf16* ck = params->ck[b][layer];
   const bf16* cv = params->cv[b][layer];
-  const bf16* bkb = bk + (size_t)b * block_rows * KV;
-  const bf16* bvb = bv + (size_t)b * block_rows * KV;
-  const int64_t first = max((int64_t)0, start - (int64_t)(window - 1));
+  const bf16* bkb = bk + (size_t)b * block_rows * KV_DIM;
+  const bf16* bvb = bv + (size_t)b * block_rows * KV_DIM;
+  const int64_t first = window > 0 ? max((int64_t)0, start - (int64_t)(window - 1))
+                                   : max((int64_t)0, start - (int64_t)(capacity - 8));
   const int context = (int)(start - first);
   const int keys = context + block_rows;
   const int begin = part * Tile;
   const int end = min(keys, begin + Tile);
 
-  float* dst = partial + (((size_t)global_row * Heads + h) * parts + part) * (D + 2);
+  float* dst = partial + (((size_t)global_row * Heads + h) * parts + part) * (D_HEAD + 2);
   if (begin >= keys) {
-    dst[lane * 4 + 0] = 0.f; dst[lane * 4 + 1] = 0.f; dst[lane * 4 + 2] = 0.f; dst[lane * 4 + 3] = 0.f;
-    if (lane == 0) { dst[D] = -INFINITY; dst[D + 1] = 0.f; }
+#pragma unroll
+    for (int j = 0; j < E_PER_LANE; ++j) dst[lane * E_PER_LANE + j] = 0.f;
+    if (lane == 0) { dst[D_HEAD] = -INFINITY; dst[D_HEAD + 1] = 0.f; }
     return;
   }
 
-  const bf16* qp = q + ((size_t)global_row * Heads + h) * D + lane * 4;
-  const float q0 = bf2f(qp[0]), q1 = bf2f(qp[1]), q2 = bf2f(qp[2]), q3 = bf2f(qp[3]);
-  float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+  const bf16* qp = q + ((size_t)global_row * Heads + h) * D_HEAD + lane * E_PER_LANE;
+  float qv[E_PER_LANE], acc[E_PER_LANE];
+#pragma unroll
+  for (int j = 0; j < E_PER_LANE; ++j) { qv[j] = bf2f(qp[j]); acc[j] = 0.f; }
   float mx = -INFINITY, sum = 0.f;
 
   const int64_t qpos = start + row;
-  const int kk_load = tid >> 4;
-  const int g_load = tid & 15;
+  constexpr int G_SHIFT = D_HEAD == 256 ? 5 : 4;
+  constexpr int G_MASK = (1 << G_SHIFT) - 1;
+  const int kk_load = tid >> G_SHIFT;
+  const int g_load = tid & G_MASK;
 
-  for (int base = begin; base < end; base += 16) {
-    const int n_tile = min(16, end - base);
+  for (int base = begin; base < end; base += K_TILE) {
+    const int n_tile = min(K_TILE, end - base);
     if (kk_load < n_tile) {
       const int key = base + kk_load;
-      const bf16* src_k = key < context ? ck + (size_t)((first + key) % capacity) * KV + kh * D
-                                        : bkb + (size_t)(key - context) * KV + kh * D;
-      const bf16* src_v = key < context ? cv + (size_t)((first + key) % capacity) * KV + kh * D
-                                        : bvb + (size_t)(key - context) * KV + kh * D;
+      const bf16* src_k = key < context ? ck + (size_t)((first + key) % capacity) * KV_DIM + kh * D_HEAD
+                                        : bkb + (size_t)(key - context) * KV_DIM + kh * D_HEAD;
+      const bf16* src_v = key < context ? cv + (size_t)((first + key) % capacity) * KV_DIM + kh * D_HEAD
+                                        : bvb + (size_t)(key - context) * KV_DIM + kh * D_HEAD;
       *reinterpret_cast<uint4*>(&sk[kk_load][g_load * 8]) = *reinterpret_cast<const uint4*>(src_k + g_load * 8);
       *reinterpret_cast<uint4*>(&sv[kk_load][g_load * 8]) = *reinterpret_cast<const uint4*>(src_v + g_load * 8);
     }
@@ -395,46 +464,45 @@ __global__ void __launch_bounds__(256) attention_part_gqa_batch(
     for (int kk = 0; kk < n_tile; ++kk) {
       const int key = base + kk;
       const int64_t pos = key < context ? first + key : start + key - context;
-      const bool visible = (qpos - pos) < window && (is_causal ? (pos <= qpos) : ((pos - qpos) < window));
+      const bool visible = (window <= 0 || (qpos - pos) < window) && (is_causal ? (pos <= qpos) : (window <= 0 || (pos - qpos) < window));
       if (!visible) continue;
-      const bf16* kp = &sk[kk][lane * 4];
-      float dot = fmaf(q0, bf2f(kp[0]), fmaf(q1, bf2f(kp[1]), fmaf(q2, bf2f(kp[2]), q3 * bf2f(kp[3]))));
-      dot = cu::warp_allreduce(dot) * 0.08838834764831845f;
+      const bf16* kp = &sk[kk][lane * E_PER_LANE];
+      float dot = 0.f;
+#pragma unroll
+      for (int j = 0; j < E_PER_LANE; ++j) dot = fmaf(qv[j], bf2f(kp[j]), dot);
+      dot = cu::warp_allreduce(dot) * kScale;
       const float m_new = fmaxf(mx, dot);
       const float alpha = mx == -INFINITY ? 0.f : expf(mx - m_new);
       const float p = expf(dot - m_new);
       sum = sum * alpha + p;
       mx = m_new;
-      const bf16* vp = &sv[kk][lane * 4];
-      acc0 = fmaf(p, bf2f(vp[0]), acc0 * alpha);
-      acc1 = fmaf(p, bf2f(vp[1]), acc1 * alpha);
-      acc2 = fmaf(p, bf2f(vp[2]), acc2 * alpha);
-      acc3 = fmaf(p, bf2f(vp[3]), acc3 * alpha);
+      const bf16* vp = &sv[kk][lane * E_PER_LANE];
+#pragma unroll
+      for (int j = 0; j < E_PER_LANE; ++j) acc[j] = fmaf(p, bf2f(vp[j]), acc[j] * alpha);
     }
     __syncthreads();
   }
 
-  dst[lane * 4 + 0] = acc0;
-  dst[lane * 4 + 1] = acc1;
-  dst[lane * 4 + 2] = acc2;
-  dst[lane * 4 + 3] = acc3;
-  if (lane == 0) { dst[D] = mx; dst[D + 1] = sum; }
+#pragma unroll
+  for (int j = 0; j < E_PER_LANE; ++j) dst[lane * E_PER_LANE + j] = acc[j];
+  if (lane == 0) { dst[D_HEAD] = mx; dst[D_HEAD + 1] = sum; }
 }
 
+template <int D_HEAD>
 __global__ void attention_merge(const float* partial, int parts, bf16* out) {
   const int d = threadIdx.x, head = blockIdx.x;
-  const float* p = partial + (size_t)head * parts * (D + 2);
+  const float* p = partial + (size_t)head * parts * (D_HEAD + 2);
   float mx = -INFINITY;
-  for (int s = 0; s < parts; ++s) mx = fmaxf(mx, p[s * (D + 2) + D]);
+  for (int s = 0; s < parts; ++s) mx = fmaxf(mx, p[s * (D_HEAD + 2) + D_HEAD]);
   float sum = 0, value = 0;
   for (int s = 0; s < parts; ++s) {
-    const float pm = p[s * (D + 2) + D];
+    const float pm = p[s * (D_HEAD + 2) + D_HEAD];
     if (pm == -INFINITY) continue;
     const float scale = expf(pm - mx);
-    sum += scale * p[s * (D + 2) + D + 1];
-    value = fmaf(scale, p[s * (D + 2) + d], value);
+    sum += scale * p[s * (D_HEAD + 2) + D_HEAD + 1];
+    value = fmaf(scale, p[s * (D_HEAD + 2) + d], value);
   }
-  out[(size_t)head * D + d] = f2bf(sum > 0.f ? value / sum : 0.f);
+  out[(size_t)head * D_HEAD + d] = f2bf(sum > 0.f ? value / sum : 0.f);
 }
 
 __global__ void logits_kernel(float* logits, int count, float mul, float cap) {
@@ -600,7 +668,7 @@ __global__ void selector_kernel(const bf16* hidden, const bf16* pred, const bf16
         float sum_keep = 0.f;
         for (int j = 0; j < keep; ++j) sum_keep += w[order[j]];
         const float inv_keep = sum_keep > 0.f ? 1.f / sum_keep : 1.f;
-        const float u = sample_params->u[r] * sum_keep;
+        const float u = sample_params->u[r + sample_params->u_offset] * sum_keep;
         float cum = 0.f;
         int picked = order[keep - 1];
         bool found = false;
@@ -649,6 +717,85 @@ __global__ void selector_kernel(const bf16* hidden, const bf16* pred, const bf16
   }
 }
 
+__global__ void sample_t1_sparse_kernel(const float* logits, const int32_t* candidates, const int32_t* vocab_map, int vocab_stride,
+                                        const Df2StepParams* sample_params, int32_t* id_out, float* conf_out,
+                                        int32_t* q_ids_out, float* q_probs_out, int u_idx) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  float scores[16], w[16];
+  int cid[16], order[16];
+  float mx = -INFINITY;
+  for (int j = 0; j < 16; ++j) {
+    const int cj = candidates[j];
+    cid[j] = vocab_map ? vocab_map[cj] : cj;
+    scores[j] = logits[cj];
+    if (scores[j] > mx) mx = scores[j];
+    order[j] = j;
+  }
+  const float it = sample_params && sample_params->inv_temp > 0.f ? sample_params->inv_temp : 0.f;
+  if (it <= 0.f) {
+    int best = 0;
+    for (int j = 1; j < 16; ++j) {
+      if (scores[j] > scores[best] || (scores[j] == scores[best] && cid[j] < cid[best])) best = j;
+    }
+    float sum = 0.f;
+    for (int j = 0; j < 16; ++j) sum += expf(scores[j] - scores[best]);
+    id_out[0] = cid[best];
+    conf_out[0] = sum > 0.f ? 1.f / sum : 0.f;
+    for (int j = 0; j < 16; ++j) {
+      if (q_ids_out) q_ids_out[j] = j == 0 ? cid[best] : -1;
+      if (q_probs_out) q_probs_out[j] = j == 0 ? 1.f : 0.f;
+    }
+    return;
+  }
+  float sum_all = 0.f;
+  for (int j = 0; j < 16; ++j) {
+    w[j] = expf((scores[j] - mx) * it);
+    sum_all += w[j];
+  }
+  for (int i = 1; i < 16; ++i) {
+    const int key = order[i];
+    int j = i;
+    while (j > 0 && (w[order[j - 1]] < w[key] || (w[order[j - 1]] == w[key] && cid[order[j - 1]] > cid[key]))) {
+      order[j] = order[j - 1]; --j;
+    }
+    order[j] = key;
+  }
+  int keep = 16;
+  if (sample_params->top_k > 0 && sample_params->top_k < keep) keep = sample_params->top_k;
+  if (sample_params->min_p > 0.f) {
+    const float thr = w[order[0]] * sample_params->min_p;
+    int k2 = 0;
+    while (k2 < keep && w[order[k2]] >= thr) ++k2;
+    keep = k2 > 0 ? k2 : 1;
+  }
+  if (sample_params->top_p > 0.f && sample_params->top_p < 1.f && sum_all > 0.f) {
+    const float target = sample_params->top_p * sum_all;
+    float cum = 0.f;
+    int k2 = 0;
+    while (k2 < keep) { cum += w[order[k2]]; ++k2; if (cum >= target) break; }
+    keep = k2 > 0 ? k2 : 1;
+  }
+  float sum_keep = 0.f;
+  for (int j = 0; j < keep; ++j) sum_keep += w[order[j]];
+  const float inv_keep = sum_keep > 0.f ? 1.f / sum_keep : 1.f;
+  const float u = sample_params->u[u_idx] * sum_keep;
+  float cum = 0.f;
+  int picked = order[keep - 1];
+  bool found = false;
+  for (int j = 0; j < 16; ++j) {
+    const int idx = order[j];
+    const float pr = j < keep ? w[idx] * inv_keep : 0.f;
+    if (q_ids_out) q_ids_out[j] = j < keep ? cid[idx] : -1;
+    if (q_probs_out) q_probs_out[j] = pr;
+    if (j < keep && !found) {
+      cum += w[idx];
+      if (u <= cum) { picked = idx; found = true; }
+    }
+  }
+  id_out[0] = cid[picked];
+  conf_out[0] = w[order[0]] * inv_keep;
+}
+
 __global__ void confidence_kernel(const float* logits, const int32_t* ids, int vocab, float* out) {
   __shared__ float red[8];
   const float* row = logits + (size_t)blockIdx.x * vocab;
@@ -669,20 +816,44 @@ void contract_mean(const bf16* h, bf16* out, int rows, int slot, cudaStream_t s)
 void copy_stream0(const bf16* h, bf16* out, int rows, int slot, cudaStream_t s) {
   copy_stream0_kernel<<<(rows * H + 255) / 256, 256, 0, s>>>(h, out, rows, slot); CUDA_CHECK(cudaGetLastError());
 }
-void norm(const bf16* x, const bf16* w, bf16* y, int rows, int width, float eps, cudaStream_t s) {
-  norm_kernel<<<rows, 256, 0, s>>>(x, w, y, width, eps); CUDA_CHECK(cudaGetLastError());
+void norm(const bf16* x, const bf16* w, bf16* y, int rows, int width, float eps, cudaStream_t s, bool gemma) {
+  if (gemma) norm_kernel<true><<<rows, 256, 0, s>>>(x, w, y, width, eps);
+  else norm_kernel<false><<<rows, 256, 0, s>>>(x, w, y, width, eps);
+  CUDA_CHECK(cudaGetLastError());
 }
 void rope(bf16* x, int rows, int heads, int64_t start, float theta, cudaStream_t s) {
   rope_kernel<<<(rows * heads * 64 + 255) / 256, 256, 0, s>>>(x, rows * heads * 64, heads, start, theta); CUDA_CHECK(cudaGetLastError());
 }
 void qkv_split_norm_rope(const bf16* qkv, const bf16* q_norm, const bf16* k_norm, bf16* q_out, bf16* k_out, bf16* v_out,
-                         int rows, int64_t start, const Df2StepParams* params, float eps, float theta, cudaStream_t s) {
-  qkv_split_norm_rope_kernel<<<rows * (Heads + KvHeads + 1), 128, 0, s>>>(qkv, q_norm, k_norm, q_out, k_out, v_out, rows, start, params, eps, theta);
+                         int rows, int64_t start, const Df2StepParams* params, float eps, float theta, cudaStream_t s,
+                         int head_dim, int rope_dim, bool gemma) {
+  const int grid = rows * (Heads + KvHeads + 1);
+  if (head_dim == 256 && rope_dim == 64 && gemma) {
+    qkv_split_norm_rope_kernel<256, 64, true><<<grid, 256, 0, s>>>(qkv, q_norm, k_norm, q_out, k_out, v_out, rows, start, params, eps, theta);
+  } else if (head_dim == 256 && rope_dim == 64 && !gemma) {
+    qkv_split_norm_rope_kernel<256, 64, false><<<grid, 256, 0, s>>>(qkv, q_norm, k_norm, q_out, k_out, v_out, rows, start, params, eps, theta);
+  } else if (head_dim == 128 && rope_dim == 128 && gemma) {
+    qkv_split_norm_rope_kernel<128, 128, true><<<grid, 128, 0, s>>>(qkv, q_norm, k_norm, q_out, k_out, v_out, rows, start, params, eps, theta);
+  } else {
+    HIVE_CHECK(head_dim == 128 && rope_dim == 128, "df2::qkv_split_norm_rope unsupported head_dim/rope_dim");
+    qkv_split_norm_rope_kernel<128, 128, false><<<grid, 128, 0, s>>>(qkv, q_norm, k_norm, q_out, k_out, v_out, rows, start, params, eps, theta);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 void qkv_split_norm_rope_batch(const bf16* qkv, const bf16* q_norm, const bf16* k_norm, bf16* q_out, bf16* k_out, bf16* v_out,
-                               int S, int block_rows, const Df2BatchParams* params, float eps, float theta, cudaStream_t s) {
-  qkv_split_norm_rope_batch_kernel<<<S * block_rows * (Heads + KvHeads + 1), 128, 0, s>>>(qkv, q_norm, k_norm, q_out, k_out, v_out, S, block_rows, params, eps, theta);
+                               int S, int block_rows, const Df2BatchParams* params, float eps, float theta, cudaStream_t s,
+                               int head_dim, int rope_dim, bool gemma) {
+  const int grid = S * block_rows * (Heads + KvHeads + 1);
+  if (head_dim == 256 && rope_dim == 64 && gemma) {
+    qkv_split_norm_rope_batch_kernel<256, 64, true><<<grid, 256, 0, s>>>(qkv, q_norm, k_norm, q_out, k_out, v_out, S, block_rows, params, eps, theta);
+  } else if (head_dim == 256 && rope_dim == 64 && !gemma) {
+    qkv_split_norm_rope_batch_kernel<256, 64, false><<<grid, 256, 0, s>>>(qkv, q_norm, k_norm, q_out, k_out, v_out, S, block_rows, params, eps, theta);
+  } else if (head_dim == 128 && rope_dim == 128 && gemma) {
+    qkv_split_norm_rope_batch_kernel<128, 128, true><<<grid, 128, 0, s>>>(qkv, q_norm, k_norm, q_out, k_out, v_out, S, block_rows, params, eps, theta);
+  } else {
+    HIVE_CHECK(head_dim == 128 && rope_dim == 128, "df2::qkv_split_norm_rope_batch unsupported head_dim/rope_dim");
+    qkv_split_norm_rope_batch_kernel<128, 128, false><<<grid, 128, 0, s>>>(qkv, q_norm, k_norm, q_out, k_out, v_out, S, block_rows, params, eps, theta);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 void convolve(const bf16* x, const bf16* dynamic, const bf16* base, bf16* y, int rows, int block_rows, int phase, cudaStream_t s) {
@@ -694,42 +865,82 @@ void silu_mul(const bf16* g, const bf16* u, bf16* out, int count, cudaStream_t s
 void silu_mul_gu(const bf16* gu, bf16* out, int rows, int inter, cudaStream_t s) {
   silu_gu_kernel<<<(rows * inter + 255) / 256, 256, 0, s>>>(gu, out, rows, inter); CUDA_CHECK(cudaGetLastError());
 }
+void mul_sigmoid_gate(bf16* x, const bf16* gate, int count, cudaStream_t s) {
+  mul_sigmoid_gate_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, gate, count); CUDA_CHECK(cudaGetLastError());
+}
+void clamp_bf16(bf16* x, int count, float limit, cudaStream_t s) {
+  if (limit <= 0.f) return;
+  clamp_bf16_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, count, limit); CUDA_CHECK(cudaGetLastError());
+}
+void add_t1_residual(bf16* emb_blocks, const bf16* delta, int S, int block_rows, int width, cudaStream_t s) {
+  add_t1_residual_kernel<<<(S * width + 255) / 256, 256, 0, s>>>(emb_blocks, delta, S, block_rows, width); CUDA_CHECK(cudaGetLastError());
+}
 void scale_embedding(const bf16* in, bf16* out, int count, float scale, cudaStream_t s) {
   scale_kernel<<<(count + 255) / 256, 256, 0, s>>>(in, out, count, scale); CUDA_CHECK(cudaGetLastError());
 }
 void cache_write(const bf16* in, bf16* out, int rows, int64_t start, int capacity, cudaStream_t s) {
-  cache_kernel<<<(rows * KV + 255) / 256, 256, 0, s>>>(in, out, rows * KV, start, capacity); CUDA_CHECK(cudaGetLastError());
+  cache_kernel<<<(rows * 256 + 255) / 256, 256, 0, s>>>(in, out, rows * 256, start, capacity); CUDA_CHECK(cudaGetLastError());
 }
 void kv_norm_rope_cache(const bf16* kv, const bf16* k_norm, bf16* cache_k, bf16* cache_v,
-                        int rows, int64_t start, int capacity, float eps, float theta, cudaStream_t s) {
-  kv_norm_rope_cache_kernel<<<rows * (KvHeads + 1), 128, 0, s>>>(kv, k_norm, cache_k, cache_v, rows, start, capacity, eps, theta);
+                        int rows, int64_t start, int capacity, float eps, float theta, cudaStream_t s,
+                        int head_dim, int rope_dim, bool gemma) {
+  const int grid = rows * (KvHeads + 1);
+  if (head_dim == 256 && rope_dim == 64 && gemma) {
+    kv_norm_rope_cache_kernel<256, 64, true><<<grid, 256, 0, s>>>(kv, k_norm, cache_k, cache_v, rows, start, capacity, eps, theta);
+  } else if (head_dim == 256 && rope_dim == 64 && !gemma) {
+    kv_norm_rope_cache_kernel<256, 64, false><<<grid, 256, 0, s>>>(kv, k_norm, cache_k, cache_v, rows, start, capacity, eps, theta);
+  } else if (head_dim == 128 && rope_dim == 128 && gemma) {
+    kv_norm_rope_cache_kernel<128, 128, true><<<grid, 128, 0, s>>>(kv, k_norm, cache_k, cache_v, rows, start, capacity, eps, theta);
+  } else {
+    HIVE_CHECK(head_dim == 128 && rope_dim == 128, "df2::kv_norm_rope_cache unsupported head_dim/rope_dim");
+    kv_norm_rope_cache_kernel<128, 128, false><<<grid, 128, 0, s>>>(kv, k_norm, cache_k, cache_v, rows, start, capacity, eps, theta);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
-size_t attention_bytes(int keys, int max_rows) {
-  return (size_t)max_rows * Heads * ((keys + Tile - 1) / Tile) * (D + 2) * sizeof(float);
+size_t attention_bytes(int keys, int max_rows, int head_dim) {
+  return (size_t)max_rows * Heads * ((keys + Tile - 1) / Tile) * (head_dim + 2) * sizeof(float);
 }
 void attention(const bf16* q, const bf16* bk, const bf16* bv, const bf16* ck, const bf16* cv, int rows, int64_t start,
-               int capacity, int window, bool is_causal, float* partial, bf16* out, cudaStream_t s) {
-  const int64_t first = std::max<int64_t>(0, start - (window - 1));
+               int capacity, int window, bool is_causal, float* partial, bf16* out, cudaStream_t s, int head_dim) {
+  const int64_t first = window > 0 ? std::max<int64_t>(0, start - (window - 1))
+                                   : std::max<int64_t>(0, start - (capacity - 8));
   const int context = (int)(start - first);
   const int parts = std::max(1, (context + rows + Tile - 1) / Tile);
-  attention_part_gqa<<<dim3(parts, KvHeads, rows), 256, 0, s>>>(q, bk, bv, ck, cv, nullptr, 0, rows, start, capacity, window, is_causal, parts, partial);
-  CUDA_CHECK(cudaGetLastError());
-  attention_merge<<<rows * Heads, D, 0, s>>>(partial, parts, out);
+  if (head_dim == 256) {
+    attention_part_gqa<256><<<dim3(parts, KvHeads, rows), 256, 0, s>>>(q, bk, bv, ck, cv, nullptr, 0, rows, start, capacity, window, is_causal, parts, partial);
+    CUDA_CHECK(cudaGetLastError());
+    attention_merge<256><<<rows * Heads, 256, 0, s>>>(partial, parts, out);
+  } else {
+    attention_part_gqa<128><<<dim3(parts, KvHeads, rows), 256, 0, s>>>(q, bk, bv, ck, cv, nullptr, 0, rows, start, capacity, window, is_causal, parts, partial);
+    CUDA_CHECK(cudaGetLastError());
+    attention_merge<128><<<rows * Heads, 128, 0, s>>>(partial, parts, out);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 void attention_indirect(const bf16* q, const bf16* bk, const bf16* bv, const Df2StepParams* params, int layer,
-                        int rows, int parts_bucket, int window, bool is_causal, float* partial, bf16* out, cudaStream_t s) {
-  attention_part_gqa<<<dim3(parts_bucket, KvHeads, rows), 256, 0, s>>>(q, bk, bv, nullptr, nullptr, params, layer, rows, 0, 0, window, is_causal, parts_bucket, partial);
-  CUDA_CHECK(cudaGetLastError());
-  attention_merge<<<rows * Heads, D, 0, s>>>(partial, parts_bucket, out);
+                        int rows, int parts_bucket, int window, bool is_causal, float* partial, bf16* out, cudaStream_t s, int head_dim) {
+  if (head_dim == 256) {
+    attention_part_gqa<256><<<dim3(parts_bucket, KvHeads, rows), 256, 0, s>>>(q, bk, bv, nullptr, nullptr, params, layer, rows, 0, 0, window, is_causal, parts_bucket, partial);
+    CUDA_CHECK(cudaGetLastError());
+    attention_merge<256><<<rows * Heads, 256, 0, s>>>(partial, parts_bucket, out);
+  } else {
+    attention_part_gqa<128><<<dim3(parts_bucket, KvHeads, rows), 256, 0, s>>>(q, bk, bv, nullptr, nullptr, params, layer, rows, 0, 0, window, is_causal, parts_bucket, partial);
+    CUDA_CHECK(cudaGetLastError());
+    attention_merge<128><<<rows * Heads, 128, 0, s>>>(partial, parts_bucket, out);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 void attention_batch_indirect(const bf16* q, const bf16* bk, const bf16* bv, const Df2BatchParams* params, int layer,
-                              int S, int block_rows, int parts_bucket, int window, bool is_causal, float* partial, bf16* out, cudaStream_t s) {
-  attention_part_gqa_batch<<<dim3(parts_bucket, KvHeads, S * block_rows), 256, 0, s>>>(q, bk, bv, params, layer, block_rows, window, is_causal, parts_bucket, partial);
-  CUDA_CHECK(cudaGetLastError());
-  attention_merge<<<S * block_rows * Heads, D, 0, s>>>(partial, parts_bucket, out);
+                              int S, int block_rows, int parts_bucket, int window, bool is_causal, float* partial, bf16* out, cudaStream_t s, int head_dim) {
+  if (head_dim == 256) {
+    attention_part_gqa_batch<256><<<dim3(parts_bucket, KvHeads, S * block_rows), 256, 0, s>>>(q, bk, bv, params, layer, block_rows, window, is_causal, parts_bucket, partial);
+    CUDA_CHECK(cudaGetLastError());
+    attention_merge<256><<<S * block_rows * Heads, 256, 0, s>>>(partial, parts_bucket, out);
+  } else {
+    attention_part_gqa_batch<128><<<dim3(parts_bucket, KvHeads, S * block_rows), 256, 0, s>>>(q, bk, bv, params, layer, block_rows, window, is_causal, parts_bucket, partial);
+    CUDA_CHECK(cudaGetLastError());
+    attention_merge<128><<<S * block_rows * Heads, 128, 0, s>>>(partial, parts_bucket, out);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 void logits_transform(float* logits, int count, float mul, float cap, cudaStream_t s) {
@@ -750,6 +961,12 @@ void select_batch(const bf16* hidden, const bf16* pred, const bf16* succ, const 
                   const int32_t* anchors, int32_t* ids, float* conf, cudaStream_t s,
                   const Df2StepParams* sample_params, int32_t* q_ids_out, float* q_probs_out) {
   selector_kernel<<<seqs, 512, 0, s>>>(hidden, pred, succ, logits, candidates, vocab_map, rows_per_seq, vocab_stride, anchors, ids, conf, sample_params, q_ids_out, q_probs_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+void sample_t1_sparse(const float* logits, const int32_t* candidates, const int32_t* vocab_map, int vocab_stride,
+                      const Df2StepParams* sample_params, int32_t* id_out, float* conf_out,
+                      int32_t* q_ids_out, float* q_probs_out, cudaStream_t s, int u_idx) {
+  sample_t1_sparse_kernel<<<1, 1, 0, s>>>(logits, candidates, vocab_map, vocab_stride, sample_params, id_out, conf_out, q_ids_out, q_probs_out, u_idx);
   CUDA_CHECK(cudaGetLastError());
 }
 void raw_confidence(const float* logits, const int32_t* ids, int rows, int vocab, float* out, cudaStream_t s) {

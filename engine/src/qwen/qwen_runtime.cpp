@@ -268,7 +268,7 @@ ExpertStore::CacheStats ExpertStore::cache_stats() const {
 Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOptions& opt) : model_(model), store_(store), opt_(opt) {
   store_.ensure_loaded();
   eng_ = std::make_unique<QwenEngine>(model_.qm(), store_.nvfp4_ptr(), store_.fp8_ptr(), std::max(opt_.max_chunk, 64));
-  const int per_seq = eng_->dflash2_on() ? 8 : 4;
+  const int per_seq = eng_->dflash2_on() ? 8 : std::max(4, eng_->mtp_k() + 1);
   opt_.max_batch = std::max(1, std::min(opt_.max_batch, kDecRows / per_seq));  // decode / verify kernels take kDecRows (64) rows
   rows_cap_ = std::max(opt_.max_batch, eng_->mtp_on() ? eng_->mtp_k() + 1 : 1);
   // HIVE_MTP_BATCH (same switch as DeepSeek): hived verifies the drafts of several sequences in one step (forward_verify_batch) —
@@ -552,7 +552,10 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   if (async) {
     for (size_t i = 0; i < s.conv.size(); ++i) mut_bytes += s.conv[i].n + s.state[i].n;
     mut_bytes += s.ple_state.n + s.h_last.n + 256 * 8;
-    if (s.dflash2) mut_bytes += s.dflash2->bytes_at(s.pos) * (2 * QwenDFlash2Config::layers) + 256 * (2 * QwenDFlash2Config::layers);
+    if (s.dflash2) {
+      for (int l = 0; l < QwenDFlash2Config::layers; ++l)
+        mut_bytes += s.dflash2->bytes_at(l, s.pos) * 2 + 512;
+    }
     // short sessions: the KV rows are snapshotted on the device too (≤ HIVE_QWEN_CKPT_SNAP_MB in all, default 192 ≈ 2.4K tokens; a 1K-token image is 150 MB), so the job no longer reads
     //   the sequence and reset_seq / load_image need not wait for it — a pool eviction's copy blocked the next admission 33 ms (c1, 1K tokens)
     {
@@ -623,9 +626,9 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   }
   if (s.dflash2) {
     HIVE_CHECK(s.dflash2->length == s.pos, "qwen DFlash2 image during an incomplete forward");
-    const size_t df_bytes = s.dflash2->bytes_at(s.pos);
-    const size_t df_keep = base && s.pos + QwenDFlash2Config::block <= s.dflash2->capacity ? s.dflash2->bytes_at(base->pos) : 0;
     for (int l = 0; l < QwenDFlash2Config::layers; ++l) {
+      const size_t df_bytes = s.dflash2->bytes_at(l, s.pos);
+      const size_t df_keep = base && s.pos + QwenDFlash2Config::block <= s.dflash2->cap_l[l] ? s.dflash2->bytes_at(l, base->pos) : 0;
       grab(s.dflash2->key[l].p, df_bytes, df_keep, true);
       grab(s.dflash2->value[l].p, df_bytes, df_keep, true);
     }
@@ -975,7 +978,7 @@ void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std
   const QwenForwardStats e0 = eng_->stats();
   const double t0 = hive::mono_ms();
   int n = 0;
-  if (sd && qd && sd->temperature > 0.f && sd->rng && eng_->dflash2_on()) {
+  if (sd && qd && sd->temperature > 0.f && sd->rng && (eng_->dflash2_on() || eng_->mtp_on())) {
     Df2SampleSpec spec;
     spec.temperature = sd->temperature;
     spec.top_p = sd->top_p;
@@ -985,7 +988,8 @@ void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std
     for (int i = 0; i < 7; ++i) spec.u[i] = U(*sd->rng);
     int32_t q_ids[7 * 16];
     float q_probs[7 * 16];
-    n = eng_->dflash2_draft_sampled(seq, tok, k, spec, drafts.data(), conf.data(), q_ids, q_probs);
+    n = eng_->dflash2_on() ? eng_->dflash2_draft_sampled(seq, tok, k, spec, drafts.data(), conf.data(), q_ids, q_probs)
+                           : eng_->mtp_draft_sampled(seq, tok, k, spec, drafts.data(), conf.data(), q_ids, q_probs);
     qd->resize(n);
     const int V = model_.qm().cfg().vocab;
     for (int i = 0; i < n; ++i) {

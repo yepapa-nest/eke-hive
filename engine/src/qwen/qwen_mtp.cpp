@@ -249,7 +249,7 @@ void QwenEngine::mtp_moe(const MoeW& w, const bf16* x, int rows, bf16* out) {
 }
 
 // One draft step at entry `pos` (rows = 1). Step 0 embeds `tok` (host); later steps embed the previous draft from the device (mapped table).
-void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, int64_t pos, bf16* h_out) {
+void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, int64_t pos, bf16* h_out, bool sampled) {
   const MtpW& w = *m_.mtp();
   const LayerW& L = w.layer;
   const int H = c_.hidden, HC = c_.hcw();
@@ -290,6 +290,21 @@ void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, i
   CUDA_CHECK(cudaMemcpyAsync(h_out, hc, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
   hc_mix(w.mixer, hc, 1, xfin_.as<bf16>());
   float* lg = logits_dev_.as<float>();
+  if (sampled) {
+    const int V = (draft_q_.p && draft_fmt_ > 0 && draft_n_ > 0) ? draft_n_ : c_.vocab;
+    const int32_t* vmap = (draft_q_.p && draft_fmt_ > 0 && draft_n_ > 0) ? draft_rows_.as<int32_t>() : nullptr;
+    if (draft_q_.p && draft_fmt_ > 0 && fn_gemv8_ok(V, H, draft_gs_, 1)) {
+      fn_gemv8(draft_q_.as<uint8_t>(), draft_s_.as<float>(), draft_fmt_, draft_gs_, V, H, xfin_.as<bf16>(), H, 1, nullptr, V, stream_, lg);
+    } else {
+      head_logits(xfin_.as<bf16>(), 1, lg);
+    }
+    df2::topk16(lg, 1, V, mtp_sd_tval_.as<float>(), mtp_sd_tidx_.as<int32_t>(), mtp_sd_cand_.as<int32_t>(), stream_);
+    df2::sample_t1_sparse(lg, mtp_sd_cand_.as<int32_t>(), vmap, V, mtp_sd_params_d_.as<Df2StepParams>(),
+                          mtp_ids_d_.as<int32_t>() + step, mtp_sd_conf_d_.as<float>() + step,
+                          mtp_sd_qids_d_.as<int32_t>() + (size_t)step * 16, mtp_sd_qprobs_d_.as<float>() + (size_t)step * 16,
+                          stream_, step);
+    return;
+  }
   if (draft_q_.p) {   // 8-bit draft head (all rows, or the HIVE_QWEN_DRAFT_VOCAB rows)
     const int V = draft_n_ > 0 ? draft_n_ : c_.vocab;
     if (draft_fmt_ > 0) {
@@ -380,6 +395,75 @@ int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float
   return k;
 }
 
+int QwenEngine::mtp_draft_sampled(QwenSeq& s, int32_t tok, int k, const Df2SampleSpec& spec, int32_t* drafts, float* conf,
+                                  int32_t* q_ids_out, float* q_probs_out) {
+  if (dflash2_) return dflash2_draft_sampled(s, tok, k, spec, drafts, conf, q_ids_out, q_probs_out);
+  chain_seq_ = nullptr; chain_n_ = 0;
+  if (!mtp_on() || !s.h_last_valid || k <= 0) return 0;
+  k = std::min(k, mtp_k_);
+  const int64_t p = s.pos - 1;
+  if (p < 0 || p + k + 1 > s.cap) return 0;
+  kv_reserve(s, std::min<int64_t>(s.cap, s.pos + k + kKvSlack));
+  const int HC = c_.hcw();
+  mtp_sd_params_pin_->inv_temp = spec.temperature > 0.f ? (1.f / spec.temperature) : 0.f;
+  mtp_sd_params_pin_->top_p = spec.top_p;
+  mtp_sd_params_pin_->top_k = spec.top_k;
+  mtp_sd_params_pin_->min_p = spec.min_p;
+  mtp_sd_params_pin_->u_offset = 0;
+  for (int i = 0; i < 7; ++i) mtp_sd_params_pin_->u[i] = spec.u[i];
+  CUDA_CHECK(cudaMemcpyAsync(mtp_sd_params_d_.p, mtp_sd_params_pin_, sizeof(Df2StepParams), cudaMemcpyHostToDevice, stream_));
+  bf16* const hin0 = mtp_hout_.as<bf16>() + (size_t)2 * HC;
+  CUDA_CHECK(cudaMemcpyAsync(hin0, s.h_last.p, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
+  auto chain = [&] {
+    const bf16* hin = hin0;
+    for (int i = 0; i < k; ++i) {
+      bf16* hout = mtp_hout_.as<bf16>() + (size_t)(i & 1) * HC;
+      mtp_step(s, i, tok, hin, p + i, hout, true);
+      hin = hout;
+    }
+  };
+  static const bool graphs = [] { const char* v = getenv("HIVE_QWEN_GRAPH"); return !(v && strcmp(v, "0") == 0); }();
+  bool done = false;
+  if (graphs && mtp_dev_ && !layer_hook && !layer_inject) {
+    const bool scoring = (p + k) / kQsaRatio > kQsaTopBlocks;
+    const int ctx = scoring ? (int)((p + k + 4095) / 4096 * 4096) : 0;
+    const std::string key = "mtps" + std::to_string(k) + ":" + std::to_string(scoring) + ":" + std::to_string(ctx);
+    graph_ctx_ = ctx;
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    gphase_ = 1;
+    chain();
+    gphase_ = 0;
+    auto it = graphs_.find(key);
+    if (it == graphs_.end() && graph_seen_[key]++ >= 1) {
+      gphase_ = 2;
+      cudaGraph_t g = nullptr;
+      CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+      try { chain(); } catch (...) {
+        cudaGraph_t bad = nullptr; cudaStreamEndCapture(stream_, &bad); if (bad) cudaGraphDestroy(bad); cudaGetLastError(); gphase_ = 0; throw;
+      }
+      gphase_ = 0;
+      CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+      cudaGraphExec_t ex = nullptr;
+      CUDA_CHECK(cudaGraphInstantiate(&ex, g, 0));
+      CUDA_CHECK(cudaGraphDestroy(g));
+      it = graph_put(key, ex);
+    }
+    if (it != graphs_.end()) { graph_used(key); CUDA_CHECK(cudaGraphLaunch(it->second, stream_)); done = true; }
+  }
+  if (!done) chain();
+  CUDA_CHECK(cudaMemcpyAsync(mtp_sd_ids_pin_, mtp_ids_d_.p, (size_t)k * 4, cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(mtp_sd_conf_pin_, mtp_sd_conf_d_.p, (size_t)k * 4, cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(mtp_sd_qids_pin_, mtp_sd_qids_d_.p, (size_t)k * 16 * 4, cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(mtp_sd_qprobs_pin_, mtp_sd_qprobs_d_.p, (size_t)k * 16 * 4, cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  std::memcpy(drafts, mtp_sd_ids_pin_, (size_t)k * 4);
+  std::memcpy(conf, mtp_sd_conf_pin_, (size_t)k * 4);
+  if (q_ids_out) std::memcpy(q_ids_out, mtp_sd_qids_pin_, (size_t)k * 16 * 4);
+  if (q_probs_out) std::memcpy(q_probs_out, mtp_sd_qprobs_pin_, (size_t)k * 16 * 4);
+  s.mtp_written = std::max(s.mtp_written, p + 1);
+  return k;
+}
+
 // One draft step for S sequences (row r = sequence r at entry pos[r]); step 0 embeds toks (host), later steps the previous step's drafts
 //   (device). h_in / h_out: [S, HC]. FP8 draft head (draft_q_) only. The same per-row arithmetic as mtp_step with rows = 1.
 void QwenEngine::mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int32_t* toks, const int64_t* pos, const bf16* h_in, bf16* h_out) {
@@ -446,7 +530,7 @@ void QwenEngine::mtp_draft_batch(QwenSeq* const* seqs, const int32_t* toks, int 
     for (int b = 0; b < S; ++b) {
       if (draft_ready(*seqs[b]) && seqs[b]->cap - seqs[b]->pos - 1 >= 1) use.push_back(b);
     }
-    if (skip_sel || use.size() <= 1) {
+    if (skip_sel || use.size() <= 1 || (dflash2_->is_dmtp() && (!draft_q_.p || !mtp_dev_))) {
       for (int b : use) n_out[b] = dflash2_draft(*seqs[b], toks[b], k, drafts + (size_t)b * k, conf + (size_t)b * k, 0);
       return;
     }
@@ -457,6 +541,53 @@ void QwenEngine::mtp_draft_batch(QwenSeq* const* seqs, const int32_t* toks, int 
     const char* bkenv = getenv("HIVE_QWEN_DFLASH2_BATCH_K");
     const int k_cap = bkenv && *bkenv ? std::max(1, std::min(k, atoi(bkenv)))
                                       : ((int)use.size() >= 4 ? std::min(k, 3) : std::min(k, 4));
+    if (dflash2_->is_dmtp()) {
+      const int B = QwenDFlash2Config::block;  // always 8 = [A, T1, MASK*6]
+      const int max_s = std::min(8, kDraftRows);
+      for (size_t u0 = 0; u0 < use.size(); u0 += max_s) {
+        const int n = (int)std::min<size_t>(max_s, use.size() - u0);
+        int k_eff = k_cap;
+        std::vector<QwenSeq*> sq(n);
+        std::vector<int32_t> anc(n), t1_ids(n);
+        std::vector<float> t1_conf(n);
+        for (int r = 0; r < n; ++r) {
+          const int b = use[u0 + r];
+          sq[r] = seqs[b];
+          anc[r] = toks[b];
+          k_eff = (int)std::min<int64_t>(k_eff, sq[r]->cap - sq[r]->pos - 1);
+          kv_reserve(*sq[r], std::min<int64_t>(sq[r]->cap, sq[r]->pos + std::max(k_eff, 7) + kKvSlack));
+        }
+        if (k_eff <= 0) continue;
+        dmtp_run_t1_batch(sq.data(), anc.data(), n, t1_ids.data(), t1_conf.data());
+        std::vector<const QwenDFlash2State*> st(n);
+        for (int r = 0; r < n; ++r) {
+          st[r] = sq[r]->dflash2.get();
+          HIVE_CHECK(anc[r] >= 0 && anc[r] < c_.vocab && t1_ids[r] >= 0 && t1_ids[r] < c_.vocab, "qwen DMTP token outside vocabulary");
+          std::memcpy(df2_emb_pin_ + (size_t)(r * B + 0) * H, m_.embed_host() + (size_t)anc[r] * H, (size_t)H * 2);
+          std::memcpy(df2_emb_pin_ + (size_t)(r * B + 1) * H, m_.embed_host() + (size_t)t1_ids[r] * H, (size_t)H * 2);
+        }
+        const int tail_n = dflash2_->config().tail_slots;
+        std::vector<int32_t> out_ids((size_t)n * tail_n);
+        std::vector<float> out_conf((size_t)n * tail_n);
+        dflash2_->draft_dmtp_batch_graphed(st.data(), n, df2_emb_pin_, xfin_.as<bf16>(), t1_ids.data(),
+                                           [this](const bf16* h, int rows, float* logits) { head_logits_draft(h, rows, logits); },
+                                           head_v, vmap, out_ids.data(), out_conf.data());
+        for (int r = 0; r < n; ++r) {
+          // Restore overwritten anchor/T1 slots back to mask embedding for future variable-B calls.
+          std::memcpy(df2_emb_pin_ + (size_t)(r * B + 0) * H, m_.embed_host() + (size_t)mask_id * H, (size_t)H * 2);
+          std::memcpy(df2_emb_pin_ + (size_t)(r * B + 1) * H, m_.embed_host() + (size_t)mask_id * H, (size_t)H * 2);
+          const int b = use[u0 + r];
+          drafts[(size_t)b * k + 0] = t1_ids[r];
+          conf[(size_t)b * k + 0] = t1_conf[r];
+          for (int j = 1; j < k_eff && j - 1 < tail_n; ++j) {
+            drafts[(size_t)b * k + j] = out_ids[(size_t)r * tail_n + (j - 1)];
+            conf[(size_t)b * k + j] = out_conf[(size_t)r * tail_n + (j - 1)];
+          }
+          n_out[b] = std::min(k_eff, 1 + tail_n);
+        }
+      }
+      return;
+    }
     const int block_rows = k_cap + 1;
     const int max_s = std::max(1, 64 / block_rows);
     for (size_t u0 = 0; u0 < use.size(); u0 += max_s) {
@@ -477,17 +608,15 @@ void QwenEngine::mtp_draft_batch(QwenSeq* const* seqs, const int32_t* toks, int 
         st[r] = s.dflash2.get();
         anc[r] = toks[b];
         HIVE_CHECK(anc[r] >= 0 && anc[r] < c_.vocab, "qwen DFlash2 anchor outside vocabulary");
-        for (int j = 0; j < B; ++j) {
-          const int id = j == 0 ? anc[r] : mask_id;
-          std::memcpy(emb_pin_ + (size_t)(r * B + j) * H, m_.embed_host() + (size_t)id * H, (size_t)H * 2);
-        }
+        std::memcpy(df2_emb_pin_ + (size_t)(r * B) * H, m_.embed_host() + (size_t)anc[r] * H, (size_t)H * 2);
       }
       std::vector<int32_t> out_ids((size_t)n * k_eff);
       std::vector<float> out_conf((size_t)n * k_eff);
-      dflash2_->draft_batch_graphed(st.data(), n, emb_pin_, B, anc.data(),
+      dflash2_->draft_batch_graphed(st.data(), n, df2_emb_pin_, B, anc.data(),
                                     [this](const bf16* h, int rows, float* logits) { head_logits_draft(h, rows, logits); },
                                     head_v, vmap, out_ids.data(), out_conf.data());
       for (int r = 0; r < n; ++r) {
+        std::memcpy(df2_emb_pin_ + (size_t)(r * B) * H, m_.embed_host() + (size_t)mask_id * H, (size_t)H * 2);
         const int b = use[u0 + r];
         for (int j = 0; j < k_eff; ++j) {
           drafts[(size_t)b * k + j] = out_ids[(size_t)r * k_eff + j];
@@ -752,6 +881,111 @@ void QwenEngine::dflash2_after_forward(const bf16* cap_buf, int cap_first, int c
   CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
+void QwenEngine::dmtp_run_t1_single(QwenSeq& s, int32_t tok, int32_t* t1_out, float* conf_out) {
+  const int HC = c_.hcw();
+  const int64_t p = s.pos - 1;
+  HIVE_CHECK(m_.mtp() && s.h_last_valid && p >= 0 && p + 1 <= s.cap, "qwen DMTP: missing native MTP state");
+  CUDA_CHECK(cudaMemcpyAsync(mtp_hout_.as<bf16>() + (size_t)2 * HC, s.h_last.p, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
+  const bool scoring = (p + 1) / kQsaRatio > kQsaTopBlocks;
+  const int ctx = scoring ? (int)((p + 1 + 4095) / 4096 * 4096) : 0;
+  static const bool graphs = [] { const char* v = getenv("HIVE_QWEN_GRAPH"); return !(v && strcmp(v, "0") == 0); }() &&
+                             !(getenv("HIVE_QWEN_DRAFT_GRAPH") && strcmp(getenv("HIVE_QWEN_DRAFT_GRAPH"), "0") == 0);
+  auto run_step = [&] {
+    mtp_step(s, 0, tok, mtp_hout_.as<bf16>() + (size_t)2 * HC, p, mtp_hout_.as<bf16>());
+  };
+  bool done = false;
+  if (graphs && !layer_hook && !layer_inject) {
+    const std::string key = "dmtp_t1:" + std::to_string(scoring) + ":" + std::to_string(ctx);
+    graph_ctx_ = ctx;
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    gphase_ = 1;
+    run_step();
+    gphase_ = 0;
+    auto it = graphs_.find(key);
+    if (it == graphs_.end() && graph_seen_[key]++ >= 1) {
+      gphase_ = 2;
+      cudaGraph_t g = nullptr;
+      CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+      try { run_step(); } catch (...) {
+        cudaGraph_t bad = nullptr; cudaStreamEndCapture(stream_, &bad); if (bad) cudaGraphDestroy(bad); cudaGetLastError(); gphase_ = 0; throw;
+      }
+      gphase_ = 0;
+      CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+      cudaGraphExec_t ex = nullptr;
+      CUDA_CHECK(cudaGraphInstantiate(&ex, g, 0));
+      CUDA_CHECK(cudaGraphDestroy(g));
+      it = graph_put(key, ex);
+    }
+    if (it != graphs_.end()) { graph_used(key); CUDA_CHECK(cudaGraphLaunch(it->second, stream_)); done = true; }
+  }
+  gphase_ = 0;
+  if (!done) { graph_ctx_ = ctx; run_step(); }
+  int32_t id = 0;
+  float ms[2] = {0.f, 0.f};
+  CUDA_CHECK(cudaMemcpyAsync(&id, mtp_ids_d_.p, 4, cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(ms, mtp_conf_d_.p, 8, cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  s.mtp_written = std::max(s.mtp_written, p + 1);
+  if (t1_out) *t1_out = id;
+  if (conf_out) *conf_out = ms[1] > 0.f ? 1.f / ms[1] : 0.f;
+}
+
+void QwenEngine::dmtp_run_t1_batch(QwenSeq* const* seqs, const int32_t* toks, int n, int32_t* t1_out, float* conf_out) {
+  const int HC = c_.hcw();
+  std::vector<int64_t> p0(n);
+  int max_last = 0;
+  bf16* hb0 = mtpb_h_.as<bf16>();
+  for (int r = 0; r < n; ++r) {
+    p0[r] = seqs[r]->pos - 1;
+    max_last = std::max<int>(max_last, (int)p0[r]);
+    CUDA_CHECK(cudaMemcpyAsync(hb0 + (size_t)r * HC, seqs[r]->h_last.p, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
+  }
+  const bool scoring = (max_last + 1) / kQsaRatio > kQsaTopBlocks;
+  const int ctx = scoring ? (max_last + 1 + 4095) / 4096 * 4096 : 0;
+  static const bool graphs = [] { const char* v = getenv("HIVE_QWEN_GRAPH"); return !(v && strcmp(v, "0") == 0); }() &&
+                             !(getenv("HIVE_QWEN_DRAFT_GRAPH") && strcmp(getenv("HIVE_QWEN_DRAFT_GRAPH"), "0") == 0);
+  auto run_step = [&] {
+    mtp_step_rows(seqs, n, 0, toks, p0.data(), hb0, hb0 + (size_t)kDraftRows * HC);
+  };
+  bool done = false;
+  if (graphs && !layer_hook && !layer_inject) {
+    const std::string key = "dmtp_t1b:" + std::to_string(n) + ":" + std::to_string(scoring) + ":" + std::to_string(ctx);
+    graph_ctx_ = ctx;
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    gphase_ = 1;
+    run_step();
+    gphase_ = 0;
+    auto it = graphs_.find(key);
+    if (it == graphs_.end() && graph_seen_[key]++ >= 1) {
+      gphase_ = 2;
+      cudaGraph_t g = nullptr;
+      CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+      try { run_step(); } catch (...) {
+        cudaGraph_t bad = nullptr; cudaStreamEndCapture(stream_, &bad); if (bad) cudaGraphDestroy(bad); cudaGetLastError(); gphase_ = 0; throw;
+      }
+      gphase_ = 0;
+      CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+      cudaGraphExec_t ex = nullptr;
+      CUDA_CHECK(cudaGraphInstantiate(&ex, g, 0));
+      CUDA_CHECK(cudaGraphDestroy(g));
+      it = graph_put(key, ex);
+    }
+    if (it != graphs_.end()) { graph_used(key); CUDA_CHECK(cudaGraphLaunch(it->second, stream_)); done = true; }
+  }
+  gphase_ = 0;
+  if (!done) { graph_ctx_ = ctx; run_step(); }
+  std::vector<int32_t> ids(kDraftRows);
+  std::vector<float> ms(2 * kDraftRows);
+  CUDA_CHECK(cudaMemcpyAsync(ids.data(), mtpb_ids_d_.p, ids.size() * 4, cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(ms.data(), mtpb_conf_d_.p, ms.size() * 4, cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  for (int r = 0; r < n; ++r) {
+    t1_out[r] = ids[r];
+    conf_out[r] = ms[2 * r + 1] > 0.f ? 1.f / ms[2 * r + 1] : 0.f;
+    seqs[r]->mtp_written = std::max(seqs[r]->mtp_written, p0[r] + 1);
+  }
+}
+
 int QwenEngine::dflash2_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0) {
   if (k0 < 0) k0 = 0;
   if (!draft_ready(s) || k <= 0) return k0;
@@ -765,22 +999,42 @@ int QwenEngine::dflash2_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, f
   const int k_run = (int)std::min<int64_t>(std::max(k, mtp_k_), s.cap - s.pos - 1);
   if (k_run <= 0) return k0;
   kv_reserve(s, std::min<int64_t>(s.cap, s.pos + k_run + kKvSlack));
-  for (int r = 0; r <= k_run; ++r) {
-    const int id = r == 0 ? tok : dflash2_->config().mask;
-    std::memcpy(emb_pin_ + (size_t)r * c_.hidden, m_.embed_host() + (size_t)id * c_.hidden, (size_t)c_.hidden * 2);
+  const int mask_id = dflash2_->config().mask;
+  if (dflash2_->is_dmtp()) {
+    int32_t t1 = 0;
+    float c1 = 0.f;
+    dmtp_run_t1_single(s, tok, &t1, &c1);
+    std::memcpy(df2_emb_pin_, m_.embed_host() + (size_t)tok * c_.hidden, (size_t)c_.hidden * 2);
+    std::memcpy(df2_emb_pin_ + c_.hidden, m_.embed_host() + (size_t)t1 * c_.hidden, (size_t)c_.hidden * 2);
+    df2_cids_[0] = t1;
+    df2_cconf_[0] = c1;
+    dflash2_->draft_dmtp_graphed(*s.dflash2, df2_emb_pin_, xfin_.as<bf16>(), t1,
+                                 [this](const bf16* h, int rows, float* logits) { head_logits_draft(h, rows, logits); },
+                                 dflash2_head_vocab(), dflash2_vocab_map(), df2_cids_ + 1, df2_cconf_ + 1);
+    std::memcpy(df2_emb_pin_, m_.embed_host() + (size_t)mask_id * c_.hidden, (size_t)c_.hidden * 2);
+    std::memcpy(df2_emb_pin_ + c_.hidden, m_.embed_host() + (size_t)mask_id * c_.hidden, (size_t)c_.hidden * 2);
+    df2_cseq_ = &s;
+    df2_cpos_ = s.pos;
+    df2_ctok_ = tok;
+    df2_cn_ = std::min(k_run, 1 + dflash2_->config().tail_slots);
+    const int n_ret = std::min(k, df2_cn_);
+    for (int i = k0; i < n_ret; ++i) { drafts[i] = df2_cids_[i]; conf[i] = df2_cconf_[i]; }
+    return n_ret;
   }
+  std::memcpy(df2_emb_pin_, m_.embed_host() + (size_t)tok * c_.hidden, (size_t)c_.hidden * 2);
   const char* skip = getenv("HIVE_QWEN_DFLASH2_SKIP_SELECTOR");
   const bool skip_sel = skip && std::strcmp(skip, "1") == 0;
   if (skip_sel) {
-    CUDA_CHECK(cudaMemcpyAsync(x_.p, emb_pin_, (size_t)(k_run + 1) * c_.hidden * 2, cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(x_.p, df2_emb_pin_, (size_t)(k_run + 1) * c_.hidden * 2, cudaMemcpyHostToDevice, stream_));
     const bf16* hidden = dflash2_->forward(*s.dflash2, x_.as<bf16>(), k_run + 1);
     dflash2_->propose(hidden + c_.hidden, k_run, tok, [this](const bf16* h, int rows, float* logits) { head_logits(h, rows, logits); },
                       true, df2_cids_, df2_cconf_);
   } else {
-    dflash2_->draft_single_graphed(*s.dflash2, emb_pin_, k_run + 1, tok,
+    dflash2_->draft_single_graphed(*s.dflash2, df2_emb_pin_, k_run + 1, tok,
                                    [this](const bf16* h, int rows, float* logits) { head_logits_draft(h, rows, logits); },
                                    dflash2_head_vocab(), dflash2_vocab_map(), df2_cids_, df2_cconf_);
   }
+  std::memcpy(df2_emb_pin_, m_.embed_host() + (size_t)mask_id * c_.hidden, (size_t)c_.hidden * 2);
   df2_cseq_ = &s;
   df2_cpos_ = s.pos;
   df2_ctok_ = tok;
@@ -796,13 +1050,46 @@ int QwenEngine::dflash2_draft_sampled(QwenSeq& s, int32_t tok, int k, const Df2S
   if (k <= 0) return 0;
   HIVE_CHECK(tok >= 0 && tok < c_.vocab, "qwen DFlash2 anchor outside vocabulary");
   kv_reserve(s, std::min<int64_t>(s.cap, s.pos + k + kKvSlack));
-  for (int r = 0; r <= k; ++r) {
-    const int id = r == 0 ? tok : dflash2_->config().mask;
-    std::memcpy(emb_pin_ + (size_t)r * c_.hidden, m_.embed_host() + (size_t)id * c_.hidden, (size_t)c_.hidden * 2);
+  const int mask_id = dflash2_->config().mask;
+  if (dflash2_->is_dmtp()) {
+    int32_t t1 = 0;
+    float c1 = 0.f;
+    dmtp_run_t1_single(s, tok, &t1, &c1);
+    if (spec.temperature > 0.f) {
+      dflash2_->sample_t1_from_hidden(xfin_.as<bf16>(),
+                                      [this](const bf16* h, int rows, float* logits) { head_logits_draft(h, rows, logits); },
+                                      dflash2_head_vocab(), dflash2_vocab_map(), spec, &t1, &c1, q_ids_out, q_probs_out);
+    }
+    drafts[0] = t1;
+    conf[0] = c1;
+    const int tail_n = dflash2_->config().tail_slots;
+    int32_t tail_ids[8] = {};
+    float tail_conf[8] = {};
+    int32_t tail_qids[8 * QwenDFlash2Config::top_k] = {};
+    float tail_qprobs[8 * QwenDFlash2Config::top_k] = {};
+    std::memcpy(df2_emb_pin_, m_.embed_host() + (size_t)tok * c_.hidden, (size_t)c_.hidden * 2);
+    std::memcpy(df2_emb_pin_ + c_.hidden, m_.embed_host() + (size_t)t1 * c_.hidden, (size_t)c_.hidden * 2);
+    dflash2_->draft_dmtp_graphed(*s.dflash2, df2_emb_pin_, xfin_.as<bf16>(), t1,
+                                 [this](const bf16* h, int rows, float* logits) { head_logits_draft(h, rows, logits); },
+                                 dflash2_head_vocab(), dflash2_vocab_map(), tail_ids, tail_conf, &spec,
+                                 q_ids_out ? tail_qids : nullptr, q_probs_out ? tail_qprobs : nullptr);
+    std::memcpy(df2_emb_pin_, m_.embed_host() + (size_t)mask_id * c_.hidden, (size_t)c_.hidden * 2);
+    std::memcpy(df2_emb_pin_ + c_.hidden, m_.embed_host() + (size_t)mask_id * c_.hidden, (size_t)c_.hidden * 2);
+    const int n_ret = std::min(k, 1 + tail_n);
+    for (int i = 1; i < n_ret; ++i) {
+      drafts[i] = tail_ids[i - 1];
+      conf[i] = tail_conf[i - 1];
+      if (q_ids_out) std::memcpy(q_ids_out + (size_t)i * QwenDFlash2Config::top_k, tail_qids + (size_t)(i - 1) * QwenDFlash2Config::top_k, QwenDFlash2Config::top_k * 4);
+      if (q_probs_out) std::memcpy(q_probs_out + (size_t)i * QwenDFlash2Config::top_k, tail_qprobs + (size_t)(i - 1) * QwenDFlash2Config::top_k, QwenDFlash2Config::top_k * 4);
+    }
+    df2_cseq_ = nullptr;
+    return n_ret;
   }
-  dflash2_->draft_single_graphed(*s.dflash2, emb_pin_, k + 1, tok,
+  std::memcpy(df2_emb_pin_, m_.embed_host() + (size_t)tok * c_.hidden, (size_t)c_.hidden * 2);
+  dflash2_->draft_single_graphed(*s.dflash2, df2_emb_pin_, k + 1, tok,
                                  [this](const bf16* h, int rows, float* logits) { head_logits_draft(h, rows, logits); },
                                  dflash2_head_vocab(), dflash2_vocab_map(), drafts, conf, &spec, q_ids_out, q_probs_out);
+  std::memcpy(df2_emb_pin_, m_.embed_host() + (size_t)mask_id * c_.hidden, (size_t)c_.hidden * 2);
   df2_cseq_ = nullptr;
   return k;
 }
