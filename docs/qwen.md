@@ -672,10 +672,67 @@ Updated `RadixArk/Qwen4-35B-A3B-NVFP4` (revision `b5e5f103`+, syncing Qwen's 202
 | `HIVE_QWEN_DFLASH2_BATCH_K` | `3` (S≥4) / `4` (S<4) | per-sequence DFlash2 proposal cap in batched decode (`S ≥ 2`) |
 | `HIVE_QWEN_GEMV8_NWB` | `8` (`qwen4.env`: `16`) | warps per block (`8` or `16`) for `gemv8_kernel` at `9..32` rows (`16` shares activations across more N-tiles in L1) |
 | `HIVE_QWEN_DENSE8_GEMM_ROWS` | `0` (off) | opt-in row threshold to route kept-BF16 dense projections to cuBLAS BF16 GEMM instead of `fn_gemv8` (measured slower at `M=18..24`, kept off) |
+| `HIVE_QWEN_SCRATCH_VMM` | on (with VMM) | keep large prefill scratch buffers (`h_`, `hn_`, `hu_`, `proj_`, `q_`, `idx_`, `attn_out_`, `gdn_out_`, `mlp_out_f32_`, `fh_`, `mtp_hn_`, `mtp_h_`, `pf_ws_`) in fixed-VA `GrowBuf` mapped at `kDecRows` (64) during decode and grown/trimmed around prefill (~2.8 GiB VRAM saved at 16K chunk with zero CUDA graph invalidation) |
+| `HIVE_QWEN_PLE_SHARED` | off | publish/attach the read-only RAM PLE table (19.1 GiB on Qwen4) via POSIX shared memory (`/dev/shm` + `flock` + `MADV_HUGEPAGE`, configurable directory `HIVE_QWEN_PLE_SHARED_DIR`) so multiple GPU instances on one host share a single RAM copy with 0 s attach copy; falls back to private THP RAM if `/dev/shm` lacks space |
+| `HIVE_QWEN_KV_FP8` | off | store the 10 QSA full-attention layers' K/V cache in E4M3 with per-64 FP32 scales (`544 B/pos`, −46.9% K/V VRAM, automatic BF16/FP8 snapshot format guard); opt-in for 32 GB GPUs and high-concurrency 64K–128K workloads |
+| `HIVE_SUFFIX_DRAFT` · `HIVE_SUFFIX_MIN_MATCH` | on · `8` | zero-dependency exact suffix matcher on greedy (`temperature <= 0`) decode: scans recent token history (≤ 32K) in ~10 µs on CPU and skips the GPU MTP draft launch on repetitive / code-edit spans (100% bit-exact) |
+| `HIVE_JSON_MASK` | on | native OpenAI `response_format` (`json_object` / `json_schema`) constrained decoding via pure C++20 RFC 8259 streaming PDA (`hive/json_mask.h`), active only outside `<think>...</think>` blocks (`0` disables) |
 
 `HIVE_GLM_NUMA_SPLIT`, `HIVE_GLM_SPIN_US`, `HIVE_GLM_PROMOTE` and the prefill switches of `GlmExperts` (`HIVE_GLM_PREFILL_CPU`,
 `HIVE_GLM_PREFILL_ADAPT`) apply to this family's expert store as well. `HIVE_GLM_DEFER` and `HIVE_GLM_PREFETCH` do not (the engine
 does not use expert deferral or prediction prefetch).
+
+## RTX 5090 (32 GB) Deployment Profiles
+
+On 32 GB Blackwell GPUs (RTX 5090, 1,792 GB/s), `Qwen4-35B-A3B-NVFP4` fits all `10,240/10,240` routed experts (16.9 GiB) in VRAM when `HIVE_QWEN_DENSE8_KEEP_BF16=0` and `HIVE_QWEN_SCRATCH_VMM=1` (default on, saving ~2.8 GiB VRAM during decode).
+
+### 1× RTX 5090 (32 GB VRAM · 48–49 GiB Host RAM)
+
+With 48–49 GiB RAM, keeping the 19.1 GiB PLE table in RAM leaves too little host RAM for the session cache pool (~4 GiB), causing long-context turns to re-prefill. Offload PLE to NVMe SSD (`O_DIRECT` multi-file shard reader) and keep a 4 GiB row cache:
+
+```bash
+HIVE_QWEN_DENSE8=int8
+HIVE_QWEN_DENSE8_SCOPE=proj
+HIVE_QWEN_DENSE8_HEAD=1
+HIVE_QWEN_DENSE8_KEEP_BF16=0
+HIVE_QWEN_DRAFT_VOCAB=/hive/config/qwen4-draft-vocab-32k.bin
+HIVE_QWEN_PLE=ssd
+HIVE_QWEN_PLE_SSD_CACHE_MB=4096
+HIVE_QWEN_KV_FP8=1          # recommended for 64K-97K concurrent sessions (+2.0 GiB VRAM headroom)
+HIVE_QWEN_SCRATCH_VMM=1     # default on (-2.82 GiB decode VRAM -> 10,240/10,240 resident)
+HIVE_MTP_SAMPLE_DRAFTS=1
+HIVE_MTP_BATCH=1
+HIVE_RAM_WAIT_GB=24
+HIVE_HOST_SESSION_MB=20480
+HIVE_IDLE_KV_RECLAIM_S=60
+HIVE_IDLE_KV_MIN_TOK=16384
+HIVE_IDLE_KV_RECLAIM_FREE_MB=4096
+```
+
+### 2× RTX 5090 (2×32 GB VRAM · 96–100 GiB Host RAM)
+
+Run two independent `hived_qwen` replicas (GPU 0 on `:8434`, GPU 1 on `:8435`) behind a sticky gateway rather than tensor parallelism — each GPU holds 100% of experts locally for 2.0× aggregate throughput with zero inter-GPU synchronization. Pass `--ipc=host` (or a shared `/dev/shm` ≥ 24 GiB) and enable `HIVE_QWEN_PLE_SHARED=1` so both replicas share a single 19.1 GiB RAM PLE table (saving 19.1 GiB RAM and booting GPU 1 with 0 s PLE copy):
+
+```bash
+# Common flags for both GPU 0 (--gpus '"device=0"', --port 8434) and GPU 1 (--gpus '"device=1"', --port 8435)
+# Docker: pass --ipc=host (or mount a shared >=24 GiB tmpfs at /dev/shm)
+HIVE_QWEN_DENSE8=int8
+HIVE_QWEN_DENSE8_SCOPE=proj
+HIVE_QWEN_DENSE8_HEAD=1
+HIVE_QWEN_DENSE8_KEEP_BF16=0
+HIVE_QWEN_DRAFT_VOCAB=/hive/config/qwen4-draft-vocab-32k.bin
+HIVE_QWEN_PLE=ram
+HIVE_QWEN_PLE_SHARED=1      # shares one 19.1 GiB PLE table across both GPUs (0 s attach on GPU 1)
+HIVE_QWEN_KV_FP8=1          # recommended for 64K+ multi-user concurrency
+HIVE_QWEN_SCRATCH_VMM=1     # default on (-2.82 GiB VRAM per GPU)
+HIVE_MTP_SAMPLE_DRAFTS=1
+HIVE_MTP_BATCH=1
+HIVE_RAM_WAIT_GB=28
+HIVE_HOST_SESSION_MB=16384  # per replica (32 GiB total across 2 GPUs; use separate HIVE_SESSION_STORE dirs)
+HIVE_IDLE_KV_RECLAIM_S=60
+HIVE_IDLE_KV_MIN_TOK=16384
+HIVE_IDLE_KV_RECLAIM_FREE_MB=4096
+```
 
 ## Validation plan
 
