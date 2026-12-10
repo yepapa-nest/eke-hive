@@ -165,12 +165,21 @@ hive_load_config() {
   fi
   case "$cfg" in /*) ;; *) [ -f "$cfg" ] || cfg=$HIVE_ROOT/$cfg ;; esac
   [ -f "$cfg" ] || { echo "configuration file not found: $cfg (HIVE_CONFIG)" >&2; exit 1; }
+  local _hs_explicit=${HIVE_HOST_SESSION_MB:+1}
   hive_load_env_file "$cfg"
-  # session images kept in host RAM (hived --host-session-mb): at most 25 % of what the installed RAM leaves after the model's need
-  #   (HIVE_RAM_WAIT_GB) and 8 GiB, floor 4096 — the configs' 98304 fit a 1 TB host, a smaller one gets a proportional budget
+  # session images kept in host RAM (hived --host-session-mb): proportional to RAM left after HIVE_RAM_WAIT_GB and 8 GiB OS headroom,
+  #   floor 4096 — default config values cap at 25 % (50 % with HIVE_QWEN_PLE=ssd since PLE stays on disk); explicit user settings cap at 60 %.
   if [ -n "${HIVE_HOST_SESSION_MB:-}" ]; then
-    local hs_cap
-    hs_cap=$(( ( $(hive_mem_gb MemTotal) - ${HIVE_RAM_WAIT_GB:-0} - 8 ) * 1024 / 4 ))
+    local hs_avail hs_cap
+    hs_avail=$(( $(hive_mem_gb MemTotal) - ${HIVE_RAM_WAIT_GB:-0} - 8 ))
+    [ "$hs_avail" -lt 0 ] && hs_avail=0
+    if [ -n "$_hs_explicit" ]; then
+      hs_cap=$(( hs_avail * 1024 * 60 / 100 ))
+    elif [ "${HIVE_QWEN_PLE:-}" = ssd ]; then
+      hs_cap=$(( hs_avail * 1024 / 2 ))
+    else
+      hs_cap=$(( hs_avail * 1024 / 4 ))
+    fi
     [ "$hs_cap" -lt 4096 ] && hs_cap=4096
     [ "$HIVE_HOST_SESSION_MB" -gt "$hs_cap" ] && HIVE_HOST_SESSION_MB=$hs_cap
     export HIVE_HOST_SESSION_MB

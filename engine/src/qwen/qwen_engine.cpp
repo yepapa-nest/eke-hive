@@ -317,7 +317,13 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
     CUDA_CHECK(cudaHostRegister(const_cast<bf16*>(m_.embed_host()), (size_t)c.vocab * c.hidden * 2, cudaHostRegisterMapped));
     alloc_snapshots(1);
   }
-  if (m_.mtp() || dflash2_) {
+  const bool df2_use_dv = getenv("HIVE_QWEN_DFLASH2_DRAFT_VOCAB") && strcmp(getenv("HIVE_QWEN_DFLASH2_DRAFT_VOCAB"), "1") == 0;
+  const bool need_draft_head = m_.mtp() || (dflash2_ && (dflash2_->is_dmtp() || df2_use_dv));
+  if (dflash2_ && !need_draft_head) {
+    if (const char* dv = getenv("HIVE_QWEN_DRAFT_VOCAB"); dv && *dv && strcmp(dv, "0") != 0)
+      fprintf(stderr, "[qwen] DFlash2 draft head: full %d-token head (set HIVE_QWEN_DFLASH2_DRAFT_VOCAB=1 to enable %s)\n", c.vocab, dv);
+  }
+  if (need_draft_head) {
     // HIVE_QWEN_DRAFT_VOCAB=FILE (int32 token ids, tools/build_draft_vocab.py): the draft head scores only these lm_head rows (drafts are
     //   proposals; the verify step scores them with the full head, so outputs do not change) — the GLM switch of the same name and reason.
     if (const char* dv = getenv("HIVE_QWEN_DRAFT_VOCAB"); dv && *dv && strcmp(dv, "0") != 0) {

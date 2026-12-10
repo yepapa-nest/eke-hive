@@ -116,6 +116,7 @@ Read by the scripts in `scripts/` (and forwarded into the container). The second
 | `HIVE_MODEL_FAMILY` | from `config.json` | `deepseek` or `glm` — overrides the family detected from the checkpoint |
 | `HIVE_IMAGE` | `eke-hive:latest` | Docker image |
 | `HIVE_CONTAINER` | `hived` | Container name |
+| `HIVE_DOCKER_RESTART` | — (unset) | Optional Docker `--restart` policy passed by `hive-start.sh` (`no`, `always`, `unless-stopped`, `on-failure`, `on-failure:N`, e.g. `on-failure:3` for automatic recovery after unexpected software crashes) |
 | `HIVE_GPU` | `0` | GPU index |
 | `HIVE_PORT` | `8430` | HTTP port of the API server (host network) |
 | `HIVE_CACHE_MB` | `68000` / `60000` | VRAM expert cache in MiB → `hived --vram-cache-mb`; ignored while `HIVE_CACHE_FIT=1` (both shipped configurations) |
@@ -123,7 +124,7 @@ Read by the scripts in `scripts/` (and forwarded into the container). The second
 | `HIVE_MAX_CHUNK` | `16384` / `16384` | Prefill chunk (rows per sub-chunk) → `--max-chunk` |
 | `HIVE_CPU_THREADS` | `16` / `32` | CPU expert worker threads, split over the NUMA nodes → `--cpu-threads` |
 | `HIVE_MAX_BATCH` | `8` / `8` | Sequences in one decode batch → `--max-batch` |
-| `HIVE_HOST_SESSION_MB` | `98304` / `98304` (also `config/q27.env`) | RAM budget for conversations evicted from the VRAM session pool → `--host-session-mb` (hived default 32768; oldest dropped first). `scripts/lib.sh` lowers it on smaller hosts to 25 % of (installed RAM − `HIVE_RAM_WAIT_GB` − 8 GiB), at least 4096 — the shipped 98304 fit a 1 TB host. A 145K-token GLM conversation keeps ~3 GB: twelve of them, then the first one again, 37.0 s → 1.6 s to the first token ([performance.md](performance.md#steps-in-order-1) GLM step 27) |
+| `HIVE_HOST_SESSION_MB` | `98304` / `98304` (also `config/q27.env`) | RAM budget for conversations evicted from the VRAM session pool → `--host-session-mb` (hived default 32768; oldest dropped first). `scripts/lib.sh` caps shipped defaults on smaller hosts to 25 % of (installed RAM − `HIVE_RAM_WAIT_GB` − 8 GiB), or 50 % when `HIVE_QWEN_PLE=ssd`, and up to 60 % when explicitly set by the user (floor 4096). A 145K-token GLM conversation keeps ~3 GB: twelve of them, then the first one again, 37.0 s → 1.6 s to the first token ([performance.md](performance.md#steps-in-order-1) GLM step 27) |
 | `HIVE_DAEMON_ARGS` | `--gpu-share 0 --promote 8 --prefill-tile 3 --decoder-replay` / — | Extra `hived` arguments (empty when unset) |
 | `HIVE_RAM_WAIT_GB` | `480` / `390` | `hive-start.sh` waits (up to 10 min) until the previous `hived` has exited and this much RAM is available; values above the installed RAM are clamped to MemTotal − 8 GiB. Use ~360 in SSD mode |
 | `HIVE_START_WAIT_OTHERS` | `1` | `hive-start.sh` waits for every other GPU daemon (`hived`, `hived_glm`, `hived_qwen`, `hived_q27` and the CPU daemons) to exit before it starts. `0` = wait only for the RAM (`HIVE_RAM_WAIT_GB`): for running a second model beside one that stays up (asleep, or two daemons under VRAM caps — see `HIVE_VRAM_BALLAST_RELEASE`). CPU-only starts (`HIVE_GPU=none`) never wait for GPU daemons |

@@ -133,6 +133,10 @@ def scratch_vmm_and_batch_sd():
     se = fn(ENG, 'void QwenEngine::scratch_ensure(')
     assert 'vram_avail() >= pf_cost + kv_headroom_' in se, \
         'scratch_ensure: optional ex_ pf_ws_ must not shrink the expert cache'
+    # DFlash2 without HIVE_QWEN_DFLASH2_DRAFT_VOCAB=1 must not allocate unused draft_q_ or log misleading reduced vocab
+    ctor = fn(ENG, 'QwenEngine::QwenEngine(')
+    assert 'const bool need_draft_head = m_.mtp() || (dflash2_ && (dflash2_->is_dmtp() || df2_use_dv));' in ctor, \
+        'QwenEngine ctor: must guard draft_q_ allocation for DFlash2 unless DMTP or HIVE_QWEN_DFLASH2_DRAFT_VOCAB=1'
     # mtp_draft_batch_sampled: graph key must not embed a sequence pointer
     bs = fn(MTP, 'void QwenEngine::mtp_draft_batch_sampled(')
     bkey = bs[bs.index('const std::string key ='):]

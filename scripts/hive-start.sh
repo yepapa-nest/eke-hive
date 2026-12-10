@@ -167,7 +167,14 @@ if [ "${HIVE_GPU:-0}" = none ]; then
   hive_env_args
   GPU_ARGS=()
 fi
-docker run -d --name "$HIVE_CONTAINER" "${GPU_ARGS[@]}" -u "$(id -u):$(id -g)" -e HOME=/tmp "${HIVE_ENV_ARGS[@]}" \
+RESTART_ARGS=()
+if [ -n "${HIVE_DOCKER_RESTART:-}" ]; then
+  case "$HIVE_DOCKER_RESTART" in
+    no|always|unless-stopped|on-failure|on-failure:[0-9]*) RESTART_ARGS=(--restart "$HIVE_DOCKER_RESTART") ;;
+    *) echo "invalid HIVE_DOCKER_RESTART='$HIVE_DOCKER_RESTART' (expected no | always | unless-stopped | on-failure[:N])" >&2; exit 1 ;;
+  esac
+fi
+docker run -d --name "$HIVE_CONTAINER" "${RESTART_ARGS[@]}" "${GPU_ARGS[@]}" -u "$(id -u):$(id -g)" -e HOME=/tmp "${HIVE_ENV_ARGS[@]}" \
   --ulimit memlock=-1:-1 --cap-add SYS_NICE --security-opt seccomp=unconfined --network host \
   -v "$HIVE_CKPT":"$HIVE_CKPT_MOUNT":ro "${FAMILY_MOUNTS[@]}" -v "$HIVE_ROOT":/hive -v "$HIVE_STATE_DIR":/out -w /hive/engine \
   --entrypoint bash "$HIVE_IMAGE" /hive/scripts/hive-entrypoint.sh \
