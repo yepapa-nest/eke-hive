@@ -416,6 +416,9 @@ class Runtime {
   //   hidden state get no drafts (drafts[s] empty)
   void mtp_draft_batch(const std::vector<Seq*>& seqs, const std::vector<int32_t>& toks, std::vector<std::vector<int32_t>>& drafts,
                        std::vector<std::vector<float>>& conf, ForwardStats* stats);
+  void mtp_draft_batch_sampled(const std::vector<Seq*>& seqs, const std::vector<int32_t>& toks, const std::vector<DraftSampling>& sd,
+                               std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf,
+                               std::vector<std::vector<hive::spec::Dist>>& qd, ForwardStats* stats);
   void forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows, ForwardStats* stats);
   void rollback(Seq& seq, int n_keep);
   struct VerifyPart { Seq* seq = nullptr; const int32_t* ids = nullptr; int M = 0; };

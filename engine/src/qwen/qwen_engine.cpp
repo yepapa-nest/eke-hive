@@ -67,13 +67,30 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
     fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_VRAM_MB without CUDA VMM: the expert cache cannot shrink for KV growth, so the budget holds only at startup\n");
   tiles_ = std::max(1, getenv("HIVE_QWEN_PREFILL_TILES") ? atoi(getenv("HIVE_QWEN_PREFILL_TILES")) : 4);
   const size_t R = max_chunk, H = c.hidden, HC = c.hcw();
+  const size_t RD = std::min<size_t>(R, kDecRows);
+  scratch_vmm_ = grow_backend() != nullptr && max_chunk > kDecRows && !env_off("HIVE_QWEN_SCRATCH_VMM");
   auto al = [](DevBuf& b, size_t bytes) { b.alloc(std::max<size_t>(bytes, 256)); };
+  auto alg = [&](GrowBuf& b, size_t max_bytes, size_t dec_bytes) {
+    const size_t mb = std::max<size_t>(max_bytes, 256);
+    scratch_max_bytes_ += mb;
+    b.reserve(mb);
+    const size_t init_b = scratch_vmm_ ? dec_bytes : mb;
+    if (init_b > 0) HIVE_CHECK(b.ensure(init_b), "qwen: scratch buffer ensure failed");
+  };
   const size_t projw = std::max<size_t>(c.gdn_proj_width(), c.qsa_proj_width());
-  al(h_, R * HC * 2); al(x_, R * H * 2); al(y_, R * H * 2); al(hn_, R * HC * 2); al(dl_, R * (c.hc_rank + c.hc) * 2);
-  al(hs_, R * c.hc_rank * 2); al(hu_, R * HC * 2); al(proj_, R * projw * 2);
-  al(q_, R * c.q_width() * 2); al(iq_, R * c.idx_heads * c.idx_dim * 2); al(idx_, R * kQsaSel * 4);
-  al(attn_out_, R * c.q_width() * 2); al(gdn_out_, R * c.lin_v_width() * 2);
-  al(mlp_out_f32_, R * H * 4); al(shared_out_, R * H * 2); al(sh_gu_, R * 2 * c.shared_inter * 2); al(sh_y_, R * c.shared_inter * 2);
+  alg(h_, R * HC * 2, RD * HC * 2);
+  al(x_, R * H * 2); al(y_, R * H * 2);
+  alg(hn_, R * HC * 2, RD * HC * 2);
+  al(dl_, R * (c.hc_rank + c.hc) * 2); al(hs_, R * c.hc_rank * 2);
+  alg(hu_, R * HC * 2, RD * HC * 2);
+  alg(proj_, R * projw * 2, RD * projw * 2);
+  alg(q_, R * c.q_width() * 2, RD * c.q_width() * 2);
+  al(iq_, R * c.idx_heads * c.idx_dim * 2);
+  alg(idx_, R * kQsaSel * 4, RD * kQsaSel * 4);
+  alg(attn_out_, R * c.q_width() * 2, RD * c.q_width() * 2);
+  alg(gdn_out_, R * c.lin_v_width() * 2, RD * c.lin_v_width() * 2);
+  alg(mlp_out_f32_, R * H * 4, RD * H * 4);
+  al(shared_out_, R * H * 2); al(sh_gu_, R * 2 * c.shared_inter * 2); al(sh_y_, R * c.shared_inter * 2);
   al(router_, R * (c.n_experts + 1) * 4); al(rids_, R * c.n_act * 4); al(rw_, R * c.n_act * 4);
   ws_bytes_ = std::max(gdn_workspace_bytes(max_chunk, c.lin_v_heads), qsa_select_ws_bytes(64, (int)std::min<int64_t>(c.max_position, 1 << 20)));
   if (getenv("HIVE_QWEN_QSA_MR") && atoi(getenv("HIVE_QWEN_QSA_MR")) > 0)   // opt-in multi-row prefill attention: the union lists of a chunk
@@ -242,7 +259,8 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
   fn_pf_ = fn_moe_ && device_route_ && !env_off("HIVE_QWEN_FN_PREFILL") && fn_moe_prefill_supported(c.hidden, c.moe_inter);
   if (fn_pf_) {
     pf_rows_ = std::max(64, std::min(max_chunk, getenv("HIVE_QWEN_MOE_PF_ROWS") ? atoi(getenv("HIVE_QWEN_MOE_PF_ROWS")) : 8192));
-    al(pf_ws_, fn_moe_prefill_ws_bytes(pf_rows_, c.n_act, c.n_experts, c.hidden, c.moe_inter));
+    pf_ws_bytes_ = fn_moe_prefill_ws_bytes(pf_rows_, c.n_act, c.n_experts, c.hidden, c.moe_inter);
+    alg(pf_ws_, pf_ws_bytes_, 0);
   }
   // HIVE_QWEN_QSA_SPLIT (default 16; 0/1 = the CUDA-core kernel): decode / verify attention over the ≤ 2,051 selected positions split
   //   across that many blocks per (row, kv head). hived c1 (1K context): verify 15.3 ms against 12.2 in qwen_check at ~30 tokens — the
@@ -274,24 +292,26 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
     mtp_k_ = 0;
   }
   if (m_.mtp()) {
-    al(fh_, R * HC * 2);
+    alg(fh_, R * HC * 2, RD * HC * 2);
     mtp_emb_pin_ = pinned<bf16>(R * H);
-    al(mtp_emb_, R * H * 2); al(mtp_en_, R * H * 2); al(mtp_fc_, R * H * 2); al(mtp_hn_, R * HC * 2); al(mtp_h_, R * HC * 2);
+    al(mtp_emb_, R * H * 2); al(mtp_en_, R * H * 2); al(mtp_fc_, R * H * 2);
+    alg(mtp_hn_, R * HC * 2, RD * HC * 2);
+    alg(mtp_h_, R * HC * 2, RD * HC * 2);
     al(mtp_hout_, 3 * HC * 2); al(mtp_ids_d_, 16 * 4); al(mtp_conf_d_, 32 * 4);   // rows 0 / 1: step outputs (ping, pong) · row 2: the chain's input (mtp_draft)
     al(mtpb_h_, (size_t)3 * kDraftRows * HC * 2); al(mtpb_ids_d_, (size_t)8 * kDraftRows * 4); al(mtpb_conf_d_, (size_t)16 * kDraftRows * 4);
     const int tkp = df2::topk16_parts(c.vocab);
-    al(mtp_sd_params_d_, sizeof(Df2StepParams));
-    al(mtp_sd_tval_, (size_t)tkp * 16 * 4);
-    al(mtp_sd_tidx_, (size_t)tkp * 16 * 4);
-    al(mtp_sd_cand_, 16 * 4);
-    al(mtp_sd_conf_d_, 8 * 4);
-    al(mtp_sd_qids_d_, (size_t)8 * 16 * 4);
-    al(mtp_sd_qprobs_d_, (size_t)8 * 16 * 4);
-    mtp_sd_params_pin_ = pinned<Df2StepParams>(1);
-    mtp_sd_ids_pin_ = pinned<int32_t>(8);
-    mtp_sd_conf_pin_ = pinned<float>(8);
-    mtp_sd_qids_pin_ = pinned<int32_t>(8 * 16);
-    mtp_sd_qprobs_pin_ = pinned<float>(8 * 16);
+    al(mtp_sd_params_d_, (size_t)kDraftRows * sizeof(Df2StepParams));
+    al(mtp_sd_tval_, (size_t)kDraftRows * tkp * 16 * 4);
+    al(mtp_sd_tidx_, (size_t)kDraftRows * tkp * 16 * 4);
+    al(mtp_sd_cand_, (size_t)kDraftRows * 16 * 4);
+    al(mtp_sd_conf_d_, (size_t)8 * kDraftRows * 4);
+    al(mtp_sd_qids_d_, (size_t)8 * kDraftRows * 16 * 4);
+    al(mtp_sd_qprobs_d_, (size_t)8 * kDraftRows * 16 * 4);
+    mtp_sd_params_pin_ = pinned<Df2StepParams>(kDraftRows);
+    mtp_sd_ids_pin_ = pinned<int32_t>(8 * kDraftRows);
+    mtp_sd_conf_pin_ = pinned<float>(8 * kDraftRows);
+    mtp_sd_qids_pin_ = pinned<int32_t>(8 * kDraftRows * 16);
+    mtp_sd_qprobs_pin_ = pinned<float>(8 * kDraftRows * 16);
     one_f_.alloc(16); { const float one = 1.f; CUDA_CHECK(cudaMemcpy(one_f_.p, &one, 4, cudaMemcpyHostToDevice)); }
     // the draft chain gathers the embedding of its previous draft on the device: pin + map the host table
     CUDA_CHECK(cudaHostRegister(const_cast<bf16*>(m_.embed_host()), (size_t)c.vocab * c.hidden * 2, cudaHostRegisterMapped));
@@ -355,12 +375,18 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
             m_.gpu_layers(), c.n_layers - 1, tail_->host_bytes() / 1073741824.0);
   }
   CUDA_CHECK(cudaDeviceSynchronize());
+  scratch_base_bytes_ = scratch_mapped_bytes();
   {
     size_t fr = 0, tot = 0;
     CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
     const size_t delta = free0_ > fr ? free0_ - fr : 0;
     const size_t exp_b = fp8_ ? fp8_->vram_bytes() : (ex_ ? (size_t)ex_->n_slots() * ex_->layout().total : 0);
     base_vram_bytes_ = delta > exp_b ? delta - exp_b : delta;
+  }
+  if (scratch_vmm_) {
+    const size_t saved = scratch_max_bytes_ > scratch_base_bytes_ ? scratch_max_bytes_ - scratch_base_bytes_ : 0;
+    fprintf(stderr, "[qwen] prefill scratch VMM (HIVE_QWEN_SCRATCH_VMM=1): %.0f MiB mapped for decode · %.0f MiB reserved for prefill (saves %.0f MiB VRAM)\n",
+            scratch_base_bytes_ / 1048576.0, scratch_max_bytes_ / 1048576.0, saved / 1048576.0);
   }
   fprintf(stderr, "[qwen] engine: chunk %d · %d linear + %d attention layers · workspace %.0f MiB · PLE %s · device routing %s · VRAM budget %s · %s k %d\n",
           max_chunk, n_lin_, n_attn_, ws_bytes_ / 1048576.0, ple_ ? ple_->kind() : "none", device_route_ ? "on" : "off",
@@ -381,9 +407,71 @@ QwenEngine::~QwenEngine() {
 }
 
 // ---- memory ----------------------------------------------------------------------------------------------------------------------------
+size_t QwenEngine::scratch_mapped_bytes() const {
+  return h_.mapped + hn_.mapped + hu_.mapped + proj_.mapped + q_.mapped + idx_.mapped + attn_out_.mapped + gdn_out_.mapped +
+         mlp_out_f32_.mapped + pf_ws_.mapped + fh_.mapped + mtp_hn_.mapped + mtp_h_.mapped;
+}
+
+void QwenEngine::scratch_ensure(int rows, bool need_pf_ws) {
+  if (!scratch_vmm_) return;
+  const size_t R = (size_t)std::max(rows, kDecRows);
+  const size_t H = c_.hidden, HC = c_.hcw();
+  const size_t projw = std::max<size_t>(c_.gdn_proj_width(), c_.qsa_proj_width());
+  struct Item { GrowBuf* b; size_t need; };
+  Item items[] = {
+      {&h_, R * HC * 2},
+      {&hn_, R * HC * 2},
+      {&hu_, R * HC * 2},
+      {&proj_, R * projw * 2},
+      {&q_, R * c_.q_width() * 2},
+      {&idx_, R * kQsaSel * 4},
+      {&attn_out_, R * c_.q_width() * 2},
+      {&gdn_out_, R * c_.lin_v_width() * 2},
+      {&mlp_out_f32_, R * H * 4},
+      {&fh_, m_.mtp() ? R * HC * 2 : 0},
+      {&mtp_hn_, m_.mtp() ? R * HC * 2 : 0},
+      {&mtp_h_, m_.mtp() ? R * HC * 2 : 0},
+      {&pf_ws_, (need_pf_ws && fn_pf_) ? pf_ws_bytes_ : 0},
+  };
+  size_t cost = 0;
+  for (const auto& it : items) if (it.need > 0 && it.b->p) cost += it.b->grow_cost(it.need);
+  if (cost == 0) return;
+  make_room(cost);
+  for (const auto& it : items)
+    if (it.need > 0 && it.b->p) HIVE_CHECK(it.b->ensure(it.need), "qwen: prefill scratch VMM grow failed");
+}
+
+void QwenEngine::scratch_trim() {
+  if (!scratch_vmm_) return;
+  if (scratch_mapped_bytes() <= scratch_base_bytes_) return;
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  const size_t RD = std::min<size_t>(max_chunk_, kDecRows);
+  const size_t H = c_.hidden, HC = c_.hcw();
+  const size_t projw = std::max<size_t>(c_.gdn_proj_width(), c_.qsa_proj_width());
+  size_t freed = 0;
+  freed += h_.trim(RD * HC * 2);
+  freed += hn_.trim(RD * HC * 2);
+  freed += hu_.trim(RD * HC * 2);
+  freed += proj_.trim(RD * projw * 2);
+  freed += q_.trim(RD * c_.q_width() * 2);
+  freed += idx_.trim(RD * kQsaSel * 4);
+  freed += attn_out_.trim(RD * c_.q_width() * 2);
+  freed += gdn_out_.trim(RD * c_.lin_v_width() * 2);
+  freed += mlp_out_f32_.trim(RD * H * 4);
+  if (m_.mtp()) {
+    freed += fh_.trim(RD * HC * 2);
+    freed += mtp_hn_.trim(RD * HC * 2);
+    freed += mtp_h_.trim(RD * HC * 2);
+  }
+  if (fn_pf_) freed += pf_ws_.trim(0);
+  if (freed > 0) give_back_room();
+}
+
 size_t QwenEngine::own_vram_bytes() const {
   const size_t exp_b = fp8_ ? fp8_->vram_bytes() : (ex_ ? ex_->vram_bytes() : 0);
-  return base_vram_bytes_ + exp_b + (own_kv_fn_ ? own_kv_fn_() : 0);
+  const size_t cur_s = scratch_mapped_bytes();
+  const size_t extra_s = cur_s > scratch_base_bytes_ ? cur_s - scratch_base_bytes_ : 0;
+  return base_vram_bytes_ + extra_s + exp_b + (own_kv_fn_ ? own_kv_fn_() : 0);
 }
 
 size_t QwenEngine::vram_avail() const {
@@ -1236,6 +1324,8 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
   map_now_ = dr_now_ && nonres_now_ > 0;   // (hybrid too: route_note / route_bookkeeping feed the cache's scores and promotions)
   if (map_now_ && !route_h_) CUDA_CHECK(cudaMallocHost(&route_h_, (size_t)kDecRows * c_.n_act * c_.n_layers * 4));
   pf_dev_ = prefill && fn_pf_ && device_route_ready() && refresh_rec_table();
+  const bool need_pf_ws = fn_pf_ && (fp8_ ? (R > kDecRows || R * c_.n_act > 1024) : pf_dev_);
+  if (prefill && (R > kDecRows || need_pf_ws)) scratch_ensure(R, need_pf_ws);
   if (!prefill) { if (dr_now_) ++st_.device_route_steps; else ++st_.host_route_steps; if (hyb_now_) ++st_.hybrid_route_steps; }
   // HIVE_QWEN_GRAPH_TRACE (measurement only): every 500 decode / verify forwards, how many replayed a captured graph
   static const bool gtrace = getenv("HIVE_QWEN_GRAPH_TRACE") && atoi(getenv("HIVE_QWEN_GRAPH_TRACE")) > 0;
@@ -1353,7 +1443,13 @@ void QwenEngine::prefill(QwenSeq& s, const int32_t* ids, int T, float* logits_la
   HIVE_CHECK((int64_t)s.tokens.size() == s.pos, "qwen: sequence tokens out of step with its position");
   // boundary_base/span (qwen_engine.h): restored on exit — a short prefill admitted inside a layer yield of this one runs this function too
   struct BoundaryKeep { QwenEngine& e; double base, span; ~BoundaryKeep() { e.boundary_base = base; e.boundary_span = span; } } boundary_keep{*this, boundary_base, boundary_span};
+  struct ScratchKeep {
+    QwenEngine& e; int depth;
+    ~ScratchKeep() { e.prefill_depth_ = depth; if (depth == 0) { try { e.scratch_trim(); } catch (...) {} } }
+  } scratch_keep{*this, prefill_depth_};
+  ++prefill_depth_;
   kv_reserve(s, std::min<int64_t>(s.cap, s.pos + T + kKvSlack));
+  if (T > kDecRows) scratch_ensure(std::min(T, max_chunk_), fn_pf_ && (fp8_ != nullptr || device_route_ready()));
   if (ple_ && strcmp(ple_->kind(), "ram") != 0) {  // SSD: read the whole prompt's rows ahead (they depend on the token ids only)
     std::vector<int64_t> pr((size_t)T * kPleHeads);
     const int32_t prev1 = s.pos >= 1 ? s.tokens[s.pos - 1] : -1, prev2 = s.pos >= 2 ? s.tokens[s.pos - 2] : -1;

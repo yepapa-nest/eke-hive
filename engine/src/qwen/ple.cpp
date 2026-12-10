@@ -11,7 +11,9 @@
 
 #include <fcntl.h>
 #ifdef __linux__
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 #endif
 #include <sys/stat.h>
 #include <unistd.h>
@@ -19,8 +21,10 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -106,6 +110,188 @@ bool ple_use_thp() {
 #endif
 }
 
+bool ple_use_shared() {
+#ifdef __linux__
+  const char* e = getenv("HIVE_QWEN_PLE_SHARED");
+  return e && *e && std::strcmp(e, "0") != 0;
+#else
+  return false;
+#endif
+}
+
+#ifdef __linux__
+struct PleShmHeader {
+  uint64_t magic;
+  uint32_t version;
+  uint32_t flags;      // bit 0: nvfp4
+  int64_t rows;
+  int32_t head_dim;
+  int32_t reserved;
+  uint64_t data_bytes;
+  uint64_t scale_bytes;
+  uint64_t fingerprint;
+  uint64_t ready;      // 1 once fully populated
+};
+
+constexpr uint64_t kPleShmMagic = 0x48495645504C4531ULL;  // "HIVEPLE1"
+constexpr uint32_t kPleShmVersion = 1;
+constexpr size_t kPleShmHeaderBytes = 4096;
+
+uint64_t fnv1a_mix(uint64_t h, const void* p, size_t n) {
+  const auto* b = static_cast<const uint8_t*>(p);
+  for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
+  return h;
+}
+
+uint64_t ple_fingerprint(const Shards& s, const std::vector<std::string>& paths, bool nv) {
+  uint64_t h = 14695981039346656037ULL;
+  const uint64_t meta[3] = {(uint64_t)s.rows, (uint64_t)s.head_dim, (uint64_t)(nv ? 1 : 0)};
+  h = fnv1a_mix(h, meta, sizeof(meta));
+  for (size_t i = 0; i < s.t.size(); ++i) {
+    if (i < paths.size()) h = fnv1a_mix(h, paths[i].data(), paths[i].size());
+    h = fnv1a_mix(h, &s.off[i], sizeof(s.off[i]));
+    h = fnv1a_mix(h, &s.start[i], sizeof(s.start[i]));
+    const size_t n = s.t[i]->nbytes;
+    const size_t sample = std::min<size_t>(n, 64);
+    if (sample > 0) {
+      h = fnv1a_mix(h, s.t[i]->data, sample);
+      h = fnv1a_mix(h, s.t[i]->data + (n - sample), sample);
+    }
+    if (nv && i < s.sc.size() && s.sc[i]->nbytes > 0) {
+      const size_t sn = s.sc[i]->nbytes;
+      const size_t ss = std::min<size_t>(sn, 32);
+      h = fnv1a_mix(h, s.sc[i]->data, ss);
+    }
+  }
+  return h;
+}
+
+struct PleSharedMapping {
+  uint8_t* base = nullptr;
+  size_t total_bytes = 0;
+  bool attached = false;
+
+  bool open_or_create(const Shards& s, const std::vector<std::string>& paths, bool nv,
+                      size_t data_bytes, size_t scale_bytes,
+                      const std::function<void(uint8_t* data, uint8_t* scale)>& populate) {
+    const char* dir_env = getenv("HIVE_QWEN_PLE_SHARED_DIR");
+    const std::string dir = (dir_env && *dir_env) ? std::string(dir_env) : std::string("/dev/shm");
+    const uint64_t fp = ple_fingerprint(s, paths, nv);
+    char tag[32];
+    snprintf(tag, sizeof(tag), "%016llx", (unsigned long long)fp);
+    const std::string lock_path = dir + "/hive_ple_" + tag + ".lock";
+    const std::string bin_path = dir + "/hive_ple_" + tag + ".bin";
+    const size_t total = kPleShmHeaderBytes + data_bytes + scale_bytes;
+
+    int lfd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (lfd < 0) {
+      fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_PLE_SHARED: cannot open lock %s (%s) — falling back to private RAM\n",
+              lock_path.c_str(), strerror(errno));
+      return false;
+    }
+    struct FdGuard { int fd; ~FdGuard() { if (fd >= 0) ::close(fd); } };
+    FdGuard lg{lfd};
+    if (::flock(lfd, LOCK_EX) != 0) {
+      fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_PLE_SHARED: flock(%s) failed (%s) — falling back to private RAM\n",
+              lock_path.c_str(), strerror(errno));
+      return false;
+    }
+
+    int fd = ::open(bin_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0) {
+      fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_PLE_SHARED: cannot open %s (%s) — falling back to private RAM\n",
+              bin_path.c_str(), strerror(errno));
+      return false;
+    }
+    FdGuard fg{fd};
+
+    auto hdr_matches = [&](const PleShmHeader& h) {
+      return h.magic == kPleShmMagic && h.version == kPleShmVersion && h.flags == (nv ? 1u : 0u) &&
+             h.rows == s.rows && h.head_dim == s.head_dim && h.data_bytes == data_bytes &&
+             h.scale_bytes == scale_bytes && h.fingerprint == fp && h.ready == 1;
+    };
+
+    struct stat st{};
+    if (::fstat(fd, &st) == 0 && (size_t)st.st_size == total) {
+      void* p = ::mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
+      if (p != MAP_FAILED) {
+        const auto* h = static_cast<const PleShmHeader*>(p);
+        if (hdr_matches(*h)) {
+          (void)::madvise(p, total, MADV_HUGEPAGE);
+          base = static_cast<uint8_t*>(p);
+          total_bytes = total;
+          attached = true;
+          fprintf(stderr, "[qwen] PLE table attached to shared RAM (%s): %lld rows × %d · %.1f GiB (0 s copy)\n",
+                  bin_path.c_str(), (long long)s.rows, s.head_dim, (data_bytes + scale_bytes) / 1073741824.0);
+          return true;
+        }
+        ::munmap(p, total);
+      }
+    }
+
+    struct statvfs sv{};
+    if (::fstatvfs(fd, &sv) == 0) {
+      const uint64_t avail = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+      const uint64_t existing = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+      if (avail + existing < total) {
+        fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_PLE_SHARED: %s has %.2f GiB free, need %.2f GiB (use --shm-size / --ipc=host or HIVE_QWEN_PLE_SHARED_DIR) — falling back to private RAM\n",
+                dir.c_str(), (avail + existing) / 1073741824.0, total / 1073741824.0);
+        return false;
+      }
+    }
+
+    if (::ftruncate(fd, (off_t)total) != 0) {
+      fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_PLE_SHARED: ftruncate(%s, %.2f GiB) failed (%s) — falling back to private RAM\n",
+              bin_path.c_str(), total / 1073741824.0, strerror(errno));
+      return false;
+    }
+
+    void* rw = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (rw == MAP_FAILED) {
+      fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_PLE_SHARED: mmap RW failed (%s) — falling back to private RAM\n", strerror(errno));
+      return false;
+    }
+    (void)::madvise(rw, total, MADV_HUGEPAGE);
+    auto* hdr = static_cast<PleShmHeader*>(rw);
+    std::memset(hdr, 0, kPleShmHeaderBytes);
+    const double t0 = hive::mono_ms();
+    uint8_t* dp = static_cast<uint8_t*>(rw) + kPleShmHeaderBytes;
+    uint8_t* sp = scale_bytes ? (dp + data_bytes) : nullptr;
+    populate(dp, sp);
+    hdr->magic = kPleShmMagic;
+    hdr->version = kPleShmVersion;
+    hdr->flags = nv ? 1u : 0u;
+    hdr->rows = s.rows;
+    hdr->head_dim = s.head_dim;
+    hdr->reserved = 0;
+    hdr->data_bytes = data_bytes;
+    hdr->scale_bytes = scale_bytes;
+    hdr->fingerprint = fp;
+    std::atomic_thread_fence(std::memory_order_release);
+    hdr->ready = 1;
+    ::munmap(rw, total);
+
+    void* ro = ::mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
+    if (ro == MAP_FAILED) {
+      fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_PLE_SHARED: mmap RO failed (%s) — falling back to private RAM\n", strerror(errno));
+      return false;
+    }
+    (void)::madvise(ro, total, MADV_HUGEPAGE);
+    base = static_cast<uint8_t*>(ro);
+    total_bytes = total;
+    attached = false;
+    fprintf(stderr, "[qwen] PLE table published to shared RAM (%s): %lld rows × %d · %.1f GiB in %.1f s\n",
+            bin_path.c_str(), (long long)s.rows, s.head_dim, (data_bytes + scale_bytes) / 1073741824.0, (hive::mono_ms() - t0) / 1000);
+    return true;
+  }
+
+  void release() {
+    if (base) { ::munmap(base, total_bytes); base = nullptr; total_bytes = 0; }
+  }
+  ~PleSharedMapping() { release(); }
+};
+#endif
+
 uint8_t* alloc_ple_host(size_t bytes, bool want_thp, bool& mapped_out) {
   mapped_out = false;
 #ifdef __linux__
@@ -138,23 +324,35 @@ void free_ple_host(uint8_t* p, size_t bytes, bool mapped) {
 
 class PleRam final : public PleTable {
  public:
-  explicit PleRam(const Shards& s) : rows_(s.rows), hd_(s.head_dim) {
+  PleRam(const Shards& s, const std::vector<std::string>& paths) : rows_(s.rows), hd_(s.head_dim) {
     bytes_ = (size_t)rows_ * hd_;
+    auto fill = [&](uint8_t* dst, uint8_t*) {
+      std::atomic<size_t> next{0};
+      const int nt = std::max(8, std::min(32, (int)std::thread::hardware_concurrency()));
+      std::vector<std::thread> th;
+      for (int k = 0; k < nt; ++k)
+        th.emplace_back([&] {
+          for (size_t i; (i = next.fetch_add(1)) < s.t.size();)
+            std::memcpy(dst + (size_t)s.start[i] * hd_, s.t[i]->data, s.t[i]->nbytes);
+        });
+      for (auto& x : th) x.join();
+    };
+#ifdef __linux__
+    if (ple_use_shared() && shm_.open_or_create(s, paths, false, bytes_, 0, fill)) {
+      data_ = shm_.base + kPleShmHeaderBytes;
+      shared_ = true;
+      return;
+    }
+#else
+    (void)paths;
+#endif
     data_ = alloc_ple_host(bytes_, ple_use_thp(), mapped_);
     const double t0 = hive::mono_ms();
-    std::atomic<size_t> next{0};
-    const int nt = std::max(8, std::min(32, (int)std::thread::hardware_concurrency()));
-    std::vector<std::thread> th;
-    for (int k = 0; k < nt; ++k)
-      th.emplace_back([&] {
-        for (size_t i; (i = next.fetch_add(1)) < s.t.size();)
-          std::memcpy(data_ + (size_t)s.start[i] * hd_, s.t[i]->data, s.t[i]->nbytes);
-      });
-    for (auto& x : th) x.join();
+    fill(data_, nullptr);
     fprintf(stderr, "[qwen] PLE table in RAM: %lld rows × %d B · %.1f GiB %s in %.1f s\n", (long long)rows_, hd_, bytes_ / 1073741824.0,
             mapped_ ? "THP" : "pinned", (hive::mono_ms() - t0) / 1000);
   }
-  ~PleRam() override { free_ple_host(data_, bytes_, mapped_); }
+  ~PleRam() override { if (!shared_) free_ple_host(data_, bytes_, mapped_); }
   void gather(const int64_t* rows, int n, uint8_t* dst) override {
     auto run = [&](int a, int b) {
       for (int i = a; i < b; ++i)
@@ -176,6 +374,10 @@ class PleRam final : public PleTable {
   size_t bytes_ = 0;
   uint8_t* data_ = nullptr;
   bool mapped_ = false;
+  bool shared_ = false;
+#ifdef __linux__
+  PleSharedMapping shm_;
+#endif
   PlePool pool_{std::min(16, std::max(4, (int)std::thread::hardware_concurrency() / 2))};
 };
 
@@ -184,31 +386,46 @@ class PleRam final : public PleTable {
 //   hd-byte slot (ple_dequant_nvfp4 reads them there)
 class PleRamNv final : public PleTable {
  public:
-  explicit PleRamNv(const Shards& s) : rows_(s.rows), hd_(s.head_dim), nv_data_(s.head_dim / 2), nv_scale_(s.head_dim / 16) {
+  PleRamNv(const Shards& s, const std::vector<std::string>& paths) : rows_(s.rows), hd_(s.head_dim), nv_data_(s.head_dim / 2), nv_scale_(s.head_dim / 16) {
     data_bytes_ = (size_t)rows_ * nv_data_;
     scale_bytes_ = (size_t)rows_ * nv_scale_;
     bytes_ = data_bytes_ + scale_bytes_;
+    auto fill = [&](uint8_t* dp, uint8_t* sp) {
+      std::atomic<size_t> next{0};
+      const int nt = std::max(8, std::min(32, (int)std::thread::hardware_concurrency()));
+      std::vector<std::thread> th;
+      for (int k = 0; k < nt; ++k)
+        th.emplace_back([&] {
+          for (size_t i; (i = next.fetch_add(1)) < s.t.size();) {
+            std::memcpy(dp + (size_t)s.start[i] * nv_data_, s.t[i]->data, s.t[i]->nbytes);
+            std::memcpy(sp + (size_t)s.start[i] * nv_scale_, s.sc[i]->data, s.sc[i]->nbytes);
+          }
+        });
+      for (auto& x : th) x.join();
+    };
+#ifdef __linux__
+    if (ple_use_shared() && shm_.open_or_create(s, paths, true, data_bytes_, scale_bytes_, fill)) {
+      data_ = shm_.base + kPleShmHeaderBytes;
+      scale_ = data_ + data_bytes_;
+      shared_ = true;
+      return;
+    }
+#else
+    (void)paths;
+#endif
     const bool thp = ple_use_thp();
     data_ = alloc_ple_host(data_bytes_, thp, data_mapped_);
     scale_ = alloc_ple_host(scale_bytes_, thp, scale_mapped_);
     const double t0 = hive::mono_ms();
-    std::atomic<size_t> next{0};
-    const int nt = std::max(8, std::min(32, (int)std::thread::hardware_concurrency()));
-    std::vector<std::thread> th;
-    for (int k = 0; k < nt; ++k)
-      th.emplace_back([&] {
-        for (size_t i; (i = next.fetch_add(1)) < s.t.size();) {
-          std::memcpy(data_ + (size_t)s.start[i] * nv_data_, s.t[i]->data, s.t[i]->nbytes);
-          std::memcpy(scale_ + (size_t)s.start[i] * nv_scale_, s.sc[i]->data, s.sc[i]->nbytes);
-        }
-      });
-    for (auto& x : th) x.join();
+    fill(data_, scale_);
     fprintf(stderr, "[qwen] PLE table in RAM (NVFP4): %lld rows × %d · %.1f GiB %s in %.1f s\n", (long long)rows_, hd_, bytes_ / 1073741824.0,
             (data_mapped_ && scale_mapped_) ? "THP" : "pinned", (hive::mono_ms() - t0) / 1000);
   }
   ~PleRamNv() override {
-    free_ple_host(data_, data_bytes_, data_mapped_);
-    free_ple_host(scale_, scale_bytes_, scale_mapped_);
+    if (!shared_) {
+      free_ple_host(data_, data_bytes_, data_mapped_);
+      free_ple_host(scale_, scale_bytes_, scale_mapped_);
+    }
   }
   void gather(const int64_t* rows, int n, uint8_t* dst) override {
     auto run = [&](int a, int b) {
@@ -234,6 +451,10 @@ class PleRamNv final : public PleTable {
   uint8_t* data_ = nullptr;
   uint8_t* scale_ = nullptr;
   bool data_mapped_ = false, scale_mapped_ = false;
+  bool shared_ = false;
+#ifdef __linux__
+  PleSharedMapping shm_;
+#endif
   PlePool pool_{std::min(16, std::max(4, (int)std::thread::hardware_concurrency() / 2))};
 };
 
@@ -490,17 +711,17 @@ std::unique_ptr<PleTable> ple_open(Checkpoint& ck, const std::string& prefix, Pl
   for (size_t i = 0; i + 1 < s.t.size(); ++i) HIVE_CHECK(s.t[i]->shape[0] == s.t[0]->shape[0], "PLE: shards of unequal size (only the last may be shorter)");
   HIVE_CHECK(top <= s.rows, "PLE: hash range exceeds the table rows");
   hash.rows = s.rows;
-  const char* mode = getenv("HIVE_QWEN_PLE");
-  const bool ssd = mode && (std::string(mode) == "ssd" || std::string(mode) == "1");
-  if (nv) {   // the NVFP4 table's data and scales sit in two tensors per shard over several files: the SSD reader does not handle that yet
-    if (ssd) fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_PLE=ssd: the NVFP4 n-gram table is read into RAM (26.8 GiB (28.8 GB)) — SSD mode reads FP8 tables only\n");
-    return std::make_unique<PleRamNv>(s);
-  }
-  if (!ssd) return std::make_unique<PleRam>(s);
   std::vector<std::string> paths;
   paths.reserve(s.t.size());
   for (size_t i = 0; i < s.t.size(); ++i)
     paths.push_back(ck.shard_for(e + "ngram_embedding.shard_" + std::to_string(i) + ".weight").path());
+  const char* mode = getenv("HIVE_QWEN_PLE");
+  const bool ssd = mode && (std::string(mode) == "ssd" || std::string(mode) == "1");
+  if (nv) {   // the NVFP4 table's data and scales sit in two tensors per shard over several files: the SSD reader does not handle that yet
+    if (ssd) fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_PLE=ssd: the NVFP4 n-gram table is read into RAM (26.8 GiB (28.8 GB)) — SSD mode reads FP8 tables only\n");
+    return std::make_unique<PleRamNv>(s, paths);
+  }
+  if (!ssd) return std::make_unique<PleRam>(s, paths);
   const char* cm = getenv("HIVE_QWEN_PLE_SSD_CACHE_MB");
   const char* th = getenv("HIVE_QWEN_PLE_SSD_THREADS");
   const size_t cache = (size_t)((cm && *cm ? std::max(0.0, atof(cm)) : 2048.0) * 1048576.0);

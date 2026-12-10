@@ -153,6 +153,8 @@ class QwenEngine {
   // Drafts for S sequences at once (S ≤ kDraftRows): the k-step MTP chain runs with S rows (one per sequence); drafts / conf [S · k],
   //   n_out[s] = drafts made for sequence s (0 when it has no hidden state). Same results as S calls of mtp_draft.
   void mtp_draft_batch(QwenSeq* const* seqs, const int32_t* toks, int S, int k, int32_t* drafts, float* conf, int* n_out);
+  void mtp_draft_batch_sampled(QwenSeq* const* seqs, const int32_t* toks, const Df2SampleSpec* specs, int S, int k,
+                               int32_t* drafts, float* conf, int32_t* q_ids_out, float* q_probs_out, int* n_out);
   void verify(QwenSeq& s, const int32_t* ids, int M, float* logits_host) { QwenSeq* sp[1] = {&s}; verify_batch(sp, &M, 1, ids, logits_host); }
   void rollback(QwenSeq& s, int n_keep) {
     HIVE_CHECK(vparts_.size() == 1 && vparts_[0].s == &s, "qwen rollback without a matching verify");
@@ -280,9 +282,16 @@ class QwenEngine {
   uint64_t yields_ = 0;               // yield_exit calls: forward() re-checks pf_dev_ against the cache after a boundary that yielded
   std::vector<EmbedOverride> emb_over_;
   int64_t emb_base_ = 0;
-  // work buffers (rows ≤ max_chunk)
-  DevBuf h_, x_, y_, hn_, dl_, hs_, hu_, proj_, q_, iq_, idx_, attn_out_, gdn_out_, mlp_out_f32_, shared_out_, sh_gu_, sh_y_, router_, rids_, rw_;
+  // work buffers (rows ≤ max_chunk; large prefill buffers use GrowBuf under HIVE_QWEN_SCRATCH_VMM so decode keeps only kDecRows mapped at fixed VA)
+  GrowBuf h_, hn_, hu_, proj_, q_, idx_, attn_out_, gdn_out_, mlp_out_f32_;
+  DevBuf x_, y_, dl_, hs_, iq_, shared_out_, sh_gu_, sh_y_, router_, rids_, rw_;
   DevBuf ws_, logits_dev_, xfin_, gemv_ws_;
+  bool scratch_vmm_ = false;
+  int prefill_depth_ = 0;
+  size_t scratch_base_bytes_ = 0, scratch_max_bytes_ = 0, pf_ws_bytes_ = 0;
+  size_t scratch_mapped_bytes() const;
+  void scratch_ensure(int rows, bool need_pf_ws);
+  void scratch_trim();
   std::vector<int32_t> mask_host_;
   DevBuf mask_ids_;
   float* mask_flags_ = nullptr;       // mapped pinned [64]: per-row shift
@@ -325,7 +334,7 @@ class QwenEngine {
   bool device_route_ = true, dr_now_ = false, fn_moe_ = true, fuse_ = true;
   bool fn_pf_ = false, pf_dev_ = false;   // FN grouped prefill MoE (HIVE_QWEN_FN_PREFILL) · this forward is a prefill with every expert resident
   int pf_rows_ = 0;                       // its sub-chunk (HIVE_QWEN_MOE_PF_ROWS)
-  DevBuf pf_ws_;
+  GrowBuf pf_ws_;
   int qsa_split_ = 0;
   DevBuf qsa_split_ws_;
   DevBuf qrows_dev_;
@@ -412,15 +421,16 @@ class QwenEngine {
   void release_parts(int keep);
   std::vector<DevBuf> snap_state_, snap_conv_, snap_ple_;   // [(part · kmax + row) · n_lin + li] · ple [part · kmax + row]
   float** snap_ptr_pin_ = nullptr;    // [part][n_lin][conv 8 | state 8], then [part][ple 8]
-  DevBuf fh_;                          // [rows, hc·hidden] final hidden streams of the last forward (MTP inputs)
+  GrowBuf fh_;                          // [rows, hc·hidden] final hidden streams of the last forward (MTP inputs)
   // MTP work
-  DevBuf mtp_emb_, mtp_en_, mtp_h_, mtp_hn_, mtp_fc_, mtp_hout_, mtp_ids_d_, mtp_conf_d_, one_f_, draft_rows_, draft_idx_;
+  GrowBuf mtp_hn_, mtp_h_;
+  DevBuf mtp_emb_, mtp_en_, mtp_fc_, mtp_hout_, mtp_ids_d_, mtp_conf_d_, one_f_, draft_rows_, draft_idx_;
   const QwenSeq* chain_seq_ = nullptr;     // mtp_draft: the sequence, entry and steps done of the last single-sequence chain (continuation)
   int64_t chain_pos_ = -1;
   int chain_n_ = 0;
   bool chain_sd_ = false;
   DevBuf mtpb_h_, mtpb_ids_d_, mtpb_conf_d_;   // batched drafts: hidden rows [3][S][HC] (input, ping, pong), ids / conf [step][S]
-  void mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int32_t* toks, const int64_t* pos, const bf16* h_in, bf16* h_out);
+  void mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int32_t* toks, const int64_t* pos, const bf16* h_in, bf16* h_out, bool sampled = false);
   DevBuf draft_q_, draft_s_, draft_lg_, draft_part_;   // 8-bit draft head (HIVE_QWEN_DRAFT_FP8), its bf16 logits, fn_draft_pick partials
   DevBuf mtp_sd_params_d_, mtp_sd_tval_, mtp_sd_tidx_, mtp_sd_cand_, mtp_sd_conf_d_, mtp_sd_qids_d_, mtp_sd_qprobs_d_;
   Df2StepParams* mtp_sd_params_pin_ = nullptr;

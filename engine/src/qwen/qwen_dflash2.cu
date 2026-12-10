@@ -720,7 +720,15 @@ __global__ void selector_kernel(const bf16* hidden, const bf16* pred, const bf16
 __global__ void sample_t1_sparse_kernel(const float* logits, const int32_t* candidates, const int32_t* vocab_map, int vocab_stride,
                                         const Df2StepParams* sample_params, int32_t* id_out, float* conf_out,
                                         int32_t* q_ids_out, float* q_probs_out, int u_idx) {
-  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  if (threadIdx.x != 0) return;
+  const int row = blockIdx.x;
+  logits += (size_t)row * vocab_stride;
+  candidates += (size_t)row * 16;
+  const Df2StepParams* sp = sample_params ? sample_params + row : nullptr;
+  id_out += row;
+  conf_out += row;
+  if (q_ids_out) q_ids_out += (size_t)row * 16;
+  if (q_probs_out) q_probs_out += (size_t)row * 16;
   float scores[16], w[16];
   int cid[16], order[16];
   float mx = -INFINITY;
@@ -731,7 +739,7 @@ __global__ void sample_t1_sparse_kernel(const float* logits, const int32_t* cand
     if (scores[j] > mx) mx = scores[j];
     order[j] = j;
   }
-  const float it = sample_params && sample_params->inv_temp > 0.f ? sample_params->inv_temp : 0.f;
+  const float it = sp && sp->inv_temp > 0.f ? sp->inv_temp : 0.f;
   if (it <= 0.f) {
     int best = 0;
     for (int j = 1; j < 16; ++j) {
@@ -761,15 +769,15 @@ __global__ void sample_t1_sparse_kernel(const float* logits, const int32_t* cand
     order[j] = key;
   }
   int keep = 16;
-  if (sample_params->top_k > 0 && sample_params->top_k < keep) keep = sample_params->top_k;
-  if (sample_params->min_p > 0.f) {
-    const float thr = w[order[0]] * sample_params->min_p;
+  if (sp->top_k > 0 && sp->top_k < keep) keep = sp->top_k;
+  if (sp->min_p > 0.f) {
+    const float thr = w[order[0]] * sp->min_p;
     int k2 = 0;
     while (k2 < keep && w[order[k2]] >= thr) ++k2;
     keep = k2 > 0 ? k2 : 1;
   }
-  if (sample_params->top_p > 0.f && sample_params->top_p < 1.f && sum_all > 0.f) {
-    const float target = sample_params->top_p * sum_all;
+  if (sp->top_p > 0.f && sp->top_p < 1.f && sum_all > 0.f) {
+    const float target = sp->top_p * sum_all;
     float cum = 0.f;
     int k2 = 0;
     while (k2 < keep) { cum += w[order[k2]]; ++k2; if (cum >= target) break; }
@@ -778,7 +786,7 @@ __global__ void sample_t1_sparse_kernel(const float* logits, const int32_t* cand
   float sum_keep = 0.f;
   for (int j = 0; j < keep; ++j) sum_keep += w[order[j]];
   const float inv_keep = sum_keep > 0.f ? 1.f / sum_keep : 1.f;
-  const float u = sample_params->u[u_idx] * sum_keep;
+  const float u = sp->u[u_idx] * sum_keep;
   float cum = 0.f;
   int picked = order[keep - 1];
   bool found = false;
@@ -967,6 +975,13 @@ void sample_t1_sparse(const float* logits, const int32_t* candidates, const int3
                       const Df2StepParams* sample_params, int32_t* id_out, float* conf_out,
                       int32_t* q_ids_out, float* q_probs_out, cudaStream_t s, int u_idx) {
   sample_t1_sparse_kernel<<<1, 1, 0, s>>>(logits, candidates, vocab_map, vocab_stride, sample_params, id_out, conf_out, q_ids_out, q_probs_out, u_idx);
+  CUDA_CHECK(cudaGetLastError());
+}
+void sample_t1_sparse_batch(const float* logits, const int32_t* candidates, const int32_t* vocab_map, int rows, int vocab_stride,
+                            const Df2StepParams* sample_params, int32_t* ids_out, float* conf_out,
+                            int32_t* q_ids_out, float* q_probs_out, cudaStream_t s, int u_idx) {
+  if (rows <= 0) return;
+  sample_t1_sparse_kernel<<<rows, 1, 0, s>>>(logits, candidates, vocab_map, vocab_stride, sample_params, ids_out, conf_out, q_ids_out, q_probs_out, u_idx);
   CUDA_CHECK(cudaGetLastError());
 }
 void raw_confidence(const float* logits, const int32_t* ids, int rows, int vocab, float* out, cudaStream_t s) {

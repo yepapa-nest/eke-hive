@@ -74,6 +74,8 @@
 #include "hive/socket_writer.h"
 #include "hive/presence.h"
 #include "hive/token_mask.h"
+#include "hive/json_mask.h"
+#include "hive/suffix_draft.h"
 #include "hive/tool_mask.h"
 #include "hive/vram_limit.h"
 #include "nlohmann/json.hpp"
@@ -171,6 +173,12 @@ template <class R, class S, class F> concept RtHasDraftBatch =
     requires(R& r, std::vector<S*>& v, std::vector<int32_t>& t, std::vector<std::vector<int32_t>>& d, std::vector<std::vector<float>>& c, F* f) {
       r.mtp_draft_batch(v, t, d, c, f);
     };
+template <class R, class S, class F> concept RtHasDraftBatchSampled =
+    requires(R& r, std::vector<S*>& v, std::vector<int32_t>& t, const std::vector<typename R::DraftSampling>& sd,
+             std::vector<std::vector<int32_t>>& d, std::vector<std::vector<float>>& c,
+             std::vector<std::vector<hive::spec::Dist>>& qd, F* f) {
+      r.mtp_draft_batch_sampled(v, t, sd, d, c, qd, f);
+    };
 // HIVE_MTP_SAMPLE_DRAFTS: a runtime whose mtp_draft takes the sampling rule and returns the draft distributions (DeepSeek); the other families draft greedily.
 template <class R, class S, class F> concept RtHasSampledDraft =
     requires(R& r, S& q, std::vector<int32_t>& d, std::vector<float>& c, F* f, const typename R::DraftSampling* sd, std::vector<hive::spec::Dist>* qd) {
@@ -264,6 +272,20 @@ template <class R, class S> bool rt_kv_reclaimable(const R& r, const S& q) { if 
 template <class R, class S, class F>
 void rt_draft_batch(R& r, std::vector<S*>& v, std::vector<int32_t>& t, std::vector<std::vector<int32_t>>& d, std::vector<std::vector<float>>& c, F* f) {
   if constexpr (RtHasDraftBatch<R, S, F>) r.mtp_draft_batch(v, t, d, c, f);
+}
+template <class R, class S, class F>
+void rt_draft_batch_sampled(R& r, std::vector<S*>& v, std::vector<int32_t>& t,
+                            const std::vector<float>& temps, const std::vector<float>& top_ps,
+                            const std::vector<int>& top_ks, const std::vector<float>& min_ps,
+                            const std::vector<std::mt19937_64*>& rngs,
+                            std::vector<std::vector<int32_t>>& d, std::vector<std::vector<float>>& c,
+                            std::vector<std::vector<hive::spec::Dist>>& qd, F* f) {
+  if constexpr (RtHasDraftBatchSampled<R, S, F>) {
+    using DS = typename R::DraftSampling;
+    std::vector<DS> sd(v.size());
+    for (size_t j = 0; j < v.size(); ++j) sd[j] = DS{temps[j], top_ps[j], top_ks[j], min_ps[j], rngs[j]};
+    r.mtp_draft_batch_sampled(v, t, sd, d, c, qd, f);
+  }
 }
 // Runtime dynamic VRAM budget control (Qwen4 FP8 VMM): resizes expert cache and tracks process-owned VRAM across co-resident GPU workloads.
 template <class R, class S> concept RtHasVramResize = requires(R& r, const S& q, std::function<size_t()> fn, std::string* why) {
@@ -2004,6 +2026,7 @@ int main(int argc, char** argv) {
     bool dev_masked = false;
     long mask_host = 0;   // tokens sampled through the host mask (observability)
     hive::toolmask::State tool;   // allowed tool names (request "tool_mask", hive/tool_mask.h): constrains the tool-name span of a DSML block
+    hive::jsonmask::State jmask;  // JSON / JSON-Schema constraint (request "json_mask", hive/json_mask.h): active outside thinking blocks
     hive::presence::State pres;   // presence_penalty (hive/presence.h): applied at every row this request samples
     long mtp_steps = 0, mtp_drafted = 0, mtp_accepted = 0;
     std::vector<int32_t> stop_ids;
@@ -2103,6 +2126,7 @@ int main(int argc, char** argv) {
                  {"mtp_steps", A.mtp_steps}, {"mtp_drafted", A.mtp_drafted}, {"mtp_accepted", A.mtp_accepted}, {"restore_ms", A.restore_ms}};
     if (A.mstate.on) done["token_mask"] = true;   // only for requests served with the filter (done message shape otherwise unchanged)
     if (A.tool.on) done["tool_mask"] = {{"rows", A.tool.rows}, {"spans", A.tool.spans}, {"left", A.tool.left}};   // only for requests that asked for it
+    if (A.jmask.on) done["json_mask"] = {{"rows", A.jmask.rows}};
     if (A.think_cap > 0) {  // only for requests that received a thinking cap (off = done message shape unchanged)
       done["think_cap"] = A.think_cap;
       done["think_tokens"] = A.think_n;
@@ -2558,6 +2582,46 @@ int main(int argc, char** argv) {
           const int64_t m = im != it->end() && im->is_number_integer() ? im->get<int64_t>() : 0;
           t.mode = m == 1 ? hive::toolmask::Mode::kBlock : m == 2 ? hive::toolmask::Mode::kName : hive::toolmask::Mode::kText;
           t.on = true;
+        }
+      }
+    }
+    {  // JSON / JSON-Schema constrained decoding (hive/json_mask.h): active outside <think>...</think>.
+      const auto it = q.find("json_mask");
+      if (it != q.end() && it->is_object()) {
+        auto vid = [&](const char* k) {
+          const auto v = it->find(k);
+          return v != it->end() && v->is_number_integer() && v->get<int64_t>() >= 0 && v->get<int64_t>() < (int64_t)c.vocab ? (int32_t)v->get<int64_t>() : -1;
+        };
+        const auto vp = it->find("vocab_path");
+        if (vp != it->end() && vp->is_string() && !vp->get<std::string>().empty()) {
+          auto vocab = hive::jsonmask::Vocab::load_file(vp->get<std::string>(), (int32_t)c.vocab);
+          if (vocab) {
+            hive::jsonmask::Schema sc;
+            if (const auto rm = it->find("root_mask"); rm != it->end() && rm->is_number_integer())
+              sc.root_mask = (uint8_t)std::clamp<int64_t>(rm->get<int64_t>(), 1, 0x7F);
+            if (const auto sp = it->find("strict_props"); sp != it->end() && sp->is_boolean())
+              sc.strict_props = sp->get<bool>();
+            if (const auto rq = it->find("required"); rq != it->end() && rq->is_array()) {
+              for (const auto& x : *rq) if (x.is_string()) sc.required.push_back(x.get<std::string>());
+            }
+            if (const auto pt = it->find("prop_types"); pt != it->end() && pt->is_object()) {
+              for (auto kv = pt->begin(); kv != pt->end(); ++kv) {
+                if (kv.value().is_number_integer())
+                  sc.prop_types[kv.key()] = (uint8_t)std::clamp<int64_t>(kv.value().get<int64_t>(), 1, 0x7F);
+              }
+            }
+            std::vector<int32_t> eos;
+            if (const auto ei = it->find("eos_ids"); ei != it->end() && ei->is_array()) {
+              for (const auto& x : *ei)
+                if (x.is_number_integer() && x.get<int64_t>() >= 0 && x.get<int64_t>() < (int64_t)c.vocab)
+                  eos.push_back((int32_t)x.get<int64_t>());
+            }
+            if (eos.empty()) eos = A->stop_ids;
+            const int32_t te = vid("think_end"), ts = vid("think_start");
+            const auto io = it->find("in_think");
+            const bool in_th = te >= 0 && io != it->end() && io->is_boolean() && io->get<bool>();
+            A->jmask.init(std::move(vocab), sc, std::move(eos), ts, te, in_th);
+          }
         }
       }
     }
@@ -3693,6 +3757,7 @@ int main(int argc, char** argv) {
     ++A.n;
     A.mstate.feed(tok);
     A.tool.feed(tok);
+    A.jmask.feed(tok);
     A.pres.feed(tok, (int)c.vocab);
     if (A.think_cap > 0) {  // thinking cap: count tokens in the thinking span (closed by </think>, reopened by <think>)
       if (A.in_think) { if (tok == A.think_end) A.in_think = false; else ++A.think_n; }
@@ -3735,6 +3800,7 @@ int main(int argc, char** argv) {
       int32_t tok;
       if (A->pending_tok >= 0) tok = A->pending_tok;   // (speculative verification sampled it from its masked row)
       else if (A->tool.in_span() && !A->logits.empty()) tok = A->tool.sample(A->logits.data(), (int)A->logits.size(), A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
+      else if (A->jmask.active() && !A->logits.empty()) tok = A->jmask.sample(A->logits.data(), (int)A->logits.size(), A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
       else if (A->mstate.row() != 0.f && !A->dev_masked && !A->logits.empty()) {   // a row the device did not mask (after a prefill): the host masks it
         //   (row(): the unconditional list's shift — 0 inside a foreign passage, e.g. an answer that begins in one; the context lists
         //   need Korean text before them, so the first row of an answer has none)
@@ -3826,14 +3892,20 @@ int main(int argc, char** argv) {
       const double td = now_ms();
       std::vector<int32_t> drafts; std::vector<float> conf;
       ForwardStats dst{};
-      const bool want_sd = sample_drafts_on() && A.temperature > 0.f && !A.pres.active() && !A.tool.on;   // (a constrained row samples from its own distribution — the greedy rule stays)
+      const bool want_sd = sample_drafts_on() && A.temperature > 0.f && !A.pres.active() && !A.tool.on && !A.jmask.active();   // (a constrained row samples from its own distribution — the greedy rule stays)
       std::vector<hive::spec::Dist> qd;   // the distribution each draft was drawn from (empty = greedy drafts)
+      // Hybrid exact suffix drafter (hive/suffix_draft.h, greedy only): on code edits / structured repetition, propose continuations in ~10 us on CPU and skip the GPU MTP forward.
+      bool suffix_hit = false;
+      if (hive::suffix::enabled() && A.temperature <= 0.f && !A.pres.active()) {
+        const int smax = std::min(rt.mtp_block(), mtp_max);
+        if (hive::suffix::draft(A.S->tokens, tok, smax, drafts, conf) > 0) suffix_hit = true;
+      }
       // Staged draft chain (runtimes with mtp_draft_stage, HIVE_MTP_DRAFT_STAGE = drafts of the first stage · unset / 0 = the whole chain at
       //   once; config/qwen4.env: 2): the gate verified one or two drafts on four steps out of five (Qwen4 production trace 2026-12-04, 20,027 steps: k = 1 28 %,
       //   2 53 %, 3 17 %, 4 1.5 %) while every step paid the whole chain (0.27 ms per draft). The chain goes on one draft at a time only while
       //   the gate would verify every draft made so far (mtp_gate.h wants_more). The same draft tokens and the same verify rule: the output
       //   distribution is unchanged, greedy output bit for bit.
-      bool staged = false;
+      bool staged = suffix_hit;
       if constexpr (RtHasDraftStage<std::remove_reference_t<decltype(rt)>, Seq, ForwardStats>) {
         static const int stage0 = [] { const char* v = getenv("HIVE_MTP_DRAFT_STAGE"); return v && *v ? atoi(v) : 0; }();
         // High-confidence conditional tail extension (HIVE_MTP_EXTEND_FROM, default 4; HIVE_MTP_EXTEND_CONF probability, default 0.90):
@@ -3847,7 +3919,7 @@ int main(int argc, char** argv) {
         }();
         const int top = std::min(rt.mtp_block(), mtp_max);
         const bool can_stage = !want_sd || RtHasDraftStageSd<std::remove_reference_t<decltype(rt)>, Seq, ForwardStats>;
-        if (mtp_gate2 && can_stage && stage0 > 0 && stage0 < top) {
+        if (!suffix_hit && mtp_gate2 && can_stage && stage0 > 0 && stage0 < top) {
           int n = rt_mtp_draft_stage_sd(rt, seq, tok, 0, stage0, drafts, conf, &dst,
                                         want_sd, A.temperature, A.top_p, A.top_k, A.min_p, A.rng, qd);
           if (n > 0) {
@@ -3871,8 +3943,10 @@ int main(int argc, char** argv) {
       const double tv = now_ms();
       sh_draft += tv - td;
       draft_routed += dst.n_routed; draft_hit += dst.n_hit; draft_cpu += dst.n_cpu; draft_dma_rows += dst.n_dma_rows; draft_ms += tv - td;
-      ema(ema_draft_ms, tv - td);
-      if (mtp_gate2) gate2.observe_draft(tv - td);
+      if (!suffix_hit) {
+        ema(ema_draft_ms, tv - td);
+        if (mtp_gate2) gate2.observe_draft(tv - td);
+      }
       // choose k by expected value
       int k = 0;
       double g2_e = 0, g2_ms = 0;
@@ -3920,7 +3994,7 @@ int main(int argc, char** argv) {
           lazy_rows = lazy_on && cands_decide && A.pres.pp == 0.f;
           if (lazy_rows) rt_set_verify_mode(rt, false, A.temperature > 0.f);
         }
-        if (!lazy_rows) rt_set_verify_logits(rt, A.temperature > 0.f || A.pres.active() || A.tool.on);   // presence penalty and the tool-name constraint need the full row even when greedy (2026-10-31 review)
+        if (!lazy_rows) rt_set_verify_logits(rt, A.temperature > 0.f || A.pres.active() || A.tool.on || A.jmask.on);   // presence penalty and grammar constraints need the full row even when greedy (2026-10-31 review)
         if (A.mstate.on) {
           std::vector<float> mf; hive::tmask::verify_flags(A.mstate, ids.data(), (int)ids.size(), mf); rt_set_row_mask(rt, mf);
           if (A.mstate.cls) { std::vector<float> mc[hive::tmask::kCtxLists]; hive::tmask::verify_flags_ctx(A.mstate, ids.data(), (int)ids.size(), mc); rt_set_row_mask_ctx(rt, mc); }
@@ -3942,6 +4016,10 @@ int main(int argc, char** argv) {
             if (!rp && lazy_rows) rp = rt_verify_row(rt, i);   // rows on demand: this row only
             if (rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           }
+          if (A.jmask.active()) {
+            if (!rp && lazy_rows) rp = rt_verify_row(rt, i);
+            if (rp) return A.jmask.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+          }
           snapshot_cands(rt, i, rc);
           if (A.pres.active()) {   // presence_penalty: the drafts accepted before this row were emitted, so they count
             return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
@@ -3955,7 +4033,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < k; ++i) {
           int32_t t;
           ++n_cmp;
-          if (sd) {
+          if (sd && !A.jmask.active()) {
             snapshot_cands(rt, i, rc);
             const float* rowp = vrows.empty() ? nullptr : vrows.data() + (size_t)i * V;
             if (!rowp && (!rc.valid || A.top_k <= 0 || A.top_k > (int)rc.idx.size())) rowp = rt_verify_row(rt, i);
@@ -3975,7 +4053,7 @@ int main(int argc, char** argv) {
         if (mtp_gate2) {  // verify step cost = forward_verify + row samples + rollback (regular step T(1) is forward_batch only — its sample is one row at the start of the next step)
           const double tvr = now_ms() - tv;
           if (!mtp_gate3 || (rt.graph_captures() == cap_v && rt_warmup_samples(rt) == warm_v)) gate2.observe_step(k + 1, tvr);  // HIVE_MTP_GATE3: drop samples that included a capture
-          gate2.observe_accept(A.temperature > 0.f, conf.data(), n_cmp, n_keep - 1);
+          if (!suffix_hit) gate2.observe_accept(A.temperature > 0.f, conf.data(), n_cmp, n_keep - 1);
           A.g2.on_spec(g2_e, g2_ms, tv - td, gate2.cost(1));
           if (trace_mtp) fprintf(stderr, "[mtp] gate2 k %d · expect %.2f tok / %.1f ms (T1 %.1f) · got %d tok / %.1f ms · net %.1f ms\n", k, g2_e, g2_ms, gate2.cost(1), n_keep, tvr, A.g2.net);
         }
@@ -4052,16 +4130,43 @@ int main(int argc, char** argv) {
         std::vector<int32_t> tv2;
         std::vector<int> at;
         for (int s = 0; s < S; ++s) {
-          Seq& q = *stepping[s]->S->seq;
+          Active& As = *stepping[s];
+          Seq& q = *As.S->seq;
           if (!q.mtp_hidden_valid) continue;  // no hidden state -> one row without drafts
+          if (hive::suffix::enabled() && As.temperature <= 0.f && !As.pres.active()) {
+            if (hive::suffix::draft(As.S->tokens, step_ids[s], std::min(rt.mtp_block(), mtp_max), bdr[s], bcf[s]) > 0) continue;
+          }
           qv.push_back(&q); tv2.push_back(step_ids[s]); at.push_back(s);
         }
         if (!qv.empty()) {
           std::vector<std::vector<int32_t>> dv;
           std::vector<std::vector<float>> cv;
           ForwardStats dst{};
-          rt_draft_batch(rt, qv, tv2, dv, cv, &dst);
-          for (size_t j = 0; j < at.size(); ++j) { bdr[at[j]] = std::move(dv[j]); bcf[at[j]] = std::move(cv[j]); }
+          bool any_want_sd = false;
+          if constexpr (RtHasDraftBatchSampled<std::remove_reference_t<decltype(rt)>, Seq, ForwardStats>) {
+            for (int idx : at) {
+              Active& As = *stepping[idx];
+              if (sample_drafts_on() && As.temperature > 0.f && !As.pres.active() && !As.tool.on && !As.jmask.active()) any_want_sd = true;
+            }
+          }
+          if (any_want_sd) {
+            std::vector<float> s_temp(qv.size(), 0.f), s_tp(qv.size(), 1.f), s_mp(qv.size(), 0.f);
+            std::vector<int> s_tk(qv.size(), 0);
+            std::vector<std::mt19937_64*> s_rng(qv.size(), nullptr);
+            std::vector<std::vector<hive::spec::Dist>> qdv;
+            for (size_t j = 0; j < at.size(); ++j) {
+              Active& As = *stepping[at[j]];
+              const bool want_sd = sample_drafts_on() && As.temperature > 0.f && !As.pres.active() && !As.tool.on && !As.jmask.active();
+              if (want_sd) { s_temp[j] = As.temperature; s_tp[j] = As.top_p; s_tk[j] = As.top_k; s_mp[j] = As.min_p; s_rng[j] = &As.rng; }
+            }
+            rt_draft_batch_sampled(rt, qv, tv2, s_temp, s_tp, s_tk, s_mp, s_rng, dv, cv, qdv, &dst);
+            for (size_t j = 0; j < at.size(); ++j) {
+              bdr[at[j]] = std::move(dv[j]); bcf[at[j]] = std::move(cv[j]); bqd[at[j]] = std::move(qdv[j]);
+            }
+          } else {
+            rt_draft_batch(rt, qv, tv2, dv, cv, &dst);
+            for (size_t j = 0; j < at.size(); ++j) { bdr[at[j]] = std::move(dv[j]); bcf[at[j]] = std::move(cv[j]); }
+          }
           draft_routed += dst.n_routed; draft_hit += dst.n_hit; draft_cpu += dst.n_cpu; draft_dma_rows += dst.n_dma_rows;
           n_drafts_made += (int)qv.size();
         }
@@ -4071,7 +4176,7 @@ int main(int argc, char** argv) {
         if (!q.mtp_hidden_valid) continue;  // no hidden state -> one row without drafts
         ForwardStats dst{};
         Active& As = *stepping[s];
-        const bool want_sd = sample_drafts_on() && As.temperature > 0.f && !As.pres.active() && !As.tool.on;
+        const bool want_sd = sample_drafts_on() && As.temperature > 0.f && !As.pres.active() && !As.tool.on && !As.jmask.active();
         rt_mtp_draft(rt, q, step_ids[s], bdr[s], bcf[s], &dst, want_sd, As.temperature, As.top_p, As.top_k, As.min_p, As.rng, bqd[s]);
         draft_routed += dst.n_routed; draft_hit += dst.n_hit; draft_cpu += dst.n_cpu; draft_dma_rows += dst.n_dma_rows;
         ++n_drafts_made;
@@ -4128,7 +4233,7 @@ int main(int argc, char** argv) {
         sh_f0 = now_ms();
         {
           bool any_sampled_v = false;
-          for (Active* X : stepping) any_sampled_v |= X->temperature > 0.f || X->pres.active() || X->tool.on;   // presence penalty and the tool-name constraint read the full row
+          for (Active* X : stepping) any_sampled_v |= X->temperature > 0.f || X->pres.active() || X->tool.on || X->jmask.on;   // presence penalty and grammar constraints read the full row
           rt_set_verify_logits(rt, any_sampled_v);
         }
         if (rt_token_mask(rt)) {   // answer-span token filter: each part's rows from its request's state (the parts' rows are concatenated)
@@ -4155,6 +4260,7 @@ int main(int argc, char** argv) {
             float* rp = brows.empty() ? nullptr : brows.data() + (size_t)r * V;
             const int rv = brows.empty() ? 0 : V;
             if (A.tool.in_span() && rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+            if (A.jmask.active() && rp) return A.jmask.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             snapshot_cands(rt, r, rc);
             if (A.pres.active()) {
               return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
@@ -4166,7 +4272,7 @@ int main(int argc, char** argv) {
           for (int i = 0; i < ch.k[s]; ++i) {  // same acceptance rule as the single path
             int32_t t;
             ++bcmp[s];
-            if (sd) {
+            if (sd && !A.jmask.active()) {
               snapshot_cands(rt, brow0[s] + i, rc);
               const float* rowp = brows.data() + (size_t)(brow0[s] + i) * V;
               const hive::spec::Dist p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
@@ -4228,7 +4334,7 @@ int main(int argc, char** argv) {
       const long cap_b = rt.graph_captures(), eag_b = rt.graph_eager_runs();  // HIVE_MTP_GATE3 · HIVE_MTP_BATCH (first uses as well)
       sh_f0 = tb;
       bool any_sampled_d = false;
-      for (Active* X : stepping) any_sampled_d |= X->temperature > 0.f || X->pres.active() || X->tool.on;   // presence penalty and the tool-name constraint read the full row
+      for (Active* X : stepping) any_sampled_d |= X->temperature > 0.f || X->pres.active() || X->tool.on || X->jmask.on;   // presence penalty and grammar constraints read the full row
       // greedy batch: no rows × vocab copy (16 rows = 16 MB per step) — the device candidates carry the argmax. Only where the runtime has
       //   candidates (n_cands > 0): otherwise sample_cands falls back to the full rows, which must then exist.
       const bool skip_logits = !any_sampled_d && !fake_head && rt.n_cands() > 0;

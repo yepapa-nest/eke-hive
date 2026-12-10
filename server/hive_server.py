@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 from contextlib import aclosing, suppress
 import hashlib
 import hmac
@@ -24,7 +25,9 @@ import math
 import os
 import re
 import socket
+import struct
 import sys
+import tempfile
 import time
 import threading
 import uuid
@@ -586,6 +589,173 @@ def think_open_at_end(ids: list, t_start) -> bool:
         if TOK.decode([ids[k]]).strip():
             return False
     return False
+
+
+# Native response_format (json_object / json_schema) constrained decoding (hive/json_mask.h):
+#   Builds a compact binary vocabulary table once on demand (HVOC v1) and passes the parsed schema + thinking
+#   boundary tokens to the daemon. Thinking spans stay 100% unconstrained; JSON grammar activates after </think>.
+_JSON_VOCAB_LOCK = threading.Lock()
+_JSON_VOCAB_CACHE = None  # (TOK, vocab_size, path)
+_JSON_TYPE_MASKS = {
+    "object": 1 << 0,
+    "array": 1 << 1,
+    "string": 1 << 2,
+    "number": 1 << 3,
+    "integer": 1 << 4,
+    "boolean": 1 << 5,
+    "null": 1 << 6,
+}
+
+
+def _gpt2_unicode_to_bytes() -> dict:
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("\xa1"), ord("\xac") + 1)) + list(range(ord("\xae"), ord("\xff") + 1))
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def _ensure_json_vocab_file() -> str | None:
+    global _JSON_VOCAB_CACHE
+    if TOK is None or not hasattr(TOK, "get_vocab"):
+        return None
+    with _JSON_VOCAB_LOCK:
+        if _JSON_VOCAB_CACHE is not None and _JSON_VOCAB_CACHE[0] is TOK and os.path.exists(_JSON_VOCAB_CACHE[2]):
+            return _JSON_VOCAB_CACHE[2]
+        vocab = TOK.get_vocab()
+        if not vocab:
+            return None
+        max_id = max(vocab.values())
+        vsize = max(max_id + 1, int(getattr(TOK, "vocab_size", 0) or 0))
+        special_ids = set(getattr(TOK, "all_special_ids", None) or ())
+        added = getattr(TOK, "added_tokens_decoder", None) or {}
+        for tid, obj in added.items():
+            if getattr(obj, "special", False):
+                special_ids.add(int(tid))
+        id_to_tok = [None] * vsize
+        for tok_str, tid in vocab.items():
+            if 0 <= tid < vsize:
+                id_to_tok[tid] = tok_str
+        is_byte_level = ("\u0120" in vocab) and ("\u010a" in vocab)
+        u2b = _gpt2_unicode_to_bytes() if is_byte_level else None
+        raw_pieces: list[bytes] = [b""] * vsize
+        fallback_ids: list[int] = []
+        for tid in range(vsize):
+            if tid in special_ids:
+                continue
+            ts = id_to_tok[tid]
+            if not ts:
+                continue
+            if u2b is not None:
+                ok = True
+                buf = bytearray()
+                for ch in ts:
+                    b = u2b.get(ch)
+                    if b is None:
+                        ok = False
+                        break
+                    buf.append(b)
+                if ok:
+                    raw_pieces[tid] = bytes(buf)
+                    continue
+            fallback_ids.append(tid)
+        if fallback_ids:
+            try:
+                decoded = TOK.batch_decode([[tid] for tid in fallback_ids], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                for tid, s in zip(fallback_ids, decoded):
+                    raw_pieces[tid] = s.encode("utf-8", errors="ignore")
+            except Exception:  # noqa: BLE001
+                for tid in fallback_ids:
+                    try:
+                        raw_pieces[tid] = TOK.decode([tid], skip_special_tokens=False).encode("utf-8", errors="ignore")
+                    except Exception:  # noqa: BLE001
+                        raw_pieces[tid] = b""
+        path = os.path.join(tempfile.gettempdir(), f"hive_json_vocab_{os.getpid()}.bin")
+        tmp_path = path + ".tmp"
+        special_arr = bytearray(1 if i in special_ids else 0 for i in range(vsize))
+        offs = bytearray()
+        payload = bytearray()
+        cur = 0
+        offs.extend(struct.pack("<I", 0))
+        for p in raw_pieces:
+            payload.extend(p)
+            cur += len(p)
+            offs.extend(struct.pack("<I", cur))
+        with open(tmp_path, "wb") as f:
+            f.write(b"HVOC")
+            f.write(struct.pack("<II", 1, vsize))
+            f.write(special_arr)
+            f.write(offs)
+            f.write(payload)
+        os.replace(tmp_path, path)
+        atexit.register(lambda p=path: os.path.exists(p) and os.unlink(p))
+        _JSON_VOCAB_CACHE = (TOK, vsize, path)
+        return path
+
+
+def _json_schema_type_mask(tval) -> int:
+    if isinstance(tval, str):
+        return _JSON_TYPE_MASKS.get(tval, 0x7F)
+    if isinstance(tval, list):
+        m = 0
+        for item in tval:
+            if isinstance(item, str):
+                m |= _JSON_TYPE_MASKS.get(item, 0)
+        return m or 0x7F
+    return 0x7F
+
+
+def json_mask_for(body: dict, ids: list, stop_ids: list) -> dict | None:
+    """Build the daemon's 'json_mask' field from OpenAI response_format, or None when inactive."""
+    if os.environ.get("HIVE_JSON_MASK") == "0":
+        return None
+    rf = body.get("response_format")
+    if not isinstance(rf, dict):
+        return None
+    rtype = rf.get("type")
+    if rtype not in ("json_object", "json_schema"):
+        return None
+    vpath = _ensure_json_vocab_file()
+    if not vpath:
+        return None
+    root_mask = _JSON_TYPE_MASKS["object"]
+    strict_props = False
+    required: list[str] = []
+    prop_types: dict[str, int] = {}
+    if rtype == "json_schema":
+        js = rf.get("json_schema") if isinstance(rf.get("json_schema"), dict) else {}
+        sch = js.get("schema") if isinstance(js.get("schema"), dict) else {}
+        if "type" in sch:
+            root_mask = _json_schema_type_mask(sch["type"])
+        props = sch.get("properties")
+        if isinstance(props, dict) and props:
+            for k, v in props.items():
+                if isinstance(k, str):
+                    pm = _json_schema_type_mask(v.get("type")) if isinstance(v, dict) and "type" in v else 0x7F
+                    prop_types[k] = pm
+        req = sch.get("required")
+        if isinstance(req, list):
+            required = [k for k in req if isinstance(k, str)]
+        if sch.get("additionalProperties") is False and prop_types:
+            strict_props = True
+    t_start, t_end = think_token_ids()
+    eos_ids = [int(x) for x in (stop_ids or ()) if isinstance(x, int) and x >= 0]
+    if not eos_ids:
+        return None
+    return {
+        "vocab_path": vpath,
+        "root_mask": root_mask,
+        "strict_props": strict_props,
+        "required": required,
+        "prop_types": prop_types,
+        "eos_ids": eos_ids,
+        **({"think_end": t_end, "in_think": think_open_at_end(ids, t_start)} if t_end is not None else {}),
+        **({"think_start": t_start} if t_start is not None else {}),
+    }
 
 
 # Thinking-cap exit phrase: when the cap is reached, hived forces this phrase's tokens before </think> (hived.cpp Active::think_exit).
@@ -4420,6 +4590,9 @@ async def chat(request: Request):
     tool_mask = tool_mask_for(allowed_names, ids)
     if tool_mask is not None:
         sampling["tool_mask"] = tool_mask
+    json_mask = json_mask_for(body, ids, sampling.get("stop_ids") or [])
+    if json_mask is not None:
+        sampling["json_mask"] = json_mask
     rid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
     if STAGE_STATUS:  # GET /v1/hive/requests/{rid} (stage_status) — the daemon adds its "admitted" line only to requests that ask
@@ -4503,7 +4676,7 @@ async def chat(request: Request):
         kept = gen_cum[k - 1] if k else 0
         new_ids = ids + gen_ids[:k]
         base = {key: v for key, v in sampling.items()
-                if not key.startswith("think_") and key not in ("stages", "history", "prefix_extra", "tool_mask")}
+                if not key.startswith("think_") and key not in ("stages", "history", "prefix_extra", "tool_mask", "json_mask")}
         if "mask_in_think" in base:
             base["mask_in_think"] = False  # the kept text ends after </think>
         if base.get("max_tokens"):

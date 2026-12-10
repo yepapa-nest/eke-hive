@@ -1139,6 +1139,72 @@ void Runtime::mtp_draft_batch(const std::vector<Seq*>& seqs, const std::vector<i
   stats_delta(stats, before);
 }
 
+void Runtime::mtp_draft_batch_sampled(const std::vector<Seq*>& seqs, const std::vector<int32_t>& toks, const std::vector<DraftSampling>& sd,
+                                      std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf,
+                                      std::vector<std::vector<hive::spec::Dist>>& qd, ForwardStats* stats) {
+  const GlmCacheStats before = store_.stats();
+  const int S = (int)seqs.size(), k = eng_->mtp_k();
+  verify_rows_ = 0;
+  drafts.assign(S, {}); conf.assign(S, {}); qd.assign(S, {});
+  std::vector<QwenSeq*> qs(S);
+  std::vector<int32_t> tk(S);
+  std::vector<Df2SampleSpec> specs(S);
+  std::uniform_real_distribution<double> u01(0.0, 1.0);
+  for (int s = 0; s < S; ++s) {
+    qs[s] = seqs[s]; tk[s] = toks[s];
+    specs[s].temperature = sd[s].temperature;
+    specs[s].top_p = sd[s].top_p;
+    specs[s].top_k = sd[s].top_k;
+    specs[s].min_p = sd[s].min_p;
+    for (int i = 0; i < 7; ++i) specs[s].u[i] = sd[s].rng ? (float)u01(*sd[s].rng) : 0.5f;
+  }
+  std::vector<int32_t> d((size_t)S * k);
+  std::vector<float> c((size_t)S * k);
+  std::vector<int32_t> qids((size_t)S * k * 16, -1);
+  std::vector<float> qprobs((size_t)S * k * 16, 0.f);
+  std::vector<int> n(S);
+  eng_->mtp_draft_batch_sampled(qs.data(), tk.data(), specs.data(), S, k, d.data(), c.data(), qids.data(), qprobs.data(), n.data());
+  for (int s = 0; s < S; ++s) {
+    drafts[s].assign(d.begin() + (size_t)s * k, d.begin() + (size_t)s * k + n[s]);
+    conf[s].assign(c.begin() + (size_t)s * k, c.begin() + (size_t)s * k + n[s]);
+    for (float& x : conf[s]) { const float p = std::min(std::max(x, 1e-6f), 1.f - 1e-6f); x = std::log(p / (1.f - p)); }
+    if (sd[s].temperature > 0.f) {
+      qd[s].resize(n[s]);
+      const int V = model_.qm().cfg().vocab;
+      for (int i = 0; i < n[s]; ++i) {
+        hive::spec::Dist& ds_out = qd[s][i];
+        ds_out.dense = false;
+        ds_out.V = V;
+        ds_out.kept.clear();
+        ds_out.kept.reserve(16);
+        ds_out.total = 0.0;
+        float best_p = -1.f;
+        int32_t arg = -1;
+        const size_t base = ((size_t)s * k + i) * 16;
+        for (int j = 0; j < 16; ++j) {
+          const int32_t id = qids[base + j];
+          const float pr = qprobs[base + j];
+          if (id >= 0 && pr > 0.f) {
+            ds_out.kept.push_back({id, pr});
+            ds_out.total += pr;
+            if (pr > best_p) { best_p = pr; arg = id; }
+          }
+        }
+        if (ds_out.kept.empty() && drafts[s][i] >= 0) {
+          ds_out.kept.push_back({drafts[s][i], 1.f});
+          ds_out.total = 1.0;
+          arg = drafts[s][i];
+        }
+        ds_out.argmax = arg;
+        std::sort(ds_out.kept.begin(), ds_out.kept.end(), [](const std::pair<int32_t, float>& a, const std::pair<int32_t, float>& b) {
+          return a.first < b.first;
+        });
+      }
+    }
+  }
+  stats_delta(stats, before);
+}
+
 std::span<float> Runtime::forward_verify_view(Seq& seq, const int32_t* ids, int M, ForwardStats* stats) {
   struct ViewScope {
     bool& flag;

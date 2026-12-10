@@ -113,12 +113,28 @@ def kv_reserve_retry():
         'kv_reserve: idle sessions must be reclaimed before lending expert cache slots'
 
 
+def scratch_vmm_and_batch_sd():
+    # HIVE_QWEN_SCRATCH_VMM: scratch_trim synchronizes stream before trimming; own_vram_bytes includes extra scratch
+    tr = fn(ENG, 'void QwenEngine::scratch_trim(')
+    assert 'CUDA_CHECK(cudaStreamSynchronize(stream_));' in tr, 'scratch_trim must sync stream before unmapping'
+    assert tr.index('cudaStreamSynchronize') < tr.index('.trim('), 'scratch_trim must sync before first trim()'
+    ov = fn(ENG, 'size_t QwenEngine::own_vram_bytes(')
+    assert 'scratch_mapped_bytes()' in ov, 'own_vram_bytes must account for dynamic scratch VMM growth'
+    # mtp_draft_batch_sampled: graph key must not embed a sequence pointer
+    bs = fn(MTP, 'void QwenEngine::mtp_draft_batch_sampled(')
+    bkey = bs[bs.index('const std::string key ='):]
+    bkey = bkey[:bkey.index(';')]
+    assert '"mtpbs"' in bkey and 'uintptr_t' not in bkey and 'h_last' not in bkey, \
+        'mtp_draft_batch_sampled: graph key must not hold a sequence pointer'
+
+
 def main():
     n = yield_state()
     qsa_cap()
     mtp_key()
     ple_sync()
     kv_reserve_retry()
+    scratch_vmm_and_batch_sd()
     print('Qwen engine text contracts passed (%d per-forward members saved across a layer yield)' % n)
 
 

@@ -34,7 +34,10 @@ python3 tools/test_qasr_frontend_cpu.py  # Qwen3-ASR front end: audio token coun
 python3 tools/test_qtts_server_cpu.py  # Qwen3-TTS server: /ws/speak protocol, barge-in, queueing, /health, voice / language resolution (fake engine)
 T=$(mktemp -d)/qwen_ple; g++ -std=c++20 -O1 -Itools/cpu_fake/include -Iengine/include -Iengine/third_party engine/tests/test_qwen_ple_cpu.cpp -DHIVE_SOURCE_DIR_HINT="\"$ROOT/engine\"" -o "$T" && "$T"  # PLE n-gram hash == oracle vectors, split == whole
 python3 tools/test_qwen_ple_ssd_cpu.py  # HIVE_QWEN_PLE=ssd: single-file and multi-file FP8 shard reader == RAM byte for byte (head_dim 128/160)
+python3 tools/test_qwen_ple_shared_cpu.py  # HIVE_QWEN_PLE_SHARED=1: multi-process shared RAM PLE table publish/attach byte-identical (fp8 + nvfp4)
 python3 tools/test_qwen_kv_fp8_cpu.py  # HIVE_QWEN_KV_FP8: QSA E4M3 + per-64 FP32-scale layout, source contracts, and attention numerical fidelity
+python3 tools/test_suffix_draft_cpu.py  # HIVE_SUFFIX_DRAFT: exact suffix drafter match/tie-break/latency checks
+python3 tools/test_json_mask_cpu.py  # response_format json_object / json_schema: RFC 8259 streaming PDA + schema + thinking span checks
 T=$(mktemp -d)/ckpt_quant; g++ -std=c++20 -O1 -pthread -Iengine/include -Iengine/third_party engine/tests/test_ckpt_quant_cpu.cpp engine/src/ckpt_quant.cpp engine/src/safetensors.cpp -o "$T" && "$T"  # CSF, MXFP8, NVFP4 and block FP8 expansion
 T=$(mktemp -d)/csf32; g++ -std=c++20 -O1 -pthread -Iengine/include -Iengine/third_party engine/tests/test_csf32_cpu.cpp engine/src/ckpt_quant.cpp engine/src/safetensors.cpp -o "$T" && "$T"  # GLM FP4-Local pages, exceptions, odd columns and unaligned streams
 if [[ -n "${HIVE_CSF32_REFERENCE:-}" ]]; then python3 tools/test_csf32_reference.py --reference "$HIVE_CSF32_REFERENCE" --binary "$T"; fi
