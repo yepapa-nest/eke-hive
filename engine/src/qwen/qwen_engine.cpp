@@ -476,15 +476,39 @@ void QwenEngine::kv_reserve(QwenSeq& s, int64_t tokens, bool reclaim) {
     }
   }
   const size_t T = (size_t)t;
-  bool ok = true;
-  auto grow = [&](GrowBuf& b, size_t bytes) { ok = ok && b.ensure(bytes); };
-  auto one = [&](AttnCache& a) {
-    grow(a.k, T * c.kv_width() * 2); grow(a.v, T * c.kv_width() * 2); grow(a.ik, T * c.idx_dim * 2); grow(a.gk, (T / c.idx_ratio + 1) * c.idx_dim * 2);
+  auto try_ensure = [&]() -> bool {
+    bool ok = true;
+    auto grow = [&](GrowBuf& b, size_t bytes) { ok = ok && b.ensure(bytes); };
+    auto one = [&](AttnCache& a) {
+      grow(a.k, T * c.kv_width() * 2); grow(a.v, T * c.kv_width() * 2); grow(a.ik, T * c.idx_dim * 2); grow(a.gk, (T / c.idx_ratio + 1) * c.idx_dim * 2);
+    };
+    grow(s.rope, T * 12);
+    for (auto& a : s.attn) one(a);
+    if (s.h_last.p) one(s.mtp);
+    if (s.dflash2) ok = s.dflash2->ensure(t) && ok;
+    return ok;
   };
-  grow(s.rope, T * 12);
-  for (auto& a : s.attn) one(a);
-  if (s.h_last.p) one(s.mtp);
-  if (s.dflash2) ok = s.dflash2->ensure(t) && ok;
+  bool ok = try_ensure();
+  if (!ok) {
+    // cudaMemGetInfo can over-report allocatable VMM bytes relative to cuMemCreate (driver reserves / graph pools);
+    // keep reclaiming idle sessions then lending expert cache tail slots until allocation succeeds or nothing remains.
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    while (!ok) {
+      bool freed = false;
+      if (kv_reclaim_ && reclaim) {
+        no_regrow_ = true;
+        freed = kv_reclaim_();
+        no_regrow_ = false;
+      }
+      if (!freed && (ex_ || (fp8_ && fp8_->vmm_enabled()))) {
+        const size_t rem = kv_bytes(s, t) + (64ull << 20);
+        if (ex_) freed = ex_->shrink_cache(rem) > 0;
+        else if (fp8_->shrink_cache(rem, stream_) > 0) { clear_graphs(); freed = true; }
+      }
+      if (!freed) break;
+      ok = try_ensure();
+    }
+  }
   if (!ok) {
     kv_trim(s, s.kv_tokens);
     throw std::runtime_error("qwen: no VRAM for the KV cache of " + std::to_string((long long)tokens) + " positions (available " +

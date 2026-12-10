@@ -24,6 +24,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 #include <cuda_runtime.h>
 
@@ -121,7 +122,7 @@ uint8_t* alloc_ple_host(size_t bytes, bool want_thp, bool& mapped_out) {
   (void)want_thp;
 #endif
   uint8_t* p = nullptr;
-  CUDA_CHECK(cudaHostAlloc(&p, bytes, cudaHostAllocDefault));
+  CUDA_CHECK(cudaHostAlloc((void**)&p, bytes, cudaHostAllocDefault));
   return p;
 }
 
@@ -239,26 +240,49 @@ class PleRamNv final : public PleTable {
 // ---- SSD ----------------------------------------------------------------------------------------------------------------------------------
 class PleSsd final : public PleTable {
  public:
-  PleSsd(const Shards& s, const std::string& path, size_t cache_bytes, int threads) : sh_(s), hd_(s.head_dim) {
+  PleSsd(const Shards& s, const std::vector<std::string>& paths, size_t cache_bytes, int threads) : sh_(s), hd_(s.head_dim) {
+    HIVE_CHECK(paths.size() == s.t.size(), "PLE ssd: shard path count mismatch");
     sh_.t.clear();  // TensorInfo pointers die with Checkpoint::release_all — only offsets and row starts are used
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
-    direct_ = fd_ >= 0;
-    if (fd_ < 0) {
-      fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-      if (fd_ < 0) throw std::runtime_error("PLE ssd: cannot open " + path + ": " + strerror(errno));
-      fprintf(stderr, "[qwen] ⚠️PLE ssd: O_DIRECT open failed for %s — buffered reads (the page cache will grow)\n", path.c_str());
+    std::unordered_map<std::string, size_t> path_idx;
+    shard_file_.reserve(paths.size());
+    int direct_n = 0;
+    for (const std::string& p : paths) {
+      auto it = path_idx.find(p);
+      if (it != path_idx.end()) {
+        shard_file_.push_back(it->second);
+        continue;
+      }
+      auto f = std::make_unique<File>();
+      f->fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+      f->direct = f->fd >= 0;
+      if (f->fd < 0) {
+        f->fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (f->fd < 0) throw std::runtime_error("PLE ssd: cannot open " + p + ": " + strerror(errno));
+        fprintf(stderr, "[qwen] ⚠️PLE ssd: O_DIRECT open failed for %s — buffered reads (the page cache will grow)\n", p.c_str());
+      } else {
+        ++direct_n;
+      }
+      const size_t idx = files_.size();
+      path_idx.emplace(p, idx);
+      files_.push_back(std::move(f));
+      shard_file_.push_back(idx);
     }
     const size_t per_row = (size_t)hd_ + sizeof(EngramRowCache::Entry) + 16;
     cache_.init(cache_bytes / per_row, hd_);
     for (int i = 0; i < threads; ++i) workers_.emplace_back([this] { worker(); });
-    fprintf(stderr, "[qwen] PLE table on SSD: %lld rows × %d B in %s · %s · row cache %.0f MiB · %d readers\n", (long long)s.rows, hd_, path.c_str(),
-            direct_ ? "O_DIRECT" : "buffered", cache_.bytes() / 1048576.0, threads);
+    const char* io_mode = direct_n == (int)files_.size() ? "O_DIRECT" : (direct_n == 0 ? "buffered" : "mixed");
+    if (files_.size() == 1) {
+      fprintf(stderr, "[qwen] PLE table on SSD: %lld rows × %d B in %s · %s · row cache %.0f MiB · %d readers\n", (long long)s.rows, hd_,
+              paths[0].c_str(), io_mode, cache_.bytes() / 1048576.0, threads);
+    } else {
+      fprintf(stderr, "[qwen] PLE table on SSD: %lld rows × %d B across %zu files (%s, ...) · %s · row cache %.0f MiB · %d readers\n",
+              (long long)s.rows, hd_, files_.size(), paths[0].c_str(), io_mode, cache_.bytes() / 1048576.0, threads);
+    }
   }
   ~PleSsd() override {
     { std::lock_guard<std::mutex> lk(mu_); stop_ = true; }
     cv_.notify_all();
     for (auto& t : workers_) t.join();
-    if (fd_ >= 0) ::close(fd_);
   }
   void prefetch(const int64_t* rows, int n) override {
     if (cache_.empty()) return;
@@ -370,15 +394,22 @@ class PleSsd final : public PleTable {
       S.cv.notify_all();
     }
   }
+  struct File {
+    int fd = -1;
+    bool direct = false;
+    std::atomic<uint64_t> align{512};
+    ~File() { if (fd >= 0) ::close(fd); }
+  };
   bool read_row(int64_t r, uint8_t* dst, uint8_t* buf, std::string& err) {
     const size_t si = sh_.shard_of(r);
+    File& f = *files_[shard_file_[si]];
     const uint64_t off = sh_.off[si] + (uint64_t)(r - sh_.start[si]) * hd_;
     for (int attempt = 0; attempt <= 3; ++attempt) {
-      const uint64_t al = direct_ ? align_.load() : 1;
+      const uint64_t al = f.direct ? f.align.load() : 1;
       const uint64_t a = off / al * al, len = (off + hd_ - a + al - 1) / al * al;
-      const ssize_t got = ::pread(fd_, buf, len, (off_t)a);
+      const ssize_t got = ::pread(f.fd, buf, len, (off_t)a);
       if (got >= 0 && (uint64_t)got >= off + hd_ - a) { std::memcpy(dst, buf + (off - a), hd_); return true; }
-      if (got < 0 && errno == EINVAL && direct_ && align_ < 4096) { align_ = 4096; --attempt; continue; }  // 4 KiB logical blocks
+      if (got < 0 && errno == EINVAL && f.direct && f.align < 4096) { f.align = 4096; --attempt; continue; }  // 4 KiB logical blocks
       err = got < 0 ? std::string(strerror(errno)) : "short read";
       std::this_thread::sleep_for(std::chrono::microseconds(attempt == 0 ? 200 : attempt == 1 ? 2000 : 20000));
     }
@@ -386,9 +417,8 @@ class PleSsd final : public PleTable {
   }
   Shards sh_;
   int hd_ = kPleHeadDim;
-  int fd_ = -1;
-  bool direct_ = false;
-  std::atomic<uint64_t> align_{512};
+  std::vector<std::unique_ptr<File>> files_;
+  std::vector<size_t> shard_file_;
   EngramRowCache cache_;
   std::atomic<uint32_t> epoch_{1};
   std::mutex mu_; std::condition_variable cv_;
@@ -467,15 +497,15 @@ std::unique_ptr<PleTable> ple_open(Checkpoint& ck, const std::string& prefix, Pl
     return std::make_unique<PleRamNv>(s);
   }
   if (!ssd) return std::make_unique<PleRam>(s);
-  // every shard must sit in one file for the SSD reader (the NVIDIA checkpoint keeps them in model-fp8-mtp-ple.safetensors)
-  const std::string path = ck.shard_for(e + "ngram_embedding.shard_0.weight").path();
-  for (size_t i = 1; i < s.t.size(); ++i)
-    HIVE_CHECK(ck.shard_for(e + "ngram_embedding.shard_" + std::to_string(i) + ".weight").path() == path, "PLE ssd: shards in more than one file");
+  std::vector<std::string> paths;
+  paths.reserve(s.t.size());
+  for (size_t i = 0; i < s.t.size(); ++i)
+    paths.push_back(ck.shard_for(e + "ngram_embedding.shard_" + std::to_string(i) + ".weight").path());
   const char* cm = getenv("HIVE_QWEN_PLE_SSD_CACHE_MB");
   const char* th = getenv("HIVE_QWEN_PLE_SSD_THREADS");
   const size_t cache = (size_t)((cm && *cm ? std::max(0.0, atof(cm)) : 2048.0) * 1048576.0);
   const int threads = th && *th && atoi(th) > 0 ? std::min(atoi(th), 256) : 64;
-  return std::make_unique<PleSsd>(s, path, cache, threads);
+  return std::make_unique<PleSsd>(s, paths, cache, threads);
 }
 
 }  // namespace hive::qwen

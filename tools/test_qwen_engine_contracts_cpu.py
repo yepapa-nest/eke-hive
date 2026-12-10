@@ -105,11 +105,20 @@ def ple_sync():
     assert 'if (L.ple) CUDA_CHECK(cudaStreamSynchronize(stream_));' in loop, 'layer-major prefill: sync after each block of the PLE layer'
 
 
+def kv_reserve_retry():
+    kr = fn(ENG, 'void QwenEngine::kv_reserve(')
+    assert 'while (!ok) {' in kr and 'ex_->shrink_cache(rem)' in kr and 'fp8_->shrink_cache(rem, stream_)' in kr, \
+        'kv_reserve: failed GrowBuf::ensure must retry after reclaiming idle sessions or shrinking expert cache'
+    assert kr.index('freed = kv_reclaim_()') < kr.index('ex_->shrink_cache(rem)'), \
+        'kv_reserve: idle sessions must be reclaimed before lending expert cache slots'
+
+
 def main():
     n = yield_state()
     qsa_cap()
     mtp_key()
     ple_sync()
+    kv_reserve_retry()
     print('Qwen engine text contracts passed (%d per-forward members saved across a layer yield)' % n)
 
 
