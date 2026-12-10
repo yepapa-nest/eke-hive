@@ -4970,9 +4970,7 @@ int main(int argc, char** argv) {
   const size_t idle_kv_min_tok =
       (getenv("HIVE_IDLE_KV_MIN_TOK") && *getenv("HIVE_IDLE_KV_MIN_TOK")) ? (size_t)std::max(0LL, atoll(getenv("HIVE_IDLE_KV_MIN_TOK"))) : 32768ull;
   const size_t idle_kv_reclaim_free_bytes =
-      (getenv("HIVE_IDLE_KV_RECLAIM_FREE_MB") && *getenv("HIVE_IDLE_KV_RECLAIM_FREE_MB"))
-          ? (size_t)std::max(0LL, atoll(getenv("HIVE_IDLE_KV_RECLAIM_FREE_MB"))) * 1048576ull
-          : 0ull;
+      (getenv("HIVE_IDLE_KV_RECLAIM_FREE_MB") && *getenv("HIVE_IDLE_KV_RECLAIM_FREE_MB")) ? (size_t)std::max(0LL, atoll(getenv("HIVE_IDLE_KV_RECLAIM_FREE_MB"))) * 1048576ull : 0ull;
   double last_idle_kv_sweep_ms = 0.0;
   if (idle_kv_reclaim_ms > 0.0) {
     if (idle_kv_reclaim_free_bytes > 0) {
