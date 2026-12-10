@@ -43,7 +43,10 @@ using glm::GlmCacheStats;
 // One full-attention cache (main layer or MTP): address range for cap positions, memory mapped as the sequence grows (kv_reserve).
 struct AttnCache {
   GrowBuf k, v, ik, gk;
-  QsaCache view(const int32_t* rope) const { return QsaCache{k.as<bf16>(), v.as<bf16>(), ik.as<bf16>(), gk.as<bf16>(), rope}; }
+  QsaCache view(const int32_t* rope, bool kv_fp8 = false) const {
+    return QsaCache{kv_fp8 ? nullptr : k.as<bf16>(), kv_fp8 ? nullptr : v.as<bf16>(), ik.as<bf16>(), gk.as<bf16>(), rope,
+                    kv_fp8 ? k.as<uint8_t>() : nullptr, kv_fp8 ? v.as<uint8_t>() : nullptr};
+  }
 };
 
 struct QwenSeq {
@@ -55,6 +58,7 @@ struct QwenSeq {
   GrowBuf rope;                       // int32 [cap, 3]
   DevBuf ple_state;                   // fp32 [9, hc·hidden] (PLE conv inputs t−9 … t−1)
   bool broken = false;
+  bool kv_fp8 = false;                // HIVE_QWEN_KV_FP8: QSA K/V stored as E4M3 + per-64 FP32 scales (kQsaFp8RowBytes/pos)
   size_t device_bytes = 0;
   int64_t kv_tokens = 0;              // positions backed by memory in every growing buffer
   // MTP: its own attention cache; entry j = f(main stream h_j, token x_{j+1}) at position j. Entries < mtp_written are exact.
@@ -387,7 +391,9 @@ class QwenEngine {
   void hyb_fork(int li, int rows, const bf16* x);
  public:
   bool mapped_route() const { return mapped_route_; }
+  bool kv_fp8() const { return kv_fp8_; }
  private:
+  bool kv_fp8_ = false;                 // HIVE_QWEN_KV_FP8 (default off): E4M3 + FP32/64-element QSA K/V cache
   void moe_device(int li, int rows, const bf16* x, float* out);
   // verify
   bool verify_ = false;

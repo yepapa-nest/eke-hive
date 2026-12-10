@@ -40,6 +40,12 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
   kv_base_ = max_chunk;
   if (const char* v = getenv("HIVE_QWEN_KV_BASE")) { const long long a = atoll(v); if (a >= 0 && *v) kv_base_ = a; }
   if (const char* v = getenv("HIVE_QWEN_KV_STEP")) { const long long a = atoll(v); if (a > 0) kv_step_ = a; }
+  if (const char* v = getenv("HIVE_QWEN_KV_FP8")) kv_fp8_ = *v && strcmp(v, "0") != 0;
+  if (kv_fp8_) {
+    HIVE_CHECK(c.n_kv_heads == kQsaKvHeads && c.head_dim == kQsaDim, "HIVE_QWEN_KV_FP8 requires 2 KV heads x 256 dims");
+    fprintf(stderr, "[qwen] HIVE_QWEN_KV_FP8=1: QSA K/V in E4M3 + FP32/%d scales (%zu B/pos each vs %zu B BF16, %.1f%% K/V)\n",
+            kQsaFp8Group, kQsaFp8RowBytes, (size_t)c.kv_width() * 2, 100.0 * kQsaFp8RowBytes / ((size_t)c.kv_width() * 2));
+  }
   kv_headroom_ = cache_reserve_bytes();
   free0_ = m.free_at_load();
   if (const char* v = getenv("HIVE_QWEN_VRAM_MB"); v && *v && atof(v) > 0) budget_ = (size_t)(atof(v) * 1048576.0);
@@ -415,14 +421,15 @@ void QwenEngine::give_back_room() {
 
 void QwenEngine::init_seq(QwenSeq& s, int64_t cap) {
   const QwenConfig& c = c_;
-  s.cap = cap; s.device_bytes = 0; s.kv_tokens = 0;
+  s.cap = cap; s.device_bytes = 0; s.kv_tokens = 0; s.kv_fp8 = kv_fp8_;
   s.conv.resize(n_lin_); s.state.resize(n_lin_);
   for (int i = 0; i < n_lin_; ++i) {
     s.conv[i].alloc(c.gdn_conv_state_floats() * 4); s.state[i].alloc(c.gdn_state_floats() * 4);
     s.device_bytes += s.conv[i].n + s.state[i].n;
   }
+  const size_t row_kv = qsa_kv_row_bytes(s.kv_fp8);
   auto res = [&](AttnCache& a) {
-    a.k.reserve((size_t)cap * c.kv_width() * 2); a.v.reserve((size_t)cap * c.kv_width() * 2);
+    a.k.reserve((size_t)cap * row_kv); a.v.reserve((size_t)cap * row_kv);
     a.ik.reserve((size_t)cap * c.idx_dim * 2); a.gk.reserve((size_t)(cap / c.idx_ratio + 1) * c.idx_dim * 2);
   };
   s.attn.resize(n_attn_);
@@ -438,9 +445,9 @@ void QwenEngine::init_seq(QwenSeq& s, int64_t cap) {
 
 size_t QwenEngine::kv_bytes(const QwenSeq& s, int64_t t) const {
   const QwenConfig& c = c_;
-  const size_t T = (size_t)t;
+  const size_t T = (size_t)t, row_kv = qsa_kv_row_bytes(s.kv_fp8);
   auto one = [&](const AttnCache& a) {
-    return a.k.grow_cost(T * c.kv_width() * 2) + a.v.grow_cost(T * c.kv_width() * 2) + a.ik.grow_cost(T * c.idx_dim * 2) +
+    return a.k.grow_cost(T * row_kv) + a.v.grow_cost(T * row_kv) + a.ik.grow_cost(T * c.idx_dim * 2) +
            a.gk.grow_cost((T / c.idx_ratio + 1) * c.idx_dim * 2);
   };
   size_t n = s.rope.grow_cost(T * 12);
@@ -475,12 +482,12 @@ void QwenEngine::kv_reserve(QwenSeq& s, int64_t tokens, bool reclaim) {
       else if (fp8_->shrink_cache(need + kv_headroom_ - av, stream_) > 0) clear_graphs();
     }
   }
-  const size_t T = (size_t)t;
+  const size_t T = (size_t)t, row_kv = qsa_kv_row_bytes(s.kv_fp8);
   auto try_ensure = [&]() -> bool {
     bool ok = true;
     auto grow = [&](GrowBuf& b, size_t bytes) { ok = ok && b.ensure(bytes); };
     auto one = [&](AttnCache& a) {
-      grow(a.k, T * c.kv_width() * 2); grow(a.v, T * c.kv_width() * 2); grow(a.ik, T * c.idx_dim * 2); grow(a.gk, (T / c.idx_ratio + 1) * c.idx_dim * 2);
+      grow(a.k, T * row_kv); grow(a.v, T * row_kv); grow(a.ik, T * c.idx_dim * 2); grow(a.gk, (T / c.idx_ratio + 1) * c.idx_dim * 2);
     };
     grow(s.rope, T * 12);
     for (auto& a : s.attn) one(a);
@@ -519,10 +526,10 @@ void QwenEngine::kv_reserve(QwenSeq& s, int64_t tokens, bool reclaim) {
 
 void QwenEngine::kv_trim(QwenSeq& s, int64_t tokens) {
   const QwenConfig& c = c_;
-  const size_t T = (size_t)std::max<int64_t>(tokens, 0);
+  const size_t T = (size_t)std::max<int64_t>(tokens, 0), row_kv = qsa_kv_row_bytes(s.kv_fp8);
   size_t freed = s.rope.trim(T * 12);
   auto one = [&](AttnCache& a) {
-    return a.k.trim(T * c.kv_width() * 2) + a.v.trim(T * c.kv_width() * 2) + a.ik.trim(T * c.idx_dim * 2) + a.gk.trim((T / c.idx_ratio + 1) * c.idx_dim * 2);
+    return a.k.trim(T * row_kv) + a.v.trim(T * row_kv) + a.ik.trim(T * c.idx_dim * 2) + a.gk.trim((T / c.idx_ratio + 1) * c.idx_dim * 2);
   };
   for (auto& a : s.attn) freed += one(a);
   if (s.h_last.p) freed += one(s.mtp);
@@ -843,7 +850,7 @@ void QwenEngine::attn_layer(int l, const std::vector<RowInfo>& rows, const bf16*
   for (int r = 0; r < R; ++r) {
     QwenSeq& s = *rows[r].s;
     const AttnCache& a = mtp_layer ? s.mtp : s.attn[ai];
-    if (gphase_ != 2) qr[r] = QsaRow{a.view(s.rope.as<int32_t>()), (int)rows[r].pos};
+    if (gphase_ != 2) qr[r] = QsaRow{a.view(s.rope.as<int32_t>(), s.kv_fp8), (int)rows[r].pos};
     max_pos = std::max(max_pos, (int)rows[r].pos);
   }
   if (gphase_ == 1) return;

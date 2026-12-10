@@ -537,14 +537,29 @@ void Runtime::ckpt_worker() const {
   }
 }
 
+// A trailing format buffer changes the session-store shape key only for FP8 images, including empty sequences.
+// BF16 images retain their original serialized fields and buffer count. Scales travel inside each KV head row.
+constexpr uint32_t kQsaFp8ImageLayout[] = {0x38415351u, (uint32_t)kQsaKvHeads, (uint32_t)kQsaDim, (uint32_t)kQsaFp8Group, (uint32_t)kQsaFp8RowBytes};
+bool fp8_image(const SeqImage& img) {
+  if (img.bufs.empty() || img.bufs.back().size() != sizeof(kQsaFp8ImageLayout)) return false;
+  size_t off = 0;
+  for (const auto& sg : img.bufs.back().segments) {
+    if (sg.n && std::memcmp(sg.data.get(), reinterpret_cast<const uint8_t*>(kQsaFp8ImageLayout) + off, sg.n) != 0) return false;
+    off += sg.n;
+  }
+  return true;
+}
+
 void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) const {
   const QwenConfig& c = model_.qm().cfg();
   const double t0 = hive::mono_ms();
   struct T { double t0; ~T() { if (trace_host()) fprintf(stderr, "[qwen-host] save_image %.2f ms\n", hive::mono_ms() - t0); } } tr{t0};
-  const size_t n_bufs = s.conv.size() * 2 + (s.ple_state.p ? 1 : 0) + 1 + s.attn.size() * 4 + (s.h_last.p ? 5 : 0) + (s.dflash2 ? 2 * QwenDFlash2Config::layers : 0);
+  const size_t n_bufs = s.conv.size() * 2 + (s.ple_state.p ? 1 : 0) + 1 + s.attn.size() * 4 + (s.h_last.p ? 5 : 0) +
+                        (s.dflash2 ? 2 * QwenDFlash2Config::layers : 0) + (s.kv_fp8 ? 1 : 0);
   static const bool delta = [] { const char* v = getenv("HIVE_CKPT_DELTA"); return v && *v && strcmp(v, "0") != 0; }();
   if (!delta || !base || base == &img || base->generation != s.generation || base->pos > s.pos || base->bufs.size() != n_bufs ||
-      base->tokens.size() > s.tokens.size() || !std::equal(base->tokens.begin(), base->tokens.end(), s.tokens.begin())) base = nullptr;
+      fp8_image(*base) != s.kv_fp8 || base->tokens.size() > s.tokens.size() ||
+      !std::equal(base->tokens.begin(), base->tokens.end(), s.tokens.begin())) base = nullptr;
   if (base && base->fence) base->fence->wait();   // its segments are shared below: their copies must be complete
   // HIVE_QWEN_CKPT_ASYNC (default on): the host copy runs on a worker thread and stream — the per-step state (conv, recurrent, PLE, last
   //   hidden) is first snapshotted on the device (~120 MB, ~0.1 ms); the KV rows below pos are never rewritten while the copy runs (reset_seq,
@@ -563,7 +578,7 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
     // short sessions: the KV rows are snapshotted on the device too (≤ HIVE_QWEN_CKPT_SNAP_MB in all, default 192 ≈ 2.4K tokens; a 1K-token image is 150 MB), so the job no longer reads
     //   the sequence and reset_seq / load_image need not wait for it — a pool eviction's copy blocked the next admission 33 ms (c1, 1K tokens)
     {
-      const size_t Pp = (size_t)s.pos, rkv = (size_t)c.kv_width() * 2, ri = (size_t)c.idx_dim * 2, Rr = (size_t)c.idx_ratio;
+      const size_t Pp = (size_t)s.pos, rkv = qsa_kv_row_bytes(s.kv_fp8), ri = (size_t)c.idx_dim * 2, Rr = (size_t)c.idx_ratio;
       const size_t per_attn = 2 * Pp * rkv + Pp * ri + (Pp / Rr) * ri;
       kv_all = Pp * 12 + per_attn * (s.attn.size() + (s.h_last.p ? 1 : 0)) + 256 * (4 * s.attn.size() + 8);
       static const size_t budget = (size_t)(getenv("HIVE_QWEN_CKPT_SNAP_MB") ? atof(getenv("HIVE_QWEN_CKPT_SNAP_MB")) : 192.0) * 1048576;
@@ -616,7 +631,7 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   };
   const size_t P = (size_t)s.pos, BP = base ? (size_t)base->pos : 0, R = (size_t)c.idx_ratio;
   const size_t BM = base ? (size_t)std::min<int64_t>(base->pos, base->mtp_written) : 0;
-  const size_t row_kv = (size_t)c.kv_width() * 2, row_i = (size_t)c.idx_dim * 2;
+  const size_t row_kv = qsa_kv_row_bytes(s.kv_fp8), row_i = (size_t)c.idx_dim * 2;
   for (size_t i = 0; i < s.conv.size(); ++i) { grab(s.conv[i].p, s.conv[i].n, 0, true); grab(s.state[i].p, s.state[i].n, 0, true); }
   if (s.ple_state.p) grab(s.ple_state.p, s.ple_state.n, 0, true);
   grab(s.rope.p, P * 12, BP * 12);
@@ -636,6 +651,14 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
       grab(s.dflash2->key[l].p, df_bytes, df_keep, true);
       grab(s.dflash2->value[l].p, df_bytes, df_keep, true);
     }
+  }
+  if (s.kv_fp8) {
+    HostImageBuffer tag;
+    auto p = hive::reaped_bytes(sizeof(kQsaFp8ImageLayout));
+    std::memcpy(p.get(), kQsaFp8ImageLayout, sizeof(kQsaFp8ImageLayout));
+    tag.segments.push_back({std::move(p), sizeof(kQsaFp8ImageLayout)});
+    out.bufs.push_back(std::move(tag));
+    copied += sizeof(kQsaFp8ImageLayout); total += sizeof(kQsaFp8ImageLayout);
   }
   if (s.tail) { out.tail = s.tail->save_bytes(); for (const auto& t : out.tail) { copied += t.size(); total += t.size(); } }
   if (job) {
@@ -657,14 +680,16 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
 
 void Runtime::load_image(Seq& s, const SeqImage& img) const {
   struct T { double t0; ~T() { if (trace_host()) fprintf(stderr, "[qwen-host] load_image %.2f ms\n", hive::mono_ms() - t0); } } tr{hive::mono_ms()};
+  if (fp8_image(img) != s.kv_fp8) throw std::runtime_error("qwen image KV format mismatch (HIVE_QWEN_KV_FP8)");
   HIVE_CHECK(img.pos <= s.cap, "qwen image longer than the sequence capacity");
   if (img.fence) img.fence->wait();   // its copies finished
   s.ckpt_fence->wait();               // no copy still reads this sequence's rows (they are rewritten below)
   eng_->kv_reserve(s, std::min<int64_t>(s.cap, img.pos + QwenEngine::kKvSlack));
+  const size_t n_bufs = img.bufs.size() - (s.kv_fp8 ? 1 : 0);
   stage_h2d_begin();
   size_t k = 0;
   auto put = [&](void* p, size_t cap) {
-    HIVE_CHECK(k < img.bufs.size() && img.bufs[k].size() <= cap, "qwen image layout mismatch");
+    HIVE_CHECK(k < n_bufs && img.bufs[k].size() <= cap, "qwen image layout mismatch");
     size_t off = 0;
     for (const auto& sg : img.bufs[k].segments) {
       stage_h2d_push(static_cast<uint8_t*>(p) + off, sg.data.get(), sg.n);
@@ -685,7 +710,7 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
     s.dflash2->length = img.pos;
   }
   stage_h2d_end();
-  HIVE_CHECK(k == img.bufs.size(), "qwen image layout mismatch (count)");
+  HIVE_CHECK(k == n_bufs, "qwen image layout mismatch (count)");
   HIVE_CHECK(!s.tail == img.tail.empty(), "qwen image layout mismatch (CPU-tail state)");
   if (s.tail) s.tail->load_bytes(img.tail);
   s.pos = img.pos; s.tokens = img.tokens; s.generation = img.generation; s.broken = false; s.rope_delta = img.rope_delta;

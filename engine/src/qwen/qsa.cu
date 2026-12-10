@@ -31,6 +31,8 @@
 #include <cstring>
 #include <vector>
 
+#include <cuda_fp8.h>
+
 #include "hive/common.h"
 #include "hive/qwen/fn_pdl.h"
 #include "hive/model_kernels.h"
@@ -55,6 +57,53 @@ __device__ __forceinline__ float warp_max(float v) {
   return v;
 }
 __device__ __forceinline__ float rb(float x) { return __bfloat162float(__float2bfloat16(x)); }
+
+// Pack one 256-dim KV head held lane-strided across a 32-lane warp (d = lane + 32*j, j = 0..7) into [256 E4M3 | 4 FP32 scales].
+// Group grp covers dims [64*grp, 64*grp + 63], which equals (j = 2*grp, 2*grp + 1) across all 32 lanes.
+__device__ __forceinline__ void store_fp8_head_warp(uint8_t* __restrict__ dst, const float (&x)[8], int lane) {
+  float* scales = reinterpret_cast<float*>(dst + D);
+#pragma unroll
+  for (int grp = 0; grp < D / kQsaFp8Group; ++grp) {
+    const float v0 = x[2 * grp], v1 = x[2 * grp + 1];
+    const float amax = warp_max(fmaxf(fabsf(v0), fabsf(v1)));
+    const float scale = amax > 0.f ? fmaxf(amax / 448.f, 1e-30f) : 1.f;
+    dst[lane + 32 * (2 * grp)] = __nv_fp8_e4m3(v0 / scale).__x;
+    dst[lane + 32 * (2 * grp + 1)] = __nv_fp8_e4m3(v1 / scale).__x;
+    if (lane == 0) scales[grp] = scale;
+  }
+}
+
+__device__ __forceinline__ void dequant_fp8_4(const uint8_t* __restrict__ head, int w4, bf16* __restrict__ dst) {
+  const uint32_t packed = __ldg(reinterpret_cast<const uint32_t*>(head) + w4);
+  const float scale = __ldg(reinterpret_cast<const float*>(head + D) + (w4 >> 4));
+  __nv_fp8_e4m3 b0, b1, b2, b3;
+  b0.__x = (uint8_t)(packed & 0xffu);
+  b1.__x = (uint8_t)((packed >> 8) & 0xffu);
+  b2.__x = (uint8_t)((packed >> 16) & 0xffu);
+  b3.__x = (uint8_t)((packed >> 24) & 0xffu);
+  reinterpret_cast<__nv_bfloat162*>(dst)[0] = __floats2bfloat162_rn(float(b0) * scale, float(b1) * scale);
+  reinterpret_cast<__nv_bfloat162*>(dst)[1] = __floats2bfloat162_rn(float(b2) * scale, float(b3) * scale);
+}
+
+__device__ __forceinline__ void dequant_fp8_8(const uint8_t* __restrict__ head, int c8, bf16* __restrict__ dst) {
+  const uint2 packed = __ldg(reinterpret_cast<const uint2*>(head) + c8);
+  const float scale = __ldg(reinterpret_cast<const float*>(head + D) + (c8 >> 3));
+  __nv_fp8_e4m3 b[8];
+  b[0].__x = (uint8_t)(packed.x & 0xffu);
+  b[1].__x = (uint8_t)((packed.x >> 8) & 0xffu);
+  b[2].__x = (uint8_t)((packed.x >> 16) & 0xffu);
+  b[3].__x = (uint8_t)((packed.x >> 24) & 0xffu);
+  b[4].__x = (uint8_t)(packed.y & 0xffu);
+  b[5].__x = (uint8_t)((packed.y >> 8) & 0xffu);
+  b[6].__x = (uint8_t)((packed.y >> 16) & 0xffu);
+  b[7].__x = (uint8_t)((packed.y >> 24) & 0xffu);
+  __nv_bfloat162 out[4];
+  out[0] = __floats2bfloat162_rn(float(b[0]) * scale, float(b[1]) * scale);
+  out[1] = __floats2bfloat162_rn(float(b[2]) * scale, float(b[3]) * scale);
+  out[2] = __floats2bfloat162_rn(float(b[4]) * scale, float(b[5]) * scale);
+  out[3] = __floats2bfloat162_rn(float(b[6]) * scale, float(b[7]) * scale);
+  *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(out);
+}
 
 // (1 + w) RMS norm of a head held lane-strided (element d = lane + 32·j, J values per lane), rounded to bf16.
 template <int J>
@@ -99,8 +148,18 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(QsaWeights w, QsaRope rp,
   const QsaRow row = rows[r];
   const bf16* pr = proj + (size_t)r * ld;
   const int32_t* coord = row.c.rope + (size_t)row.pos * 3;
-  // v and the raw indexer key: plain copies
-  for (int i = tid; i < kKvW; i += blockDim.x) row.c.v[(size_t)row.pos * kKvW + i] = pr[G::kVOff + i];
+  // v and the raw indexer key
+  if (row.c.v_fp8) {
+    if (warp < kQsaKvHeads) {
+      const bf16* src = pr + G::kVOff + (size_t)warp * D;
+      float x[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) x[j] = __bfloat162float(src[lane + 32 * j]);
+      store_fp8_head_warp(row.c.v_fp8 + (size_t)row.pos * kQsaFp8RowBytes + (size_t)warp * kQsaFp8HeadBytes, x, lane);
+    }
+  } else {
+    for (int i = tid; i < kKvW; i += blockDim.x) row.c.v[(size_t)row.pos * kKvW + i] = pr[G::kVOff + i];
+  }
   for (int i = tid; i < DI; i += blockDim.x) row.c.ik[(size_t)row.pos * DI + i] = pr[G::kIkOff + i];
   // head units: 0..QH-1 query heads, QH..QH+1 key heads, QH+2..QH+5 indexer query heads
   for (int u = warp; u < QH + kQsaKvHeads + kQsaIdxHeads; u += 8) {
@@ -112,9 +171,17 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(QsaWeights w, QsaRope rp,
       for (int j = 0; j < 8; ++j) x[j] = __bfloat162float(src[lane + 32 * j]);
       norm_head<8>(x, isq ? w.q_norm : w.k_norm, w.eps, lane);
       rope_head<8>(x, rp, coord, lane);
-      bf16* dst = isq ? q + ((size_t)r * QH + u) * D : row.c.k + ((size_t)row.pos * kQsaKvHeads + (u - QH)) * D;
+      if (isq) {
+        bf16* dst = q + ((size_t)r * QH + u) * D;
 #pragma unroll
-      for (int j = 0; j < 8; ++j) dst[lane + 32 * j] = __float2bfloat16(x[j]);
+        for (int j = 0; j < 8; ++j) dst[lane + 32 * j] = __float2bfloat16(x[j]);
+      } else if (row.c.k_fp8) {
+        store_fp8_head_warp(row.c.k_fp8 + (size_t)row.pos * kQsaFp8RowBytes + (size_t)(u - QH) * kQsaFp8HeadBytes, x, lane);
+      } else {
+        bf16* dst = row.c.k + ((size_t)row.pos * kQsaKvHeads + (u - QH)) * D;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[lane + 32 * j] = __float2bfloat16(x[j]);
+      }
     } else {
       const int hi = u - QH - kQsaKvHeads;
       const bf16* src = pr + G::kIqOff + (size_t)hi * DI;
@@ -505,17 +572,34 @@ __global__ void __launch_bounds__((QH / kQsaKvHeads) * 32) qsa_attn_kernel(const
     }
     __syncthreads();
     if (!sany) continue;  // an all-empty tile (the −1 tail of a dense row) is skipped
-    // gather K / V rows of kv head g: 32 tokens × 256, 32-bit words
-    for (int i = tid; i < kTile * (D / 2); i += blockDim.x) {
-      const int t = i / (D / 2), w2 = i % (D / 2);
-      const int p = sidx[t];
-      uint32_t kw = 0, vw = 0;
-      if (p >= 0) {
-        kw = reinterpret_cast<const uint32_t*>(row.c.k + ((size_t)p * kQsaKvHeads + g) * D)[w2];
-        vw = reinterpret_cast<const uint32_t*>(row.c.v + ((size_t)p * kQsaKvHeads + g) * D)[w2];
+    // gather K / V rows of kv head g: 32 tokens × 256
+    if (row.c.k_fp8) {
+      for (int i = tid; i < kTile * (D / 4); i += blockDim.x) {
+        const int t = i / (D / 4), w4 = i % (D / 4);
+        const int p = sidx[t];
+        bf16* kd = sk + t * kKS + w4 * 4;
+        bf16* vd = sv + t * D + w4 * 4;
+        if (p >= 0) {
+          const size_t off = (size_t)p * kQsaFp8RowBytes + (size_t)g * kQsaFp8HeadBytes;
+          dequant_fp8_4(row.c.k_fp8 + off, w4, kd);
+          dequant_fp8_4(row.c.v_fp8 + off, w4, vd);
+        } else {
+          reinterpret_cast<uint32_t*>(kd)[0] = 0; reinterpret_cast<uint32_t*>(kd)[1] = 0;
+          reinterpret_cast<uint32_t*>(vd)[0] = 0; reinterpret_cast<uint32_t*>(vd)[1] = 0;
+        }
       }
-      reinterpret_cast<uint32_t*>(sk + t * kKS)[w2] = kw;
-      reinterpret_cast<uint32_t*>(sv + t * D)[w2] = vw;
+    } else {
+      for (int i = tid; i < kTile * (D / 2); i += blockDim.x) {
+        const int t = i / (D / 2), w2 = i % (D / 2);
+        const int p = sidx[t];
+        uint32_t kw = 0, vw = 0;
+        if (p >= 0) {
+          kw = reinterpret_cast<const uint32_t*>(row.c.k + ((size_t)p * kQsaKvHeads + g) * D)[w2];
+          vw = reinterpret_cast<const uint32_t*>(row.c.v + ((size_t)p * kQsaKvHeads + g) * D)[w2];
+        }
+        reinterpret_cast<uint32_t*>(sk + t * kKS)[w2] = kw;
+        reinterpret_cast<uint32_t*>(sv + t * D)[w2] = vw;
+      }
     }
     __syncthreads();
     // scores: lane = token of the tile
@@ -607,8 +691,11 @@ __global__ void __launch_bounds__(128) qsa_attn_tc_kernel(const QsaRow* __restri
   const int r = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const QsaRow row = rows[r];
   const int32_t* ir = idx + (size_t)r * kQsaSel;
-  const bf16* kb = row.c.k + (size_t)g * D;
-  const bf16* vb = row.c.v + (size_t)g * D;
+  const bool fp8 = row.c.k_fp8 != nullptr;
+  const bf16* kb = fp8 ? nullptr : row.c.k + (size_t)g * D;
+  const bf16* vb = fp8 ? nullptr : row.c.v + (size_t)g * D;
+  const uint8_t* kb8 = fp8 ? row.c.k_fp8 + (size_t)g * kQsaFp8HeadBytes : nullptr;
+  const uint8_t* vb8 = fp8 ? row.c.v_fp8 + (size_t)g * kQsaFp8HeadBytes : nullptr;
   // Q: HPK heads × 256 (rows HPK..15 zero)
   for (int i = tid; i < 16 * (D / 8); i += 128) {
     const int hr = i / (D / 8), c = (i % (D / 8)) * 8;
@@ -634,7 +721,19 @@ __global__ void __launch_bounds__(128) qsa_attn_tc_kernel(const QsaRow* __restri
     }
     asm volatile("cp.async.commit_group;\n" ::);
   };
-  if (ntiles > 0) issue(t_lo, 0);
+  auto load_fp8 = [&](int t, int buf) {
+    const int t0 = t * kTT;
+    if (tid < kTT) S.idx[buf][tid] = t0 + tid < kQsaSel ? ir[t0 + tid] : -1;
+#pragma unroll 4
+    for (int i = tid; i < kTT * 64; i += 128) {
+      const int tok = i >> 6, part = (i >> 5) & 1, c8 = i & 31;
+      const int pp = t0 + tok < kQsaSel ? __ldg(ir + t0 + tok) : -1;
+      bf16* dst = (part ? S.v[buf] : S.k[buf]) + tok * kQS + c8 * 8;
+      if (pp >= 0) dequant_fp8_8((part ? vb8 : kb8) + (size_t)pp * kQsaFp8RowBytes, c8, dst);
+      else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+    }
+  };
+  if (!fp8 && ntiles > 0) issue(t_lo, 0);
   __syncthreads();   // Q staged
   unsigned qa[16][4];
 #pragma unroll
@@ -647,9 +746,14 @@ __global__ void __launch_bounds__(128) qsa_attn_tc_kernel(const QsaRow* __restri
   const int gq = lane >> 2, q2 = (lane & 3) * 2;
   for (int t = 0; t < ntiles; ++t) {
     const int buf = t & 1;
-    if (t + 1 < ntiles) { issue(t_lo + t + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;\n" ::); }
-    else asm volatile("cp.async.wait_group 0;\n" ::);
-    __syncthreads();
+    if (fp8) {
+      load_fp8(t_lo + t, buf);
+      __syncthreads();
+    } else {
+      if (t + 1 < ntiles) { issue(t_lo + t + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;\n" ::); }
+      else asm volatile("cp.async.wait_group 0;\n" ::);
+      __syncthreads();
+    }
     const int any = __syncthreads_or(tid < kTT && S.idx[buf][tid] >= 0);
     if (!any) continue;
     // S = Q · Kᵀ for this warp's 8 tokens
@@ -838,8 +942,11 @@ __global__ void __launch_bounds__(MrCfg<QH>::Threads, 1) qsa_attn_mr_kernel(cons
   int maxpos = 0;
 #pragma unroll
   for (int i = 0; i < Cfg::Rows; ++i) { pos[i] = i < nr ? rows[r0 + i].pos : -1; maxpos = max(maxpos, pos[i]); }
-  const bf16* kb = row0.c.k + (size_t)g * D;
-  const bf16* vb = row0.c.v + (size_t)g * D;
+  const bool fp8 = row0.c.k_fp8 != nullptr;
+  const bf16* kb = fp8 ? nullptr : row0.c.k + (size_t)g * D;
+  const bf16* vb = fp8 ? nullptr : row0.c.v + (size_t)g * D;
+  const uint8_t* kb8 = fp8 ? row0.c.k_fp8 + (size_t)g * kQsaFp8HeadBytes : nullptr;
+  const uint8_t* vb8 = fp8 ? row0.c.v_fp8 + (size_t)g * kQsaFp8HeadBytes : nullptr;
   bf16* qs = &S.k[0][0];
   for (int i = tid; i < Cfg::M * (D / 8); i += Cfg::Threads) {
     const int f = i / (D / 8), c = (i % (D / 8)) * 8, rho = f / Cfg::Hpk, h = f % Cfg::Hpk;
@@ -866,6 +973,18 @@ __global__ void __launch_bounds__(MrCfg<QH>::Threads, 1) qsa_attn_mr_kernel(cons
     }
     asm volatile("cp.async.commit_group;\n" ::);
   };
+  auto load_fp8 = [&](int t, int buf) {
+    const int k0 = t * kMrG;
+    if (tid < kMrG) { const int k = k0 + tid; S.grp[buf][tid] = k < cnt ? ul[k] : -1; S.msk[buf][tid] = k < cnt ? um[k] : 0u; }
+    for (int i = tid; i < kMrTT * 64; i += Cfg::Threads) {
+      const int tok = i >> 6, part = (i >> 5) & 1, c8 = i & 31, k = k0 + tok / kQsaRatio;
+      const int G = k < cnt ? __ldg(ul + k) : -1, p = G * kQsaRatio + tok % kQsaRatio;
+      const bool ok = G >= 0 && p <= maxpos;
+      bf16* dst = (part ? S.v[buf] : S.k[buf]) + tok * kQS + c8 * 8;
+      if (ok) dequant_fp8_8((part ? vb8 : kb8) + (size_t)p * kQsaFp8RowBytes, c8, dst);
+      else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+    }
+  };
   const int gq = lane >> 2, tq = lane & 3;
   const int f0 = mt * 16 + gq, f1 = f0 + 8, rho0 = f0 / Cfg::Hpk, rho1 = f1 / Cfg::Hpk;
   const int p0 = pos[rho0], p1 = pos[rho1];
@@ -875,12 +994,17 @@ __global__ void __launch_bounds__(MrCfg<QH>::Threads, 1) qsa_attn_mr_kernel(cons
 #pragma unroll
     for (int b = 0; b < 4; ++b) o[a][b] = 0.f;
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
-  if (ntiles > 0) issue(0, 0);
+  if (!fp8 && ntiles > 0) issue(0, 0);
   for (int t = 0; t < ntiles; ++t) {
     const int buf = t & 1;
-    if (t + 1 < ntiles) { issue(t + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;\n" ::); }
-    else asm volatile("cp.async.wait_group 0;\n" ::);
-    __syncthreads();
+    if (fp8) {
+      load_fp8(t, buf);
+      __syncthreads();
+    } else {
+      if (t + 1 < ntiles) { issue(t + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;\n" ::); }
+      else asm volatile("cp.async.wait_group 0;\n" ::);
+      __syncthreads();
+    }
     float sc[4][4];
 #pragma unroll
     for (int h2 = 0; h2 < 2; ++h2) {

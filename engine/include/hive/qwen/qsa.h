@@ -26,6 +26,14 @@ namespace hive::qwen {
 constexpr int kQsaHeads = 24, kQsaKvHeads = 2, kQsaDim = 256, kQsaRot = 64;
 constexpr int kQsaIdxHeads = 4, kQsaIdxDim = 128, kQsaRatio = 4, kQsaTopBlocks = 512;
 constexpr int kQsaSel = kQsaTopBlocks * kQsaRatio + kQsaRatio - 1;   // 2051 selected positions per query (−1 padded)
+// Optional FP8 K/V cache (HIVE_QWEN_KV_FP8=1): per KV head, 256 E4M3 bytes followed by 4 FP32 scales (one per 64 values;
+//   dims 0..63 form their own group matching the rotary half). Both per-head (272 B) and per-row (544 B) strides are 16-byte aligned.
+constexpr int kQsaFp8Group = 64;
+constexpr size_t kQsaFp8HeadBytes = kQsaDim + (kQsaDim / kQsaFp8Group) * sizeof(float);  // 272 B
+constexpr size_t kQsaFp8RowBytes = kQsaKvHeads * kQsaFp8HeadBytes;                       // 544 B
+constexpr size_t qsa_kv_row_bytes(bool kv_fp8) {
+  return kv_fp8 ? kQsaFp8RowBytes : (size_t)kQsaKvHeads * kQsaDim * sizeof(__nv_bfloat16);
+}
 // attention projection row layout (engine fused GEMM output, row stride ld)
 constexpr int kQsaQGW = 2 * kQsaHeads * kQsaDim;                      // 12288: per head [q 256 | gate 256]
 constexpr int kQsaKOff = kQsaQGW, kQsaVOff = kQsaKOff + kQsaKvHeads * kQsaDim, kQsaIqOff = kQsaVOff + kQsaKvHeads * kQsaDim;
@@ -38,11 +46,13 @@ void qsa_rope_tables(float theta, const int* section, bool interleaved, float* i
 
 // One sequence's cache for one full-attention layer (device memory, sized for cap tokens).
 struct QsaCache {
-  __nv_bfloat16* k;      // [cap, 2, 256] normed + roped keys
-  __nv_bfloat16* v;      // [cap, 2, 256]
+  __nv_bfloat16* k;      // [cap, 2, 256] normed + roped keys (null when k_fp8 is set)
+  __nv_bfloat16* v;      // [cap, 2, 256] values (null when v_fp8 is set)
   __nv_bfloat16* ik;     // [cap, 128] raw indexer keys
   __nv_bfloat16* gk;     // [cap/4 + 1, 128] group keys (normed + roped), row G valid once group G is complete
   const int32_t* rope;   // [cap, 3] rope coordinates of every processed token (shared by all layers of the sequence)
+  uint8_t* k_fp8 = nullptr;  // [cap, kQsaFp8RowBytes]; null selects the original BF16 path
+  uint8_t* v_fp8 = nullptr;  // [cap, kQsaFp8RowBytes]; null selects the original BF16 path
 };
 // One query row: its sequence's cache and its position p (the row's token is written at p).
 struct QsaRow { QsaCache c; int pos; };

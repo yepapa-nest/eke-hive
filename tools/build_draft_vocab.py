@@ -78,10 +78,14 @@ def main():
     ap.add_argument("--balance", action="store_true")
     ap.add_argument("--lang", action="append", default=[])
     ap.add_argument("--compare", help="an existing list (same format): its coverage on the --eval corpora is printed too")
+    ap.add_argument("--trust-remote-code", action="store_true", help="pass trust_remote_code=True to AutoTokenizer")
     ap.add_argument("corpora", nargs="+")
     a = ap.parse_args()
     from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(a.ckpt)
+    try:
+        tok = AutoTokenizer.from_pretrained(a.ckpt, trust_remote_code=a.trust_remote_code)
+    except Exception:
+        tok = AutoTokenizer.from_pretrained(a.ckpt, subfolder="tokenizer-compat")
     LANGS.update(a.lang)
     rnd = random.Random(20261006)
     per_train, per_held = [], []

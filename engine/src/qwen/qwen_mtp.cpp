@@ -143,7 +143,7 @@ void QwenEngine::mtp_kv(QwenSeq& s, int64_t pos0, int n, const bf16* h_rows, con
   const int pw = c_.qsa_proj_width();
   lin(a.in, x_.as<bf16>(), H, n, proj_.as<bf16>(), pw);
   QsaRow* qr = qrows_alloc(n);
-  for (int i = 0; i < n; ++i) qr[i] = QsaRow{s.mtp.view(s.rope.as<int32_t>()), (int)(pos0 + i)};
+  for (int i = 0; i < n; ++i) qr[i] = QsaRow{s.mtp.view(s.rope.as<int32_t>(), s.kv_fp8), (int)(pos0 + i)};
   const QsaWeights qw{a.q_norm.as<bf16>(), a.k_norm.as<bf16>(), a.iq_norm.as<bf16>(), a.ik_norm.as<bf16>(), c_.rms_eps, c_.n_heads};
   const QsaRope rope{rope_inv_freq_.as<float>(), rope_axis_.as<int32_t>()};
   QsaRow* qd = qrows_dev_.as<QsaRow>() + (qr - qrows_pin_);
@@ -195,7 +195,7 @@ void QwenEngine::mtp_kv_multi(const MtpKvPart* parts, int P) {
       lin(a.in, x_.as<bf16>(), H, m, proj_.as<bf16>(), pw);
       QsaRow* qr = qrows_alloc(m);
       for (int p = p0, r = 0; p < p1; ++p)
-        for (int i = 0; i < parts[p].n; ++i, ++r) qr[r] = QsaRow{parts[p].s->mtp.view(parts[p].s->rope.as<int32_t>()), (int)(parts[p].pos0 + i)};
+        for (int i = 0; i < parts[p].n; ++i, ++r) qr[r] = QsaRow{parts[p].s->mtp.view(parts[p].s->rope.as<int32_t>(), parts[p].s->kv_fp8), (int)(parts[p].pos0 + i)};
       QsaRow* qd = qrows_dev_.as<QsaRow>() + (qr - qrows_pin_);
       CUDA_CHECK(cudaMemcpyAsync(qd, qr, (size_t)m * sizeof(QsaRow), cudaMemcpyHostToDevice, stream_));
       qsa_prep(qw, rope, qd, m, proj_.as<bf16>(), pw, q_.as<bf16>(), iq_.as<bf16>(), stream_);
