@@ -417,6 +417,8 @@ void QwenEngine::scratch_ensure(int rows, bool need_pf_ws) {
   const size_t R = (size_t)std::max(rows, kDecRows);
   const size_t H = c_.hidden, HC = c_.hcw();
   const size_t projw = std::max<size_t>(c_.gdn_proj_width(), c_.qsa_proj_width());
+  // pf_ws_ is required for FP8 grouped prefill, but optional for ex_ (only used when all experts stay resident)
+  const bool req_pf_ws = need_pf_ws && fn_pf_ && fp8_ != nullptr;
   struct Item { GrowBuf* b; size_t need; };
   Item items[] = {
       {&h_, R * HC * 2},
@@ -431,14 +433,40 @@ void QwenEngine::scratch_ensure(int rows, bool need_pf_ws) {
       {&fh_, m_.mtp() ? R * HC * 2 : 0},
       {&mtp_hn_, m_.mtp() ? R * HC * 2 : 0},
       {&mtp_h_, m_.mtp() ? R * HC * 2 : 0},
-      {&pf_ws_, (need_pf_ws && fn_pf_) ? pf_ws_bytes_ : 0},
+      {&pf_ws_, req_pf_ws ? pf_ws_bytes_ : 0},
   };
   size_t cost = 0;
   for (const auto& it : items) if (it.need > 0 && it.b->p) cost += it.b->grow_cost(it.need);
-  if (cost == 0) return;
-  make_room(cost);
-  for (const auto& it : items)
-    if (it.need > 0 && it.b->p) HIVE_CHECK(it.b->ensure(it.need), "qwen: prefill scratch VMM grow failed");
+  if (cost > 0) {
+    make_room(cost);
+    auto try_req = [&]() -> bool {
+      bool ok = true;
+      for (const auto& it : items) if (it.need > 0 && it.b->p) ok = ok && it.b->ensure(it.need);
+      return ok;
+    };
+    bool ok = try_req();
+    if (!ok) {
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+      while (!ok) {
+        size_t rem = 0;
+        for (const auto& it : items) if (it.need > 0 && it.b->p) rem += it.b->grow_cost(it.need);
+        const size_t ask = rem + (64ull << 20);
+        bool freed = false;
+        if (ex_) freed = ex_->shrink_cache(ask) > 0;
+        else if (fp8_ && fp8_->vmm_enabled() && fp8_->shrink_cache(ask, stream_) > 0) { clear_graphs(); freed = true; }
+        if (!freed) break;
+        ok = try_req();
+      }
+    }
+    HIVE_CHECK(ok, "qwen: prefill scratch VMM grow failed");
+  }
+  // For ex_, grouped prefill requires 100% expert residency: only grow pf_ws_ when it fits without shrinking the expert cache.
+  if (need_pf_ws && fn_pf_ && !fp8_ && pf_ws_.p && device_route_ready()) {
+    const size_t pf_cost = pf_ws_.grow_cost(pf_ws_bytes_);
+    if (pf_cost > 0 && vram_avail() >= pf_cost + kv_headroom_) {
+      if (!pf_ws_.ensure(pf_ws_bytes_)) pf_ws_.trim(0);
+    }
+  }
 }
 
 void QwenEngine::scratch_trim() {
@@ -1307,7 +1335,10 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
         gdn_ptr_pin_[(size_t)li * 2 * kDecRows + kDecRows + r] = rows[r].s->state[li].as<float>();
       }
   }
-  // decided once per forward: residency changes only between forwards (after_step, kv_reserve and make_room run outside forward())
+  // Grow prefill scratch before deciding residency and uploading rec_tab_, because make_room() can shrink the expert cache.
+  const bool want_pf_ws = prefill && fn_pf_ && (fp8_ ? (R > kDecRows || R * c_.n_act > 1024) : device_route_ready());
+  if (prefill && (R > kDecRows || want_pf_ws)) scratch_ensure(R, want_pf_ws);
+  // decided once per forward after scratch growth: residency changes only outside the layer loop (or inside a layer yield, checked below)
   const bool mapped_ok = ex_ && mapped_route_ && ex_->n_slots() >= mapped_min_ * ex_->n_keys();
   dr_now_ = !prefill && device_route_ && (device_route_ready() || mapped_ok) && refresh_rec_table(mapped_ok);
   hyb_now_ = false;
@@ -1323,9 +1354,8 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
   route_rows_ = R;
   map_now_ = dr_now_ && nonres_now_ > 0;   // (hybrid too: route_note / route_bookkeeping feed the cache's scores and promotions)
   if (map_now_ && !route_h_) CUDA_CHECK(cudaMallocHost(&route_h_, (size_t)kDecRows * c_.n_act * c_.n_layers * 4));
-  pf_dev_ = prefill && fn_pf_ && device_route_ready() && refresh_rec_table();
-  const bool need_pf_ws = fn_pf_ && (fp8_ ? (R > kDecRows || R * c_.n_act > 1024) : pf_dev_);
-  if (prefill && (R > kDecRows || need_pf_ws)) scratch_ensure(R, need_pf_ws);
+  const bool pf_ws_ok = !fn_pf_ || !scratch_vmm_ || pf_ws_.mapped >= pf_ws_bytes_;
+  pf_dev_ = prefill && fn_pf_ && pf_ws_ok && device_route_ready() && refresh_rec_table();
   if (!prefill) { if (dr_now_) ++st_.device_route_steps; else ++st_.host_route_steps; if (hyb_now_) ++st_.hybrid_route_steps; }
   // HIVE_QWEN_GRAPH_TRACE (measurement only): every 500 decode / verify forwards, how many replayed a captured graph
   static const bool gtrace = getenv("HIVE_QWEN_GRAPH_TRACE") && atoi(getenv("HIVE_QWEN_GRAPH_TRACE")) > 0;
@@ -1353,6 +1383,8 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     df2_lease = dflash2_->capture(R, [this](size_t n) { make_room(n); });
     df2_cap_ = df2_lease.data.get();
     df2_off_ = 0;
+    // capture() may have shrunk the expert cache via make_room(); re-validate grouped prefill residency and rec_tab_.
+    if (pf_dev_) pf_dev_ = device_route_ready() && refresh_rec_table();
   }
   if (!prefill) upload_ptr_tables();
   set_rope(rows, emb_base_, prefill);

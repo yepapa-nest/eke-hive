@@ -120,6 +120,19 @@ def scratch_vmm_and_batch_sd():
     assert tr.index('cudaStreamSynchronize') < tr.index('.trim('), 'scratch_trim must sync before first trim()'
     ov = fn(ENG, 'size_t QwenEngine::own_vram_bytes(')
     assert 'scratch_mapped_bytes()' in ov, 'own_vram_bytes must account for dynamic scratch VMM growth'
+    # forward() must grow prefill scratch before computing pf_dev_ / uploading rec_tab_ (make_room can unmap expert slots),
+    # and must re-validate pf_dev_ after dflash2_->capture() which also calls make_room().
+    fwd = fn(ENG, 'void QwenEngine::forward(')
+    assert fwd.index('scratch_ensure(') < fwd.index('pf_dev_ ='), \
+        'forward: scratch_ensure must run before pf_dev_ / refresh_rec_table (make_room can shrink expert cache)'
+    assert 'pf_ws_.mapped >= pf_ws_bytes_' in fwd, \
+        'forward: pf_dev_ must require pf_ws_ to be mapped under HIVE_QWEN_SCRATCH_VMM'
+    cap_i = fwd.index('dflash2_->capture(')
+    assert 'if (pf_dev_) pf_dev_ = device_route_ready() && refresh_rec_table();' in fwd[cap_i:cap_i + 400], \
+        'forward: must re-validate pf_dev_ and rec_tab_ after dflash2_->capture() make_room()'
+    se = fn(ENG, 'void QwenEngine::scratch_ensure(')
+    assert 'vram_avail() >= pf_cost + kv_headroom_' in se, \
+        'scratch_ensure: optional ex_ pf_ws_ must not shrink the expert cache'
     # mtp_draft_batch_sampled: graph key must not embed a sequence pointer
     bs = fn(MTP, 'void QwenEngine::mtp_draft_batch_sampled(')
     bkey = bs[bs.index('const std::string key ='):]
