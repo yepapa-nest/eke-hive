@@ -76,6 +76,15 @@ void write_rope(const int32_t* src, int32_t* const* dst, int n, cudaStream_t st)
 void embed_rows(const __nv_bfloat16* table, const int32_t* ids, int M, int dim, __nv_bfloat16* out, cudaStream_t st);
 // dst rows (stride ldd) = src rows (stride lds), bf16, n rows of width dim
 void copy_rows(const __nv_bfloat16* src, int lds, int n, int dim, __nv_bfloat16* dst, int ldd, cudaStream_t st);
+// Distinct, draft-vocabulary row indices for a single greedy proposal chain.
+struct DraftPresence {
+  static constexpr int capacity = 1024;
+  int count;
+  float penalty;
+  int32_t rows[capacity];
+};
+void apply_draft_presence(__nv_bfloat16* logits, const DraftPresence* bias, cudaStream_t st);
+
 // Sparse presence/frequency logit penalties applied directly to device logits [rows, V].
 void apply_seq_penalties(float* logits, int V, int row_begin, int row_count,
                          const int32_t* ids, const float* deltas, int n, cudaStream_t st);

@@ -252,7 +252,7 @@ void QwenEngine::mtp_moe(const MoeW& w, const bf16* x, int rows, bf16* out) {
 }
 
 // One draft step at entry `pos` (rows = 1). Step 0 embeds `tok` (host); later steps embed the previous draft from the device (mapped table).
-void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, int64_t pos, bf16* h_out, bool sampled) {
+void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, int64_t pos, bf16* h_out, bool sampled, bool biased) {
   const MtpW& w = *m_.mtp();
   const LayerW& L = w.layer;
   const int H = c_.hidden, HC = c_.hcw();
@@ -316,6 +316,7 @@ void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, i
       const glm::Fp8BMat W{draft_q_.as<uint8_t>(), draft_s_.as<float>(), V, H};
       glm::fp8b_gemv(W, xfin_.as<bf16>(), H, 1, draft_lg_.as<bf16>(), V, stream_);
     }
+    if (biased) apply_draft_presence(draft_lg_.as<bf16>(), draft_presence_d_.as<DraftPresence>(), stream_);
     fn_draft_pick(draft_lg_.as<bf16>(), V, draft_n_ > 0 ? draft_rows_.as<int32_t>() : nullptr, mtp_ids_d_.as<int32_t>() + step,
                   mtp_conf_d_.as<float>() + 2 * step, draft_part_.as<float>(), stream_);
     return;
@@ -332,7 +333,8 @@ void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, i
   k::row_max_sumexp(lg, 1, c_.vocab, one_f_.as<float>(), mtp_conf_d_.as<float>() + 2 * step, mtp_conf_d_.as<float>() + 2 * step + 1, stream_);
 }
 
-int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0) {
+int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0,
+                          const std::vector<int32_t>* seen, float pp) {
   if (dflash2_) return dflash2_draft(s, tok, k, drafts, conf, k0);
   if (k0 <= 0) { k0 = 0; chain_seq_ = nullptr; chain_n_ = 0; chain_sd_ = false; }   // a new chain: whatever the last one left cannot be continued any more
   if (!mtp_on() || !s.h_last_valid || k <= 0) return k0;
@@ -342,6 +344,22 @@ int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float
   if (p < 0 || p + k + 1 > s.cap) { chain_seq_ = nullptr; chain_n_ = 0; return k0; }
   kv_reserve(s, std::min<int64_t>(s.cap, s.pos + k + kKvSlack));
   const int HC = c_.hcw();
+  // Only bias the proposal. Verification still applies exact per-row penalties,
+  // including the preceding drafts. The host list is distinct by construction.
+  const bool biased = draft_presence_pin_ && draft_q_.p && seen && !seen->empty() &&
+                      seen->size() <= DraftPresence::capacity && pp > 0.f;
+  if (biased && k0 == 0) {
+    auto& bias = *draft_presence_pin_;
+    bias.count = 0;
+    bias.penalty = pp;
+    for (const int32_t token : *seen) {
+      if ((size_t)token >= draft_row_for_token_.size()) continue;
+      const int row = draft_row_for_token_[token];
+      if (row >= 0) bias.rows[bias.count++] = row;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(draft_presence_d_.p, &bias, offsetof(DraftPresence, rows) + bias.count * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_));
+  }
   // the chain reads the sequence's h_last from an engine buffer (mtp_hout_ row 2), as the batched chain does from mtpb_h_. 2026-11-11: step 0
   //   took s.h_last.p directly, so the pointer was baked into the captured graph and had to be part of its key — one draft graph per
   //   (session slot, context bucket), each holding device memory, with no cap on the whole-card configuration. Everything else the chain
@@ -353,7 +371,7 @@ int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float
     const bf16* hin = k0 == 0 ? hin0 : mtp_hout_.as<bf16>() + (size_t)((k0 - 1) & 1) * HC;   // step k0−1's output (the ping-pong row it wrote)
     for (int i = k0; i < k; ++i) {
       bf16* hout = mtp_hout_.as<bf16>() + (size_t)(i & 1) * HC;
-      mtp_step(s, i, tok, hin, p + i, hout);
+      mtp_step(s, i, tok, hin, p + i, hout, false, biased);
       hin = hout;
     }
   };
@@ -363,7 +381,7 @@ int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float
   if (graphs && mtp_dev_ && !layer_hook && !layer_inject) {
     const bool scoring = (p + k) / kQsaRatio > kQsaTopBlocks;
     const int ctx = scoring ? (int)((p + k + 4095) / 4096 * 4096) : 0;
-    const std::string key = (k0 > 0 ? "mtp" + std::to_string(k0) + "-" : std::string("mtp")) + std::to_string(k) + ":" + std::to_string(scoring) + ":" +
+    const std::string key = (biased ? "pen:" : "") + (k0 > 0 ? "mtp" + std::to_string(k0) + "-" : std::string("mtp")) + std::to_string(k) + ":" + std::to_string(scoring) + ":" +
                             std::to_string(ctx);   // (no sequence pointer: hin0) · a continuation (steps k0 .. k−1) is its own graph
     graph_ctx_ = ctx;
     // The last draft stage synchronized its result copy. Only the hidden

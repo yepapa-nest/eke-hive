@@ -1117,7 +1117,8 @@ void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std
 }
 
 int Runtime::mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats,
-                             const DraftSampling* sd, std::vector<hive::spec::Dist>* qd) {
+                             const DraftSampling* sd, std::vector<hive::spec::Dist>* qd,
+                             const hive::presence::State* presence) {
   const GlmCacheStats before = store_.stats();
   k1 = std::min(k1, eng_->mtp_k());
   verify_rows_ = 0;
@@ -1143,7 +1144,7 @@ int Runtime::mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<
     }
     n = eng_->mtp_draft_sampled(seq, tok, k1, spec, d, c, q_ids, q_probs, k0);
   } else {
-    n = eng_->mtp_draft(seq, tok, k1, d, c, k0);
+    n = eng_->mtp_draft(seq, tok, k1, d, c, k0, presence ? &presence->seen : nullptr, presence ? presence->pp : 0.f);
   }
   if (prof_on()) prof_add("draft k=" + std::to_string(k0) + ".." + std::to_string(k1), hive::mono_ms() - t0, e0, eng_->stats(), before, store_.stats());
   const int V = model_.qm().cfg().vocab;

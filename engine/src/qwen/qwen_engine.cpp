@@ -334,6 +334,12 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         al(draft_idx_, 16 * 4);
         draft_n_ = (int)rows.size();
+        if (env_on("HIVE_QWEN_DRAFT_PRESENCE") && !dflash2_ && m_.mtp()) {
+          draft_row_for_token_.assign(c.vocab, -1);
+          for (int i = 0; i < draft_n_; ++i) draft_row_for_token_[rows[i]] = i;
+          al(draft_presence_d_, sizeof(DraftPresence));
+          draft_presence_pin_ = pinned<DraftPresence>(1);
+        }
         fprintf(stderr, "[qwen] %s draft head: %d of %d tokens (%s)\n", dflash2_ ? "DFlash2" : "MTP", draft_n_, c.vocab, dv);
       } else {
         fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_DRAFT_VOCAB=%s: no usable token ids — the draft head scores the whole vocabulary\n", dv);
@@ -403,7 +409,7 @@ QwenEngine::~QwenEngine() {
   for (void* p : {(void*)emb_pin_, (void*)ple_rows_pin_, (void*)rope_pin_, (void*)rope_dst_pin_, (void*)qrows_pin_, (void*)gdn_ptr_pin_,
                   (void*)ple_ptr_pin_, (void*)rids_h_, (void*)rw_h_, (void*)snap_ptr_pin_, (void*)mtp_emb_pin_, (void*)df2_emb_pin_,
                   (void*)tail_pin_, (void*)hyb_x_, (void*)hyb_y_, (void*)mask_flags_, (void*)cond_flags_[0], (void*)cond_flags_[1], (void*)cond_flags_[2],
-                  (void*)mtp_sd_params_pin_, (void*)single_results_, (void*)batch_results_, (void*)greedy_results_})
+                  (void*)mtp_sd_params_pin_, (void*)single_results_, (void*)batch_results_, (void*)greedy_results_, (void*)draft_presence_pin_})
     if (p) cudaFreeHost(p);
   for (auto e : hyb_ev_) cudaEventDestroy(e);
   if (hyb_st_) cudaStreamDestroy(hyb_st_);

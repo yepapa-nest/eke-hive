@@ -232,12 +232,15 @@ concept RtHasDraftStageSd = requires(R& r, S& q, std::vector<int32_t>& d, std::v
 };
 template <class R, class S, class F>
 int rt_mtp_draft_stage_sd(R& r, S& q, int32_t tok, int k0, int k1, std::vector<int32_t>& d, std::vector<float>& c, F* f,
-                          bool sample, float temp, float top_p, int top_k, float min_p, std::mt19937_64& rng, std::vector<hive::spec::Dist>& qd) {
+                          bool sample, float temp, float top_p, int top_k, float min_p, std::mt19937_64& rng, std::vector<hive::spec::Dist>& qd,
+                          const hive::presence::State* presence) {
   if constexpr (RtHasDraftStageSd<R, S, F>) {
     if (sample) {
       typename R::DraftSampling sd{temp, top_p, top_k, min_p, &rng};
       return r.mtp_draft_stage(q, tok, k0, k1, d, c, f, &sd, &qd);
     }
+    if constexpr (requires { r.mtp_draft_stage(q, tok, k0, k1, d, c, f, nullptr, nullptr, presence); })
+      return r.mtp_draft_stage(q, tok, k0, k1, d, c, f, nullptr, nullptr, presence);
     return r.mtp_draft_stage(q, tok, k0, k1, d, c, f, nullptr, nullptr);
   } else if constexpr (RtHasDraftStage<R, S, F>) {
     return sample ? 0 : r.mtp_draft_stage(q, tok, k0, k1, d, c, f);
@@ -3929,11 +3932,26 @@ int main(int argc, char** argv) {
         const int top = std::min(rt.mtp_block(), mtp_max);
         const bool can_stage = !want_sd || RtHasDraftStageSd<std::remove_reference_t<decltype(rt)>, Seq, ForwardStats>;
         if (!suffix_hit && mtp_gate2 && can_stage && stage0 > 0 && stage0 < top) {
+          const auto* proposal_penalty = A.temperature <= 0.f && dev_pen && A.pres.pp > 0.f && A.pres.fp == 0.f &&
+                                         !A.tool.on && !A.jmask.on ? &A.pres : nullptr;
           int n = rt_mtp_draft_stage_sd(rt, seq, tok, 0, stage0, drafts, conf, &dst,
-                                        want_sd, A.temperature, A.top_p, A.top_k, A.min_p, A.rng, qd);
+                                        want_sd, A.temperature, A.top_p, A.top_k, A.min_p, A.rng, qd, proposal_penalty);
           if (n > 0) {
             staged = true;
             auto tail_ok = [&](int nd) {
+#if defined(HIVE_FAMILY_QWEN)
+              // A longer chain only helps when the existing sampled prefix survives.
+              // This limits proposals only. The verifier still scores every submitted draft.
+              static const double min_prefix = [] {
+                const char* s = getenv("HIVE_QWEN_DRAFT_MIN_PREFIX");
+                return s ? std::clamp(atof(s), 0.0, 1.0) : 0.0;
+              }();
+              if (min_prefix > 0.0 && want_sd && A.temperature >= 1.f) {
+                double survival = 1.0;
+                for (int i = 0; i < nd; ++i) survival *= gate2.p_accept(true, conf[i]);
+                if (survival < min_prefix) return false;
+              }
+#endif
               if (ext_from <= 0 || nd < ext_from) return true;
               for (int i = 0; i < nd; ++i) if (conf[i] < ext_logit) return false;
               return true;
@@ -3941,7 +3959,7 @@ int main(int argc, char** argv) {
             while (n >= stage0 && n < top && tail_ok(n) &&
                    gate2.wants_more(A.temperature > 0.f, conf.data(), n, mtp_max, mtp_conf, A.max_tokens - A.n)) {
               const int m = rt_mtp_draft_stage_sd(rt, seq, tok, n, n + 1, drafts, conf, &dst,
-                                                  want_sd, A.temperature, A.top_p, A.top_k, A.min_p, A.rng, qd);
+                                                  want_sd, A.temperature, A.top_p, A.top_k, A.min_p, A.rng, qd, proposal_penalty);
               if (m <= n) break;
               n = m;
             }

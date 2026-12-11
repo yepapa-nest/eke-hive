@@ -84,6 +84,8 @@ struct QwenForwardStats {
   long device_route_steps = 0, host_route_steps = 0, hybrid_route_steps = 0;   // (hybrid steps also count as device-routed)
 };
 
+struct DraftPresence;
+
 class QwenEngine {
  public:
   QwenEngine(QwenModel& m, GlmExperts& x, int max_chunk) : QwenEngine(m, &x, nullptr, max_chunk) {}
@@ -142,7 +144,8 @@ class QwenEngine {
   //   left; nothing else may have run on the engine in between): the same kernels on the same bytes as one call of k steps, so a caller
   //   can look at the first drafts' confidences before paying for the later ones. Returns the drafts made in all (k0 when the chain cannot
   //   be continued).
-  int mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0 = 0);
+  int mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float* conf, int k0 = 0,
+                const std::vector<int32_t>* seen = nullptr, float pp = 0.f);
   // Sampled native MTP draft for temperature > 0 (HIVE_MTP_SAMPLE_DRAFTS): runs the k-step chain in a single CUDA graph,
   //   sampling each draft from the top-16 filtered distribution and returning (q_ids, q_probs) for exact lossless min(1, p/q) verification.
   int mtp_draft_sampled(QwenSeq& s, int32_t tok, int k, const Df2SampleSpec& spec, int32_t* drafts, float* conf,
@@ -254,7 +257,7 @@ class QwenEngine {
   void mtp_kv_multi(const MtpKvPart* parts, int P);
   DevBuf mtp_hin_;   // mtp_kv_multi: the parts' hidden rows gathered
   void mtp_input(const bf16* emb, const bf16* h_rows, int n, bf16* hc_out);
-  void mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, int64_t pos, bf16* h_out, bool sampled = false);
+  void mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, int64_t pos, bf16* h_out, bool sampled = false, bool biased = false);
   void mtp_after_forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill, const bf16* prompt_emb = nullptr);
   void mtp_moe(const MoeW& w, const bf16* x, int rows, bf16* out);
   void alloc_snapshots(int parts);
@@ -447,6 +450,9 @@ class QwenEngine {
     float stats[16 * kDraftRows];
   };
   GreedyResults* greedy_results_ = nullptr;
+  std::vector<int32_t> draft_row_for_token_;
+  DraftPresence* draft_presence_pin_ = nullptr;
+  DevBuf draft_presence_d_;
   DraftResult<1>* single_results_ = nullptr;
   DraftResult<kDraftRows>* batch_results_ = nullptr;
   bf16* mtp_emb_pin_ = nullptr;

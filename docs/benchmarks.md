@@ -1,5 +1,7 @@
 # Benchmarks
 
+See [Qwen4 adaptive decoding and image reuse](performance.md#qwen4-adaptive-decoding-and-image-reuse-2026-12-12) for the separate workstation and memory-constrained HTTP tests.
+
 The headline numbers in the README, for both models, come from one benchmark: `tools/bench_chat.py`, real chat prompts sent
 to the API. [performance.md](performance.md) records how both models got there step by step, with the benchmarks used at the time
 (for DeepSeek's steps 1–20 the development benchmark `tools/bench_tune.py`); those use different methods and should not be

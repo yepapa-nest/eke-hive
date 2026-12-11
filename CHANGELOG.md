@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-12 — Qwen4 adaptive decoding and image reuse
+
+- Pack sampled draft transfers, parallelize the 32K draft head and avoid redundant batch verification copies.
+- Reuse prefill mappings with sufficient VRAM and reuse vision output on an exact patch match.
+- Add opt-in draft controls and candidate-only sampler tests. See the [performance results and limitations](docs/performance.md#qwen4-adaptive-decoding-and-image-reuse-2026-12-12).
+
 
 ## 2026-12-10 — Qwen4-35B-A3B: SM120 Kernels, 32K Draft Vocab, FP8 KV, Batched Sampled MTP, VMM Scratch (-2.82 GiB), Shared PLE, Suffix Draft, and Native `response_format` JSON/Schema
 

@@ -389,6 +389,18 @@ void mask_logits(float* logits, int rows, int V, const float* pen, const int32_t
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void draft_presence_kernel(__nv_bfloat16* logits, const DraftPresence* bias) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < bias->count) {
+    const int row = bias->rows[i];
+    logits[row] = __float2bfloat16(__bfloat162float(logits[row]) - bias->penalty);
+  }
+}
+void apply_draft_presence(__nv_bfloat16* logits, const DraftPresence* bias, cudaStream_t st) {
+  draft_presence_kernel<<<DraftPresence::capacity / 128, 128, 0, st>>>(logits, bias);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 __global__ void apply_seq_penalties_kernel(float* __restrict__ lg, int V, int row_begin,
                                            const int32_t* __restrict__ ids, const float* __restrict__ deltas, int n) {
   const int r = row_begin + (int)blockIdx.y;

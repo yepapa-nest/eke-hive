@@ -1,11 +1,76 @@
 # Performance and how we got there
 
-This page records how Eke Hive went from a correct-but-slow first version to its current speed on both models — DeepSeek-V4.1-Flash
-first, then GLM-5.3-Flash — one measured step at a time. Every number here was measured on the reference machine below; each table
-names the harness it used, and nothing is extrapolated. Steps that were tried and **rejected** are listed too, because they explain
-the shape of the final design as much as the accepted ones.
+The Qwen4 results below use a dedicated HTTP workload. The later sections trace
+DeepSeek-V4.1-Flash and GLM-5.3-Flash on their reference machine. See
+[benchmarks.md](benchmarks.md) for the real-chat benchmark.
 
-The headline numbers (real chat prompts, both models) are in [benchmarks.md](benchmarks.md).
+## Qwen4 adaptive decoding and image reuse (2026-12-12)
+
+One RTX PRO 6000 Blackwell 96 GB at 450 W ran both profiles with Qwen4-35B-A3B-NVFP4,
+native MTP, a 32K draft vocabulary, BF16 KV and all 10,240 expert slots resident.
+The workstation used a 49,152 MiB engine budget, retained BF16 weights, a 16,384-token
+chunk and an effective batch limit of 12. The constrained run used a 32,607 MiB GPU
+budget, a 60 GB decimal container limit including file cache, no retained BF16 weights,
+an 8,192-token chunk and a batch limit of 8. **The constrained run measures memory fit
+on the same GPU. RTX 5090 hardware throughput remains unmeasured.**
+
+### Adaptive profile
+
+The baseline used the previous build with a first stage of two drafts. Both builds
+allowed up to seven single-request drafts and four per batch member, with extension
+from draft four at confidence 0.90. The new build used `HIVE_MTP_DRAFT_STAGE=3`,
+`HIVE_MTP_GATE_INCL_DRAFT=1` and `HIVE_QWEN_GDN_WARPS=2` on the workstation.
+The constrained profile used four warps and `HIVE_QWEN_KV_STEP=2048`. These comparisons
+include the effects of both code and settings. The batch gate stayed adaptive.
+
+| Workload | Unit | Workstation before | After | Gain | Constrained before | After | Gain |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Greedy | tok/s | 461.43 | 472.44 | +2.39% | 460.46 | 462.18 | +0.37% |
+| Greedy, presence penalty 1.5 | tok/s | 442.94 | 447.09 | +0.93% | 446.98 | 450.84 | +0.86% |
+| Chat, single | tok/s | 402.24 | 412.13 | +2.46% | 416.89 | 415.61 | -0.31% |
+| Thinking, high | tok/s | 384.93 | 386.76 | +0.48% | 393.51 | 409.55 | +4.08% |
+| Chat, four concurrent | tok/s | 888.77 | 975.72 | +9.78% | 903.36 | 945.37 | +4.65% |
+| 15,533-token prompt | ms | 842.44 | 826.15 | +1.93% | 819.41 | 812.53 | +0.84% |
+| Changed image | ms | 138.38 | 133.60 | +3.46% | 130.64 | 132.50 | -1.43% |
+| Repeated image | ms | 138.10 | 98.81 | +28.45% | 126.94 | 91.60 | +27.84% |
+
+Each cell is the median of two runs of eight cases after a warm-up per run. Runs
+repeated the same seeds. Higher throughput and lower latency give positive gains.
+Small gains can reverse across runs. In particular, the workstation high-effort
+medians fell 0.23% and 0.57% separately even though pooling the samples gives +0.48%.
+Treat this result as inconclusive. Single-request deterministic message hashes matched
+80/80 on the workstation and 79/80 under the cap. Sampled messages matched 1/96
+and 0/96 respectively. Adaptive draft lengths change random-number consumption.
+These checks do not establish quality equivalence.
+
+**Method.** The gateway was stopped and one inference process served non-streaming
+HTTP requests directly. Each run used 99 requests including warm-up. No timed
+request reused a prompt prefix or decoded on the CPU. For the first five rows,
+the prompt asked for 100 database optimization techniques with examples. The
+high-effort prompt also asked for a solution process. All generated 512 tokens.
+Chat used temperature 0.7, top-p 0.8 and presence penalty 1.5. High used temperature
+1.0, top-p 0.95 and no penalty. Both used top-k 20. Four-way throughput divides
+all four output counts combined by wall time to the last completion. The latency
+tests allowed 32 output tokens. Image requests alternated the color of a square on
+a 960 by 640 canvas, then repeated the same image with a different text prompt.
+
+### What changed and what stayed experimental
+
+The engine copies sampled draft results together, partitions the 32K draft head
+into 1,024-entry blocks for top-16 selection and skips full vocabulary transfers
+when all batch members can use device candidates. Constrained requests retain full
+rows. Prefill scratch can stay mapped with enough headroom. The vision encoder
+compares the patch buffer byte for byte on a matching grid before reusing the last
+output. Changed pixels still run the encoder.
+
+A separate experiment enabled full batch verification with single and batch draft
+limits of five and three, four GDN warps and a KV step of 2,048. Against a freshly
+measured baseline with those same limits and a first stage of three, a first stage
+of four, extension confidence 0.65 and `HIVE_QWEN_DRAFT_MIN_PREFIX=0.12` improved
+four-way throughput by 11.28% and 9.72% respectively. High changed by +0.93% and
+-0.72%. Under the cap, median accepted drafts fell from 319 to 312.5 per 512 tokens.
+This experiment uses a different baseline from the adaptive table. Full batch
+verification and the new proposal controls remain opt-in.
 
 ## Reference machine
 
