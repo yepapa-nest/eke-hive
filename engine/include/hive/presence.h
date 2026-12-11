@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 The Eke Hive Authors
-// presence_penalty (OpenAI semantics): the logit of every token that already appears in this response is lowered by the penalty (raised when
-//   it is negative) before the request's temperature / top_k / top_p / min_p rule. Applied by hived at every row it samples — the step's
-//   row and each speculative verify row (the drafts accepted before a row are emitted before that row is sampled, so they count) — so the
-//   output distribution is the penalized one with or without MTP. Host side, on the GPU's candidate snapshot (values shifted, the row's Σexp
-//   corrected with the shifted tokens' own logits) and on the full row when the request has it; exact: the candidates are the row's top NC,
-//   a penalty only moves the listed tokens, and the paths that could need a token outside the candidates (a negative penalty lifting one
-//   above the smallest candidate, or a candidate set with no greedy winner left) take the full row.
+// presence_penalty & frequency_penalty (OpenAI semantics): for every token t that has appeared c >= 1 times in this response,
+//   its logit is shifted by -(presence_penalty + frequency_penalty * c) before the request's temperature / top_k / top_p / min_p rule.
+//   Applied at every sampled row (the step's row and each speculative verify row — drafts accepted before row i count as emitted).
+//   Host path: exact over GPU candidate snapshots (+ full row when needed). Device path: sparse penalty batch (GpuBatch) applied directly
+//   to device logits before device candidate extraction so full-vocab D2H copies stay off and sampled speculative drafts stay active.
 // No CUDA (tests/test_presence_cpu.cpp).
 #pragma once
 #include <algorithm>
@@ -20,16 +18,99 @@
 namespace hive::presence {
 
 struct State {
-  float pp = 0.f;                  // the request's presence_penalty (0 = off)
-  std::vector<uint8_t> flag;       // [vocab] token already emitted
-  std::vector<int32_t> seen;       // the emitted tokens, each once
+  float pp = 0.f;                  // presence_penalty (0 = off)
+  float fp = 0.f;                  // frequency_penalty (0 = off)
+  std::vector<uint32_t> counts;    // [vocab] per-token occurrence count in this response
+  std::vector<int32_t> seen;       // distinct emitted token ids
   void feed(int32_t t, int V) {
-    if (pp == 0.f || t < 0 || t >= V) return;
-    if (flag.empty()) flag.assign((size_t)V, 0);
-    if (!flag[t]) { flag[t] = 1; seen.push_back(t); }
+    if ((pp == 0.f && fp == 0.f) || t < 0 || t >= V) return;
+    if (counts.empty()) counts.assign((size_t)V, 0);
+    if (counts[t] == 0) seen.push_back(t);
+    ++counts[t];
   }
-  bool active() const { return pp != 0.f && !seen.empty(); }
+  bool enabled() const { return pp != 0.f || fp != 0.f; }
+  bool active() const { return enabled() && !seen.empty(); }
+  float penalty_for(uint32_t c) const { return c > 0 ? pp + fp * (float)c : 0.f; }
+  float token_penalty(int32_t t) const {
+    return (t >= 0 && (size_t)t < counts.size()) ? penalty_for(counts[t]) : 0.f;
+  }
 };
+
+// Packed sparse penalty batch for device-side logit subtraction (zero full-vocab D2H copy).
+struct GpuSeq {
+  int32_t row_begin = 0;
+  int32_t row_end = 0;
+  int32_t off = 0;
+  int32_t count = 0;
+};
+
+struct GpuBatch {
+  std::vector<GpuSeq> seqs;
+  std::vector<int32_t> base_ids;
+  std::vector<float> base_deltas;
+  std::vector<int32_t> extra_rows;
+  std::vector<int32_t> extra_toks;
+  std::vector<float> extra_deltas;
+  bool empty() const { return seqs.empty() && extra_rows.empty(); }
+  void clear() {
+    seqs.clear();
+    base_ids.clear();
+    base_deltas.clear();
+    extra_rows.clear();
+    extra_toks.clear();
+    extra_deltas.clear();
+  }
+};
+
+// Append one sequence's rows [row_begin, row_begin + row_count) to a device penalty batch.
+// For speculative verify (row_count == n_drafts + 1), row i (i >= 1) adds the exact incremental penalty of drafts[0..i-1].
+inline void append_seq_rows(GpuBatch& b, const State& P, int V, int row_begin, int row_count,
+                            const int32_t* drafts = nullptr, int n_drafts = 0) {
+  if (!P.enabled() || row_count <= 0) return;
+  if (!P.seen.empty()) {
+    const int32_t off = (int32_t)b.base_ids.size();
+    for (int32_t t : P.seen) {
+      if (t < 0 || t >= V) continue;
+      const float d = P.penalty_for(P.counts[t]);
+      if (d != 0.f) {
+        b.base_ids.push_back(t);
+        b.base_deltas.push_back(d);
+      }
+    }
+    const int32_t cnt = (int32_t)b.base_ids.size() - off;
+    if (cnt > 0) b.seqs.push_back({row_begin, row_begin + row_count, off, cnt});
+  }
+  if (drafts && n_drafts > 0 && row_count > 1) {
+    // Small per-prefix dedup (n_drafts is typically <= 8) so each (row, tok) receives one race-free subtraction.
+    std::vector<int32_t> utoks;
+    std::vector<uint32_t> ucnts;
+    utoks.reserve((size_t)n_drafts);
+    ucnts.reserve((size_t)n_drafts);
+    const int lim = std::min(row_count - 1, n_drafts);
+    for (int i = 1; i <= lim; ++i) {
+      utoks.clear();
+      ucnts.clear();
+      for (int j = 0; j < i; ++j) {
+        const int32_t t = drafts[j];
+        if (t < 0 || t >= V) continue;
+        size_t pos = 0;
+        for (; pos < utoks.size(); ++pos) if (utoks[pos] == t) break;
+        if (pos == utoks.size()) { utoks.push_back(t); ucnts.push_back(1); }
+        else ++ucnts[pos];
+      }
+      for (size_t u = 0; u < utoks.size(); ++u) {
+        const int32_t t = utoks[u];
+        const uint32_t base_c = (size_t)t < P.counts.size() ? P.counts[t] : 0u;
+        const float d = (base_c == 0u ? P.pp : 0.f) + P.fp * (float)ucnts[u];
+        if (d != 0.f) {
+          b.extra_rows.push_back(row_begin + i);
+          b.extra_toks.push_back(t);
+          b.extra_deltas.push_back(d);
+        }
+      }
+    }
+  }
+}
 
 // The request's rule over the penalized row. c: the GPU candidates (may be invalid); full: the full row (may be empty for greedy rows —
 //   then the candidates decide). full is modified and restored in place.
@@ -40,7 +121,10 @@ inline int32_t sample(const sampling::Cands& c, float* full, int V, const State&
   std::vector<float> keep;
   if (V > 0) {
     keep.reserve(P.seen.size());
-    for (int32_t t : P.seen) { keep.push_back(full[t]); full[t] -= P.pp; }
+    for (int32_t t : P.seen) {
+      keep.push_back(full[t]);
+      full[t] -= P.penalty_for(P.counts[t]);
+    }
   }
   auto restore = [&] { if (V > 0) for (size_t i = 0; i < P.seen.size(); ++i) full[P.seen[i]] = keep[i]; };
   int32_t out;
@@ -56,12 +140,13 @@ inline int32_t sample(const sampling::Cands& c, float* full, int V, const State&
   bool need_full = false;
   const float it = temperature > 0.f ? 1.f / temperature : 1.f;
   double dsum = 0;
-  std::vector<char> in_cand;
-  for (int i = 0; i < NC; ++i)
-    if (a.idx[i] >= 0 && a.idx[i] < (int)P.flag.size() && P.flag[a.idx[i]]) {
-      dsum += std::exp(((double)c.val[i] - c.mx) * it) * (1.0 - std::exp(-(double)P.pp * it));
-      a.val[i] -= P.pp;
+  for (int i = 0; i < NC; ++i) {
+    const float pen = P.token_penalty(a.idx[i]);
+    if (pen != 0.f) {
+      dsum += std::exp(((double)c.val[i] - c.mx) * it) * (1.0 - std::exp(-(double)pen * it));
+      a.val[i] -= pen;
     }
+  }
   // seen tokens outside the candidates: their Σexp share (full row) and, for a negative penalty, whether one now beats the smallest candidate
   if (V > 0) {
     std::vector<int32_t> ci;
@@ -70,11 +155,11 @@ inline int32_t sample(const sampling::Cands& c, float* full, int V, const State&
     for (size_t k = 0; k < P.seen.size(); ++k) {
       const int32_t t = P.seen[k];
       if (std::binary_search(ci.begin(), ci.end(), t)) continue;
-      dsum += std::exp(((double)keep[k] - c.mx) * it) * (1.0 - std::exp(-(double)P.pp * it));
-      if (P.pp < 0.f && full[t] > vmin) need_full = true;
+      const float pen = P.penalty_for(P.counts[t]);
+      if (pen == 0.f) continue;
+      dsum += std::exp(((double)keep[k] - c.mx) * it) * (1.0 - std::exp(-(double)pen * it));
+      if (pen < 0.f && full[t] > vmin) need_full = true;
     }
-  } else if (P.pp < 0.f) {
-    need_full = false;   // greedy rows without the full row: the candidates are all we have (a raised token outside them stays unseen)
   }
   a.sum = (float)std::max(1e-30, (double)c.sum - dsum);
   // greedy winner among the shifted candidates; when it fell below the smallest unshifted candidate a token outside could win

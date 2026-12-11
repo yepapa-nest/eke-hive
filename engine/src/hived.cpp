@@ -246,6 +246,9 @@ int rt_mtp_draft_stage_sd(R& r, S& q, int32_t tok, int k0, int k1, std::vector<i
   }
 }
 template <class R> concept RtHasRowMask = requires(R& r, const std::vector<float>& f) { r.set_row_mask(f); { r.token_mask() } -> std::convertible_to<const std::vector<int32_t>*>; };
+template <class R> concept RtHasRowPenalty = requires(R& r, hive::presence::GpuBatch b) { r.set_row_penalties(std::move(b)); };
+template <class R> constexpr bool rt_has_row_penalty(const R&) { return RtHasRowPenalty<R>; }
+template <class R> void rt_set_row_penalties(R& r, hive::presence::GpuBatch b) { if constexpr (RtHasRowPenalty<R>) r.set_row_penalties(std::move(b)); }
 template <class R> const std::vector<int32_t>* rt_token_mask(R& r) { if constexpr (RtHasRowMask<R>) return r.token_mask(); else return nullptr; }
 template <class R> void rt_set_row_mask(R& r, const std::vector<float>& f) { if constexpr (RtHasRowMask<R>) r.set_row_mask(f); }
 // context lists (hive/token_mask.h — the Qwen runtime): the token class table (nullptr = none loaded) and the rows' shifts of the two lists
@@ -2027,7 +2030,8 @@ int main(int argc, char** argv) {
     long mask_host = 0;   // tokens sampled through the host mask (observability)
     hive::toolmask::State tool;   // allowed tool names (request "tool_mask", hive/tool_mask.h): constrains the tool-name span of a DSML block
     hive::jsonmask::State jmask;  // JSON / JSON-Schema constraint (request "json_mask", hive/json_mask.h): active outside thinking blocks
-    hive::presence::State pres;   // presence_penalty (hive/presence.h): applied at every row this request samples
+    hive::presence::State pres;   // presence_penalty & frequency_penalty (hive/presence.h): applied at every row this request samples
+    bool dev_penalized = false;   // true when the logits / candidates in hand already carry device-applied penalties
     long mtp_steps = 0, mtp_drafted = 0, mtp_accepted = 0;
     std::vector<int32_t> stop_ids;
     std::string finish = "length";
@@ -2518,10 +2522,13 @@ int main(int argc, char** argv) {
         }
       }
     }
-    {  // presence_penalty (hive/presence.h): a finite number in [−2, 2] (clamped), 0 / absent / anything else = off (absorbed)
+    {  // presence_penalty & frequency_penalty (hive/presence.h): finite numbers in [−2, 2] (clamped), 0 / absent = off (absorbed)
       const auto ip = q.find("presence_penalty");
       if (ip != q.end() && ip->is_number() && std::isfinite(ip->get<double>()) && ip->get<double>() != 0.0)
         A->pres.pp = (float)std::max(-2.0, std::min(2.0, ip->get<double>()));
+      const auto ifp = q.find("frequency_penalty");
+      if (ifp != q.end() && ifp->is_number() && std::isfinite(ifp->get<double>()) && ifp->get<double>() != 0.0)
+        A->pres.fp = (float)std::max(-2.0, std::min(2.0, ifp->get<double>()));
     }
     {  // Answer-span token penalty (hive/token_mask.h): "token_mask": true + "mask_penalty" (Δ, default ∞) + "mask_think_end" (</think> id) · "mask_think_start" (<think>, optional) ·
        //   "mask_in_think" (the prompt ends inside an open thinking span). Absorption rules: anything but a boolean true, or a runtime without a list
@@ -3805,7 +3812,7 @@ int main(int argc, char** argv) {
         //   (row(): the unconditional list's shift — 0 inside a foreign passage, e.g. an answer that begins in one; the context lists
         //   need Korean text before them, so the first row of an answer has none)
         const float hp = A->mstate.row();
-        if (A->pres.active()) {   // both: the masked copy, then the presence penalty on the full row
+        if (A->pres.active() && !A->dev_penalized) {   // both: the masked copy, then the presence/frequency penalty on the full row
           std::vector<float> l = A->logits;
           for (int32_t t : *rt_token_mask(rt)) if (t >= 0 && t < (int32_t)l.size()) l[t] = std::isinf(hp) ? -INFINITY : l[t] - hp;
           tok = hive::presence::sample(Cands{}, l, A->pres, A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
@@ -3813,10 +3820,11 @@ int main(int argc, char** argv) {
           tok = hive::tmask::sample_masked(A->logits, *rt_token_mask(rt), hp, A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
         }
         ++A->mask_host;
-      } else if (A->pres.active() && !fake_head) tok = hive::presence::sample(A->cands, A->logits, A->pres, A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
+      } else if (A->pres.active() && !A->dev_penalized && !fake_head) tok = hive::presence::sample(A->cands, A->logits, A->pres, A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
       else tok = fake_head ? sample(A->logits, A->temperature, A->top_p, A->top_k, A->min_p, A->rng)
                              : sample_cands(A->cands, A->logits, A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
       A->dev_masked = false;
+      A->dev_penalized = false;
       A->pending_tok = -1;
       A->cands.valid = false;
       // Thinking cap: if the thinking-span tokens reached think_cap, turn this token (whether sampled or a pending token left by speculation — not
@@ -3892,7 +3900,8 @@ int main(int argc, char** argv) {
       const double td = now_ms();
       std::vector<int32_t> drafts; std::vector<float> conf;
       ForwardStats dst{};
-      const bool want_sd = sample_drafts_on() && A.temperature > 0.f && !A.pres.active() && !A.tool.on && !A.jmask.active();   // (a constrained row samples from its own distribution — the greedy rule stays)
+      const bool dev_pen = rt_has_row_penalty(rt);
+      const bool want_sd = sample_drafts_on() && A.temperature > 0.f && (dev_pen || !A.pres.active()) && !A.tool.on && !A.jmask.active();   // (grammar-constrained rows keep the greedy rule; device penalties keep lossless sampled drafts active)
       std::vector<hive::spec::Dist> qd;   // the distribution each draft was drawn from (empty = greedy drafts)
       // Hybrid exact suffix drafter (hive/suffix_draft.h, greedy only): on code edits / structured repetition, propose continuations in ~10 us on CPU and skip the GPU MTP forward.
       bool suffix_hit = false;
@@ -3991,10 +4000,15 @@ int main(int argc, char** argv) {
           //   (pres.pp, not pres.active(): a draft accepted in this very step makes the penalty active for the rows after it.)
           static const bool lazy_on = [] { const char* v = getenv("HIVE_VERIFY_LAZY_ROWS"); return !(v && strcmp(v, "0") == 0); }();   // default on; "0" = always copy as before
           const bool cands_decide = A.temperature <= 0.f || (A.top_k > 0 && A.top_k <= rt.n_cands());
-          lazy_rows = lazy_on && cands_decide && A.pres.pp == 0.f;
+          lazy_rows = lazy_on && cands_decide && (dev_pen || !A.pres.enabled());
           if (lazy_rows) rt_set_verify_mode(rt, false, A.temperature > 0.f);
         }
-        if (!lazy_rows) rt_set_verify_logits(rt, A.temperature > 0.f || A.pres.active() || A.tool.on || A.jmask.on);   // presence penalty and grammar constraints need the full row even when greedy (2026-10-31 review)
+        if (!lazy_rows) rt_set_verify_logits(rt, A.temperature > 0.f || (!dev_pen && A.pres.active()) || A.tool.on || A.jmask.on);   // host-side penalty and grammar constraints need the full row even when greedy
+        if (dev_pen && A.pres.enabled()) {
+          hive::presence::GpuBatch pb;
+          hive::presence::append_seq_rows(pb, A.pres, (int)c.vocab, 0, (int)ids.size(), ids.size() > 1 ? ids.data() + 1 : nullptr, (int)ids.size() - 1);
+          rt_set_row_penalties(rt, std::move(pb));
+        }
         if (A.mstate.on) {
           std::vector<float> mf; hive::tmask::verify_flags(A.mstate, ids.data(), (int)ids.size(), mf); rt_set_row_mask(rt, mf);
           if (A.mstate.cls) { std::vector<float> mc[hive::tmask::kCtxLists]; hive::tmask::verify_flags_ctx(A.mstate, ids.data(), (int)ids.size(), mc); rt_set_row_mask_ctx(rt, mc); }
@@ -4021,7 +4035,7 @@ int main(int argc, char** argv) {
             if (rp) return A.jmask.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           }
           snapshot_cands(rt, i, rc);
-          if (A.pres.active()) {   // presence_penalty: the drafts accepted before this row were emitted, so they count
+          if (!dev_pen && A.pres.active()) {   // host fallback when device penalties are unavailable
             return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           }
           if (!rp && rc.valid && A.temperature <= 0.f) return rc.argmax;   // greedy without the full rows (see above)
@@ -4142,11 +4156,12 @@ int main(int argc, char** argv) {
           std::vector<std::vector<int32_t>> dv;
           std::vector<std::vector<float>> cv;
           ForwardStats dst{};
+          const bool dev_pen_b = rt_has_row_penalty(rt);
           bool any_want_sd = false;
           if constexpr (RtHasDraftBatchSampled<std::remove_reference_t<decltype(rt)>, Seq, ForwardStats>) {
             for (int idx : at) {
               Active& As = *stepping[idx];
-              if (sample_drafts_on() && As.temperature > 0.f && !As.pres.active() && !As.tool.on && !As.jmask.active()) any_want_sd = true;
+              if (sample_drafts_on() && As.temperature > 0.f && (dev_pen_b || !As.pres.active()) && !As.tool.on && !As.jmask.active()) any_want_sd = true;
             }
           }
           if (any_want_sd) {
@@ -4156,7 +4171,7 @@ int main(int argc, char** argv) {
             std::vector<std::vector<hive::spec::Dist>> qdv;
             for (size_t j = 0; j < at.size(); ++j) {
               Active& As = *stepping[at[j]];
-              const bool want_sd = sample_drafts_on() && As.temperature > 0.f && !As.pres.active() && !As.tool.on && !As.jmask.active();
+              const bool want_sd = sample_drafts_on() && As.temperature > 0.f && (dev_pen_b || !As.pres.active()) && !As.tool.on && !As.jmask.active();
               if (want_sd) { s_temp[j] = As.temperature; s_tp[j] = As.top_p; s_tk[j] = As.top_k; s_mp[j] = As.min_p; s_rng[j] = &As.rng; }
             }
             rt_draft_batch_sampled(rt, qv, tv2, s_temp, s_tp, s_tk, s_mp, s_rng, dv, cv, qdv, &dst);
@@ -4176,7 +4191,7 @@ int main(int argc, char** argv) {
         if (!q.mtp_hidden_valid) continue;  // no hidden state -> one row without drafts
         ForwardStats dst{};
         Active& As = *stepping[s];
-        const bool want_sd = sample_drafts_on() && As.temperature > 0.f && !As.pres.active() && !As.tool.on && !As.jmask.active();
+        const bool want_sd = sample_drafts_on() && As.temperature > 0.f && (rt_has_row_penalty(rt) || !As.pres.active()) && !As.tool.on && !As.jmask.active();
         rt_mtp_draft(rt, q, step_ids[s], bdr[s], bcf[s], &dst, want_sd, As.temperature, As.top_p, As.top_k, As.min_p, As.rng, bqd[s]);
         draft_routed += dst.n_routed; draft_hit += dst.n_hit; draft_cpu += dst.n_cpu; draft_dma_rows += dst.n_dma_rows;
         ++n_drafts_made;
@@ -4231,10 +4246,19 @@ int main(int argc, char** argv) {
         ForwardStats ds{};
         const long cap_v = rt.graph_captures(), eag_v = rt.graph_eager_runs(), warm_v = rt_warmup_samples(rt);  // filter captures and first uses
         sh_f0 = now_ms();
+        const bool dev_pen_vb = rt_has_row_penalty(rt);
         {
           bool any_sampled_v = false;
-          for (Active* X : stepping) any_sampled_v |= X->temperature > 0.f || X->pres.active() || X->tool.on || X->jmask.on;   // presence penalty and grammar constraints read the full row
+          for (Active* X : stepping) any_sampled_v |= X->temperature > 0.f || (!dev_pen_vb && X->pres.active()) || X->tool.on || X->jmask.on;
           rt_set_verify_logits(rt, any_sampled_v);
+        }
+        if (dev_pen_vb) {
+          hive::presence::GpuBatch pb;
+          for (int s2 = 0; s2 < S; ++s2)
+            if (stepping[s2]->pres.enabled())
+              hive::presence::append_seq_rows(pb, stepping[s2]->pres, (int)c.vocab, brow0[s2], (int)bids[s2].size(),
+                                              bids[s2].size() > 1 ? bids[s2].data() + 1 : nullptr, (int)bids[s2].size() - 1);
+          if (!pb.empty()) rt_set_row_penalties(rt, std::move(pb));
         }
         if (rt_token_mask(rt)) {   // answer-span token filter: each part's rows from its request's state (the parts' rows are concatenated)
           std::vector<float> mf;
@@ -4262,13 +4286,13 @@ int main(int argc, char** argv) {
             if (A.tool.in_span() && rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             if (A.jmask.active() && rp) return A.jmask.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             snapshot_cands(rt, r, rc);
-            if (A.pres.active()) {
+            if (!dev_pen_vb && A.pres.active()) {
               return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             }
             if (!rp && rc.valid && A.temperature <= 0.f) return rc.argmax;
             return sample_cands(rc, rp, rv, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           };
-          const bool sd = A.temperature > 0.f && !A.pres.active() && bqd[s].size() >= (size_t)ch.k[s] && !brows.empty();   // bqd[s] is filled only when the drafts were sampled
+          const bool sd = A.temperature > 0.f && (dev_pen_vb || !A.pres.active()) && bqd[s].size() >= (size_t)ch.k[s] && !brows.empty();   // bqd[s] is filled only when the drafts were sampled
           for (int i = 0; i < ch.k[s]; ++i) {  // same acceptance rule as the single path
             int32_t t;
             ++bcmp[s];
@@ -4333,12 +4357,20 @@ int main(int argc, char** argv) {
       const double tb = now_ms();
       const long cap_b = rt.graph_captures(), eag_b = rt.graph_eager_runs();  // HIVE_MTP_GATE3 · HIVE_MTP_BATCH (first uses as well)
       sh_f0 = tb;
+      const bool dev_pen_d = rt_has_row_penalty(rt);
       bool any_sampled_d = false;
-      for (Active* X : stepping) any_sampled_d |= X->temperature > 0.f || X->pres.active() || X->tool.on || X->jmask.on;   // presence penalty and grammar constraints read the full row
+      for (Active* X : stepping) any_sampled_d |= X->temperature > 0.f || (!dev_pen_d && X->pres.active()) || X->tool.on || X->jmask.on;   // host penalty and grammar constraints read the full row
       // greedy batch: no rows × vocab copy (16 rows = 16 MB per step) — the device candidates carry the argmax. Only where the runtime has
       //   candidates (n_cands > 0): otherwise sample_cands falls back to the full rows, which must then exist.
       const bool skip_logits = !any_sampled_d && !fake_head && rt.n_cands() > 0;
       if (skip_logits) step_logits.clear();
+      if (dev_pen_d) {
+        hive::presence::GpuBatch pb;
+        for (size_t i = 0; i < stepping.size(); ++i)
+          if (stepping[i]->pres.active())
+            hive::presence::append_seq_rows(pb, stepping[i]->pres, (int)c.vocab, (int)i, 1);
+        if (!pb.empty()) rt_set_row_penalties(rt, std::move(pb));
+      }
       const bool masking = rt_token_mask(rt) != nullptr;
       if (masking) {   // answer-span token filter: the rows of filtered requests in their answer span (state after this step's token)
         std::vector<float> mf(stepping.size());
@@ -4362,6 +4394,7 @@ int main(int argc, char** argv) {
         if (i < step_logits.size()) A.logits = std::move(step_logits[i]); else A.logits.clear();
         if (!fake_head) snapshot_cands(rt, (int)i, A.cands);
         A.dev_masked = masking;
+        A.dev_penalized = dev_pen_d && A.pres.active();
         fake_logits(A.logits, (uint64_t)A.S->tokens.size() * 7919 + (uint64_t)step_ids[i]);
         A.S->tokens.push_back(step_ids[i]);
         A.S->last_used = now_ms();

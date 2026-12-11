@@ -389,6 +389,39 @@ void mask_logits(float* logits, int rows, int V, const float* pen, const int32_t
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void apply_seq_penalties_kernel(float* __restrict__ lg, int V, int row_begin,
+                                           const int32_t* __restrict__ ids, const float* __restrict__ deltas, int n) {
+  const int r = row_begin + (int)blockIdx.y;
+  const int j = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (j < n) {
+    const int32_t t = ids[j];
+    if (t >= 0 && t < V) lg[(size_t)r * V + t] -= deltas[j];
+  }
+}
+void apply_seq_penalties(float* logits, int V, int row_begin, int row_count,
+                         const int32_t* ids, const float* deltas, int n, cudaStream_t st) {
+  if (row_count <= 0 || n <= 0) return;
+  apply_seq_penalties_kernel<<<dim3((unsigned)((n + 255) / 256), (unsigned)row_count), 256, 0, st>>>(logits, V, row_begin, ids, deltas, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void apply_extra_penalties_kernel(float* __restrict__ lg, int V,
+                                             const int32_t* __restrict__ rows, const int32_t* __restrict__ toks,
+                                             const float* __restrict__ deltas, int n) {
+  const int j = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (j < n) {
+    const int32_t r = rows[j];
+    const int32_t t = toks[j];
+    if (r >= 0 && t >= 0 && t < V) lg[(size_t)r * V + t] -= deltas[j];
+  }
+}
+void apply_extra_penalties(float* logits, int V,
+                           const int32_t* rows, const int32_t* toks, const float* deltas, int n, cudaStream_t st) {
+  if (n <= 0) return;
+  apply_extra_penalties_kernel<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(logits, V, rows, toks, deltas, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void hc_expand(const bf16* x, int M, int hc, int dim, bf16* h, cudaStream_t st) {
   if (M <= 0) return;
   if (dim % 8 == 0 && ((uintptr_t)x & 15) == 0 && ((uintptr_t)h & 15) == 0)

@@ -7,6 +7,7 @@
 //   span per temporal patch — the server sends each pair of video frames as its own span).
 #pragma once
 #include <cstdint>
+#include "hive/presence.h"
 #include "hive/token_mask.h"
 #include <functional>
 #include <thread>
@@ -265,11 +266,17 @@ class Runtime {
   float token_eng_cap() const;
   float token_para_cap() const;
   void set_row_mask_ctx(const std::vector<float>* rows) { for (int k = 0; k < hive::tmask::kCtxLists; ++k) row_ctx_[k] = rows[k]; }
+  // device-side presence / frequency penalties (hive/presence.h): applied to device logits after graph execution and before candidate extraction
+  void set_row_penalties(hive::presence::GpuBatch b) { pen_batch_ = std::move(b); pen_armed_ = !pen_batch_.empty(); }
  private:
   bool verify_logits_ = true, verify_full_cands_ = true;
   int verify_rows_ = 0;                    // rows of the last verify call (verify_row)
   std::vector<float> row_mask_, row_ctx_[hive::tmask::kCtxLists];
+  hive::presence::GpuBatch pen_batch_;
+  bool pen_armed_ = false;
+  DevBuf pen_ids_d_, pen_del_d_, pen_erows_d_, pen_etoks_d_, pen_edel_d_;
   void arm_mask(int rows);
+  void apply_penalties_dev(int rows);
   // asynchronous checkpoint copies: a job copies host segments from device sources (immutable KV rows, or a device snapshot of the
   //   per-step state) on its own stream and thread
   struct CkptJob { std::vector<std::tuple<uint8_t*, const uint8_t*, size_t>> parts; int slot = -1; cudaEvent_t ready = nullptr;

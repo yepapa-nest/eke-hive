@@ -94,6 +94,7 @@ class QwenEngine {
   std::function<bool()> kv_reclaim_;
   void reset_seq(QwenSeq& s);
   const float* logits_dev() const { return logits_dev_.as<float>(); }
+  float* logits_dev_mut() { return logits_dev_.as<float>(); }
   // answer-span token filter (hive/token_mask.h): the list from HIVE_QWEN_TOKEN_MASK (int32 ids); arm_mask(flags, rows) makes the next
   //   decode / verify heads lower the listed logits of rows with a non-zero shift (the runtime arms every decode / verify call while a list is loaded,
   //   so captured graphs always hold the masking kernel); prefill heads are never masked (the host masks that row)

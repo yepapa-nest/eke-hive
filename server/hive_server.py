@@ -4554,9 +4554,9 @@ async def chat(request: Request):
         "top_p": _num(body.get("top_p"), family_default("top_p", 0.95, thinking_mode)),
         "top_k": int(_num(body.get("top_k"), family_default("top_k", 0, thinking_mode))),
         "min_p": _num(body.get("min_p"), 0.0),
-        # presence_penalty (OpenAI: −2..2, subtracted from the logit of every token already in this response — the daemon applies it at every
-        #   sampled row, verify rows included; Qwen3.8-Flash-Next only, the other families keep ignoring it as before)
+        # presence_penalty & frequency_penalty (OpenAI: −2..2, applied at every sampled row including verify rows)
         **({"presence_penalty": max(-2.0, min(2.0, float(pp)))} if FAMILY in ("qwen4_exp", "qwen4_moe") and (pp := _num(body.get("presence_penalty"), family_default("presence_penalty", 0.0, thinking_mode))) else {}),
+        **({"frequency_penalty": max(-2.0, min(2.0, float(fp)))} if FAMILY in ("qwen4_exp", "qwen4_moe") and (fp := _num(body.get("frequency_penalty"), 0.0)) else {}),
         "seed": int(_num(body.get("seed"), 0)) if abs(_num(body.get("seed"), 0)) < 2 ** 62 else 0,
         # ignore_eos (benchmark harnesses measure throughput at a fixed output length): no stop token, run to max_tokens
         "stop_ids": [] if body.get("ignore_eos") else stop_ids(),

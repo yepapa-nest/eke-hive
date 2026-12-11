@@ -92,6 +92,73 @@ int main() {
 
       }
     }
+
+  // frequency_penalty + combined presence/frequency_penalty host verification
+  for (auto [pp, fp] : std::vector<std::pair<float, float>>{{0.f, 0.7f}, {1.5f, 0.4f}, {-0.5f, 0.6f}}) {
+    presence::State P;
+    P.pp = pp;
+    P.fp = fp;
+    // ord[0] x3, ord[1] x1, ord[40] x2, ord[NC+5] x2
+    for (int t : {ord[0], ord[0], ord[0], ord[1], ord[40], ord[40], ord[NC + 5], ord[NC + 5]}) P.feed(t, V);
+    std::vector<float> pen = row;
+    for (int32_t t : P.seen) pen[t] -= P.penalty_for(P.counts[t]);
+    for (const Cfg& c : {cfgs[0], cfgs[1], cfgs[3], cfgs[5]}) {
+      const sampling::Cands cd = cands_of(row, NC, c.T);
+      const int N = c.T <= 0.f ? 20 : 80000;
+      std::vector<int> got(V, 0), ref(V, 0);
+      std::mt19937_64 r1(17), r2(17);
+      std::vector<float> full = row;
+      for (int n = 0; n < N; ++n) ++got[presence::sample(cd, full, P, c.T, c.top_p, c.top_k, c.min_p, r1)];
+      EXPECT(full == row, "freq+pres full row restored bit for bit");
+      for (int n = 0; n < N; ++n) { std::vector<float> l = pen; ++ref[sampling::sample(l, c.T, c.top_p, c.top_k, c.min_p, r2)]; }
+      bool close = true;
+      for (int i = 0; i < V; ++i)
+        if (std::abs(got[i] - ref[i]) > 5 * std::sqrt((double)std::max(1, got[i] + ref[i])) + 3) close = false;
+      EXPECT(close, "freq+pres candidates != penalized row");
+    }
+  }
+
+  // GpuBatch (append_seq_rows): multi-sequence speculative verify rows (with repeated & unseen drafts) match sequential State::feed bit-for-bit
+  {
+    presence::State P0, P1;
+    P0.pp = 1.5f; P0.fp = 0.35f;
+    P1.pp = 0.0f; P1.fp = 0.50f;
+    for (int t : {ord[0], ord[0], ord[5]}) P0.feed(t, V);
+    for (int t : {ord[2], ord[10]}) P1.feed(t, V);
+    // seq 0: 5 verify rows (drafts include repeated unseen ord[3], already-seen ord[0], unseen ord[7])
+    const int32_t d0[4] = {ord[3], ord[0], ord[3], ord[7]};
+    // seq 1: 4 verify rows (drafts include already-seen ord[2], repeated unseen ord[4])
+    const int32_t d1[3] = {ord[2], ord[4], ord[4]};
+    presence::GpuBatch gb;
+    presence::append_seq_rows(gb, P0, V, 0, 5, d0, 4);
+    presence::append_seq_rows(gb, P1, V, 5, 4, d1, 3);
+    const int R = 9;
+    std::vector<float> dev_lg((size_t)R * V), ref_lg((size_t)R * V);
+    for (int r = 0; r < R; ++r) {
+      std::copy(row.begin(), row.end(), dev_lg.begin() + (size_t)r * V);
+      std::copy(row.begin(), row.end(), ref_lg.begin() + (size_t)r * V);
+    }
+    // Simulate GPU kernels
+    for (const auto& s : gb.seqs)
+      for (int r = s.row_begin; r < s.row_end; ++r)
+        for (int j = 0; j < s.count; ++j)
+          dev_lg[(size_t)r * V + gb.base_ids[(size_t)s.off + j]] -= gb.base_deltas[(size_t)s.off + j];
+    for (size_t j = 0; j < gb.extra_rows.size(); ++j)
+      dev_lg[(size_t)gb.extra_rows[j] * V + gb.extra_toks[j]] -= gb.extra_deltas[j];
+    // Sequential ground truth
+    auto apply_seq_ref = [&](presence::State st, int r0, const int32_t* dr, int nd) {
+      for (int i = 0; i <= nd; ++i) {
+        for (int32_t t : st.seen) ref_lg[(size_t)(r0 + i) * V + t] -= st.penalty_for(st.counts[t]);
+        if (i < nd) st.feed(dr[i], V);
+      }
+    };
+    apply_seq_ref(P0, 0, d0, 4);
+    apply_seq_ref(P1, 5, d1, 3);
+    float max_diff = 0.f;
+    for (size_t i = 0; i < dev_lg.size(); ++i) max_diff = std::max(max_diff, std::abs(dev_lg[i] - ref_lg[i]));
+    EXPECT(max_diff < 1e-5f, "GpuBatch multi-seq verify logits != sequential ground truth");
+    printf("GpuBatch multi-seq verify (9 rows, pp+fp, repeated drafts): max_abs_diff = %.2e\n", max_diff);
+  }
   if (fails) { fprintf(stderr, "test_presence_cpu: %d failure(s)\n", fails); return 1; }
   printf("test_presence_cpu: passed\n");
   return 0;

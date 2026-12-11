@@ -13,6 +13,7 @@
 #include "hive/cache_reserve.h"
 #include "hive/clock.h"
 #include "hive/model_kernels.h"
+#include "hive/qwen/qwen_kernels.h"
 #include "hive/vram_limit.h"
 
 namespace hive::qwen::fam {
@@ -836,6 +837,43 @@ void Runtime::arm_mask(int rows) {
   row_mask_.clear(); for (auto& v : row_ctx_) v.clear();
 }
 
+void Runtime::apply_penalties_dev(int rows) {
+  if (!pen_armed_) return;
+  pen_armed_ = false;
+  if (pen_batch_.empty() || rows <= 0) return;
+  const int V = model_.qm().cfg().vocab;
+  cudaStream_t st = eng_->stream();
+  float* lg = eng_->logits_dev_mut();
+  auto ensure_buf = [](DevBuf& b, size_t bytes) {
+    if (bytes > b.n) b.alloc(std::max(bytes, b.n * 2));
+  };
+  if (!pen_batch_.base_ids.empty()) {
+    const size_t nb = pen_batch_.base_ids.size();
+    ensure_buf(pen_ids_d_, nb * sizeof(int32_t));
+    ensure_buf(pen_del_d_, nb * sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(pen_ids_d_.p, pen_batch_.base_ids.data(), nb * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(pen_del_d_.p, pen_batch_.base_deltas.data(), nb * sizeof(float), cudaMemcpyHostToDevice, st));
+    const int32_t* ids_d = pen_ids_d_.as<int32_t>();
+    const float* del_d = pen_del_d_.as<float>();
+    for (const auto& s : pen_batch_.seqs) {
+      const int r0 = std::max(0, s.row_begin);
+      const int r1 = std::min(rows, s.row_end);
+      if (r1 > r0 && s.count > 0)
+        qwen::apply_seq_penalties(lg, V, r0, r1 - r0, ids_d + s.off, del_d + s.off, s.count, st);
+    }
+  }
+  if (!pen_batch_.extra_rows.empty()) {
+    const size_t ne = pen_batch_.extra_rows.size();
+    ensure_buf(pen_erows_d_, ne * sizeof(int32_t));
+    ensure_buf(pen_etoks_d_, ne * sizeof(int32_t));
+    ensure_buf(pen_edel_d_, ne * sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(pen_erows_d_.p, pen_batch_.extra_rows.data(), ne * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(pen_etoks_d_.p, pen_batch_.extra_toks.data(), ne * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(pen_edel_d_.p, pen_batch_.extra_deltas.data(), ne * sizeof(float), cudaMemcpyHostToDevice, st));
+    qwen::apply_extra_penalties(lg, V, pen_erows_d_.as<int32_t>(), pen_etoks_d_.as<int32_t>(), pen_edel_d_.as<float>(), (int)ne, st);
+  }
+}
+
 void Runtime::cands_dev(int M, bool argmax_only) {
   argmax_only_ = argmax_only;
   const int NC = opt_.sampler_cands, V = model_.qm().cfg().vocab;
@@ -970,11 +1008,14 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   for (int m = 0; m < M; ++m) gs[m] = seqs[m];
   store_.reset_row_stats();
   const QwenForwardStats e0 = eng_->stats();
+  const bool defer_copy = logits_out != nullptr && pen_armed_;
   try {
     arm_mask(M);
-    eng_->decode(gs.data(), ids, M, logits_out ? logits_pin_ : nullptr);   // no full-logit copy unless asked (16 rows: 16 MB per step)
+    eng_->decode(gs.data(), ids, M, (logits_out && !defer_copy) ? logits_pin_ : nullptr);   // no full-logit copy unless asked (16 rows: 16 MB per step)
     eng_->disarm_mask();
-  } catch (...) { eng_->disarm_mask(); for (Seq* s : seqs) s->broken = true; throw; }
+    apply_penalties_dev(M);
+    if (defer_copy) CUDA_CHECK(cudaMemcpyAsync(logits_pin_, eng_->logits_dev(), (size_t)M * V * 4, cudaMemcpyDeviceToHost, eng_->stream()));
+  } catch (...) { eng_->disarm_mask(); pen_armed_ = false; for (Seq* s : seqs) s->broken = true; throw; }
   const double t_eng = hive::mono_ms();
   if (prof_on()) prof_add("decode M=" + std::to_string(M), t_eng - t0, e0, eng_->stats(), before, store_.stats());
   if (since_prefill_ < (1 << 30)) ++since_prefill_;
@@ -1235,11 +1276,17 @@ void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<fl
   const GlmCacheStats before = store_.stats();
   const double t0 = hive::mono_ms();
   const QwenForwardStats e0 = eng_->stats();
+  const bool defer_copy = verify_logits_ && pen_armed_;
   try {
     arm_mask(M);
-    eng_->verify(seq, ids, M, verify_logits_ ? logits_pin_ : nullptr);
+    eng_->verify(seq, ids, M, (verify_logits_ && !defer_copy) ? logits_pin_ : nullptr);
     eng_->disarm_mask();
-  } catch (...) { eng_->disarm_mask(); seq.broken = true; throw; }
+    apply_penalties_dev(M);
+    if (defer_copy) {
+      CUDA_CHECK(cudaMemcpyAsync(logits_pin_, eng_->logits_dev(), (size_t)M * V * 4, cudaMemcpyDeviceToHost, eng_->stream()));
+      CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
+    }
+  } catch (...) { eng_->disarm_mask(); pen_armed_ = false; seq.broken = true; throw; }
   const double t_eng = hive::mono_ms();
   if (verify_logits_ && !verify_view_) logits_rows.assign(logits_pin_, logits_pin_ + (size_t)M * V);
   else logits_rows.clear();   // no copy asked (set_verify_logits(false) / set_verify_mode), or the caller reads the pinned rows (forward_verify_view)
@@ -1276,11 +1323,17 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
   const GlmCacheStats before = store_.stats();
   const QwenForwardStats e0 = eng_->stats();
   const double t0 = hive::mono_ms();
+  const bool defer_copy = verify_logits_ && pen_armed_;
   try {
     arm_mask(R);
-    eng_->verify_batch(seqs.data(), Ms.data(), S, ids.data(), verify_logits_ ? logits_pin_ : nullptr);
+    eng_->verify_batch(seqs.data(), Ms.data(), S, ids.data(), (verify_logits_ && !defer_copy) ? logits_pin_ : nullptr);
     eng_->disarm_mask();
-  } catch (...) { eng_->disarm_mask(); for (auto& p : parts) p.seq->broken = true; throw; }
+    apply_penalties_dev(R);
+    if (defer_copy) {
+      CUDA_CHECK(cudaMemcpyAsync(logits_pin_, eng_->logits_dev(), (size_t)R * V * 4, cudaMemcpyDeviceToHost, eng_->stream()));
+      CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
+    }
+  } catch (...) { eng_->disarm_mask(); pen_armed_ = false; for (auto& p : parts) p.seq->broken = true; throw; }
   const double t_eng = hive::mono_ms();
   verify_view_size_ = 0;
   if (verify_logits_) {
