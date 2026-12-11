@@ -404,7 +404,7 @@ QwenDFlash2::QwenDFlash2(const std::string& dir, cudaStream_t stream, int max_ch
   projected_.alloc((size_t)kMaxBatchRows * Rank * 2);
   logits_.alloc((size_t)32 * cfg_.vocab * 4);
   candidates_.alloc((size_t)kMaxBatchRows * Top * 4);
-  const int tk_parts = df2::topk16_parts(cfg_.vocab);
+  const int tk_parts = std::max(df2::topk16_parts(cfg_.vocab), df2::topk16_parts(32768));
   topk_val_.alloc((size_t)kMaxBatchRows * tk_parts * Top * 4);
   topk_idx_.alloc((size_t)kMaxBatchRows * tk_parts * Top * 4);
   ids_.alloc((size_t)kMaxBatchRows * 4);

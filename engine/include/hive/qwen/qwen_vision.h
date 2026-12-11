@@ -14,6 +14,7 @@
 //   project's own (adapted from hive/glm/glm_vision.h).
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,8 +29,11 @@ class QwenVision {
   explicit QwenVision(QwenModel& m);
   static constexpr int kPatchDim = 3 * 2 * 16 * 16;  // 1536: (channel, frame, py, px) = patch_embed.proj.weight [1152, 3, 2, 16, 16] flattened
   // device memory one encode of n patches needs beyond the weights (activations + one attention tile); allocated inside encode
+  ~QwenVision();
+  void discard_workspace();
+  size_t prepare(int gh, int gw, bool retain);
   static size_t scratch_bytes(int n_patches);
-  size_t weight_bytes() const { return bytes_; }
+  size_t weight_bytes() const { return bytes_ + workspace_bytes_; }
   // One temporal patch: gh × gw patches (both even), `patches` device bf16 [gh·gw, 1536] → `out` device bf16 [gh·gw/4, 2560].
   void encode(const __nv_bfloat16* patches, int gh, int gw, __nv_bfloat16* out, cudaStream_t st);
 
@@ -39,6 +43,10 @@ class QwenVision {
   std::vector<Block> blocks_;
   DevBuf patch_w_, patch_b_, mn_w_, mn_b_, m1_w_, m1_b_, m2_w_, m2_b_, inv_freq_;
   DevBuf pos_;                      // learned position grid [side·side, dim] bf16 (resampled per encode)
+  struct Workspace;
+  std::unique_ptr<Workspace> workspace_;
+  size_t workspace_bytes_ = 0;
+  bool retain_ = false;
   Blas blas_;
   size_t bytes_ = 0;
   int dim_ = 1152, heads_ = 16, inter_ = 4304, out_ = 2560, depth_ = 27, side_ = 48;

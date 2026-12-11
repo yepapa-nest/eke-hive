@@ -286,13 +286,12 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   const int NC = std::max(1, opt_.sampler_cands);
   cand_it_h_ = pinned_mapped<float>(rows_cap_, &cand_it_d_);
   for (int i = 0; i < rows_cap_; ++i) cand_it_h_[i] = 1.f;
-  cand_idx_h_ = pinned<int32_t>((size_t)rows_cap_ * NC); cand_val_h_ = pinned<float>((size_t)rows_cap_ * NC);
-  cand_max_h_ = pinned<float>(rows_cap_); cand_sum_h_ = pinned<float>(rows_cap_); next_h_ = pinned<int32_t>(rows_cap_);
-  cand_fb_h_ = pinned<int32_t>(1);
+  // The result layout is compacted for the actual row count by cands_dev.
+  const size_t words = (size_t)rows_cap_ * (3 + 2 * size_t(NC)) + 1;
+  next_h_ = pinned<int32_t>(words);
+  cand_results_.alloc(words * sizeof(int32_t));
   logits_pin_ = pinned<float>((size_t)rows_cap_ * model_.qm().cfg().vocab);
-  cand_idx_.alloc((size_t)rows_cap_ * NC * 4); cand_val_.alloc((size_t)rows_cap_ * NC * 4);
-  cand_max_.alloc((size_t)rows_cap_ * 4); cand_sum_.alloc((size_t)rows_cap_ * 4); next_d_.alloc((size_t)rows_cap_ * 4);
-  cand_ws_.alloc(k::sample_cands_ws_bytes(rows_cap_)); cand_fb_d_.alloc(sizeof(int32_t));
+  cand_ws_.alloc(k::sample_cands_ws_bytes(rows_cap_));
   // HIVE_LAYER_YIELD: hc-stream rows for the forwards run inside a yield while a chunked prefill keeps its rows in h_ — the largest of them
   //   is a short request hived admits there (below prefill_threshold rows) or a decode / verify step
   if (ly::parse_period(getenv("HIVE_LAYER_YIELD")) > 0) {
@@ -305,7 +304,7 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
 }
 
 Runtime::~Runtime() {
-  for (void* p : {(void*)cand_it_h_, (void*)cand_idx_h_, (void*)cand_val_h_, (void*)cand_max_h_, (void*)cand_sum_h_, (void*)next_h_, (void*)cand_fb_h_, (void*)logits_pin_})
+  for (void* p : {(void*)cand_it_h_, (void*)next_h_, (void*)logits_pin_})
     if (p) cudaFreeHost(p);
   if (ckpt_thr_.joinable()) {
     { std::lock_guard<std::mutex> lk(ckpt_mu_); ckpt_stop_ = true; }
@@ -418,7 +417,8 @@ class CopyPool {
 };
 }  // namespace
 static void par_memcpy(void* dst, const void* src, size_t n) {
-  static CopyPool pool;
+  // Checkpoint saves and restores must not serialize on the same worker lock.
+  static thread_local CopyPool pool;
   pool.copy(dst, src, n);
 }
 void Runtime::stage_d2h(void* dst, const void* src, size_t n) const {
@@ -849,10 +849,23 @@ void Runtime::apply_penalties_dev(int rows) {
   };
   if (!pen_batch_.base_ids.empty()) {
     const size_t nb = pen_batch_.base_ids.size();
-    ensure_buf(pen_ids_d_, nb * sizeof(int32_t));
-    ensure_buf(pen_del_d_, nb * sizeof(float));
-    CUDA_CHECK(cudaMemcpyAsync(pen_ids_d_.p, pen_batch_.base_ids.data(), nb * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(pen_del_d_.p, pen_batch_.base_deltas.data(), nb * sizeof(float), cudaMemcpyHostToDevice, st));
+    // Reuse only the byte-identical prefix, even across reordered batches.
+    auto upload_changes = [&](DevBuf& buf, auto& resident, const auto& values) {
+      using T = typename std::decay_t<decltype(values)>::value_type;
+      size_t first = 0;
+      if (buf.n >= nb * sizeof(T)) {
+        const size_t common = std::min(nb, resident.size());
+        while (first < common && std::memcmp(&resident[first], &values[first], sizeof(T)) == 0) ++first;
+      }
+      if (first == nb) return;
+      resident.resize(first);
+      ensure_buf(buf, nb * sizeof(T));
+      CUDA_CHECK(cudaMemcpyAsync(buf.as<T>() + first, values.data() + first,
+                                 (nb - first) * sizeof(T), cudaMemcpyHostToDevice, st));
+      resident.insert(resident.end(), values.begin() + first, values.end());
+    };
+    upload_changes(pen_ids_d_, resident_pen_ids_, pen_batch_.base_ids);
+    upload_changes(pen_del_d_, resident_pen_deltas_, pen_batch_.base_deltas);
     const int32_t* ids_d = pen_ids_d_.as<int32_t>();
     const float* del_d = pen_del_d_.as<float>();
     for (const auto& s : pen_batch_.seqs) {
@@ -880,40 +893,45 @@ void Runtime::cands_dev(int M, bool argmax_only) {
   cudaStream_t st = eng_->stream();
   const float* lg = eng_->logits_dev();
   static const bool fast = !(getenv("HIVE_CANDS_FAST") && strcmp(getenv("HIVE_CANDS_FAST"), "0") == 0);
-  if (fast && V >= 4096 && NC <= 2048 && M <= rows_cap_) {
+  HIVE_CHECK(M > 0 && M <= rows_cap_, "Qwen candidate rows");
+  // One D2H copy, with the greedy result first so it can be copied alone.
+  // All arrays are 32-bit scalars, indexed at identical offsets on host and device.
+  const size_t count = size_t(M) * std::max(1, NC);
+  const bool full = NC > 0 && !argmax_only_;
+  int32_t* next = cand_results_.as<int32_t>();
+  float* mx = reinterpret_cast<float*>(next + M);
+  float* sum = mx + M;
+  int32_t* idx = next + 3 * M;
+  float* val = reinterpret_cast<float*>(idx + count);
+  int32_t* fallback = idx + 2 * count;
+  cand_max_h_ = reinterpret_cast<float*>(next_h_ + M);
+  cand_sum_h_ = cand_max_h_ + M;
+  cand_idx_h_ = next_h_ + 3 * M;
+  cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + count);
+  const size_t words = 3 * M + 2 * count;
+  const bool fused = fast && V >= 4096 && NC <= 2048;
+  auto select = [&] {
+    k::topk_select_rows(lg, M, V, NC, V, idx, NC, st);
+    k::gather_vals(lg, idx, M, NC, V, val, st);
+  };
+  if (fused) {
     k::sample_cands_fast(lg, M, V, NC, cand_it_d_, argmax_only_, cand_ws_.p, cand_ws_.n,
-                         next_d_.as<int32_t>(), cand_max_.as<float>(), cand_sum_.as<float>(),
-                         cand_idx_.as<int32_t>(), cand_val_.as<float>(), cand_fb_d_.as<int32_t>(), st);
-    CUDA_CHECK(cudaMemcpyAsync(next_h_, next_d_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
-    if (NC > 0 && !argmax_only_) {
-      CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, cand_idx_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
-      CUDA_CHECK(cudaMemcpyAsync(cand_val_h_, cand_val_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
-      CUDA_CHECK(cudaMemcpyAsync(cand_max_h_, cand_max_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
-      CUDA_CHECK(cudaMemcpyAsync(cand_sum_h_, cand_sum_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
-      CUDA_CHECK(cudaMemcpyAsync(cand_fb_h_, cand_fb_d_.p, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                         next, mx, sum, idx, val, fallback, st);
+  } else {
+    k::argmax_rows(lg, M, V, next, st);
+    if (full) {
+      k::row_max_sumexp(lg, M, V, cand_it_d_, mx, sum, st);
+      select();
     }
-    CUDA_CHECK(cudaStreamSynchronize(st));
-    if (NC > 0 && !argmax_only_ && *cand_fb_h_ != 0) {
-      k::topk_select_rows(lg, M, V, NC, V, cand_idx_.as<int32_t>(), NC, st);
-      k::gather_vals(lg, cand_idx_.as<int32_t>(), M, NC, V, cand_val_.as<float>(), st);
-      CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, cand_idx_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
-      CUDA_CHECK(cudaMemcpyAsync(cand_val_h_, cand_val_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
-      CUDA_CHECK(cudaStreamSynchronize(st));
-    }
-    return;
   }
-  k::argmax_rows(lg, M, V, next_d_.as<int32_t>(), st);
-  CUDA_CHECK(cudaMemcpyAsync(next_h_, next_d_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
-  if (NC > 0 && !argmax_only_) {
-    k::row_max_sumexp(lg, M, V, cand_it_d_, cand_max_.as<float>(), cand_sum_.as<float>(), st);
-    k::topk_select_rows(lg, M, V, NC, V, cand_idx_.as<int32_t>(), NC, st);
-    k::gather_vals(lg, cand_idx_.as<int32_t>(), M, NC, V, cand_val_.as<float>(), st);
-    CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, cand_idx_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
-    CUDA_CHECK(cudaMemcpyAsync(cand_val_h_, cand_val_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
-    CUDA_CHECK(cudaMemcpyAsync(cand_max_h_, cand_max_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
-    CUDA_CHECK(cudaMemcpyAsync(cand_sum_h_, cand_sum_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
-  }
+  const size_t copy_words = full ? words + size_t(fused) : size_t(M);
+  CUDA_CHECK(cudaMemcpyAsync(next_h_, next, copy_words * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
   CUDA_CHECK(cudaStreamSynchronize(st));
+  if (fused && full && next_h_[words] != 0) {
+    select();
+    CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, idx, 2 * count * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+  }
 }
 
 int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images, std::vector<float>* logits_out,
@@ -934,7 +952,9 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
       const int n = im.n_vit_h * im.n_vit_w;
       HIVE_CHECK(im.n_vit_h % 2 == 0 && im.n_vit_w % 2 == 0 && (int)im.types.size() == n / 4 && im.start >= 0 && im.start + n / 4 <= M,
                  "qwen: image span does not match its patches");
-      eng_->make_room(QwenVision::scratch_bytes(n) + (size_t)(n / 4) * H * 2);
+      const bool retain = n <= 12288 && eng_->vram_avail() > (size_t(1) << 30);
+      const size_t scratch = vision_->prepare(im.n_vit_h, im.n_vit_w, retain);
+      eng_->make_room(scratch + (size_t)(n / 4) * H * 2);
       vis_out.emplace_back((size_t)(n / 4) * H * 2);
       vision_->encode(im.patches_dev, im.n_vit_h, im.n_vit_w, vis_out.back().as<bf16>(), eng_->stream());
       ov.push_back({im.start, n / 4, vis_out.back().as<bf16>(), im.n_vit_h / 2, im.n_vit_w / 2});

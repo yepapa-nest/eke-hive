@@ -118,20 +118,23 @@ void QwenEngine::mtp_input(const bf16* emb, const bf16* h_rows, int n, bf16* hc_
 
 // Exact MTP cache entries pos0 .. pos0+n-1 (entry j = f(h_rows[j − pos0], next_ids[j − pos0]) at rope position j): only the attention-cache
 //   inputs (keys, values, indexer keys, completed groups) — queries, attention and the MoE are not needed for cache entries.
-void QwenEngine::mtp_kv(QwenSeq& s, int64_t pos0, int n, const bf16* h_rows, const int32_t* next_ids, int64_t ov_row) {
+void QwenEngine::mtp_kv(QwenSeq& s, int64_t pos0, int n, const bf16* h_rows, const int32_t* next_ids, int64_t ov_row, const bf16* prompt_emb) {
   if (n <= 0) return;
   const MtpW& w = *m_.mtp();
   const int H = c_.hidden;
   HIVE_CHECK(n <= max_chunk_ && pos0 + n <= s.cap, "qwen MTP entries");
-  for (int i = 0; i < n; ++i) std::memcpy(mtp_emb_pin_ + (size_t)i * H, m_.embed_host() + (size_t)next_ids[i] * H, (size_t)H * 2);
+  if (!prompt_emb) {
+    for (int i = 0; i < n; ++i)
+      std::memcpy(mtp_emb_pin_ + (size_t)i * H, m_.embed_host() + (size_t)next_ids[i] * H, (size_t)H * 2);
+  }
   bf16* hc = mtp_h_.as<bf16>();
   const bf16* emb = mtp_emb_pin_;           // pinned rows read directly (UVA)
   bool over = false;
   if (ov_row >= 0)
     for (const EmbedOverride& o : emb_over_) over = over || (o.row < ov_row + n && o.row + o.n > ov_row);
-  if (over) {  // image / video pad rows: the vision encoder's rows, as in the main model's embedding
-    CUDA_CHECK(cudaMemcpyAsync(mtp_emb_.p, mtp_emb_pin_, (size_t)n * H * 2, cudaMemcpyHostToDevice, stream_));
-    apply_embed_override(mtp_emb_.as<bf16>(), ov_row, n);
+  if (over || prompt_emb) {
+    CUDA_CHECK(cudaMemcpyAsync(mtp_emb_.p, prompt_emb ? prompt_emb : mtp_emb_pin_, (size_t)n * H * 2, cudaMemcpyHostToDevice, stream_));
+    if (over) apply_embed_override(mtp_emb_.as<bf16>(), ov_row, n);
     emb = mtp_emb_.as<bf16>();
   }
   // (HIVE_QWEN_DENSE_MX: the MTP layer's prompt entries keep the bf16 GEMMs — with MXFP8 here the drafts after a 16K / 64K prompt were
@@ -260,7 +263,7 @@ void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, i
     if (gphase_ != 2) std::memcpy(mtp_emb_pin_, m_.embed_host() + (size_t)tok * H, (size_t)H * 2);
     emb = mtp_emb_pin_;
   } else {
-    if (gphase_ != 1) embed_rows(m_.embed_host(), mtp_ids_d_.as<int32_t>() + step - 1, 1, H, mtp_emb_.as<bf16>(), stream_);
+    if (gphase_ != 1) embed_rows(m_.embed_host(), sampled ? mtp_results_.as<DraftResult<1>>()[step - 1].ids : mtp_ids_d_.as<int32_t>() + step - 1, 1, H, mtp_emb_.as<bf16>(), stream_);
     emb = mtp_emb_.as<bf16>();
   }
   const std::vector<RowInfo> rows{{&s, pos}};
@@ -299,9 +302,9 @@ void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, i
       head_logits(xfin_.as<bf16>(), 1, lg);
     }
     df2::topk16(lg, 1, V, mtp_sd_tval_.as<float>(), mtp_sd_tidx_.as<int32_t>(), mtp_sd_cand_.as<int32_t>(), stream_);
+    auto& result = mtp_results_.as<DraftResult<1>>()[step];
     df2::sample_t1_sparse(lg, mtp_sd_cand_.as<int32_t>(), vmap, V, mtp_sd_params_d_.as<Df2StepParams>(),
-                          mtp_ids_d_.as<int32_t>() + step, mtp_sd_conf_d_.as<float>() + step,
-                          mtp_sd_qids_d_.as<int32_t>() + (size_t)step * 16, mtp_sd_qprobs_d_.as<float>() + (size_t)step * 16,
+                          result.ids, result.confidence, result.tokens, result.probabilities,
                           stream_, step);
     return;
   }
@@ -363,7 +366,8 @@ int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float
     const std::string key = (k0 > 0 ? "mtp" + std::to_string(k0) + "-" : std::string("mtp")) + std::to_string(k) + ":" + std::to_string(scoring) + ":" +
                             std::to_string(ctx);   // (no sequence pointer: hin0) · a continuation (steps k0 .. k−1) is its own graph
     graph_ctx_ = ctx;
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    // The last draft stage synchronized its result copy. Only the hidden
+    // input and sampling parameters are pending, on this same stream.
     gphase_ = 1;
     chain();
     gphase_ = 0;
@@ -385,9 +389,13 @@ int QwenEngine::mtp_draft(QwenSeq& s, int32_t tok, int k, int32_t* drafts, float
     if (it != graphs_.end()) { graph_used(key); CUDA_CHECK(cudaGraphLaunch(it->second, stream_)); done = true; }
   }
   if (!done) chain();
-  int32_t ids[8]; float ms[16];
-  CUDA_CHECK(cudaMemcpyAsync(ids, mtp_ids_d_.p, (size_t)k * 4, cudaMemcpyDeviceToHost, stream_));
-  CUDA_CHECK(cudaMemcpyAsync(ms, mtp_conf_d_.p, (size_t)k * 8, cudaMemcpyDeviceToHost, stream_));
+  auto* ids = greedy_results_->ids;
+  auto* ms = greedy_results_->stats;
+  const size_t count = k - k0;
+  CUDA_CHECK(cudaMemcpyAsync(ids + k0, mtp_ids_d_.as<int32_t>() + k0,
+                             count * sizeof(*ids), cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(ms + 2 * k0, mtp_conf_d_.as<float>() + 2 * k0,
+                             count * 2 * sizeof(*ms), cudaMemcpyDeviceToHost, stream_));
   CUDA_CHECK(cudaStreamSynchronize(stream_));
   for (int i = k0; i < k; ++i) { drafts[i] = ids[i]; conf[i] = ms[2 * i + 1] > 0.f ? 1.f / ms[2 * i + 1] : 0.f; }  // p(argmax) = 1 / Σ exp(l − max)
   s.mtp_written = std::max(s.mtp_written, p + 1);  // the first entry used the real hidden: exact
@@ -433,7 +441,8 @@ int QwenEngine::mtp_draft_sampled(QwenSeq& s, int32_t tok, int k, const Df2Sampl
     const std::string key = (k0 > 0 ? "mtps" + std::to_string(k0) + "-" : std::string("mtps")) + std::to_string(k) + ":" +
                             std::to_string(scoring) + ":" + std::to_string(ctx);
     graph_ctx_ = ctx;
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    // The last draft stage synchronized its result copy. Only the hidden
+    // input and sampling parameters are pending, on this same stream.
     gphase_ = 1;
     chain();
     gphase_ = 0;
@@ -456,15 +465,16 @@ int QwenEngine::mtp_draft_sampled(QwenSeq& s, int32_t tok, int k, const Df2Sampl
   }
   if (!done) chain();
   const int cnt = k - k0;
-  CUDA_CHECK(cudaMemcpyAsync(mtp_sd_ids_pin_ + k0, mtp_ids_d_.as<int32_t>() + k0, (size_t)cnt * 4, cudaMemcpyDeviceToHost, stream_));
-  CUDA_CHECK(cudaMemcpyAsync(mtp_sd_conf_pin_ + k0, mtp_sd_conf_d_.as<float>() + k0, (size_t)cnt * 4, cudaMemcpyDeviceToHost, stream_));
-  CUDA_CHECK(cudaMemcpyAsync(mtp_sd_qids_pin_ + (size_t)k0 * 16, mtp_sd_qids_d_.as<int32_t>() + (size_t)k0 * 16, (size_t)cnt * 16 * 4, cudaMemcpyDeviceToHost, stream_));
-  CUDA_CHECK(cudaMemcpyAsync(mtp_sd_qprobs_pin_ + (size_t)k0 * 16, mtp_sd_qprobs_d_.as<float>() + (size_t)k0 * 16, (size_t)cnt * 16 * 4, cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(single_results_ + k0, mtp_results_.as<DraftResult<1>>() + k0,
+                             cnt * sizeof(*single_results_), cudaMemcpyDeviceToHost, stream_));
   CUDA_CHECK(cudaStreamSynchronize(stream_));
-  std::memcpy(drafts + k0, mtp_sd_ids_pin_ + k0, (size_t)cnt * 4);
-  std::memcpy(conf + k0, mtp_sd_conf_pin_ + k0, (size_t)cnt * 4);
-  if (q_ids_out) std::memcpy(q_ids_out + (size_t)k0 * 16, mtp_sd_qids_pin_ + (size_t)k0 * 16, (size_t)cnt * 16 * 4);
-  if (q_probs_out) std::memcpy(q_probs_out + (size_t)k0 * 16, mtp_sd_qprobs_pin_ + (size_t)k0 * 16, (size_t)cnt * 16 * 4);
+  for (int i = k0; i < k; ++i) {
+    const auto& result = single_results_[i];
+    drafts[i] = result.ids[0];
+    conf[i] = result.confidence[0];
+    if (q_ids_out) std::memcpy(q_ids_out + i * 16, result.tokens, sizeof(result.tokens));
+    if (q_probs_out) std::memcpy(q_probs_out + i * 16, result.probabilities, sizeof(result.probabilities));
+  }
   s.mtp_written = std::max(s.mtp_written, p + 1);
   chain_seq_ = &s; chain_pos_ = p; chain_n_ = k; chain_sd_ = true;
   return k;
@@ -481,7 +491,7 @@ void QwenEngine::mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int3
     if (gphase_ != 2) for (int r = 0; r < S; ++r) std::memcpy(mtp_emb_pin_ + (size_t)r * H, m_.embed_host() + (size_t)toks[r] * H, (size_t)H * 2);
     emb = mtp_emb_pin_;
   } else {
-    if (gphase_ != 1) embed_rows(m_.embed_host(), mtpb_ids_d_.as<int32_t>() + (size_t)(step - 1) * kDraftRows, S, H, mtp_emb_.as<bf16>(), stream_);
+    if (gphase_ != 1) embed_rows(m_.embed_host(), sampled ? mtp_results_.as<DraftResult<kDraftRows>>()[step - 1].ids : mtpb_ids_d_.as<int32_t>() + (size_t)(step - 1) * kDraftRows, S, H, mtp_emb_.as<bf16>(), stream_);
     emb = mtp_emb_.as<bf16>();
   }
   std::vector<RowInfo> rows(S);
@@ -522,12 +532,10 @@ void QwenEngine::mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int3
       head_logits(xfin_.as<bf16>(), S, lg);
     }
     df2::topk16(lg, S, V, mtp_sd_tval_.as<float>(), mtp_sd_tidx_.as<int32_t>(), mtp_sd_cand_.as<int32_t>(), stream_);
+    auto& result = mtp_results_.as<DraftResult<kDraftRows>>()[step];
     df2::sample_t1_sparse_batch(lg, mtp_sd_cand_.as<int32_t>(), vmap, S, V, mtp_sd_params_d_.as<Df2StepParams>(),
-                                mtpb_ids_d_.as<int32_t>() + (size_t)step * kDraftRows,
-                                mtp_sd_conf_d_.as<float>() + (size_t)step * kDraftRows,
-                                mtp_sd_qids_d_.as<int32_t>() + (size_t)step * kDraftRows * 16,
-                                mtp_sd_qprobs_d_.as<float>() + (size_t)step * kDraftRows * 16,
-                                stream_, step);
+                                result.ids, result.confidence, result.tokens, result.probabilities,
+                          stream_, step);
     return;
   }
   const int V = draft_n_ > 0 ? draft_n_ : c_.vocab;
@@ -732,10 +740,11 @@ void QwenEngine::mtp_draft_batch(QwenSeq* const* seqs, const int32_t* toks, int 
     }
     gphase_ = 0;
     if (!done) chain(false);
-    std::vector<int32_t> ids((size_t)kb * kDraftRows);
-    std::vector<float> ms((size_t)2 * kb * kDraftRows);
-    CUDA_CHECK(cudaMemcpyAsync(ids.data(), mtpb_ids_d_.p, ids.size() * 4, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(ms.data(), mtpb_conf_d_.p, ms.size() * 4, cudaMemcpyDeviceToHost, stream_));
+    auto* ids = greedy_results_->ids;
+    auto* ms = greedy_results_->stats;
+    const size_t count = size_t(kb) * kDraftRows;
+    CUDA_CHECK(cudaMemcpyAsync(ids, mtpb_ids_d_.p, count * sizeof(*ids), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(ms, mtpb_conf_d_.p, count * 2 * sizeof(*ms), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     for (int r = 0; r < n; ++r) {
       const int b = use[u0 + r];
@@ -831,7 +840,6 @@ void QwenEngine::mtp_draft_batch_sampled(QwenSeq* const* seqs, const int32_t* to
     if (graphs && !layer_hook && !layer_inject) {
       const std::string key = "mtpbs" + std::to_string(n) + ":" + std::to_string(kb) + ":" + std::to_string(scoring_all) + ":" + std::to_string(ctx_all);
       graph_ctx_ = ctx_all;
-      CUDA_CHECK(cudaStreamSynchronize(stream_));
       gphase_ = 1;
       chain(true);
       gphase_ = 0;
@@ -854,20 +862,17 @@ void QwenEngine::mtp_draft_batch_sampled(QwenSeq* const* seqs, const int32_t* to
     }
     gphase_ = 0;
     if (!done) chain(false);
-    const size_t total_slots = (size_t)kb * kDraftRows;
-    CUDA_CHECK(cudaMemcpyAsync(mtp_sd_ids_pin_, mtpb_ids_d_.p, total_slots * 4, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(mtp_sd_conf_pin_, mtp_sd_conf_d_.p, total_slots * 4, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(mtp_sd_qids_pin_, mtp_sd_qids_d_.p, total_slots * 16 * 4, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(mtp_sd_qprobs_pin_, mtp_sd_qprobs_d_.p, total_slots * 16 * 4, cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(batch_results_, mtp_results_.p, kb * sizeof(*batch_results_),
+                               cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     for (int r = 0; r < n; ++r) {
       const int b = use[u0 + r];
       for (int i = 0; i < kb; ++i) {
-        const size_t slot = (size_t)i * kDraftRows + r;
-        drafts[(size_t)b * k + i] = mtp_sd_ids_pin_[slot];
-        conf[(size_t)b * k + i] = mtp_sd_conf_pin_[slot];
-        if (q_ids_out) std::memcpy(q_ids_out + ((size_t)b * k + i) * 16, mtp_sd_qids_pin_ + slot * 16, 16 * 4);
-        if (q_probs_out) std::memcpy(q_probs_out + ((size_t)b * k + i) * 16, mtp_sd_qprobs_pin_ + slot * 16, 16 * 4);
+        const auto& result = batch_results_[i];
+        drafts[(size_t)b * k + i] = result.ids[r];
+        conf[(size_t)b * k + i] = result.confidence[r];
+        if (q_ids_out) std::memcpy(q_ids_out + ((size_t)b * k + i) * 16, result.tokens + r * 16, 16 * 4);
+        if (q_probs_out) std::memcpy(q_probs_out + ((size_t)b * k + i) * 16, result.probabilities + r * 16, 16 * 4);
       }
       n_out[b] = kb;
       sq[r]->mtp_written = std::max(sq[r]->mtp_written, p0[r] + 1);
@@ -989,7 +994,7 @@ void QwenEngine::rollback_batch(const int* n_keep, int S) {
   vparts_.clear();
 }
 
-void QwenEngine::mtp_after_forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill) {
+void QwenEngine::mtp_after_forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill, const bf16* prompt_emb) {
   const int HC = c_.hcw(), R = (int)rows.size();
   if (verify_) {  // per part: the entry of the position before the part (h_last ↔ its first token); the rows are entered by rollback
     for (const VPart& vp : vparts_) {
@@ -1000,7 +1005,7 @@ void QwenEngine::mtp_after_forward(const std::vector<RowInfo>& rows, const int32
     QwenSeq& s = *rows[0].s;
     const int64_t p0 = rows[0].pos;
     if (s.h_last_valid && p0 > 0 && s.mtp_written < p0) mtp_kv(s, p0 - 1, 1, s.h_last.as<bf16>(), ids, emb_base_);
-    if (R > 1) mtp_kv(s, p0, R - 1, fh_.as<bf16>(), ids + 1, emb_base_ + 1);
+    if (R > 1) mtp_kv(s, p0, R - 1, fh_.as<bf16>(), ids + 1, emb_base_ + 1, prompt_emb ? prompt_emb + c_.hidden : nullptr);
     CUDA_CHECK(cudaMemcpyAsync(s.h_last.p, fh_.as<bf16>() + (size_t)(R - 1) * HC, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
     s.h_last_valid = true;
   } else {

@@ -539,18 +539,21 @@ __device__ __forceinline__ void block_argmax_256(float& v, int& idx, float* sv, 
   __syncthreads();
   v = sv[0];
   idx = si[0];
+  // All warps must read the winner before the next rank reuses slot 0.
+  __syncthreads();
 }
 
+template<int Width>
 __global__ void topk16_part_kernel(const float* __restrict__ logits, int vocab, int parts,
                                    float* __restrict__ part_val, int32_t* __restrict__ part_idx) {
   __shared__ float sv[8];
   __shared__ int si[8];
   const int part = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
-  const int begin = part * 4096;
-  const int end = min(vocab, begin + 4096);
+  const int begin = part * Width;
+  const int end = min(vocab, begin + Width);
   const float* src = logits + (size_t)row * vocab;
-  float rv[16];
-  int ri[16];
+  float rv[Width / 256];
+  int ri[Width / 256];
   int n = 0;
   for (int j = begin + tid; j < end; j += 256) {
     rv[n] = src[j];
@@ -955,11 +958,19 @@ void logits_transform(float* logits, int count, float mul, float cap, cudaStream
   if (mul == 1.f && cap <= 0.f) return;
   logits_kernel<<<(count + 255) / 256, 256, 0, s>>>(logits, count, mul, cap); CUDA_CHECK(cudaGetLastError());
 }
-int topk16_parts(int vocab) { return std::max(1, (vocab + 4095) / 4096); }
+// A 32K draft head needs more independent blocks at low batch sizes.
+// Every partition must retain at least the global top 16 before merging.
+int topk16_parts(int vocab) {
+  const int width = vocab == 32768 ? 1024 : 4096;
+  return std::max(1, (vocab + width - 1) / width);
+}
 void topk16(const float* logits, int rows, int vocab, float* part_val, int32_t* part_idx, int32_t* out_idx, cudaStream_t s) {
   const int parts = topk16_parts(vocab);
   HIVE_CHECK(parts <= 128, "df2::topk16 vocab too large");
-  topk16_part_kernel<<<dim3(parts, rows), 256, 0, s>>>(logits, vocab, parts, part_val, part_idx);
+  if (vocab == 32768)
+    topk16_part_kernel<1024><<<dim3(parts, rows), 256, 0, s>>>(logits, vocab, parts, part_val, part_idx);
+  else
+    topk16_part_kernel<4096><<<dim3(parts, rows), 256, 0, s>>>(logits, vocab, parts, part_val, part_idx);
   CUDA_CHECK(cudaGetLastError());
   topk16_merge_kernel<<<rows, 256, 0, s>>>(part_val, part_idx, parts * 16, out_idx);
   CUDA_CHECK(cudaGetLastError());

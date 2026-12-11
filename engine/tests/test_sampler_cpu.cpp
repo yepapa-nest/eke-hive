@@ -424,6 +424,53 @@ static void test_spec_sampled(bool quick) {
   }
 }
 
+// Candidate ordering affects which token a fixed uniform draw selects. Exercise
+// ties inside the prefix and across its boundary, including both fast-path limits.
+static void test_candidate_prefix() {
+  std::mt19937 rng(20261212);
+  for (int size : {20, 255, 256, 1024, 2048}) {
+    for (int k : {1, 2, 20, 32, 64, 65, 100, 2048}) {
+      const int n = std::min(size, k);
+      for (int i = 0; i < 12; ++i) {
+        std::vector<std::pair<float, int>> p;
+        for (int j = 0; j < size; ++j) p.emplace_back(float(size - j), j);
+        if (i % 3 == 1 && n < size) p[n].first = p[n - 1].first;
+        if (i % 3 == 2) for (auto& v : p) v.first = float(rng() % 20);
+        std::shuffle(p.begin(), p.end(), rng);
+        auto ref = p;
+        std::sort(ref.begin(), ref.end(), ByProbDesc{});
+        sort_candidate_prefix(p, n);
+        EXPECT(std::equal(ref.begin(), ref.begin() + n, p.begin()), "candidate order size=%d k=%d case=%d", size, k, i);
+      }
+    }
+  }
+}
+
+// Batch verification can omit the full row only when top-k fits in the
+// candidate array. Check the bonus draw and speculative distribution together.
+static void test_candidates_without_logits() {
+  constexpr int V = 3000;
+  std::mt19937_64 rng(7349);
+  std::normal_distribution<float> normal(0.f, 2.f);
+  std::vector<float> logits(V);
+  for (auto& x : logits) x = normal(rng);
+  for (float temp : {0.7f, 1.f}) {
+    const Cands c = make_cands(logits, 1024, temp);
+    for (int k : {1, 20, 64, 1024}) for (float top_p : {0.8f, 1.f}) for (float min_p : {0.f, 0.03f}) {
+      auto ref = hive::spec::dist_cands(c, logits.data(), V, temp, top_p, k, min_p);
+      auto got = hive::spec::dist_cands(c, nullptr, V, temp, top_p, k, min_p);
+      EXPECT(!ref.dense && !got.dense && !got.kept.empty() && ref.kept == got.kept && ref.total == got.total,
+             "sparse verify k=%d T=%f", k, temp);
+      auto a = rng, b = rng;
+      for (int i = 0; i < 32; ++i) {
+        int x = sample_cands(c, logits.data(), V, temp, top_p, k, min_p, a);
+        int y = sample_cands(c, nullptr, 0, temp, top_p, k, min_p, b);
+        EXPECT(x == y && a == b, "bonus token k=%d T=%f", k, temp);
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   const bool quick = argc > 1 && !strcmp(argv[1], "--quick");  // for mutation checks of sampler.h (skips the speculative tests)
   const bool spec = argc > 1 && !strcmp(argv[1], "--spec");    // for mutation checks of spec_sample.h (its tests only, smaller samples)
@@ -434,6 +481,8 @@ int main(int argc, char** argv) {
     printf("sampler CPU (spec): ok\n");
     return 0;
   }
+  test_candidate_prefix();
+  test_candidates_without_logits();
   test_sample_paths();
   if (!quick) test_speculative();
   if (!quick) { test_spec_dist(false); test_spec_sampled(false); }

@@ -27,6 +27,24 @@ struct ByProbDesc {
   template <class P> bool operator()(const P& a, const P& b) const { return a.first > b.first; }
 };
 
+// Common small top-k case. ByProbDesc leaves ties unordered. If even one
+// tie touches the selected prefix, use the original sort on the untouched
+// input so fixed-seed sampling keeps exactly the same order.
+inline void sort_candidate_prefix(std::vector<std::pair<float, int>>& p, int count) {
+  constexpr int limit = 64;
+  if (count > 0 && count <= limit && p.size() >= 256) {
+    std::pair<float, int> best[limit + 1];
+    std::partial_sort_copy(p.begin(), p.end(), best, best + count + 1, ByProbDesc{});
+    bool unique = true;
+    for (int i = 0; i < count; ++i) unique &= best[i].first > best[i + 1].first;
+    if (unique) {
+      std::copy_n(best, count, p.begin());
+      return;
+    }
+  }
+  std::sort(p.begin(), p.end(), ByProbDesc{});
+}
+
 // Host sampling: temperature → top_k → top_p → min_p → multinomial
 inline int32_t sample(const float* logits, int V, float temperature, float top_p, int top_k, float min_p, std::mt19937_64& rng) {
   if (V <= 0 || !logits) return 0;
@@ -158,8 +176,8 @@ inline int32_t sample_cands(const Cands& c, const float* full_logits, int V, flo
   p.reserve(NC);
   const float it = 1.f / temperature;
   for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) p.push_back({(float)(expf((c.val[i] - c.mx) * it) / (double)c.sum), c.idx[i]});
-  std::sort(p.begin(), p.end(), ByProbDesc{});
   int cand = top_k > 0 ? std::min((int)p.size(), top_k) : (int)p.size();
+  hive::sampling::sort_candidate_prefix(p, cand);
   double mass = 0;
   for (int i = 0; i < cand; ++i) mass += p[i].first;
   const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;

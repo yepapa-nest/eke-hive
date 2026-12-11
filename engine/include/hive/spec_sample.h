@@ -146,8 +146,8 @@ inline Dist dist_cands(const Cands& c, const float* logits, int V, float tempera
   std::vector<std::pair<float, int>> p;
   p.reserve(NC);
   for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) p.push_back({(float)(expf((c.val[i] - c.mx) * it) / (double)c.sum), c.idx[i]});
-  std::sort(p.begin(), p.end(), ByProbDesc{});
   int cand = top_k > 0 ? std::min((int)p.size(), top_k) : (int)p.size();
+  hive::sampling::sort_candidate_prefix(p, cand);
   double mass = 0;
   for (int i = 0; i < cand; ++i) mass += p[i].first;
   const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;

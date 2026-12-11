@@ -248,14 +248,14 @@ class QwenEngine {
   // MTP (qwen_mtp.cpp)
   // ov_row: index (in the current prefill call's ids) of next_ids[0], so pad tokens of an image span take the vision rows as their
   //   embedding like the main model did (−1 = no image rows in this call)
-  void mtp_kv(QwenSeq& s, int64_t pos0, int n, const bf16* h_rows, const int32_t* next_ids, int64_t ov_row = -1);
+  void mtp_kv(QwenSeq& s, int64_t pos0, int n, const bf16* h_rows, const int32_t* next_ids, int64_t ov_row = -1, const bf16* prompt_emb = nullptr);
   // mtp_kv for several sequences in one pass (the rollback of a batched verify): same rows, same per-row arithmetic, one stream sync
   struct MtpKvPart { QwenSeq* s; int64_t pos0; int n; const bf16* h_rows; const int32_t* next_ids; };
   void mtp_kv_multi(const MtpKvPart* parts, int P);
   DevBuf mtp_hin_;   // mtp_kv_multi: the parts' hidden rows gathered
   void mtp_input(const bf16* emb, const bf16* h_rows, int n, bf16* hc_out);
   void mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, int64_t pos, bf16* h_out, bool sampled = false);
-  void mtp_after_forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill);
+  void mtp_after_forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill, const bf16* prompt_emb = nullptr);
   void mtp_moe(const MoeW& w, const bf16* x, int rows, bf16* out);
   void alloc_snapshots(int parts);
   size_t kv_bytes(const QwenSeq& s, int64_t tokens) const;
@@ -433,12 +433,22 @@ class QwenEngine {
   DevBuf mtpb_h_, mtpb_ids_d_, mtpb_conf_d_;   // batched drafts: hidden rows [3][S][HC] (input, ping, pong), ids / conf [step][S]
   void mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int32_t* toks, const int64_t* pos, const bf16* h_in, bf16* h_out, bool sampled = false);
   DevBuf draft_q_, draft_s_, draft_lg_, draft_part_;   // 8-bit draft head (HIVE_QWEN_DRAFT_FP8), its bf16 logits, fn_draft_pick partials
-  DevBuf mtp_sd_params_d_, mtp_sd_tval_, mtp_sd_tidx_, mtp_sd_cand_, mtp_sd_conf_d_, mtp_sd_qids_d_, mtp_sd_qprobs_d_;
+  DevBuf mtp_sd_params_d_, mtp_sd_tval_, mtp_sd_tidx_, mtp_sd_cand_, mtp_results_;
   Df2StepParams* mtp_sd_params_pin_ = nullptr;
-  int32_t* mtp_sd_ids_pin_ = nullptr;
-  float* mtp_sd_conf_pin_ = nullptr;
-  int32_t* mtp_sd_qids_pin_ = nullptr;
-  float* mtp_sd_qprobs_pin_ = nullptr;
+  // Keep each step contiguous so a whole chain (or extension) takes one DMA.
+  template<int Rows> struct DraftResult {
+    int32_t ids[Rows];
+    float confidence[Rows];
+    int32_t tokens[Rows * 16];
+    float probabilities[Rows * 16];
+  };
+  struct GreedyResults {
+    int32_t ids[8 * kDraftRows];
+    float stats[16 * kDraftRows];
+  };
+  GreedyResults* greedy_results_ = nullptr;
+  DraftResult<1>* single_results_ = nullptr;
+  DraftResult<kDraftRows>* batch_results_ = nullptr;
   bf16* mtp_emb_pin_ = nullptr;
   int draft_n_ = 0, draft_fmt_ = 0, draft_gs_ = 128;
   // DFlash2 drafter (opt-in via HIVE_QWEN_DFLASH2_DIR)

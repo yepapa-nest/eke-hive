@@ -4247,11 +4247,19 @@ int main(int argc, char** argv) {
         const long cap_v = rt.graph_captures(), eag_v = rt.graph_eager_runs(), warm_v = rt_warmup_samples(rt);  // filter captures and first uses
         sh_f0 = now_ms();
         const bool dev_pen_vb = rt_has_row_penalty(rt);
-        {
-          bool any_sampled_v = false;
-          for (Active* X : stepping) any_sampled_v |= X->temperature > 0.f || (!dev_pen_vb && X->pres.active()) || X->tool.on || X->jmask.on;
-          rt_set_verify_logits(rt, any_sampled_v);
+        // Skip the rows-by-vocabulary transfer only if every row can be
+        // sampled from candidates. Keep full rows for grammar transitions.
+        static const bool batch_lazy = !getenv("HIVE_VERIFY_LAZY_ROWS") || strcmp(getenv("HIVE_VERIFY_LAZY_ROWS"), "0") != 0;
+        bool candidates_only = batch_lazy && RtHasLazyRows<Runtime> && rt.n_cands() > 0;
+        bool any_sampled_v = false;
+        for (const Active* X : stepping) {
+          const bool constrained = X->tool.on || X->jmask.on || (!dev_pen_vb && X->pres.enabled());
+          const bool sampled = X->temperature > 0.f;
+          any_sampled_v |= sampled || constrained;
+          if (constrained || (sampled && (X->top_k <= 0 || X->top_k > rt.n_cands()))) candidates_only = false;
         }
+        if (candidates_only) rt_set_verify_mode(rt, false, any_sampled_v);
+        else rt_set_verify_logits(rt, any_sampled_v);
         if (dev_pen_vb) {
           hive::presence::GpuBatch pb;
           for (int s2 = 0; s2 < S; ++s2)
@@ -4292,13 +4300,13 @@ int main(int argc, char** argv) {
             if (!rp && rc.valid && A.temperature <= 0.f) return rc.argmax;
             return sample_cands(rc, rp, rv, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           };
-          const bool sd = A.temperature > 0.f && (dev_pen_vb || !A.pres.active()) && bqd[s].size() >= (size_t)ch.k[s] && !brows.empty();   // bqd[s] is filled only when the drafts were sampled
+          const bool sd = A.temperature > 0.f && (dev_pen_vb || !A.pres.active()) && bqd[s].size() >= (size_t)ch.k[s] && (candidates_only || !brows.empty());   // bqd[s] is filled only when the drafts were sampled
           for (int i = 0; i < ch.k[s]; ++i) {  // same acceptance rule as the single path
             int32_t t;
             ++bcmp[s];
             if (sd && !A.jmask.active()) {
               snapshot_cands(rt, brow0[s] + i, rc);
-              const float* rowp = brows.data() + (size_t)(brow0[s] + i) * V;
+              const float* rowp = brows.empty() ? nullptr : brows.data() + (size_t)(brow0[s] + i) * V;
               const hive::spec::Dist p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
               if (!hive::spec::accept(p, bqd[s][i], bdr[s][i], A.rng)) { bnxt[s] = hive::spec::residual_draw(p, bqd[s][i], A.rng); break; }
               t = bdr[s][i];

@@ -57,12 +57,26 @@ __global__ void qk_rope_k(bf16* qkv, int heads, const int32_t* pos, const float*
 }
 
 // Row softmax of fp32 scores [R, C] (scaled) → bf16 probabilities.
+template<int Items>
 __global__ void softmax_rows_k(const float* S, int C, float scale, bf16* P) {
   const float* s = S + (size_t)blockIdx.x * C;
   bf16* p = P + (size_t)blockIdx.x * C;
   __shared__ float red[32];
   float mx = -INFINITY;
-  for (int c = threadIdx.x; c < C; c += blockDim.x) mx = fmaxf(mx, s[c] * scale);
+  // Cache only the common small grids. Preserve the strided reduction order.
+  float values[Items ? Items : 1];
+  if constexpr (Items > 0) {
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+      const int c = threadIdx.x + i * blockDim.x;
+      if (c < C) {
+        values[i] = s[c];
+        mx = fmaxf(mx, values[i] * scale);
+      }
+    }
+  } else {
+    for (int c = threadIdx.x; c < C; c += blockDim.x) mx = fmaxf(mx, s[c] * scale);
+  }
   for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
   if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
   __syncthreads();
@@ -75,7 +89,18 @@ __global__ void softmax_rows_k(const float* S, int C, float scale, bf16* P) {
   mx = red[0];
   __syncthreads();
   float sum = 0.f;
-  for (int c = threadIdx.x; c < C; c += blockDim.x) sum += __expf(s[c] * scale - mx);
+  if constexpr (Items > 0) {
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+      if (threadIdx.x + i * blockDim.x < C) {
+        // Preserve the fused multiply-subtract of the original exponent.
+        values[i] = __expf(values[i] * scale - mx);
+        sum += values[i];
+      }
+    }
+  } else {
+    for (int c = threadIdx.x; c < C; c += blockDim.x) sum += __expf(s[c] * scale - mx);
+  }
   for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
   if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sum;
   __syncthreads();
@@ -86,21 +111,32 @@ __global__ void softmax_rows_k(const float* S, int C, float scale, bf16* P) {
   }
   __syncthreads();
   const float inv = 1.f / red[0];
-  for (int c = threadIdx.x; c < C; c += blockDim.x) p[c] = __float2bfloat16(__expf(s[c] * scale - mx) * inv);
+  if constexpr (Items > 0) {
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+      const int c = threadIdx.x + i * blockDim.x;
+      if (c < C) p[c] = __float2bfloat16(values[i] * inv);
+    }
+  } else {
+    for (int c = threadIdx.x; c < C; c += blockDim.x) p[c] = __float2bfloat16(__expf(s[c] * scale - mx) * inv);
+  }
 }
 
 // GELU in place: tanh approximation (blocks) or exact erf (merger)
-__global__ void gelu_k(bf16* x, size_t n, bool tanh_form) {
+__global__ void gelu_k(bf16* x, const bf16* bias, int width, size_t n, bool tanh_form) {
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
-    const float v = __bfloat162float(x[i]);
+    // Keep the intermediate BF16 rounding of the separate bias operation.
+    const bf16 biased = __float2bfloat16(__bfloat162float(x[i]) + __bfloat162float(bias[i % width]));
+    const float v = __bfloat162float(biased);
     float y;
     if (tanh_form) y = 0.5f * v * (1.f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
     else y = 0.5f * v * (1.f + erff(v * 0.70710678118654752f));
     x[i] = __float2bfloat16(y);
   }
 }
-void gelu(bf16* x, size_t n, bool tanh_form, cudaStream_t st) {
-  gelu_k<<<(unsigned)std::min<size_t>((n + 255) / 256, 65535), 256, 0, st>>>(x, n, tanh_form);
+void bias_gelu(bf16* x, const bf16* bias, int rows, int width, bool tanh_form, cudaStream_t st) {
+  const size_t n = size_t(rows) * width;
+  gelu_k<<<(unsigned)std::min<size_t>((n + 255) / 256, 65535), 256, 0, st>>>(x, bias, width, n, tanh_form);
 }
 
 constexpr int kQTile = 1024;
@@ -128,6 +164,36 @@ DevBuf QwenVision::load(QwenModel& m, const std::string& name, size_t expect_ele
   CUDA_CHECK(cudaMemcpy(b.p, t.data, t.nbytes, cudaMemcpyHostToDevice));
   bytes_ += t.nbytes;
   return b;
+}
+
+// A single grid per encoder. The executable never references request buffers.
+struct QwenVision::Workspace {
+  int gh = 0, gw = 0;
+  DevBuf x, xn, att, qkv, f1, S, P, posd, cid, cwd, mh;
+  DevBuf input, output, mismatch;
+  bool valid = false, attempted = false;
+  cudaGraphExec_t graph = nullptr;
+  ~Workspace() { if (graph) cudaGraphExecDestroy(graph); }
+};
+
+QwenVision::~QwenVision() = default;
+void QwenVision::discard_workspace() {
+  workspace_.reset();
+  workspace_bytes_ = 0;
+}
+
+size_t QwenVision::prepare(int gh, int gw, bool retain) {
+  retain_ = retain;
+  if (workspace_ && workspace_->gh == gh && workspace_->gw == gw && retain) return 0;
+  discard_workspace();
+  const size_t n = size_t(gh) * gw;
+  return scratch_bytes(n) + (retain ? n * (kPatchDim * 2 + out_ / 2) + 4 : 0);
+}
+
+__global__ void compare_patches(const uint32_t* a, const uint32_t* b, size_t words, int* changed) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (__any_sync(0xffffffff, i < words && a[i] != b[i]) && (threadIdx.x & 31) == 0)
+    atomicExch(changed, 1);
 }
 
 QwenVision::QwenVision(QwenModel& m) : blas_(nullptr) {
@@ -173,85 +239,165 @@ void QwenVision::encode(const bf16* patches, int gh, int gw, bf16* out, cudaStre
   HIVE_CHECK(gh > 0 && gw > 0 && gh % 2 == 0 && gw % 2 == 0, "Qwen vision: grid must be even");
   const int N = gh * gw, D = dim_, NB = N / 4, HD = dim_ / heads_;
   blas_.set_stream(st);
-  DevBuf x((size_t)N * D * 2), xn((size_t)N * D * 2), att((size_t)N * D * 2), qkv((size_t)N * 3 * D * 2), f1((size_t)N * inter_ * 2);
   const int qt = std::min(kQTile, N);
-  DevBuf S((size_t)qt * N * 4), P((size_t)qt * N * 2);
-  // per patch row (merge-block order): grid position and the 4 bilinear corners of the position embedding
-  std::vector<int32_t> pos((size_t)N * 2), cidx((size_t)N * 4);
-  std::vector<float> cw((size_t)N * 4);
-  {
-    auto samples = [&](int n, std::vector<int>& f, std::vector<int>& cl, std::vector<float>& fr) {
-      f.resize(n); cl.resize(n); fr.resize(n);
-      for (int i = 0; i < n; ++i) {
-        const float t = n == 1 ? 0.f : (float)i * (float)(side_ - 1) / (float)(n - 1);  // linspace(0, side − 1, n)
-        const int fl = std::min((int)t, side_ - 1);
-        f[i] = fl; cl[i] = std::min(fl + 1, side_ - 1); fr[i] = t - (float)fl;
-      }
-    };
-    std::vector<int> hf, hc, wf, wc;
-    std::vector<float> dh, dw;
-    samples(gh, hf, hc, dh);
-    samples(gw, wf, wc, dw);
-    size_t r = 0;
-    for (int bh = 0; bh < gh / 2; ++bh)
-      for (int bw = 0; bw < gw / 2; ++bw)
-        for (int mh = 0; mh < 2; ++mh)
-          for (int mw = 0; mw < 2; ++mw) {
-            const int y = bh * 2 + mh, xx = bw * 2 + mw;
-            pos[r * 2] = y; pos[r * 2 + 1] = xx;
-            const float a = dh[y], b = dw[xx];
-            cidx[r * 4 + 0] = hf[y] * side_ + wf[xx]; cw[r * 4 + 0] = (1.f - a) * (1.f - b);
-            cidx[r * 4 + 1] = hf[y] * side_ + wc[xx]; cw[r * 4 + 1] = (1.f - a) * b;
-            cidx[r * 4 + 2] = hc[y] * side_ + wf[xx]; cw[r * 4 + 2] = a * (1.f - b);
-            cidx[r * 4 + 3] = hc[y] * side_ + wc[xx]; cw[r * 4 + 3] = a * b;
-            ++r;
-          }
+  const size_t input_bytes = size_t(N) * kPatchDim * 2, output_bytes = size_t(NB) * out_ * 2;
+  if (!workspace_ || workspace_->gh != gh || workspace_->gw != gw) {
+    auto next = std::make_unique<Workspace>();
+    next->gh = gh;
+    next->gw = gw;
+    next->x.alloc(size_t(N) * D * 2);
+    next->xn.alloc(size_t(N) * D * 2);
+    next->att.alloc(size_t(N) * D * 2);
+    next->qkv.alloc(size_t(N) * 3 * D * 2);
+    next->f1.alloc(size_t(N) * inter_ * 2);
+    next->S.alloc(size_t(qt) * N * 4);
+    next->P.alloc(size_t(qt) * N * 2);
+    next->mh.alloc(size_t(NB) * 4 * D * 2);
+    if (retain_) {
+      next->input.alloc(input_bytes);
+      next->output.alloc(output_bytes);
+      next->mismatch.alloc(sizeof(int));
+    }
+    // per patch row (merge-block order): grid position and the 4 bilinear corners of the position embedding
+    std::vector<int32_t> pos((size_t)N * 2), cidx((size_t)N * 4);
+    std::vector<float> cw((size_t)N * 4);
+    {
+      auto samples = [&](int n, std::vector<int>& f, std::vector<int>& cl, std::vector<float>& fr) {
+        f.resize(n); cl.resize(n); fr.resize(n);
+        for (int i = 0; i < n; ++i) {
+          const float t = n == 1 ? 0.f : (float)i * (float)(side_ - 1) / (float)(n - 1);  // linspace(0, side − 1, n)
+          const int fl = std::min((int)t, side_ - 1);
+          f[i] = fl; cl[i] = std::min(fl + 1, side_ - 1); fr[i] = t - (float)fl;
+        }
+      };
+      std::vector<int> hf, hc, wf, wc;
+      std::vector<float> dh, dw;
+      samples(gh, hf, hc, dh);
+      samples(gw, wf, wc, dw);
+      size_t r = 0;
+      for (int bh = 0; bh < gh / 2; ++bh)
+        for (int bw = 0; bw < gw / 2; ++bw)
+          for (int mh = 0; mh < 2; ++mh)
+            for (int mw = 0; mw < 2; ++mw) {
+              const int y = bh * 2 + mh, xx = bw * 2 + mw;
+              pos[r * 2] = y; pos[r * 2 + 1] = xx;
+              const float a = dh[y], b = dw[xx];
+              cidx[r * 4 + 0] = hf[y] * side_ + wf[xx]; cw[r * 4 + 0] = (1.f - a) * (1.f - b);
+              cidx[r * 4 + 1] = hf[y] * side_ + wc[xx]; cw[r * 4 + 1] = (1.f - a) * b;
+              cidx[r * 4 + 2] = hc[y] * side_ + wf[xx]; cw[r * 4 + 2] = a * (1.f - b);
+              cidx[r * 4 + 3] = hc[y] * side_ + wc[xx]; cw[r * 4 + 3] = a * b;
+              ++r;
+            }
+    }
+    next->posd.alloc(pos.size() * 4);
+    next->cid.alloc(cidx.size() * 4);
+    next->cwd.alloc(cw.size() * 4);
+    CUDA_CHECK(cudaMemcpyAsync(next->posd.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(next->cid.p, cidx.data(), cidx.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(next->cwd.p, cw.data(), cw.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    workspace_ = std::move(next);
+    workspace_bytes_ = scratch_bytes(N) - (64u << 20) + (retain_ ? input_bytes + output_bytes + 4 : 0);
   }
-  DevBuf posd(pos.size() * 4), cid(cidx.size() * 4), cwd(cw.size() * 4);
-  CUDA_CHECK(cudaMemcpyAsync(posd.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice, st));
-  CUDA_CHECK(cudaMemcpyAsync(cid.p, cidx.data(), cidx.size() * 4, cudaMemcpyHostToDevice, st));
-  CUDA_CHECK(cudaMemcpyAsync(cwd.p, cw.data(), cw.size() * 4, cudaMemcpyHostToDevice, st));
-  bf16* X = x.as<bf16>(); bf16* XN = xn.as<bf16>(); bf16* QKV = qkv.as<bf16>(); bf16* ATT = att.as<bf16>();
-  // patch embedding + position embedding
-  blas_.gemm_bf16(patches, patch_w_.as<bf16>(), X, N, D, kPatchDim);
-  add_bias(X, patch_b_.as<bf16>(), N, D, st);
-  add_pos_k<<<N, 256, 0, st>>>(X, pos_.as<bf16>(), cid.as<int32_t>(), cwd.as<float>(), N, D);
-  const float scale = 1.f / std::sqrt((float)HD);
-  for (const Block& B : blocks_) {
-    glm::layernorm(X, B.n1w.as<bf16>(), B.n1b.as<bf16>(), eps_, N, D, XN, st);
-    blas_.gemm_bf16(XN, B.qkv_w.as<bf16>(), QKV, N, 3 * D, D);
-    add_bias(QKV, B.qkv_b.as<bf16>(), N, 3 * D, st);
-    qk_rope_k<<<dim3(N, heads_, 2), HD, 0, st>>>(QKV, heads_, posd.as<int32_t>(), inv_freq_.as<float>());
-    for (int h = 0; h < heads_; ++h) {
-      const bf16* Q = QKV + (size_t)h * HD;
-      const bf16* K = QKV + (size_t)D + (size_t)h * HD;
-      const bf16* V = QKV + (size_t)2 * D + (size_t)h * HD;
-      for (int q0 = 0; q0 < N; q0 += qt) {
-        const int rows = std::min(qt, N - q0);
-        blas_.gemm_bf16_f32out_ld(Q + (size_t)q0 * 3 * D, 3 * D, K, 3 * D, S.as<float>(), N, rows, N, HD);
-        softmax_rows_k<<<rows, 256, 0, st>>>(S.as<float>(), N, scale, P.as<bf16>());
-        blas_.gemm_bf16_nn_ld(P.as<bf16>(), N, V, 3 * D, ATT + (size_t)q0 * D + (size_t)h * HD, D, rows, HD, N);
+  auto& w = *workspace_;
+  bf16* destination = out;
+  const bool warm = w.valid;
+  if (retain_) {
+    if (warm) {
+      int changed = 0;
+      CUDA_CHECK(cudaMemsetAsync(w.mismatch.p, 0, sizeof(int), st));
+      compare_patches<<<(input_bytes / 4 + 255) / 256, 256, 0, st>>>(
+          reinterpret_cast<const uint32_t*>(patches), w.input.as<uint32_t>(), input_bytes / 4, w.mismatch.as<int>());
+      CUDA_CHECK(cudaMemcpyAsync(&changed, w.mismatch.p, sizeof(int), cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      if (!changed) {
+        CUDA_CHECK(cudaMemcpyAsync(out, w.output.p, output_bytes, cudaMemcpyDeviceToDevice, st));
+        return;
       }
     }
-    blas_.gemm_bf16_acc(ATT, B.proj_w.as<bf16>(), X, N, D, D);  // x += proj(att)
-    add_bias(X, B.proj_b.as<bf16>(), N, D, st);
-    glm::layernorm(X, B.n2w.as<bf16>(), B.n2b.as<bf16>(), eps_, N, D, XN, st);
-    blas_.gemm_bf16(XN, B.fc1_w.as<bf16>(), f1.as<bf16>(), N, inter_, D);
-    add_bias(f1.as<bf16>(), B.fc1_b.as<bf16>(), N, inter_, st);
-    gelu(f1.as<bf16>(), (size_t)N * inter_, true, st);
-    blas_.gemm_bf16_acc(f1.as<bf16>(), B.fc2_w.as<bf16>(), X, N, D, inter_);  // x += fc2(…)
-    add_bias(X, B.fc2_b.as<bf16>(), N, D, st);
+    w.valid = false;
+    CUDA_CHECK(cudaMemcpyAsync(w.input.p, patches, input_bytes, cudaMemcpyDeviceToDevice, st));
+    patches = w.input.as<bf16>();
+    out = w.output.as<bf16>();
   }
-  // merger: LayerNorm per patch, then each group of 4 consecutive rows (one merge block) is one [4·D] row
-  glm::layernorm(X, mn_w_.as<bf16>(), mn_b_.as<bf16>(), eps_, N, D, XN, st);
-  const int MD = 4 * D;
-  DevBuf mh((size_t)NB * MD * 2);
-  blas_.gemm_bf16(XN, m1_w_.as<bf16>(), mh.as<bf16>(), NB, MD, MD);
-  add_bias(mh.as<bf16>(), m1_b_.as<bf16>(), NB, MD, st);
-  gelu(mh.as<bf16>(), (size_t)NB * MD, false, st);
-  blas_.gemm_bf16(mh.as<bf16>(), m2_w_.as<bf16>(), out, NB, out_, MD);
-  add_bias(out, m2_b_.as<bf16>(), NB, out_, st);
-  CUDA_CHECK(cudaStreamSynchronize(st));  // the scratch buffers above are freed on return
+  auto run = [&] {
+    auto& x = w.x;
+    auto& xn = w.xn;
+    auto& qkv = w.qkv;
+    auto& att = w.att;
+    auto& f1 = w.f1;
+    auto& S = w.S;
+    auto& P = w.P;
+    auto& posd = w.posd;
+    auto& cid = w.cid;
+    auto& cwd = w.cwd;
+    auto& mh = w.mh;
+    bf16* X = x.as<bf16>(); bf16* XN = xn.as<bf16>(); bf16* QKV = qkv.as<bf16>(); bf16* ATT = att.as<bf16>();
+    // patch embedding + position embedding
+    blas_.gemm_bf16(patches, patch_w_.as<bf16>(), X, N, D, kPatchDim);
+    add_bias(X, patch_b_.as<bf16>(), N, D, st);
+    add_pos_k<<<N, 256, 0, st>>>(X, pos_.as<bf16>(), cid.as<int32_t>(), cwd.as<float>(), N, D);
+    const float scale = 1.f / std::sqrt((float)HD);
+    for (const Block& B : blocks_) {
+      glm::layernorm(X, B.n1w.as<bf16>(), B.n1b.as<bf16>(), eps_, N, D, XN, st);
+      blas_.gemm_bf16(XN, B.qkv_w.as<bf16>(), QKV, N, 3 * D, D);
+      add_bias(QKV, B.qkv_b.as<bf16>(), N, 3 * D, st);
+      qk_rope_k<<<dim3(N, heads_, 2), HD, 0, st>>>(QKV, heads_, posd.as<int32_t>(), inv_freq_.as<float>());
+      for (int h = 0; h < heads_; ++h) {
+        const bf16* Q = QKV + (size_t)h * HD;
+        const bf16* K = QKV + (size_t)D + (size_t)h * HD;
+        const bf16* V = QKV + (size_t)2 * D + (size_t)h * HD;
+        for (int q0 = 0; q0 < N; q0 += qt) {
+          const int rows = std::min(qt, N - q0);
+          blas_.gemm_bf16_f32out_ld(Q + (size_t)q0 * 3 * D, 3 * D, K, 3 * D, S.as<float>(), N, rows, N, HD);
+          if (N <= 4096) softmax_rows_k<16><<<rows, 256, 0, st>>>(S.as<float>(), N, scale, P.as<bf16>());
+          else softmax_rows_k<0><<<rows, 256, 0, st>>>(S.as<float>(), N, scale, P.as<bf16>());
+          blas_.gemm_bf16_nn_ld(P.as<bf16>(), N, V, 3 * D, ATT + (size_t)q0 * D + (size_t)h * HD, D, rows, HD, N);
+        }
+      }
+      blas_.gemm_bf16_acc(ATT, B.proj_w.as<bf16>(), X, N, D, D);  // x += proj(att)
+      add_bias(X, B.proj_b.as<bf16>(), N, D, st);
+      glm::layernorm(X, B.n2w.as<bf16>(), B.n2b.as<bf16>(), eps_, N, D, XN, st);
+      blas_.gemm_bf16(XN, B.fc1_w.as<bf16>(), f1.as<bf16>(), N, inter_, D);
+      bias_gelu(f1.as<bf16>(), B.fc1_b.as<bf16>(), N, inter_, true, st);
+      blas_.gemm_bf16_acc(f1.as<bf16>(), B.fc2_w.as<bf16>(), X, N, D, inter_);  // x += fc2(…)
+      add_bias(X, B.fc2_b.as<bf16>(), N, D, st);
+    }
+    // merger: LayerNorm per patch, then each group of 4 consecutive rows (one merge block) is one [4·D] row
+    glm::layernorm(X, mn_w_.as<bf16>(), mn_b_.as<bf16>(), eps_, N, D, XN, st);
+    const int MD = 4 * D;
+    blas_.gemm_bf16(XN, m1_w_.as<bf16>(), mh.as<bf16>(), NB, MD, MD);
+    bias_gelu(mh.as<bf16>(), m1_b_.as<bf16>(), NB, MD, false, st);
+    blas_.gemm_bf16(mh.as<bf16>(), m2_w_.as<bf16>(), out, NB, out_, MD);
+    add_bias(out, m2_b_.as<bf16>(), NB, out_, st);
+  };
+  // Capture is expensive for a grid that changes on the next request.
+  static const bool graphs = getenv("HIVE_QWEN_VISION_GRAPH") && atoi(getenv("HIVE_QWEN_VISION_GRAPH")) > 0;
+  if (graphs && warm && !w.attempted) {
+    w.attempted = true;
+    cudaGraph_t graph = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    try {
+      run();
+    } catch (...) {
+      cudaStreamEndCapture(st, &graph);
+      if (graph) cudaGraphDestroy(graph);
+      throw;
+    }
+    cudaError_t status = cudaStreamEndCapture(st, &graph);
+    if (status == cudaSuccess) status = cudaGraphInstantiate(&w.graph, graph, 0);
+    if (graph) cudaGraphDestroy(graph);
+    if (status != cudaSuccess) {
+      w.graph = nullptr;
+      cudaGetLastError();
+    }
+  }
+  if (w.graph) CUDA_CHECK(cudaGraphLaunch(w.graph, st));
+  else run();
+  if (retain_) CUDA_CHECK(cudaMemcpyAsync(destination, out, output_bytes, cudaMemcpyDeviceToDevice, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  w.valid = retain_;
+  if (!retain_) discard_workspace();
 }
 
 }  // namespace hive::qwen

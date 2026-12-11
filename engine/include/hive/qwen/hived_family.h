@@ -274,6 +274,8 @@ class Runtime {
   std::vector<float> row_mask_, row_ctx_[hive::tmask::kCtxLists];
   hive::presence::GpuBatch pen_batch_;
   bool pen_armed_ = false;
+  std::vector<int32_t> resident_pen_ids_;
+  std::vector<float> resident_pen_deltas_;
   DevBuf pen_ids_d_, pen_del_d_, pen_erows_d_, pen_etoks_d_, pen_edel_d_;
   void arm_mask(int rows);
   void apply_penalties_dev(int rows);
@@ -485,8 +487,7 @@ class Runtime {
   float* cand_it_h_ = nullptr; float* cand_it_d_ = nullptr;
   int32_t* cand_idx_h_ = nullptr; float* cand_val_h_ = nullptr; float* cand_max_h_ = nullptr; float* cand_sum_h_ = nullptr;
   int32_t* next_h_ = nullptr;
-  int32_t* cand_fb_h_ = nullptr;
-  DevBuf cand_idx_, cand_val_, cand_max_, cand_sum_, next_d_, cand_ws_, cand_fb_d_;
+  DevBuf cand_results_, cand_ws_;
   // logits of the last decode / verify step, pinned: a copy into pageable memory that hived had just allocated took ~4.5 ms per verify step
   //   (CUPTI timeline, real chat c1: 66 gaps of 4.47 ms in 3 s between the head GEMM and the candidate kernels — ~10 % of the step time)
   float* logits_pin_ = nullptr;

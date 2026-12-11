@@ -299,19 +299,16 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
     alg(mtp_h_, R * HC * 2, RD * HC * 2);
     al(mtp_hout_, 3 * HC * 2); al(mtp_ids_d_, 16 * 4); al(mtp_conf_d_, 32 * 4);   // rows 0 / 1: step outputs (ping, pong) · row 2: the chain's input (mtp_draft)
     al(mtpb_h_, (size_t)3 * kDraftRows * HC * 2); al(mtpb_ids_d_, (size_t)8 * kDraftRows * 4); al(mtpb_conf_d_, (size_t)16 * kDraftRows * 4);
-    const int tkp = df2::topk16_parts(c.vocab);
+    const int tkp = std::max(df2::topk16_parts(c.vocab), df2::topk16_parts(32768));
     al(mtp_sd_params_d_, (size_t)kDraftRows * sizeof(Df2StepParams));
     al(mtp_sd_tval_, (size_t)kDraftRows * tkp * 16 * 4);
     al(mtp_sd_tidx_, (size_t)kDraftRows * tkp * 16 * 4);
     al(mtp_sd_cand_, (size_t)kDraftRows * 16 * 4);
-    al(mtp_sd_conf_d_, (size_t)8 * kDraftRows * 4);
-    al(mtp_sd_qids_d_, (size_t)8 * kDraftRows * 16 * 4);
-    al(mtp_sd_qprobs_d_, (size_t)8 * kDraftRows * 16 * 4);
+    al(mtp_results_, 8 * sizeof(DraftResult<kDraftRows>));
     mtp_sd_params_pin_ = pinned<Df2StepParams>(kDraftRows);
-    mtp_sd_ids_pin_ = pinned<int32_t>(8 * kDraftRows);
-    mtp_sd_conf_pin_ = pinned<float>(8 * kDraftRows);
-    mtp_sd_qids_pin_ = pinned<int32_t>(8 * kDraftRows * 16);
-    mtp_sd_qprobs_pin_ = pinned<float>(8 * kDraftRows * 16);
+    greedy_results_ = pinned<GreedyResults>(1);
+    single_results_ = pinned<DraftResult<1>>(8);
+    batch_results_ = pinned<DraftResult<kDraftRows>>(8);
     one_f_.alloc(16); { const float one = 1.f; CUDA_CHECK(cudaMemcpy(one_f_.p, &one, 4, cudaMemcpyHostToDevice)); }
     // the draft chain gathers the embedding of its previous draft on the device: pin + map the host table
     CUDA_CHECK(cudaHostRegister(const_cast<bf16*>(m_.embed_host()), (size_t)c.vocab * c.hidden * 2, cudaHostRegisterMapped));
@@ -406,7 +403,7 @@ QwenEngine::~QwenEngine() {
   for (void* p : {(void*)emb_pin_, (void*)ple_rows_pin_, (void*)rope_pin_, (void*)rope_dst_pin_, (void*)qrows_pin_, (void*)gdn_ptr_pin_,
                   (void*)ple_ptr_pin_, (void*)rids_h_, (void*)rw_h_, (void*)snap_ptr_pin_, (void*)mtp_emb_pin_, (void*)df2_emb_pin_,
                   (void*)tail_pin_, (void*)hyb_x_, (void*)hyb_y_, (void*)mask_flags_, (void*)cond_flags_[0], (void*)cond_flags_[1], (void*)cond_flags_[2],
-                  (void*)mtp_sd_params_pin_, (void*)mtp_sd_ids_pin_, (void*)mtp_sd_conf_pin_, (void*)mtp_sd_qids_pin_, (void*)mtp_sd_qprobs_pin_})
+                  (void*)mtp_sd_params_pin_, (void*)single_results_, (void*)batch_results_, (void*)greedy_results_})
     if (p) cudaFreeHost(p);
   for (auto e : hyb_ev_) cudaEventDestroy(e);
   if (hyb_st_) cudaStreamDestroy(hyb_st_);
@@ -478,6 +475,12 @@ void QwenEngine::scratch_ensure(int rows, bool need_pf_ws) {
 void QwenEngine::scratch_trim() {
   if (!scratch_vmm_) return;
   if (scratch_mapped_bytes() <= scratch_base_bytes_) return;
+  // Retain mappings only with ample headroom for KV growth and a full expert cache.
+  if (device_route_ready() && !env_off("HIVE_QWEN_SCRATCH_REUSE")) {
+    const size_t extra = scratch_mapped_bytes() - scratch_base_bytes_;
+    const size_t reserve = extra <= (size_t(256) << 20) ? size_t(1536) << 20 : size_t(6) << 30;
+    if (vram_avail() >= reserve + kv_headroom_) return;
+  }
   CUDA_CHECK(cudaStreamSynchronize(stream_));
   const size_t RD = std::min<size_t>(max_chunk_, kDecRows);
   const size_t H = c_.hidden, HC = c_.hcw();
@@ -1398,6 +1401,7 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
   if (tail_) tail_coords.assign(rope_pin_, rope_pin_ + (size_t)R * 3);
   bf16* h = hb();
   embed(rows, ids, emb_base_, h);
+  const auto embedding_epoch = yields_;
   struct PleJoinGuard {
     std::future<void>& f; bool& ready;
     ~PleJoinGuard() { if (f.valid()) { try { f.get(); } catch (...) {} } ready = false; }
@@ -1470,7 +1474,9 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     else if (!prefill && !verify_) dflash2_after_forward(df2_cap_dec_.as<bf16>(), 0, R, rows, false);
   }
   if (m_.mtp() && mtp_on()) {
-    mtp_after_forward(rows, ids, prefill);
+    // Nested forwards may have overwritten the pinned prompt rows.
+    const bool reusable = prefill && R >= 64 && embedding_epoch == yields_ && !layer_hook && !layer_inject;
+    mtp_after_forward(rows, ids, prefill, reusable ? emb_pin_ : nullptr);
   }
   for (int r = 0; r < R; ++r) { QwenSeq& s = *rows[r].s; s.pos = rows[r].pos + 1; s.tokens.push_back(ids[r]); }
   st_.ms_total += hive::mono_ms() - t0;
