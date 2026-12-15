@@ -254,8 +254,12 @@ class QwenEngine {
   void mtp_kv(QwenSeq& s, int64_t pos0, int n, const bf16* h_rows, const int32_t* next_ids, int64_t ov_row = -1, const bf16* prompt_emb = nullptr);
   // mtp_kv for several sequences in one pass (the rollback of a batched verify): same rows, same per-row arithmetic, one stream sync
   struct MtpKvPart { QwenSeq* s; int64_t pos0; int n; const bf16* h_rows; const int32_t* next_ids; };
-  void mtp_kv_multi(const MtpKvPart* parts, int P);
-  DevBuf mtp_hin_;   // mtp_kv_multi: the parts' hidden rows gathered
+  bool mtp_kv_multi(const MtpKvPart* parts, int P);
+  DevBuf mtp_hin_, mtpkv_qrows_dev_;   // mtp_kv_multi: gathered hidden rows & dedicated row table for async graphed updates
+  bf16* mtpkv_emb_pin_ = nullptr;
+  QsaRow* mtpkv_qrows_pin_ = nullptr;
+  cudaEvent_t mtpkv_done_ = nullptr;
+  bool mtpkv_inflight_ = false;
   void mtp_input(const bf16* emb, const bf16* h_rows, int n, bf16* hc_out);
   void mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, int64_t pos, bf16* h_out, bool sampled = false, bool biased = false);
   void mtp_after_forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill, const bf16* prompt_emb = nullptr);
@@ -347,8 +351,8 @@ class QwenEngine {
   void upload_ptr_tables();
   float** dev_ptr(float** pin) const;
   bool no_regrow_ = false;
-  bool snap_replay_ = false;               // HIVE_QWEN_SNAP_REPLAY: verify parts ≥ 1 keep one state snapshot and replay on rollback
-  bool replay_part(int p) const { return snap_replay_ && p >= 1; }
+  bool snap_replay_ = false, snap_replay_p0_ = false;   // HIVE_QWEN_SNAP_REPLAY[_P0]: verify parts keep one state snapshot and replay on rollback
+  bool replay_part(int p) const { return snap_replay_ && (snap_replay_p0_ || p >= 1); }
   std::vector<DevBuf> snap_conv0_;         // per (part, linear layer): conv window before the verify (replay parts)
   DevBuf proj_save_, rb_dev_;              // projections of the verify rows per linear layer · replay pointer table
   float** rb_pin_ = nullptr;

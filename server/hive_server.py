@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import atexit
+import concurrent.futures
 from contextlib import aclosing, suppress
 import hashlib
 import hmac
@@ -1869,7 +1870,8 @@ class MediaTokens:
         args_key = ENC.image_cache_key()
         ids, ends, metas, blobs, spans, used = [], array("l"), [], [], [], []
         prev = 0
-        for i, part in zip(pos, media):
+
+        def _load_one(part):
             data = ENC.image_part_bytes(part)
             k = (hashlib.sha256(data).digest(), args_key)
             with self.lock:
@@ -1878,6 +1880,14 @@ class MediaTokens:
                 raw, gh, gw = ENC.image_part_patches(data)
                 n = ENC.image_token_count(gh, gw) if hasattr(ENC, "image_token_count") else (gh * gw // 4)
                 e = [raw, gh, gw, [1] * n, 0]
+            return k, e
+
+        if len(media) >= 2:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(media))) as pool:
+                loaded = list(pool.map(_load_one, media))
+        else:
+            loaded = [_load_one(p) for p in media]
+        for i, (k, e) in zip(pos, loaded):
             ids += text_ids[prev:i]
             ends.extend(text_ends[prev:i])
             n = len(e[3])

@@ -309,11 +309,255 @@ __global__ void qsa_expand_kernel(const QsaRow* __restrict__ rows, int r0, int n
   }
 }
 
-struct SelLayout { size_t score, trows, top, total; int Gs; };
+struct SelLayout { size_t score, trows, top, topk_ws, topk_ws_bytes, total; int Gs; };
 // Decode / verify scoring (<= 8 rows of one sequence): SM120 Tensor Core (mma.m16n8k16) + 100% coalesced cp.async over 32 group keys per block.
 //   4 warps x 8 groups/warp; nt <= 4 runs one m16 tile (16 = 4 rows x 4 heads), nt = 5..8 runs two m16 tiles (32 = 8 rows x 4 heads).
 //   Same BF16xBF16->FP32 MMA and (h0+h1)+(h2+h3) head reduction as qsa_score_tc_kernel.
 constexpr int kSdG = 32, kSdS = DI + 8;
+
+__device__ __forceinline__ void qsa_sd_issue(bf16* sb_dst, const bf16* gk, int g0, int vmax, int tid) {
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const int i = tid + p * 128;
+    const int gr = i >> 4, c = (i & 15) * 8, G = g0 + gr;
+    const unsigned dst = (unsigned)__cvta_generic_to_shared(sb_dst + gr * kSdS + c);
+    const bf16* src = gk + (size_t)(G < vmax ? G : g0) * DI + c;
+    const int nbytes = G < vmax ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(nbytes));
+  }
+  asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template <bool TWO_M>
+__device__ __forceinline__ void qsa_sd_mma_tile(const bf16* sa, const bf16* sb_buf, float (&c0)[4], float (&c1)[4], int warp, int lane) {
+  c0[0] = c0[1] = c0[2] = c0[3] = 0.f;
+  if constexpr (TWO_M) c1[0] = c1[1] = c1[2] = c1[3] = 0.f;
+  const bf16* sb_w = sb_buf + (warp * 8 + (lane & 7)) * kSdS;
+  const int a_row = lane & 15, a_col = (lane >> 4) * 8;
+  const int b_koff = (lane >> 4), b_coff = ((lane >> 3) & 1) * 8;
+#pragma unroll
+  for (int ks = 0; ks < 8; ks += 2) {
+    unsigned b[4];
+    const unsigned bp = (unsigned)__cvta_generic_to_shared(sb_w + (ks + b_koff) * 16 + b_coff);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(bp));
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+      unsigned a0[4];
+      const unsigned ap0 = (unsigned)__cvta_generic_to_shared(sa + a_row * kSdS + (ks + kk) * 16 + a_col);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(a0[0]), "=r"(a0[1]), "=r"(a0[2]), "=r"(a0[3]) : "r"(ap0));
+      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                   : "+f"(c0[0]), "+f"(c0[1]), "+f"(c0[2]), "+f"(c0[3])
+                   : "r"(a0[0]), "r"(a0[1]), "r"(a0[2]), "r"(a0[3]), "r"(b[kk * 2]), "r"(b[kk * 2 + 1]));
+      if constexpr (TWO_M) {
+        unsigned a1[4];
+        const unsigned ap1 = (unsigned)__cvta_generic_to_shared(sa + (16 + a_row) * kSdS + (ks + kk) * 16 + a_col);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(a1[0]), "=r"(a1[1]), "=r"(a1[2]), "=r"(a1[3]) : "r"(ap1));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(c1[0]), "+f"(c1[1]), "+f"(c1[2]), "+f"(c1[3])
+                     : "r"(a1[0]), "r"(a1[1]), "r"(a1[2]), "r"(a1[3]), "r"(b[kk * 2]), "r"(b[kk * 2 + 1]));
+      }
+    }
+  }
+}
+
+// Double-buffered multi-tile decode / verify TC scorer (one_seq, <= 8 rows): loads iq once per block and overlaps cp.async across tiles.
+template <bool TWO_M>
+__global__ void __launch_bounds__(128, 3) qsa_score_dec_v2_kernel(const QsaRow* __restrict__ rows, int r0, int nb, const bf16* __restrict__ iq,
+                                                                  float* __restrict__ score, int Gs, int chunk) {
+  pdl_trigger();
+  pdl_wait();
+  __shared__ __align__(16) bf16 sa[(TWO_M ? 32 : 16) * kSdS];
+  __shared__ __align__(16) bf16 sb[2][kSdG * kSdS];
+  __shared__ int sV[kScoreRows];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int nt = min(kScoreRows, nb);
+  const int g0 = (int)blockIdx.x * chunk;
+  if (tid < kScoreRows) {
+    int V = 0;
+    if (tid < nt) { V = (rows[r0 + tid].pos + 1) / kQsaRatio; V = V > kQsaTopBlocks ? V : 0; }
+    sV[tid] = V;
+  }
+  __syncthreads();
+  int vmax = 0;
+#pragma unroll
+  for (int t = 0; t < kScoreRows; ++t) if (t < nt) vmax = max(vmax, sV[t]);
+  if (g0 >= vmax) return;
+  const int g1 = min(g0 + chunk, vmax);
+  const int ntile = (g1 - g0 + kSdG - 1) / kSdG;
+  const bf16* gk = rows[r0].c.gk;
+
+  // Issue first group-key tile while staging query rows once for all tiles in this block.
+  qsa_sd_issue(sb[0], gk, g0, g1, tid);
+  constexpr int m_rows = TWO_M ? 32 : 16;
+  const int q_chunks = m_rows * (DI / 8);
+  for (int i = tid; i < q_chunks; i += 128) {
+    const int r = i >> 4, c = (i & 15) * 8;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (r < nt * kQsaIdxHeads) v = *reinterpret_cast<const uint4*>(iq + ((size_t)r0 * kQsaIdxHeads + r) * DI + c);
+    *reinterpret_cast<uint4*>(sa + r * kSdS + c) = v;
+  }
+
+  const int g = lane >> 2, q2 = (lane & 3) * 2;
+  for (int ti = 0; ti < ntile; ++ti) {
+    const int buf = ti & 1;
+    const int Gbase = g0 + ti * kSdG;
+    if (ti + 1 < ntile) {
+      qsa_sd_issue(sb[buf ^ 1], gk, Gbase + kSdG, g1, tid);
+      asm volatile("cp.async.wait_group 1;\n" ::);
+    } else {
+      asm volatile("cp.async.wait_group 0;\n" ::);
+    }
+    __syncthreads();
+    float c0[4], c1[4];
+    qsa_sd_mma_tile<TWO_M>(sa, sb[buf], c0, c1, warp, lane);
+    auto emit_tile = [&](float (&c)[4], int row_base) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float v = fmaxf(c[j], 0.f);
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 8);
+        c[j] = v;
+      }
+      if ((g & 3) == 0) {
+#pragma unroll
+        for (int hi = 0; hi < 2; ++hi) {
+          const int rr = row_base + (g >> 2) + hi * 2;
+          if (rr >= nt) continue;
+          const int V = sV[rr];
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int G = Gbase + warp * 8 + q2 + j;
+            if (G < V) score[(size_t)rr * Gs + G] = c[hi * 2 + j] / kIdxScale;
+          }
+        }
+      }
+    };
+    emit_tile(c0, 0);
+    if constexpr (TWO_M) emit_tile(c1, 4);
+    __syncthreads();
+  }
+}
+
+// Multi-sequence batched verify / draft TC scorer (!one_seq, <= 64 rows): groups rows in each 8-row tile by their gk pointer
+//   and runs double-buffered cp.async + mma.m16n8k16 per unique sequence (works dynamically inside CUDA graphs).
+__global__ void __launch_bounds__(128, 2) qsa_score_multi_tc_kernel(const QsaRow* __restrict__ rows, int r0, int nb, const bf16* __restrict__ iq,
+                                                                    float* __restrict__ score, int Gs, int chunk) {
+  pdl_trigger();
+  pdl_wait();
+  __shared__ __align__(16) bf16 sa[kScoreRows * kQsaIdxHeads * kSdS];
+  __shared__ __align__(16) bf16 sb[2][kSdG * kSdS];
+  __shared__ int sV[kScoreRows];
+  __shared__ const bf16* sgk[kScoreRows];
+  __shared__ const bf16* ugk[kScoreRows];
+  __shared__ int uvmax[kScoreRows];
+  __shared__ int ucnt[kScoreRows];
+  __shared__ int uro[kScoreRows][kScoreRows];
+  __shared__ int nu_sm;
+  const int tile0 = (int)blockIdx.x * kScoreRows;
+  const int nt = min(kScoreRows, nb - tile0);
+  const int g0 = (int)blockIdx.y * chunk;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  if (tid < kScoreRows) {
+    if (tid < nt) {
+      const QsaRow row = rows[r0 + tile0 + tid];
+      const int V = (row.pos + 1) / kQsaRatio;
+      sV[tid] = V > kQsaTopBlocks ? V : 0;
+      sgk[tid] = row.c.gk;
+    } else {
+      sV[tid] = 0;
+      sgk[tid] = nullptr;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int nu = 0;
+    for (int t = 0; t < nt; ++t) {
+      if (sV[t] <= g0) continue;
+      int u = 0;
+      for (; u < nu; ++u) if (ugk[u] == sgk[t]) break;
+      if (u == nu) {
+        ugk[nu] = sgk[t];
+        uvmax[nu] = sV[t];
+        ucnt[nu] = 0;
+        ++nu;
+      } else {
+        if (sV[t] > uvmax[u]) uvmax[u] = sV[t];
+      }
+      uro[u][ucnt[u]++] = t;
+    }
+    nu_sm = nu;
+  }
+  __syncthreads();
+  const int nu = nu_sm;
+  if (nu == 0) return;
+
+  const int g = lane >> 2, q2 = (lane & 3) * 2;
+  for (int u = 0; u < nu; ++u) {
+    const int u_nt = ucnt[u];
+    const int g1 = min(g0 + chunk, uvmax[u]);
+    const int ntile = (g1 - g0 + kSdG - 1) / kSdG;
+    const bf16* gk = ugk[u];
+    const bool two_m = u_nt > 4;
+    const int m_rows = two_m ? 32 : 16;
+
+    qsa_sd_issue(sb[0], gk, g0, g1, tid);
+    const int q_chunks = m_rows * (DI / 8);
+    for (int i = tid; i < q_chunks; i += 128) {
+      const int r = i >> 4, c = (i & 15) * 8;
+      const int lr = r >> 2, hi = r & 3;
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (lr < u_nt) {
+        const int orig_r = tile0 + uro[u][lr];
+        v = *reinterpret_cast<const uint4*>(iq + ((size_t)(r0 + orig_r) * kQsaIdxHeads + hi) * DI + c);
+      }
+      *reinterpret_cast<uint4*>(sa + r * kSdS + c) = v;
+    }
+
+    for (int ti = 0; ti < ntile; ++ti) {
+      const int buf = ti & 1;
+      const int Gbase = g0 + ti * kSdG;
+      if (ti + 1 < ntile) {
+        qsa_sd_issue(sb[buf ^ 1], gk, Gbase + kSdG, g1, tid);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+      } else {
+        asm volatile("cp.async.wait_group 0;\n" ::);
+      }
+      __syncthreads();
+      float c0[4], c1[4];
+      if (two_m) qsa_sd_mma_tile<true>(sa, sb[buf], c0, c1, warp, lane);
+      else qsa_sd_mma_tile<false>(sa, sb[buf], c0, c1, warp, lane);
+      auto emit_tile = [&](float (&c)[4], int row_base) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float v = fmaxf(c[j], 0.f);
+          v += __shfl_xor_sync(0xffffffffu, v, 4);
+          v += __shfl_xor_sync(0xffffffffu, v, 8);
+          c[j] = v;
+        }
+        if ((g & 3) == 0) {
+#pragma unroll
+          for (int hi = 0; hi < 2; ++hi) {
+            const int lr = row_base + (g >> 2) + hi * 2;
+            if (lr >= u_nt) continue;
+            const int t_orig = uro[u][lr];
+            const int V = sV[t_orig];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+              const int G = Gbase + warp * 8 + q2 + j;
+              if (G < V) score[(size_t)(tile0 + t_orig) * Gs + G] = c[hi * 2 + j] / kIdxScale;
+            }
+          }
+        }
+      };
+      emit_tile(c0, 0);
+      if (two_m) emit_tile(c1, 4);
+      __syncthreads();
+    }
+  }
+}
 __global__ void __launch_bounds__(128) qsa_score_dec_kernel(const QsaRow* __restrict__ rows, int r0, int nb, const bf16* __restrict__ iq,
                                                             float* __restrict__ score, int Gs) {
   pdl_trigger();
@@ -533,7 +777,9 @@ SelLayout sel_layout(int n, int ctx) {
   L.score = 0;
   L.trows = al((size_t)n * L.Gs * 4);
   L.top = L.trows + al((size_t)n * 4);
-  L.total = L.top + al((size_t)n * kQsaTopBlocks * 4) + 256;
+  L.topk_ws = L.top + al((size_t)n * kQsaTopBlocks * 4);
+  L.topk_ws_bytes = (n <= 16 && L.Gs >= 8192) ? hive::k::topk_select_ws_bytes(n) : 0;
+  L.total = L.topk_ws + al(L.topk_ws_bytes) + 256;
   return L;
 }
 
@@ -1154,7 +1400,11 @@ void qsa_select(const QsaRow* rows, int n, int max_pos, const bf16* iq, int32_t*
   const int ctx = std::max(max_pos + 1, ctx_cap);
   int nb = n;
   while (nb > 1 && sel_layout(nb, ctx).total > ws_bytes) nb = std::max(1, std::min(nb - 1, (int)((double)nb * ws_bytes / sel_layout(nb, ctx).total)));
-  const SelLayout L = sel_layout(nb, ctx);
+  SelLayout L = sel_layout(nb, ctx);
+  if (L.total > ws_bytes && L.topk_ws_bytes > 0) {
+    L.topk_ws_bytes = 0;
+    L.total = L.topk_ws + 256;
+  }
   HIVE_CHECK(L.total <= ws_bytes, "qsa_select: workspace below qsa_select_ws_bytes(1, ctx)");
   uint8_t* w8 = static_cast<uint8_t*>(ws);
   float* score = reinterpret_cast<float*>(w8 + L.score);
@@ -1178,18 +1428,31 @@ void qsa_select(const QsaRow* rows, int n, int max_pos, const bf16* iq, int32_t*
       const int sch = m <= kScoreRows ? 128 : kScoreChunk;
       // HIVE_QWEN_QSA_TC also moves the scoring of prefill calls (> 64 rows of one sequence) to tensor cores
       static const bool tc = !(getenv("HIVE_QWEN_QSA_TC") && strcmp(getenv("HIVE_QWEN_QSA_TC"), "0") == 0);
+      static const bool dec_v2 = [] { const char* v = getenv("HIVE_QWEN_QSA_DEC_V2"); return !(v && *v && atoi(v) == 0); }();
       if (tc && one_seq && n > 64) {   // prefill chunks only — on verify rows (4 of the 16 rows used) the tensor-core scorer made the
         //   64K-context decode slower (hived TPOT 19.2 → 33.6 ms, 2026-10-10)
         const int ch = kScChunk;
         launch_pdl(qsa_score_tc_kernel, dim3((m + kScR - 1) / kScR, (L.Gs + ch - 1) / ch), dim3(128), 0, st, rows, r0, m, iq, score, L.Gs, ch);
-      }
-      else
-        if (one_seq && m <= kScoreRows)
+      } else if (one_seq && m <= kScoreRows) {
+        if (dec_v2) {
+          const int ch = std::max(kSdG, std::min(512, (((L.Gs + 191) / 192) + kSdG - 1) / kSdG * kSdG));
+          const int nb_g = (L.Gs + ch - 1) / ch;
+          if (m <= 4) launch_pdl(qsa_score_dec_v2_kernel<false>, dim3(nb_g), dim3(128), 0, st, rows, r0, m, iq, score, L.Gs, ch);
+          else launch_pdl(qsa_score_dec_v2_kernel<true>, dim3(nb_g), dim3(128), 0, st, rows, r0, m, iq, score, L.Gs, ch);
+        } else {
           launch_pdl(qsa_score_dec_kernel, dim3((L.Gs + kSdG - 1) / kSdG), dim3(128), 0, st, rows, r0, m, iq, score, L.Gs);
-        else
-          launch_pdl(qsa_score_kernel, dim3(dim3((m + kScoreRows - 1) / kScoreRows, (L.Gs + sch - 1) / sch)), dim3(256), 0, st, rows, r0, m, iq, score, L.Gs, sch);
+        }
+      } else if (dec_v2 && m <= 64) {
+        const int nx = (m + kScoreRows - 1) / kScoreRows;
+        const int ny_tgt = std::max(1, 256 / nx);
+        const int ch = std::max(kSdG, std::min(512, (((L.Gs + ny_tgt - 1) / ny_tgt) + kSdG - 1) / kSdG * kSdG));
+        launch_pdl(qsa_score_multi_tc_kernel, dim3(nx, (L.Gs + ch - 1) / ch), dim3(128), 0, st, rows, r0, m, iq, score, L.Gs, ch);
+      } else {
+        launch_pdl(qsa_score_kernel, dim3(dim3((m + kScoreRows - 1) / kScoreRows, (L.Gs + sch - 1) / sch)), dim3(256), 0, st, rows, r0, m, iq, score, L.Gs, sch);
+      }
       CUDA_CHECK(cudaGetLastError());
-      hive::k::topk_select_rows_t(score, m, trows, L.Gs, kQsaTopBlocks, L.Gs, top, kQsaTopBlocks, st);
+      hive::k::topk_select_rows_t_ws(score, m, trows, L.Gs, kQsaTopBlocks, L.Gs, top, kQsaTopBlocks,
+                                     L.topk_ws_bytes ? (w8 + L.topk_ws) : nullptr, L.topk_ws_bytes, st);
       CUDA_CHECK(cudaGetLastError());
     }
     launch_pdl(qsa_expand_kernel, dim3(m), dim3(256), 0, st, rows, r0, m, top, idx);

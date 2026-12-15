@@ -185,6 +185,10 @@ void topk_select_rows(const float* keys, int M, int T, int k, int row_stride, in
 // per-row T (T_rows[m] ≤ T) version: each row only looks at its own length
 void topk_select_rows_t(const float* keys, int M, const int32_t* T_rows, int T, int k, int row_stride, int32_t* out, int out_stride,
                         cudaStream_t st);
+// Multi-block 11-bit radix top-k with caller-provided workspace (bit-identical to topk_select_rows_t; saturates SMs at small M, large T).
+size_t topk_select_ws_bytes(int max_M);
+void topk_select_rows_t_ws(const float* keys, int M, const int32_t* T_rows, int T, int k, int row_stride, int32_t* out, int out_stride,
+                           void* ws, size_t ws_bytes, cudaStream_t st);
 // sorted top-topk positions (pos_sorted [M, topk] int32, ascending, -1 if not visible) → add offset to get global indices
 void offset_idxs(const int32_t* pos, int M, int topk, const int32_t* visible, int32_t offset, int32_t* out, int out_stride,
                  cudaStream_t st);

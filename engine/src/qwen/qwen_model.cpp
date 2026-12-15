@@ -69,6 +69,9 @@ void QwenModel::make_dense8() {
   const char* scope = getenv("HIVE_QWEN_DENSE8_SCOPE");
   if (scope && !strcmp(scope, "proj")) {
     for (LayerW& L : layers_) { conv(L.att.in); conv(L.att.out); conv(L.lin.in); conv(L.lin.out); }
+    if (mtp_ && getenv("HIVE_QWEN_DENSE8_MTP") && atoi(getenv("HIVE_QWEN_DENSE8_MTP")) > 0) {
+      conv(mtp_->fc_emb); conv(mtp_->fc_hidden); conv(mtp_->layer.att.in); conv(mtp_->layer.att.out);
+    }
   } else if (!(scope && !strcmp(scope, "head"))) {
     for (LayerW& L : layers_) layer(L);
     hc(mixer_);
@@ -294,6 +297,7 @@ QwenModel::QwenModel(const std::string& dir, bool load_mtp, int gpu_layers) : cf
     const std::string p0 = p + "mlp.experts.0.gate_proj.weight";
     const std::string pf_gu = p + "mlp.experts.gate_up_proj";
     const std::string pf_dn = p + "mlp.experts.down_proj";
+    const bool mtp_nvfp4 = getenv("HIVE_QWEN_MTP_NVFP4") && atoi(getenv("HIVE_QWEN_MTP_NVFP4")) > 0;
     if (ckpt_.has(p0) && ckpt_.get(p0).dtype == "U8") {
       // NVFP4 experts (NVIDIA FP4-Local: W4A16, plain E4M3 block scales + fp32 global): records in the main layers' format
       //   (glm::ExpertRecLayout — gate weights, scales, up weights, scales, down weights, scales, the three globals), one arena in VRAM
@@ -321,13 +325,39 @@ QwenModel::QwenModel(const std::string& dir, bool load_mtp, int gpu_layers) : cf
       vram_bytes_ += (size_t)E * RL.total;
       fprintf(stderr, "[qwen] MTP: NextN layer loaded · %d routed experts NVFP4 in VRAM (%.2f GiB)\n", E, (double)E * RL.total / 1073741824.0);
     } else if (!ckpt_.has(p0) && ckpt_.has(pf_gu) && ckpt_.has(pf_dn)) {
-      // Fused 3D BF16 experts (e.g. RadixArk NVFP4 keeping native BF16 MTP): quantize on load to block-128 FP8 (drafts only, target verifies)
+      // Fused 3D BF16 experts (e.g. RadixArk NVFP4 keeping native BF16 MTP): quantize on load to block-128 FP8 or opt-in NVFP4 (drafts only, target verifies)
       const TensorInfo& tgu = ckpt_.get(pf_gu);
       const TensorInfo& tdn = ckpt_.get(pf_dn);
       HIVE_CHECK(tgu.dtype == "BF16" && tdn.dtype == "BF16" && tgu.shape.size() == 3 && tdn.shape.size() == 3 &&
                      tgu.shape[0] == E && tgu.shape[1] == 2 * I && tgu.shape[2] == H &&
                      tdn.shape[0] == E && tdn.shape[1] == H && tdn.shape[2] == I,
                  "qwen: fused BF16 MTP expert shape mismatch");
+      if (mtp_nvfp4 && H % 16 == 0 && I % 16 == 0) {
+        const glm::ExpertRecLayout RL = glm::ExpertRecLayout::make(H, I);
+        w.nvfp4 = true; w.rec_bytes = RL.total;
+        w.expert_arena.alloc((size_t)E * RL.total);
+        CUDA_CHECK(cudaMemset(w.expert_arena.p, 0, (size_t)E * RL.total));
+        uint8_t* base = w.expert_arena.as<uint8_t>();
+        DevBuf tmp((size_t)std::max(I * H, H * I) * 2);
+        const size_t wo[3] = {RL.w1, RL.w3, RL.w2}, so[3] = {RL.s1, RL.s3, RL.s2};
+        const int Ns[3] = {I, I, H}, Ks[3] = {H, H, I};
+        for (int e = 0; e < E; ++e) {
+          uint8_t* rec = base + (size_t)e * RL.total;
+          const uint8_t* src[3] = {
+              tgu.data + (size_t)e * 2 * I * H * 2,
+              tgu.data + ((size_t)e * 2 * I + I) * H * 2,
+              tdn.data + (size_t)e * H * I * 2,
+          };
+          float* gp = reinterpret_cast<float*>(rec + RL.g);
+          for (int j = 0; j < 3; ++j) {
+            CUDA_CHECK(cudaMemcpy(tmp.p, src[j], (size_t)Ns[j] * Ks[j] * 2, cudaMemcpyHostToDevice));
+            fn_quant_nvfp4(tmp.as<bf16>(), Ns[j], Ks[j], rec + wo[j], rec + so[j], gp + j, 0);
+          }
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        vram_bytes_ += (size_t)E * RL.total;
+        fprintf(stderr, "[qwen] MTP: NextN layer loaded · %d fused BF16 routed experts → NVFP4 in VRAM (%.2f GiB, HIVE_QWEN_MTP_NVFP4=1)\n", E, (double)E * RL.total / 1073741824.0);
+      } else {
       const size_t wgu = (size_t)I * H, sgu = (size_t)((I + 127) / 128) * ((H + 127) / 128) * 4;
       const size_t wd = (size_t)H * I, sd = (size_t)((H + 127) / 128) * ((I + 127) / 128) * 4;
       const size_t per = (wgu * 2 + wd + 255) / 256 * 256 + (sgu * 2 + sd + 255) / 256 * 256 + 1024;
@@ -359,8 +389,33 @@ QwenModel::QwenModel(const std::string& dir, bool load_mtp, int gpu_layers) : cf
       CUDA_CHECK(cudaDeviceSynchronize());
       vram_bytes_ += (size_t)E * per;
       fprintf(stderr, "[qwen] MTP: NextN layer loaded · %d fused BF16 routed experts → FP8 in VRAM (%.2f GiB)\n", E, (double)E * per / 1073741824.0);
+      }
     } else if (ckpt_.has(p0) && ckpt_.get(p0).dtype == "BF16") {
-      // Per-expert BF16 MTP experts → block-128 FP8 on load (drafts only, target verifies)
+      // Per-expert BF16 MTP experts → block-128 FP8 or opt-in NVFP4 on load (drafts only, target verifies)
+      if (mtp_nvfp4 && H % 16 == 0 && I % 16 == 0) {
+        const glm::ExpertRecLayout RL = glm::ExpertRecLayout::make(H, I);
+        w.nvfp4 = true; w.rec_bytes = RL.total;
+        w.expert_arena.alloc((size_t)E * RL.total);
+        CUDA_CHECK(cudaMemset(w.expert_arena.p, 0, (size_t)E * RL.total));
+        uint8_t* base = w.expert_arena.as<uint8_t>();
+        DevBuf tmp((size_t)std::max(I * H, H * I) * 2);
+        const size_t wo[3] = {RL.w1, RL.w3, RL.w2}, so[3] = {RL.s1, RL.s3, RL.s2};
+        for (int e = 0; e < E; ++e) {
+          uint8_t* rec = base + (size_t)e * RL.total;
+          float* gp = reinterpret_cast<float*>(rec + RL.g);
+          for (int j = 0; j < 3; ++j) {
+            const std::string b = p + "mlp.experts." + std::to_string(e) + "." + names[j] + ".weight";
+            const TensorInfo& tw = ckpt_.get(b);
+            const int N = (int)tw.shape[0], K = (int)tw.shape[1];
+            HIVE_CHECK(tw.dtype == "BF16" && ((j < 2 && N == I && K == H) || (j == 2 && N == H && K == I)), "qwen: BF16 MTP expert shape " + b);
+            CUDA_CHECK(cudaMemcpy(tmp.p, tw.data, tw.nbytes, cudaMemcpyHostToDevice));
+            fn_quant_nvfp4(tmp.as<bf16>(), N, K, rec + wo[j], rec + so[j], gp + j, 0);
+          }
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        vram_bytes_ += (size_t)E * RL.total;
+        fprintf(stderr, "[qwen] MTP: NextN layer loaded · %d BF16 routed experts → NVFP4 in VRAM (%.2f GiB, HIVE_QWEN_MTP_NVFP4=1)\n", E, (double)E * RL.total / 1073741824.0);
+      } else {
       const size_t wgu = (size_t)I * H, sgu = (size_t)((I + 127) / 128) * ((H + 127) / 128) * 4;
       const size_t wd = (size_t)H * I, sd = (size_t)((H + 127) / 128) * ((I + 127) / 128) * 4;
       const size_t per = (wgu * 2 + wd + 255) / 256 * 256 + (sgu * 2 + sd + 255) / 256 * 256 + 1024;
@@ -389,6 +444,7 @@ QwenModel::QwenModel(const std::string& dir, bool load_mtp, int gpu_layers) : cf
       CUDA_CHECK(cudaDeviceSynchronize());
       vram_bytes_ += (size_t)E * per;
       fprintf(stderr, "[qwen] MTP: NextN layer loaded · %d BF16 routed experts → FP8 in VRAM (%.2f GiB)\n", E, (double)E * per / 1073741824.0);
+      }
     } else {
     // FP8 experts: weight e4m3 [N, K] + weight_scale_inv BF16 [N/128, K/128] → fp32 scales (glm::Fp8BMat), one arena in VRAM
     const size_t wgu = (size_t)I * H, sgu = (size_t)((I + 127) / 128) * ((H + 127) / 128) * 4;

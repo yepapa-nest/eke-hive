@@ -1101,6 +1101,83 @@ __global__ void quant_fp8b_kernel(const __nv_bfloat16* __restrict__ w, int N, in
     if (n < N && k < K) q[(size_t)n * K + k] = __nv_fp8_e4m3(__bfloat162float(w[(size_t)n * K + k]) * inv).__x;
   }
 }
+__device__ __forceinline__ uint8_t f32_to_e2m1_rn(float x) {
+  const uint8_t sign = x < 0.f ? 8u : 0u;
+  const float a = fabsf(x);
+  uint8_t mag;
+  if (a <= 0.25f) mag = 0u;
+  else if (a < 0.75f) mag = 1u;
+  else if (a <= 1.25f) mag = 2u;
+  else if (a < 1.75f) mag = 3u;
+  else if (a <= 2.5f) mag = 4u;
+  else if (a < 3.5f) mag = 5u;
+  else if (a <= 5.0f) mag = 6u;
+  else mag = 7u;
+  return sign | mag;
+}
+__global__ void quant_nvfp4_amax_kernel(const __nv_bfloat16* __restrict__ w, size_t n, uint32_t* __restrict__ amax_bits) {
+  __shared__ float red[8];
+  float m = 0.f;
+  const size_t n8 = n >> 3;
+  const uint4* w4 = reinterpret_cast<const uint4*>(w);
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += (size_t)gridDim.x * blockDim.x) {
+    const uint4 v = w4[i];
+    const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      m = fmaxf(m, fabsf(__uint_as_float(u[j] << 16)));
+      m = fmaxf(m, fabsf(__uint_as_float(u[j] & 0xFFFF0000u)));
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  if (lane == 0) red[warp] = m;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float bm = 0.f;
+    for (int i = 0; i < (int)(blockDim.x >> 5); ++i) bm = fmaxf(bm, red[i]);
+    if (bm > 0.f) atomicMax(amax_bits, __float_as_uint(bm));
+  }
+}
+__global__ void quant_nvfp4_finalize_g_kernel(const uint32_t* __restrict__ amax_bits, float* __restrict__ g_out) {
+  if (threadIdx.x == 0) {
+    const float amax = __uint_as_float(*amax_bits);
+    *g_out = amax > 0.f ? (amax / (6.f * 448.f)) : 1.f;
+  }
+}
+__global__ void quant_nvfp4_blocks_kernel(const __nv_bfloat16* __restrict__ w, int N, int K, const float* __restrict__ g_ptr,
+                                          uint8_t* __restrict__ q, uint8_t* __restrict__ s) {
+  const int nb_k = K >> 4;
+  const size_t total = (size_t)N * nb_k;
+  const size_t bi = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (bi >= total) return;
+  const int n = (int)(bi / nb_k), b = (int)(bi % nb_k);
+  const float g = *g_ptr;
+  const __nv_bfloat16* row = w + (size_t)n * K + (size_t)b * 16;
+  float v[16];
+  float bmax = 0.f;
+  const uint4 v0 = reinterpret_cast<const uint4*>(row)[0];
+  const uint4 v1 = reinterpret_cast<const uint4*>(row)[1];
+  const uint32_t u[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    v[2 * j] = __uint_as_float(u[j] << 16);
+    v[2 * j + 1] = __uint_as_float(u[j] & 0xFFFF0000u);
+    bmax = fmaxf(bmax, fmaxf(fabsf(v[2 * j]), fabsf(v[2 * j + 1])));
+  }
+  const float s_raw = bmax / (6.f * g);
+  const __nv_fp8_e4m3 se(s_raw);
+  s[bi] = se.__x;
+  const float denom = float(se) * g;
+  const float inv = denom > 0.f ? (1.f / denom) : 0.f;
+  uint8_t* dst = q + (size_t)n * (K >> 1) + (size_t)b * 8;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const uint8_t lo = f32_to_e2m1_rn(v[2 * j] * inv);
+    const uint8_t hi = f32_to_e2m1_rn(v[2 * j + 1] * inv);
+    dst[j] = lo | (hi << 4);
+  }
+}
 __global__ void bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ a, size_t n, float* __restrict__ b) {
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) b[i] = __bfloat162float(a[i]);
 }
@@ -1219,6 +1296,18 @@ void fn_draft_pick_batch(const __nv_bfloat16* lg, int S, int V, const int32_t* m
 
 void fn_quant_fp8b(const __nv_bfloat16* w, int N, int K, uint8_t* q, float* s, cudaStream_t st) {
   quant_fp8b_kernel<<<dim3((K + 127) / 128, (N + 127) / 128), 256, 0, st>>>(w, N, K, q, s);
+  CUDA_CHECK(cudaGetLastError());
+}
+void fn_quant_nvfp4(const __nv_bfloat16* w, int N, int K, uint8_t* q, uint8_t* s, float* g_out, cudaStream_t st) {
+  HIVE_CHECK(N > 0 && K > 0 && (K % 16) == 0 && ((uintptr_t)w & 15) == 0, "fn_quant_nvfp4: shape/alignment");
+  uint32_t* amax_bits = reinterpret_cast<uint32_t*>(g_out);
+  CUDA_CHECK(cudaMemsetAsync(amax_bits, 0, sizeof(uint32_t), st));
+  const size_t n = (size_t)N * K;
+  const int g_blocks = (int)std::min<size_t>((n / 8 + 255) / 256, 512);
+  quant_nvfp4_amax_kernel<<<std::max(1, g_blocks), 256, 0, st>>>(w, n, amax_bits);
+  quant_nvfp4_finalize_g_kernel<<<1, 1, 0, st>>>(amax_bits, g_out);
+  const size_t total_blks = (size_t)N * (K >> 4);
+  quant_nvfp4_blocks_kernel<<<(unsigned)((total_blks + 255) / 256), 256, 0, st>>>(w, N, K, g_out, q, s);
   CUDA_CHECK(cudaGetLastError());
 }
 void fn_gather_rows(const __nv_bfloat16* src, const int32_t* rows, int n, int K, __nv_bfloat16* dst, cudaStream_t st) {

@@ -677,6 +677,13 @@ Updated `RadixArk/Qwen4-35B-A3B-NVFP4` (revision `b5e5f103`+, syncing Qwen's 202
 | `HIVE_QWEN_KV_FP8` | off | store the 10 QSA full-attention layers' K/V cache in E4M3 with per-64 FP32 scales (`544 B/pos`, −46.9% K/V VRAM, automatic BF16/FP8 snapshot format guard); opt-in for 32 GB GPUs and high-concurrency 64K–128K workloads |
 | `HIVE_SUFFIX_DRAFT` · `HIVE_SUFFIX_MIN_MATCH` | on · `8` | zero-dependency exact suffix matcher on greedy (`temperature <= 0`) decode: scans recent token history (≤ 32K) in ~10 µs on CPU and skips the GPU MTP draft launch on repetitive / code-edit spans (100% bit-exact) |
 | `HIVE_JSON_MASK` | on | native OpenAI `response_format` (`json_object` / `json_schema`) constrained decoding via pure C++20 RFC 8259 streaming PDA (`hive/json_mask.h`), active only outside `<think>...</think>` blocks (`0` disables) |
+| `HIVE_TOPK_FAST` | on | multi-block 11-bit split-T radix Top-K (`topk_select_rows_t_ws`) for small batches `M ≤ 16` at long contexts `T ≥ 8192` (`ctx ≥ 32K`, 100% bit-identical to `topk_select_rows_t`, `0` disables) |
+| `HIVE_QWEN_QSA_DEC_V2` | on | double-buffered multi-tile SM120 TC QSA indexer scorer for `one_seq` decode/verify (`m ≤ 8`) plus dynamic per-tile sequence-grouped TC scoring for batched `!one_seq` (`m ≤ 64`, CUDA-graph safe; `0` = legacy scorer) |
+| `HIVE_QWEN_GDN_DEC_TILES` | auto (`4` for `P=1` full-snapshot verify, else `1`) | column tiles per GDN head in decode/verify (`1`, `2`, or `4`) to raise SM occupancy on single-stream multi-row verify (bit-identical) |
+| `HIVE_QWEN_MTPKV_GRAPH` | on | CUDA-graph capture and asynchronous execution of `mtp_kv_multi` (`n ≤ 64/hc`, dedicated pinned buffers + event guard) and async `rollback_batch` (`0` = eager sync) |
+| `HIVE_QWEN_SNAP_REPLAY_P0` | off | opt-in single-snapshot + replay rollback for verify part 0 (saves `(R-1)` GDN state snapshot copies per single-stream verify step; replays on rejection) |
+| `HIVE_QWEN_DENSE8_MTP` | off | under `HIVE_QWEN_DENSE8_SCOPE=proj`, also quantize MTP `fc_emb`, `fc_hidden`, `att.in`, `att.out` to 8-bit for decode/draft (`KEEP_BF16=1` keeps BF16 for prefill `mtp_kv`) |
+| `HIVE_QWEN_MTP_NVFP4` | off | quantize BF16 MTP routed experts to NVFP4 (`glm::ExpertRecLayout`, SM120 `gu4_e4m3tc`/`down4_e4m3tc`) on load instead of block-128 FP8 (drafts only, target verifies) |
 
 `HIVE_GLM_NUMA_SPLIT`, `HIVE_GLM_SPIN_US`, `HIVE_GLM_PROMOTE` and the prefill switches of `GlmExperts` (`HIVE_GLM_PREFILL_CPU`,
 `HIVE_GLM_PREFILL_ADAPT`) apply to this family's expert store as well. `HIVE_GLM_DEFER` and `HIVE_GLM_PREFETCH` do not (the engine

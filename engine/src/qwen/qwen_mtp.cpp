@@ -27,15 +27,16 @@ void QwenEngine::alloc_snapshots(int parts) {
   const int kmax = std::max(1, mtp_k_);
   HIVE_CHECK(kmax <= 8 && parts >= 1 && parts <= kDecRows / 2, "qwen verify snapshots: at most 8 rows per part and kDecRows / 2 parts");
   // HIVE_QWEN_SNAP_REPLAY (default on): parts ≥ 1 keep ONE state snapshot (the state before the verify) and replay the accepted rows on a
-  //   rejection; part 0 keeps one per row (c1: rollback by buffer swap). 16 parts: 48 → 18 state copies per layer (5.4 → 2.0 GiB)
+  //   rejection; part 0 keeps one per row (c1: rollback by buffer swap) unless opt-in HIVE_QWEN_SNAP_REPLAY_P0=1 also replays part 0.
   snap_replay_ = !(getenv("HIVE_QWEN_SNAP_REPLAY") && strcmp(getenv("HIVE_QWEN_SNAP_REPLAY"), "0") == 0);
+  snap_replay_p0_ = snap_replay_ && getenv("HIVE_QWEN_SNAP_REPLAY_P0") && atoi(getenv("HIVE_QWEN_SNAP_REPLAY_P0")) > 0;
   const int live = std::min(snap_live_, parts);
   release_parts(0);
   snap_state_.clear(); snap_conv_.clear(); snap_conv0_.clear(); snap_ple_.clear();
   snap_state_.resize((size_t)parts * kmax * n_lin_); snap_conv_.resize((size_t)parts * kmax * n_lin_);
   if (snap_replay_) snap_conv0_.resize((size_t)parts * n_lin_);
   if (m_.ple_layer() >= 0) snap_ple_.resize((size_t)parts * kmax);
-  if (snap_replay_ && parts > 1) {
+  if (snap_replay_ && (snap_replay_p0_ || parts > 1)) {
     if (!proj_save_.p) proj_save_.alloc((size_t)n_lin_ * kDecRows * c_.gdn_proj_width() * 2);
     if (rb_parts_ < parts) {   // one pointer section per part: every replayed part runs in the same launches (gdn_decode_rows_multi)
       if (rb_pin_) CUDA_CHECK(cudaFreeHost(rb_pin_));
@@ -60,13 +61,13 @@ void QwenEngine::ensure_parts(int n) {
   const int kmax = std::max(1, mtp_k_);
   size_t need = 0;
   for (int p = snap_live_; p < n; ++p)
-    need += (size_t)n_lin_ * (((!snap_replay_ || p == 0) ? kmax : 1) * c_.gdn_state_floats() + (kmax + 1) * c_.gdn_conv_state_floats()) * 4;
+    need += (size_t)n_lin_ * (((!replay_part(p)) ? kmax : 1) * c_.gdn_state_floats() + (kmax + 1) * c_.gdn_conv_state_floats()) * 4;
   make_room(need);
   for (int p = snap_live_; p < n; ++p) {
     for (int li = 0; li < n_lin_; ++li)
       for (int r = 0; r < kmax; ++r) {
         const size_t i = ((size_t)p * kmax + r) * n_lin_ + li;
-        if (!snap_replay_ || p == 0 || r == 0) snap_state_[i].alloc(c_.gdn_state_floats() * 4);
+        if (!replay_part(p) || r == 0) snap_state_[i].alloc(c_.gdn_state_floats() * 4);
         snap_conv_[i].alloc(c_.gdn_conv_state_floats() * 4);
         snap_ptr_pin_[((size_t)p * n_lin_ + li) * 16 + r] = snap_conv_[i].as<float>();
         snap_ptr_pin_[((size_t)p * n_lin_ + li) * 16 + 8 + r] = snap_state_[i].as<float>();
@@ -157,15 +158,83 @@ void QwenEngine::mtp_kv(QwenSeq& s, int64_t pos0, int n, const bf16* h_rows, con
 }
 
 // one pass over the accepted rows of every part (rollback_batch called mtp_kv per part, each ending in a stream sync: post 1.2 ms per
-//   step at 4 sequences, 2.0 at 16 — HIVE_PROFILE 2026-10-10); HIVE_QWEN_MTPKV_SERIAL=1 keeps the per-part calls
-void QwenEngine::mtp_kv_multi(const MtpKvPart* parts, int P) {
+//   step at 4 sequences, 2.0 at 16 — HIVE_PROFILE 2026-10-10); HIVE_QWEN_MTPKV_SERIAL=1 keeps the per-part calls.
+//   HIVE_QWEN_MTPKV_GRAPH (default on): when total accepted rows n ≤ 64 / hc (covers P = 1 and small batched rollbacks), replays a
+//   CUDA graph keyed only by n using dedicated pinned buffers (mtpkv_emb_pin_ / mtpkv_qrows_pin_) and returns asynchronously without
+//   blocking stream_ so the subsequent mtp_draft runs back-to-back on the GPU. Returns true when left async on stream_.
+bool QwenEngine::mtp_kv_multi(const MtpKvPart* parts, int P) {
   int n = 0;
   for (int p = 0; p < P; ++p) n += parts[p].n;
-  if (n <= 0) return;
+  if (n <= 0) return false;
   static const bool serial = getenv("HIVE_QWEN_MTPKV_SERIAL") && atoi(getenv("HIVE_QWEN_MTPKV_SERIAL")) > 0;
+  static const bool mtpkv_graph = !(getenv("HIVE_QWEN_MTPKV_GRAPH") && strcmp(getenv("HIVE_QWEN_MTPKV_GRAPH"), "0") == 0);
+  static const bool graphs = [] { const char* v = getenv("HIVE_QWEN_GRAPH"); return !(v && strcmp(v, "0") == 0); }();
+  const int cap = std::max(1, 64 / std::max(1, c_.hc));
+  if (!serial && mtpkv_graph && n <= cap && !layer_hook && !layer_inject) {
+    if (mtpkv_inflight_) {
+      CUDA_CHECK(cudaEventSynchronize(mtpkv_done_));
+      mtpkv_inflight_ = false;
+    }
+    const MtpW& w = *m_.mtp();
+    const int H = c_.hidden, HC = c_.hcw();
+    bf16* hin = mtp_hin_.as<bf16>();
+    QwenSeq* last = nullptr;
+    for (int p = 0, r = 0; p < P; ++p) {
+      const MtpKvPart& q = parts[p];
+      if (q.n <= 0) continue;
+      HIVE_CHECK(q.pos0 + q.n <= q.s->cap && q.s != last, "qwen MTP entries");
+      last = q.s;
+      for (int i = 0; i < q.n; ++i) {
+        std::memcpy(mtpkv_emb_pin_ + (size_t)(r + i) * H, m_.embed_host() + (size_t)q.next_ids[i] * H, (size_t)H * 2);
+        mtpkv_qrows_pin_[r + i] = QsaRow{q.s->mtp.view(q.s->rope.as<int32_t>(), q.s->kv_fp8), (int)(q.pos0 + i)};
+      }
+      CUDA_CHECK(cudaMemcpyAsync(hin + (size_t)r * HC, q.h_rows, (size_t)q.n * HC * 2, cudaMemcpyDeviceToDevice, stream_));
+      r += q.n;
+    }
+    const AttnW& a = w.layer.att;
+    const int pw = c_.qsa_proj_width();
+    const QsaWeights qw{a.q_norm.as<bf16>(), a.k_norm.as<bf16>(), a.iq_norm.as<bf16>(), a.ik_norm.as<bf16>(), c_.rms_eps, c_.n_heads};
+    const QsaRope rope{rope_inv_freq_.as<float>(), rope_axis_.as<int32_t>()};
+    struct NoMx { std::unique_ptr<FnMx>& m; std::unique_ptr<FnMx> keep; ~NoMx() { m = std::move(keep); } } nomx{mx_, std::move(mx_)};
+    auto run_body = [&] {
+      bf16* hc = mtp_h_.as<bf16>();
+      mtp_input(mtpkv_emb_pin_, hin, n, hc);
+      hc_mix(w.layer.hc_attn, hc, n, x_.as<bf16>());
+      lin(a.in, x_.as<bf16>(), H, n, proj_.as<bf16>(), pw);
+      CUDA_CHECK(cudaMemcpyAsync(mtpkv_qrows_dev_.p, mtpkv_qrows_pin_, (size_t)n * sizeof(QsaRow), cudaMemcpyHostToDevice, stream_));
+      qsa_prep(qw, rope, mtpkv_qrows_dev_.as<QsaRow>(), n, proj_.as<bf16>(), pw, q_.as<bf16>(), iq_.as<bf16>(), stream_);
+    };
+    bool launched = false;
+    if (graphs) {
+      const std::string key = "mtpkv:" + std::to_string(n);
+      auto it = graphs_.find(key);
+      if (it == graphs_.end() && graph_seen_[key]++ >= 1) {
+        cudaGraph_t g = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+        try { run_body(); } catch (...) {
+          cudaGraph_t bad = nullptr; cudaStreamEndCapture(stream_, &bad); if (bad) cudaGraphDestroy(bad); cudaGetLastError(); throw;
+        }
+        CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+        cudaGraphExec_t ex = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&ex, g, 0));
+        CUDA_CHECK(cudaGraphDestroy(g));
+        it = graph_put(key, ex);
+      }
+      if (it != graphs_.end()) {
+        graph_used(key);
+        CUDA_CHECK(cudaGraphLaunch(it->second, stream_));
+        launched = true;
+      }
+    }
+    if (!launched) run_body();
+    CUDA_CHECK(cudaEventRecord(mtpkv_done_, stream_));
+    mtpkv_inflight_ = true;
+    for (int p = 0; p < P; ++p) if (parts[p].n > 0) parts[p].s->mtp_written = std::max(parts[p].s->mtp_written, parts[p].pos0 + parts[p].n);
+    return true;
+  }
   if (serial || P == 1 || n > max_chunk_) {
     for (int p = 0; p < P; ++p) mtp_kv(*parts[p].s, parts[p].pos0, parts[p].n, parts[p].h_rows, parts[p].next_ids);
-    return;
+    return false;
   }
   const MtpW& w = *m_.mtp();
   const int H = c_.hidden, HC = c_.hcw();
@@ -187,7 +256,6 @@ void QwenEngine::mtp_kv_multi(const MtpKvPart* parts, int P) {
   const int pw = c_.qsa_proj_width();
   const QsaWeights qw{a.q_norm.as<bf16>(), a.k_norm.as<bf16>(), a.iq_norm.as<bf16>(), a.ik_norm.as<bf16>(), c_.rms_eps, c_.n_heads};
   const QsaRope rope{rope_inv_freq_.as<float>(), rope_axis_.as<int32_t>()};
-  const int cap = std::max(1, 64 / std::max(1, c_.hc));
   for (int p0 = 0, r0 = 0; p0 < P;) {
     int p1 = p0, m = 0;
     while (p1 < P && (m + parts[p1].n <= cap || p1 == p0)) m += parts[p1++].n;
@@ -207,6 +275,7 @@ void QwenEngine::mtp_kv_multi(const MtpKvPart* parts, int P) {
   }
   CUDA_CHECK(cudaStreamSynchronize(stream_));  // mtp_emb_pin_ is rewritten by the next call
   for (int p = 0; p < P; ++p) if (parts[p].n > 0) parts[p].s->mtp_written = std::max(parts[p].s->mtp_written, parts[p].pos0 + parts[p].n);
+  return false;
 }
 
 // MoE of the MTP layer for one row: the router on the device, the 10 chosen FP8 experts as GEMVs (the ids come to the host once).
@@ -986,7 +1055,9 @@ void QwenEngine::rollback_batch(const int* n_keep, int S) {
       s.h_last_valid = true;
     }
   }
-  if (!kv_parts.empty()) mtp_kv_multi(kv_parts.data(), (int)kv_parts.size());
+  static const bool mtpkv_graph = !(getenv("HIVE_QWEN_MTPKV_GRAPH") && strcmp(getenv("HIVE_QWEN_MTPKV_GRAPH"), "0") == 0);
+  bool kv_async = false;
+  if (!kv_parts.empty()) kv_async = mtp_kv_multi(kv_parts.data(), (int)kv_parts.size());
   if (!replays.empty()) {
     // rows 0 .. nk−1 of every replayed part again from the saved projections, one launch pair per linear layer for all of them (was one
     //   per part per layer plus a stream sync per part)
@@ -1008,16 +1079,21 @@ void QwenEngine::rollback_batch(const int* n_keep, int S) {
       gdn_decode_rows_multi(gp, pw, (int)gp_parts.size(), gp_parts.data(), stream_);
     }
   }
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  if (!mtpkv_graph || !replays.empty() || (!kv_parts.empty() && !kv_async))
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
   vparts_.clear();
 }
 
 void QwenEngine::mtp_after_forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill, const bf16* prompt_emb) {
   const int HC = c_.hcw(), R = (int)rows.size();
+  bool did_work = false;
   if (verify_) {  // per part: the entry of the position before the part (h_last ↔ its first token); the rows are entered by rollback
     for (const VPart& vp : vparts_) {
       QwenSeq& s = *vp.s;
-      if (s.h_last_valid && vp.pos0 > 0 && s.mtp_written < vp.pos0) mtp_kv(s, vp.pos0 - 1, 1, s.h_last.as<bf16>(), ids + vp.r0);
+      if (s.h_last_valid && vp.pos0 > 0 && s.mtp_written < vp.pos0) {
+        mtp_kv(s, vp.pos0 - 1, 1, s.h_last.as<bf16>(), ids + vp.r0);
+        did_work = true;
+      }
     }
   } else if (prefill) {
     QwenSeq& s = *rows[0].s;
@@ -1026,6 +1102,7 @@ void QwenEngine::mtp_after_forward(const std::vector<RowInfo>& rows, const int32
     if (R > 1) mtp_kv(s, p0, R - 1, fh_.as<bf16>(), ids + 1, emb_base_ + 1, prompt_emb ? prompt_emb + c_.hidden : nullptr);
     CUDA_CHECK(cudaMemcpyAsync(s.h_last.p, fh_.as<bf16>() + (size_t)(R - 1) * HC, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
     s.h_last_valid = true;
+    did_work = true;
   } else {
     for (int m = 0; m < R; ++m) {
       QwenSeq& s = *rows[m].s;
@@ -1034,8 +1111,9 @@ void QwenEngine::mtp_after_forward(const std::vector<RowInfo>& rows, const int32
       CUDA_CHECK(cudaMemcpyAsync(s.h_last.p, fh_.as<bf16>() + (size_t)m * HC, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
       s.h_last_valid = true;
     }
+    did_work = R > 0;
   }
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  if (did_work) CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 void QwenEngine::dflash2_after_forward(const bf16* cap_buf, int cap_first, int cap_rows, const std::vector<RowInfo>& rows, bool prefill) {

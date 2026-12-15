@@ -294,6 +294,11 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
   if (m_.mtp()) {
     alg(fh_, R * HC * 2, RD * HC * 2);
     mtp_emb_pin_ = pinned<bf16>(R * H);
+    al(mtp_hin_, (size_t)kDecRows * HC * 2);
+    mtpkv_emb_pin_ = pinned<bf16>(kDecRows * H);
+    mtpkv_qrows_pin_ = pinned<QsaRow>(kDecRows);
+    al(mtpkv_qrows_dev_, (size_t)kDecRows * sizeof(QsaRow));
+    CUDA_CHECK(cudaEventCreateWithFlags(&mtpkv_done_, cudaEventDisableTiming));
     al(mtp_emb_, R * H * 2); al(mtp_en_, R * H * 2); al(mtp_fc_, R * H * 2);
     alg(mtp_hn_, R * HC * 2, RD * HC * 2);
     alg(mtp_h_, R * HC * 2, RD * HC * 2);
@@ -407,10 +412,12 @@ QwenEngine::~QwenEngine() {
   clear_graphs();
   if (mtp_tab_) glm::glm_moe_fp8_table_free(mtp_tab_);
   for (void* p : {(void*)emb_pin_, (void*)ple_rows_pin_, (void*)rope_pin_, (void*)rope_dst_pin_, (void*)qrows_pin_, (void*)gdn_ptr_pin_,
-                  (void*)ple_ptr_pin_, (void*)rids_h_, (void*)rw_h_, (void*)snap_ptr_pin_, (void*)mtp_emb_pin_, (void*)df2_emb_pin_,
+                  (void*)ple_ptr_pin_, (void*)vpt_pin_, (void*)rb_pin_, (void*)rids_h_, (void*)rw_h_, (void*)snap_ptr_pin_, (void*)mtp_emb_pin_,
+                  (void*)mtpkv_emb_pin_, (void*)mtpkv_qrows_pin_, (void*)df2_emb_pin_,
                   (void*)tail_pin_, (void*)hyb_x_, (void*)hyb_y_, (void*)mask_flags_, (void*)cond_flags_[0], (void*)cond_flags_[1], (void*)cond_flags_[2],
                   (void*)mtp_sd_params_pin_, (void*)single_results_, (void*)batch_results_, (void*)greedy_results_, (void*)draft_presence_pin_})
     if (p) cudaFreeHost(p);
+  if (mtpkv_done_) cudaEventDestroy(mtpkv_done_);
   for (auto e : hyb_ev_) cudaEventDestroy(e);
   if (hyb_st_) cudaStreamDestroy(hyb_st_);
 }
@@ -457,12 +464,19 @@ void QwenEngine::scratch_ensure(int rows, bool need_pf_ws) {
     if (!ok) {
       CUDA_CHECK(cudaStreamSynchronize(stream_));
       while (!ok) {
-        size_t rem = 0;
-        for (const auto& it : items) if (it.need > 0 && it.b->p) rem += it.b->grow_cost(it.need);
-        const size_t ask = rem + (64ull << 20);
         bool freed = false;
-        if (ex_) freed = ex_->shrink_cache(ask) > 0;
-        else if (fp8_ && fp8_->vmm_enabled() && fp8_->shrink_cache(ask, stream_) > 0) { clear_graphs(); freed = true; }
+        if (kv_reclaim_) {
+          struct NoRegrow { bool& b; bool prev; ~NoRegrow() { b = prev; } } nr{no_regrow_, no_regrow_};
+          no_regrow_ = true;
+          freed = kv_reclaim_();
+        }
+        if (!freed) {
+          size_t rem = 0;
+          for (const auto& it : items) if (it.need > 0 && it.b->p) rem += it.b->grow_cost(it.need);
+          const size_t ask = rem + (64ull << 20);
+          if (ex_) freed = ex_->shrink_cache(ask) > 0;
+          else if (fp8_ && fp8_->vmm_enabled() && fp8_->shrink_cache(ask, stream_) > 0) { clear_graphs(); freed = true; }
+        }
         if (!freed) break;
         ok = try_req();
       }
@@ -530,8 +544,15 @@ size_t QwenEngine::vram_avail() const {
 }
 
 void QwenEngine::make_room(size_t bytes) {
-  const size_t av = vram_avail();
+  size_t av = vram_avail();
   if (av >= bytes + kv_headroom_) return;
+  if (kv_reclaim_) {
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    struct NoRegrow { bool& b; bool prev; ~NoRegrow() { b = prev; } } nr{no_regrow_, no_regrow_};
+    no_regrow_ = true;
+    while (av < bytes + kv_headroom_ && kv_reclaim_()) av = vram_avail();
+    if (av >= bytes + kv_headroom_) return;
+  }
   if (ex_) {
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     ex_->shrink_cache(bytes + kv_headroom_ - av);
@@ -656,6 +677,10 @@ void QwenEngine::kv_reserve(QwenSeq& s, int64_t tokens, bool reclaim) {
 }
 
 void QwenEngine::kv_trim(QwenSeq& s, int64_t tokens) {
+  if (mtpkv_inflight_) {
+    CUDA_CHECK(cudaEventSynchronize(mtpkv_done_));
+    mtpkv_inflight_ = false;
+  }
   const QwenConfig& c = c_;
   const size_t T = (size_t)std::max<int64_t>(tokens, 0), row_kv = qsa_kv_row_bytes(s.kv_fp8);
   size_t freed = s.rope.trim(T * 12);
@@ -944,13 +969,13 @@ void QwenEngine::lin_layer(int l, const std::vector<RowInfo>& rows, bool prefill
     QwenSeq& s = *rows[0].s;
     gdn_forward_seq(p, proj, pw, R, s.conv[li].as<float>(), s.state[li].as<float>(), o, ws_.p, ws_bytes_, stream_);
   } else if (verify_) {
-    if (snap_replay_ && vparts_.size() > 1)   // the projections of every row (the replay rollback of parts ≥ 1 runs the kept rows again)
+    if (snap_replay_ && (snap_replay_p0_ || vparts_.size() > 1))   // the projections of every row (the replay rollback runs the kept rows again)
       CUDA_CHECK(cudaMemcpyAsync(proj_save_.as<bf16>() + (size_t)li * kDecRows * pw, proj, (size_t)R * pw * 2,
                                  cudaMemcpyDeviceToDevice, stream_));
     float** dptr = dev_ptr(gdn_ptr_pin_ + (size_t)li * 2 * kDecRows);   // row r → its part's sequence
     if (vdyn_) {
       gdn_decode_rows_multi_dyn(p, pw, (int)vparts_.size(), vpt_dev_.as<int>(), proj, dptr, dptr + kDecRows, dev_ptr(snap_ptr_pin_ + (size_t)li * 16),
-                                n_lin_ * 16, snap_replay_ ? 1 : (1 << 30), o, stream_);
+                                n_lin_ * 16, snap_replay_ ? (snap_replay_p0_ ? 0 : 1) : (1 << 30), o, stream_);
       lin(w.out, o, vw, R, out, H);
       return;
     }
@@ -1684,6 +1709,10 @@ std::map<std::string, cudaGraphExec_t>::iterator QwenEngine::graph_put(const std
 }
 
 void QwenEngine::clear_graphs() {
+  if (mtpkv_inflight_) {
+    CUDA_CHECK(cudaEventSynchronize(mtpkv_done_));
+    mtpkv_inflight_ = false;
+  }
   for (auto& [k, ex] : graphs_) cudaGraphExecDestroy(ex);
   graphs_.clear();
   graph_tick_.clear();

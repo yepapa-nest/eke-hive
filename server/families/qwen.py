@@ -17,6 +17,7 @@ Tool calls (the template's own instruction):
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -644,12 +645,21 @@ def prepare_inputs(prompt: str, media: list[dict], tok):
     """Prompt with expanded placeholders → (token ids, hived image metas, bf16 patch bytes) — the server's tokenize_with_images."""
     spans_by_part, kinds = [], []
     img_id, vid_id = tok.convert_tokens_to_ids(IMAGE_PAD), tok.convert_tokens_to_ids(VIDEO_PAD)
-    for p in media:
+
+    def _prep_one(p):
         data = _fetch(_part_url(p))
         video = p.get("type") in ("video", "video_url")
         spans = _video_spans_bf16(data) if video else _image_spans(data)
+        return spans, (vid_id if video else img_id)
+
+    if len(media) >= 2:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(media))) as pool:
+            prepped = list(pool.map(_prep_one, media))
+    else:
+        prepped = [_prep_one(p) for p in media]
+    for spans, kind in prepped:
         spans_by_part.append(spans)
-        kinds += [vid_id if video else img_id] * len(spans)
+        kinds += [kind] * len(spans)
     ids = tok.encode(expand_prompt(prompt, spans_by_part))
     flat = [s for spans in spans_by_part for s in spans]
     metas = span_metas(ids, flat, kinds)

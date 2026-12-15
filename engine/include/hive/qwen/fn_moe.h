@@ -43,6 +43,9 @@ void fn_moe_fp8_routed(const glm::Fp8BMat* table, int E, const int32_t* ids, con
 // FP8 e4m3 copy with 128×128 block scales (glm::Fp8BMat layout) of a bf16 [N, K] matrix — the MTP draft head (drafts are proposals; the
 //   verify step scores them with the bf16 head, so outputs do not depend on it)
 void fn_quant_fp8b(const __nv_bfloat16* w, int N, int K, uint8_t* q, float* s, cudaStream_t st);
+// NVFP4 copy (e2m1 packed nibbles [N, K/2], e4m3 per-16 scales [N, K/16], fp32 global scale g = amax / (6*448)) of a bf16 [N, K] matrix
+//   matching glm::ExpertRecLayout (N % 16 == 0, K % 16 == 0) — opt-in HIVE_QWEN_MTP_NVFP4 for BF16 MTP routed experts (drafts only).
+void fn_quant_nvfp4(const __nv_bfloat16* w, int N, int K, uint8_t* q, uint8_t* s, float* g_out, cudaStream_t st);
 // Prefill (rows > 64, every expert of layer li resident; tab = the engine's record table [layer · E + e]): out[row] = Σ_k part·w in k order
 //   (fp32, overwritten) — grouped W4A16 GEMMs (src/qwen/fn_moe_pf.cu). Rows are processed in sub-chunks of S; ws ≥ fn_moe_prefill_ws_bytes(S, ...).
 bool fn_moe_prefill_supported(int H, int I);

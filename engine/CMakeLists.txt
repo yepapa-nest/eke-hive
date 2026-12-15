@@ -120,7 +120,7 @@ add_library(hive_qwen STATIC
   src/qwen/qwen_runtime.cpp
 )
 target_link_libraries(hive_qwen PUBLIC hive_glm)
-foreach(t test_qwen_gdn test_qwen_qsa)
+foreach(t test_qwen_gdn test_qwen_qsa test_qwen_opts)
   add_executable(${t} tests/${t}.cu)
   target_link_libraries(${t} hive_qwen)
 endforeach()

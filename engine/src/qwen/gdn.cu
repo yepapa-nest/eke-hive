@@ -1157,6 +1157,208 @@ __global__ void gdn_conv_tail_dyn_kernel(const __grid_constant__ RowsDyn m, int 
   tail_body<HV>(TailPart{m.base.proj + (size_t)r0 * ld, vpt[2 * p + 1], m.base.conv_states + r0, sp, p >= m.replay_from ? sp + 7 : nullptr}, ld);
 }
 
+// Column-tiled decode / verify kernels (TILES ∈ {2, 4}: 64 or 32 columns per block → 2× or 4× more blocks to saturate SMs at small P/M).
+// Writes rbf(o) to a.out, followed by a lightweight in-place norm_gate pass — 100% bit-identical to the single-block kernels.
+template <int TILES>
+struct SplitRowsSmem {
+  static constexpr int kCols = D / TILES;
+  float xq[kPrepRows][D];
+  float xk[kPrepRows][D];
+  float xv[kPrepRows][kCols];
+  __align__(16) float sq[kPrepRows][kRowS];
+  __align__(16) float sk[kPrepRows][kRowS];
+  float red[kPrepRows][12];
+  float4 srec[kPrepRows];
+};
+
+template <int HV, int TILES>
+__device__ __forceinline__ void rows2_split_body(const DecodeRowsArgs& ra, int tile) {
+  using G = GdnGeom<HV>;
+  constexpr int kCols = D / TILES;
+  constexpr int kThreads = 512 / TILES;   // 256 (TILES=2) or 128 (TILES=4)
+  constexpr int kSubStride = kThreads / D; // 2 or 1
+  const DecodeArgs& a = ra.d;
+  __shared__ SplitRowsSmem<TILES> S;
+  const int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, kh = h / G::kGroup, R = ra.R;
+  const int ksub = lane >> 3, colw = warp * 8 + (lane & 7), col = tile * kCols + colw;
+  const float* cs = a.conv_states[0];
+  float* st = a.states[0] + (size_t)h * D * D;
+  float s[32];
+#pragma unroll
+  for (int j = 0; j < 32; ++j) s[j] = st[(size_t)(ksub + 4 * j) * D + col];
+  if (ra.snap_init && ra.snap_state) {
+    float* sn = ra.snap_state[0] + (size_t)h * D * D;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) sn[(size_t)(ksub + 4 * j) * D + col] = s[j];
+  }
+  const int row_elems = 2 * D + kCols;
+  for (int e = tid; e < R * row_elems; e += kThreads) {
+    const int r = e / row_elems, rem = e % row_elems;
+    if (rem < D) {
+      S.xq[r][rem] = conv_at<HV>(a.conv_w, a.proj, a.ld, cs, r, kh * D + rem);
+    } else if (rem < 2 * D) {
+      const int i = rem - D;
+      S.xk[r][i] = conv_at<HV>(a.conv_w, a.proj, a.ld, cs, r, kKOff + kh * D + i);
+    } else {
+      const int ic = rem - 2 * D;
+      S.xv[r][ic] = conv_at<HV>(a.conv_w, a.proj, a.ld, cs, r, kVOff + h * D + tile * kCols + ic);
+    }
+  }
+  __syncthreads();
+  const int i = tid & (D - 1), sub = tid >> 7, wk = (tid >> 5) & 3;
+  for (int r = sub; r < R; r += kSubStride) {
+    const float xq = S.xq[r][i], xk = S.xk[r][i];
+    const float sq = warp_sum(xq * xq), sk = warp_sum(xk * xk), qk = warp_sum(xq * xk);
+    if (lane == 0) { S.red[r][wk] = sq; S.red[r][4 + wk] = sk; S.red[r][8 + wk] = qk; }
+  }
+  __syncthreads();
+  for (int r = sub; r < R; r += kSubStride) {
+    const float* rd = S.red[r];
+    const float tq = ((rd[0] + rd[1]) + rd[2]) + rd[3];
+    const float tk = ((rd[4] + rd[5]) + rd[6]) + rd[7];
+    const float tqk = ((rd[8] + rd[9]) + rd[10]) + rd[11];
+    const float nq = sqrtf(tq + kL2Eps), nk = sqrtf(tk + kL2Eps);
+    const int pr = perm_row_padded(i);
+    S.sq[r][pr] = (S.xq[r][i] / nq) * kQScale;
+    S.sk[r][pr] = S.xk[r][i] / nk;
+    if (i == 0) {
+      const float2 bd = prep_value<HV>(a.proj + (size_t)r * a.ld, h, a.A_log, a.dt_bias);
+      S.srec[r] = make_float4(bd.x, bd.y, ((tqk / nq) / nk) * kQScale, 0.f);
+    }
+  }
+  __syncthreads();
+  for (int r = 0; r < R; ++r) {
+    const float4 rc = S.srec[r];
+    const float o = gdn_step(s, S.sq[r] + ksub * kGS, S.sk[r] + ksub * kGS, S.xv[r][colw], rc.x, rc.y, rc.z);
+    if (r + 1 < R && !ra.snap_init && ra.snap_state) {
+      float* sn = ra.snap_state[r] + (size_t)h * D * D;
+#pragma unroll
+      for (int j = 0; j < 32; ++j) sn[(size_t)(ksub + 4 * j) * D + col] = s[j];
+    }
+    if (ksub == 0) a.out[(size_t)r * G::kVWidth + h * D + col] = __float2bfloat16(o);
+  }
+#pragma unroll
+  for (int j = 0; j < 32; ++j) st[(size_t)(ksub + 4 * j) * D + col] = s[j];
+}
+
+template <int HV, int TILES>
+__global__ void __launch_bounds__(512 / TILES) gdn_decode_rows2_dyn_split_kernel(const __grid_constant__ RowsDyn m, const int* __restrict__ vpt) {
+  pdl_trigger();
+  pdl_wait();
+  const int p = blockIdx.x, r0 = vpt[2 * p], R = vpt[2 * p + 1];
+  DecodeArgs a = m.base;
+  a.proj += (size_t)r0 * a.ld; a.conv_states += r0; a.states += r0; a.out += (size_t)r0 * GdnGeom<HV>::kVWidth;
+  float* const* sp = m.snap + (size_t)p * m.snap_stride;
+  rows2_split_body<HV, TILES>(DecodeRowsArgs{a, sp + 8, R, p >= m.replay_from ? 1 : 0}, blockIdx.z);
+}
+
+template <int HV, int TILES>
+__global__ void __launch_bounds__(512 / TILES) gdn_decode_rows2_multi_split_kernel(const __grid_constant__ RowsMulti m) {
+  pdl_trigger();
+  pdl_wait();
+  rows2_split_body<HV, TILES>(m.a[blockIdx.x], blockIdx.z);
+}
+
+template <int HV, int TILES>
+__global__ void __launch_bounds__(512 / TILES) gdn_decode_batch_split_kernel(DecodeArgs a) {
+  using G = GdnGeom<HV>;
+  constexpr int kCols = D / TILES;
+  constexpr int kThreads = 512 / TILES;
+  pdl_trigger();
+  pdl_wait();
+  __shared__ float red[12];
+  __shared__ float xq[D], xk[D], xv[kCols];
+  __shared__ __align__(16) float sq[kRowS];
+  __shared__ __align__(16) float sk[kRowS];
+  __shared__ float4 srec;
+  const int m = blockIdx.x, h = blockIdx.y, tile = blockIdx.z;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, kh = h / G::kGroup;
+  const int ksub = lane >> 3, colw = warp * 8 + (lane & 7), col = tile * kCols + colw;
+  float* st = a.states[m] + (size_t)h * D * D;
+  float s[32];
+#pragma unroll
+  for (int j = 0; j < 32; ++j) s[j] = st[(size_t)(ksub + 4 * j) * D + col];
+  const bf16* proj = a.proj + (size_t)m * a.ld;
+  const float* cs = a.conv_states[m];
+  const int row_elems = 2 * D + kCols;
+  for (int e = tid; e < row_elems; e += kThreads) {
+    if (e < D) xq[e] = conv_at<HV>(a.conv_w, proj, a.ld, cs, 0, kh * D + e);
+    else if (e < 2 * D) xk[e - D] = conv_at<HV>(a.conv_w, proj, a.ld, cs, 0, kKOff + kh * D + (e - D));
+    else xv[e - 2 * D] = conv_at<HV>(a.conv_w, proj, a.ld, cs, 0, kVOff + h * D + tile * kCols + (e - 2 * D));
+  }
+  __syncthreads();
+  const int i = tid & (D - 1);
+  const PrepK r = prep_key(xq[i], xk[i], red);
+  if (tid < D) {
+    const int pr = perm_row_padded(tid);
+    sq[pr] = r.qn; sk[pr] = r.kn;
+    if (tid == 0) {
+      const float2 bd = prep_value<HV>(proj, h, a.A_log, a.dt_bias);
+      srec = make_float4(bd.x, bd.y, r.kq, 0.f);
+    }
+  }
+  __syncthreads();
+  const float4 rc = srec;
+  const float o = gdn_step(s, sq + ksub * kGS, sk + ksub * kGS, xv[colw], rc.x, rc.y, rc.z);
+#pragma unroll
+  for (int j = 0; j < 32; ++j) st[(size_t)(ksub + 4 * j) * D + col] = s[j];
+  if (ksub == 0) a.out[(size_t)m * G::kVWidth + h * D + col] = __float2bfloat16(o);
+}
+
+template <int HV>
+__global__ void __launch_bounds__(256) gdn_norm_dec_dyn_kernel(const __grid_constant__ RowsDyn m, const int* __restrict__ vpt) {
+  using G = GdnGeom<HV>;
+  pdl_trigger();
+  pdl_wait();
+  const int p = blockIdx.x, h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int r0 = vpt[2 * p], R = vpt[2 * p + 1];
+  if (warp >= R) return;
+  const int r = r0 + warp;
+  bf16* row_out = m.base.out + (size_t)r * G::kVWidth + h * D;
+  float ov[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) ov[j] = __bfloat162float(row_out[lane + 32 * j]);
+  norm_gate_warp(ov, m.base.proj + (size_t)r * m.base.ld + G::kZOff + h * D, m.base.norm_w, m.base.eps, row_out, lane);
+}
+
+template <int HV>
+__global__ void __launch_bounds__(256) gdn_norm_dec_multi_kernel(const __grid_constant__ RowsMulti m) {
+  using G = GdnGeom<HV>;
+  pdl_trigger();
+  pdl_wait();
+  const int p = blockIdx.x, h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const DecodeRowsArgs& ra = m.a[p];
+  if (warp >= ra.R) return;
+  bf16* row_out = ra.d.out + (size_t)warp * G::kVWidth + h * D;
+  float ov[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) ov[j] = __bfloat162float(row_out[lane + 32 * j]);
+  norm_gate_warp(ov, ra.d.proj + (size_t)warp * ra.d.ld + G::kZOff + h * D, ra.d.norm_w, ra.d.eps, row_out, lane);
+}
+
+template <int HV>
+__global__ void __launch_bounds__(256) gdn_norm_dec_batch_kernel(DecodeArgs a, int M) {
+  using G = GdnGeom<HV>;
+  pdl_trigger();
+  pdl_wait();
+  const int idx = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (idx >= M * HV) return;
+  const int m = idx / HV, h = idx % HV;
+  bf16* row_out = a.out + (size_t)m * G::kVWidth + h * D;
+  float ov[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) ov[j] = __bfloat162float(row_out[lane + 32 * j]);
+  norm_gate_warp(ov, a.proj + (size_t)m * a.ld + G::kZOff + h * D, a.norm_w, a.eps, row_out, lane);
+}
+
+inline int gdn_dec_tiles_for(int P, bool snap_all) {
+  static const int cfg = [] { const char* v = getenv("HIVE_QWEN_GDN_DEC_TILES"); return v && *v ? atoi(v) : 0; }();
+  if (cfg == 1 || cfg == 2 || cfg == 4) return cfg;
+  // Micro-benchmarked on SM120 (HV=32): 4-way column tiling wins on P=1 multi-row verify when writing per-row state snapshots (-1.4..-1.7 us/layer);
+  // single-row decode, replay-mode verify (1 snapshot), and P>=2 batches stay faster as 1-launch single-block kernels.
+  return (P == 1 && snap_all) ? 4 : 1;
+}
+
 struct WsLayout { size_t qp, kp, vw, qp_b, kp_b, vw_b, W_b, o_inter_b, rec, ow, total; };
 WsLayout ws_layout(int n, int v_heads) {
   const size_t vw = (size_t)v_heads * D;
@@ -1237,7 +1439,16 @@ void gdn_decode_batch_impl(const GdnParams& p, const bf16* proj, int ld, int M, 
   using G = GdnGeom<HV>;
   HIVE_CHECK(ld >= G::kProjWidth && ld % 8 == 0, "gdn_decode_batch: projection row stride");
   DecodeArgs a{p.conv_w, p.A_log, p.dt_bias, p.norm_w, p.norm_eps, proj, ld, conv_states, states, out};
-  launch_pdl(gdn_decode_kernel<HV>, dim3(dim3(M, HV)), dim3(512), 0, st, a);
+  const int tiles = gdn_dec_tiles_for(M, false);
+  if (tiles == 4) {
+    launch_pdl(gdn_decode_batch_split_kernel<HV, 4>, dim3(M, HV, 4), dim3(128), 0, st, a);
+    launch_pdl(gdn_norm_dec_batch_kernel<HV>, dim3((M * HV + 7) / 8), dim3(256), 0, st, a, M);
+  } else if (tiles == 2) {
+    launch_pdl(gdn_decode_batch_split_kernel<HV, 2>, dim3(M, HV, 2), dim3(256), 0, st, a);
+    launch_pdl(gdn_norm_dec_batch_kernel<HV>, dim3((M * HV + 7) / 8), dim3(256), 0, st, a, M);
+  } else {
+    launch_pdl(gdn_decode_kernel<HV>, dim3(dim3(M, HV)), dim3(512), 0, st, a);
+  }
   launch_pdl(gdn_conv_tail_kernel<HV>, dim3(dim3((G::kConvCh + 255) / 256, M)), dim3(256), 0, st, proj, ld, 1, nullptr, conv_states, nullptr, nullptr);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1261,7 +1472,16 @@ void gdn_decode_rows_multi_dyn_impl(const GdnParams& p, int ld, int P, const int
   using G = GdnGeom<HV>;
   HIVE_CHECK(P <= kMultiParts && ld >= G::kProjWidth && ld % 8 == 0, "gdn_decode_rows_multi_dyn");
   const RowsDyn m{{p.conv_w, p.A_log, p.dt_bias, p.norm_w, p.norm_eps, proj, ld, conv_state, state, out}, snap, snap_stride, replay_from};
-  launch_pdl(gdn_decode_rows2_dyn_kernel<HV>, dim3(dim3(P, HV)), dim3(512), 0, st, m, vpt);
+  const int tiles = gdn_dec_tiles_for(P, replay_from > 0);
+  if (tiles == 4) {
+    launch_pdl(gdn_decode_rows2_dyn_split_kernel<HV, 4>, dim3(P, HV, 4), dim3(128), 0, st, m, vpt);
+    launch_pdl(gdn_norm_dec_dyn_kernel<HV>, dim3(P, HV), dim3(256), 0, st, m, vpt);
+  } else if (tiles == 2) {
+    launch_pdl(gdn_decode_rows2_dyn_split_kernel<HV, 2>, dim3(P, HV, 2), dim3(256), 0, st, m, vpt);
+    launch_pdl(gdn_norm_dec_dyn_kernel<HV>, dim3(P, HV), dim3(256), 0, st, m, vpt);
+  } else {
+    launch_pdl(gdn_decode_rows2_dyn_kernel<HV>, dim3(dim3(P, HV)), dim3(512), 0, st, m, vpt);
+  }
   launch_pdl(gdn_conv_tail_dyn_kernel<HV>, dim3(dim3((G::kConvCh + 255) / 256, P)), dim3(256), 0, st, m, ld, vpt);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1287,7 +1507,17 @@ void gdn_decode_rows_multi_impl(const GdnParams& p, int ld, int P, const GdnRows
     rm.a[i] = DecodeRowsArgs{{p.conv_w, p.A_log, p.dt_bias, p.norm_w, p.norm_eps, q.proj, ld, q.conv_state, q.state, q.out}, q.snap_state, q.R, q.snap_init};
     tm.a[i] = TailPart{q.proj, q.R, q.conv_state, q.snap_conv, q.snap_conv0};
   }
-  launch_pdl(gdn_decode_rows2_multi_kernel<HV>, dim3(dim3(P, HV)), dim3(512), 0, st, rm);
+  const bool snap_all = P == 1 && parts[0].snap_init == 0 && parts[0].snap_state != nullptr;
+  const int tiles = gdn_dec_tiles_for(P, snap_all);
+  if (tiles == 4) {
+    launch_pdl(gdn_decode_rows2_multi_split_kernel<HV, 4>, dim3(P, HV, 4), dim3(128), 0, st, rm);
+    launch_pdl(gdn_norm_dec_multi_kernel<HV>, dim3(P, HV), dim3(256), 0, st, rm);
+  } else if (tiles == 2) {
+    launch_pdl(gdn_decode_rows2_multi_split_kernel<HV, 2>, dim3(P, HV, 2), dim3(256), 0, st, rm);
+    launch_pdl(gdn_norm_dec_multi_kernel<HV>, dim3(P, HV), dim3(256), 0, st, rm);
+  } else {
+    launch_pdl(gdn_decode_rows2_multi_kernel<HV>, dim3(dim3(P, HV)), dim3(512), 0, st, rm);
+  }
   launch_pdl(gdn_conv_tail_multi_kernel<HV>, dim3(dim3((G::kConvCh + 255) / 256, P)), dim3(256), 0, st, tm, ld);
   CUDA_CHECK(cudaGetLastError());
 }
