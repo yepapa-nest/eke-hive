@@ -339,6 +339,7 @@ __global__ void __launch_bounds__(MX_WARPS * 32) idx_scores_tc_kernel(const uint
 //   · One (head, key) value = accumulation of 4 mma blocks (b 0→3) — same instructions and order as the full-T version above. Differs from the CUDA-core
 //     version only in fp32 accumulation order (test_idx_cand_tc).
 constexpr int IC_WARPS = 4, IC_NT = 4;
+template <bool CAND>
 __global__ void __launch_bounds__(IC_WARPS * 32) idx_scores_cand_tc_kernel(const uint8_t* __restrict__ qp, const uint8_t* __restrict__ k,
                                                                            const uint8_t* const* __restrict__ k_ptrs, const int32_t* __restrict__ T_rows,
                                                                            const bf16* __restrict__ w, int Hi, const int32_t* __restrict__ cand,
@@ -352,10 +353,18 @@ __global__ void __launch_bounds__(IC_WARPS * 32) idx_scores_cand_tc_kernel(const
   if (c0 >= ncand) return;  // warp-level exit — only __syncwarp is used below
   int vis = visible[m];
   if (T_rows) vis = min(vis, T_rows[m]);
+  if constexpr (!CAND) {
+    if (c0 >= vis) {  // graph-bucket padding tail beyond visible rows: fill -inf without loading keys or running MMA
+      const int ci = c0 + lane;
+      if (ci < ncand) score[(size_t)m * ncand + ci] = f2bf(-INFINITY);
+      return;
+    }
+  }
   const uint8_t* kbase = k_ptrs ? k_ptrs[m] : k;
-  const int32_t* crow = cand + (size_t)m * cand_stride;
+  const int32_t* crow = CAND ? (cand + (size_t)m * cand_stride) : nullptr;
   auto cand_pos = [&](int ci) -> int {  // t if the position is visible, else -1
     if (ci >= ncand) return -1;
+    if constexpr (!CAND) return ci < vis ? ci : -1;
     const int32_t blk = crow[ci / bs];
     const int t = blk >= 0 ? blk * bs + ci % bs : -1;
     return (t >= 0 && t < vis) ? t : -1;
@@ -366,12 +375,13 @@ __global__ void __launch_bounds__(IC_WARPS * 32) idx_scores_cand_tc_kernel(const
   for (int i = 0; i < IC_NT; ++i) {
     const int t = cand_pos(c0 + i * 8 + r);
     const uint8_t* kr = kbase + (size_t)(t >= 0 ? t : 0) * ROW;
+    const uint32_t sc4 = t >= 0 ? *reinterpret_cast<const uint32_t*>(kr) : 0x7F7F7F7Fu;
 #pragma unroll
     for (int b = 0; b < NBLK; ++b) {
       if (t >= 0) {
         const uint32_t P = *reinterpret_cast<const uint32_t*>(kr + HDR + b * 16 + 4 * q);
         bb[i][b][0] = e2m1x4_to_bytes(P & 0xFFFFu); bb[i][b][1] = e2m1x4_to_bytes(P >> 16);
-        sfb[i][b] = (uint32_t)kr[b];
+        sfb[i][b] = (sc4 >> (8 * b)) & 0xFFu;
       } else { bb[i][b][0] = bb[i][b][1] = 0u; sfb[i][b] = 127u; }
     }
   }
@@ -382,6 +392,7 @@ __global__ void __launch_bounds__(IC_WARPS * 32) idx_scores_cand_tc_kernel(const
     const uint8_t* qa = qm + (size_t)(h0 + r) * ROW;
     const uint8_t* qb = qa + (size_t)8 * ROW;
     const uint8_t* qs = qm + (size_t)(h0 + r + 8 * (lane & 1)) * ROW;
+    const uint32_t qs4 = *reinterpret_cast<const uint32_t*>(qs);
     float acc[IC_NT][4];
 #pragma unroll
     for (int i = 0; i < IC_NT; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
@@ -392,7 +403,7 @@ __global__ void __launch_bounds__(IC_WARPS * 32) idx_scores_cand_tc_kernel(const
       const uint32_t PB = *reinterpret_cast<const uint32_t*>(qb + HDR + b * 16 + 4 * q);
       a[0] = e2m1x4_to_bytes(PA & 0xFFFFu); a[2] = e2m1x4_to_bytes(PA >> 16);
       a[1] = e2m1x4_to_bytes(PB & 0xFFFFu); a[3] = e2m1x4_to_bytes(PB >> 16);
-      const uint32_t sfa = (uint32_t)qs[b];
+      const uint32_t sfa = (qs4 >> (8 * b)) & 0xFFu;
 #pragma unroll
       for (int i = 0; i < IC_NT; ++i) mma_mx_e2m1_e2m1(acc[i], a, bb[i][b], sfa, sfb[i][b]);
     }
@@ -738,7 +749,16 @@ void indexer_scores_cand_tc(const uint8_t* q_packed, const uint8_t* k_packed, co
   const int ncand = kb * bs;
   const size_t smem = (size_t)IC_WARPS * 32 * (Hi + 1) * sizeof(float);  // Hi 32: 16.9 KB, 64: 33.3 KB (within the 48 KB static limit)
   dim3 grid((ncand + IC_WARPS * IC_NT * 8 - 1) / (IC_WARPS * IC_NT * 8), M);
-  idx_scores_cand_tc_kernel<<<grid, IC_WARPS * 32, smem, st>>>(q_packed, k_packed, k_ptrs, T_rows, w, Hi, cand, cand_stride, bs, ncand, visible, score);
+  idx_scores_cand_tc_kernel<true><<<grid, IC_WARPS * 32, smem, st>>>(q_packed, k_packed, k_ptrs, T_rows, w, Hi, cand, cand_stride, bs, ncand, visible, score);
+}
+
+void indexer_scores_full_tc(const uint8_t* q_packed, const uint8_t* const* k_ptrs, const int32_t* T_rows, const bf16* w, int M,
+                            int Hi, int Tmax, const int32_t* visible, bf16* score, cudaStream_t st) {
+  HIVE_CHECK(Hi % 16 == 0 && Hi > 0 && Hi <= 64 && Tmax >= 0, "indexer_scores_full_tc shape (Hi % 16, ≤ 64)");
+  if (M <= 0 || Tmax <= 0) return;
+  const size_t smem = (size_t)IC_WARPS * 32 * (Hi + 1) * sizeof(float);
+  dim3 grid((Tmax + IC_WARPS * IC_NT * 8 - 1) / (IC_WARPS * IC_NT * 8), M);
+  idx_scores_cand_tc_kernel<false><<<grid, IC_WARPS * 32, smem, st>>>(q_packed, nullptr, k_ptrs, T_rows, w, Hi, nullptr, 0, 1, Tmax, visible, score);
 }
 
 void gemm_bs_mx_tiled(const uint8_t* A, const uint8_t* sa, const uint8_t* B, const uint8_t* sb, bool b_fp4, int M, int N, int K, bf16* C, float* C32,

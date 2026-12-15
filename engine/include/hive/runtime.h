@@ -644,6 +644,29 @@ class Runtime {
   void prepare_decoder_tail(Seq& seq, int l, int M, int64_t start_pos, int tail);
   void moe(Seq& seq, const LayerWeights& L, int l, int M, ForwardStats* stats);
   void engram(Seq& seq, const LayerWeights& L, int M, const int32_t* ids_host);
+  void engram_host_into(const LayerWeights& L, int M, const int32_t* ids_host, std::vector<Seq*>* seqs, Seq* seq, uint8_t* dst_v, uint8_t* dst_s);
+  // HIVE_DECODE_ENGRAM_PREFETCH (default on; "0" = off): precompute Engram lookups + wkv GEMV on a side stream while the preceding layer runs,
+  //   leaving only engram_gate on the critical path of each Engram layer (bit-identical; dedicated <= 1 MiB decode buffers keep HIVE_ENGRAM_ALIAS intact).
+  struct EngramPrefetch {
+    static constexpr int kMax = 4;
+    bool on = false, inited = false;
+    int count = 0, M_cap = 0, cur_M = 0, active_slot = -1;
+    int layers[kMax] = {-1, -1, -1, -1};
+    cudaStream_t st = nullptr;
+    cudaEvent_t done[kMax] = {};
+    uint8_t* vh[kMax] = {};
+    uint8_t* vd[kMax] = {};
+    uint8_t* sh[kMax] = {};
+    uint8_t* sd[kMax] = {};
+    DevBuf dq[kMax], ds[kMax], dkv[kMax];
+    bool host_done[kMax] = {};
+    bool gpu_issued[kMax] = {};
+    int slot_for_layer(int l) const { for (int i = 0; i < count; ++i) if (layers[i] == l) return i; return -1; }
+  } eg_pf_;
+  void engram_prefetch_init();
+  void engram_prefetch_begin(std::vector<Seq*>& seqs, int M, ForwardStats* stats = nullptr);
+  void engram_prefetch_issue(int idx, int M);
+  void engram_prefetch_teardown();
   void merge_images(int M, const std::vector<ImageInput>& images);
   void indexer(Seq& seq, const LayerWeights& L, int l, int M, int64_t start_pos, int G, int64_t g0);
   void dump(const std::string& name, const void* dev, size_t bytes);

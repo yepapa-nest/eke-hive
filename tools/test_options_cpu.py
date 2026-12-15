@@ -180,6 +180,8 @@ def source_exprs(td):
     for name in ('HIVE_DECODE_TOPK2', 'HIVE_DECODE_IDXSCORE2'):
         e, loc = expression('engine/src/kernels/decode_longctx.cu', r'static const bool on = (lctx_env_on\("' + name + r'"\));')
         exprs[name] = (e.replace('lctx_env_on', 'env_on'), loc)
+    exprs['HIVE_DECODE_IDXSCORE_TC'] = expression('engine/src/kernels/decode_longctx.cu', r'static const bool on = (\[\] \{ const char\* v = getenv\("HIVE_DECODE_IDXSCORE_TC"\);.*?\}\(\));')
+    exprs['HIVE_DECODE_ENGRAM_PREFETCH'] = expression('engine/src/runtime.cpp', r'eg_pf_\.on = (\[\] \{ const char\* v = getenv\("HIVE_DECODE_ENGRAM_PREFETCH"\);.*?\}\(\));')
     exprs['HIVE_DECODE_IDXSCORE2_KPT'] = ('[] { const char* v = getenv("HIVE_DECODE_IDXSCORE2_KPT"); const int x = v && *v ? atoi(v) : 2; return (x == 1 || x == 2 || x == 4) ? x : 2; }()',
                                           expression('engine/src/kernels/decode_longctx.cu', r'(getenv\("HIVE_DECODE_IDXSCORE2_KPT"\))')[1])
     for name in ('HIVE_DECODE_FUSED3', 'HIVE_DECODE_FUSED3_PACKED_SCALES'):
@@ -298,6 +300,8 @@ def source_exprs(td):
         'HIVE_PREFILL_TAIL_SHORT': SWITCH_NUM, 'HIVE_PREFETCH_SCALE': SWITCH_NUM, 'HIVE_PREFILL_PROF': SWITCH_NUM,
         'HIVE_PREFILL_SHORT_ADAPT': {UNSET: 0, '': 0, '0': 0, '1': 4096, 'x': 4096, '-5': 4096, '256': 256},
         'HIVE_DECODE_TOPK2': SWITCH_NUM, 'HIVE_DECODE_IDXSCORE2': SWITCH_NUM,
+        'HIVE_DECODE_IDXSCORE_TC': {UNSET: 1, '': 1, '0': 0, '1': 1, '2': 1},
+        'HIVE_DECODE_ENGRAM_PREFETCH': {UNSET: 1, '': 1, '0': 0, '1': 1, '2': 1},
         'HIVE_DECODE_IDXSCORE2_KPT': {UNSET: 2, '': 2, '0': 2, '1': 1, '3': 2, '4': 4},
         'HIVE_DECODE_FUSED3': SWITCH_NUM, 'HIVE_DECODE_FUSED3_PACKED_SCALES': SWITCH_NUM,
         'HIVE_DECODE_FUSED3_STAGES': {UNSET: 4, '': 4, '0': 4, '2': 3, '4': 4, '5': 5, '9': 5},
@@ -521,9 +525,9 @@ DOC_OPTIONS = (
     'HIVE_CKPT_ASYNC', 'HIVE_CKPT_DELTA', 'HIVE_CKPT_HISTORY', 'HIVE_CKPT_PINNED_POOL_MB', 'HIVE_CPU_FINE',
     'HIVE_CPU_GEMV2', 'HIVE_CPU_MULTIROW2', 'HIVE_CPU_P2_PREFETCH', 'HIVE_CPU_SPLIT13', 'HIVE_CPU_UNPACK2',
     'HIVE_DECODE_ATTN2', 'HIVE_DECODE_ATTN_FUSED', 'HIVE_DECODE_BLOCKING_SYNC', 'HIVE_DECODE_COPY_PRIO',
-    'HIVE_DECODE_CPU_FIRST', 'HIVE_DECODE_EARLY_ROUTE', 'HIVE_DECODE_FUSED', 'HIVE_DECODE_FUSED2',
+    'HIVE_DECODE_CPU_FIRST', 'HIVE_DECODE_EARLY_ROUTE', 'HIVE_DECODE_ENGRAM_PREFETCH', 'HIVE_DECODE_FUSED', 'HIVE_DECODE_FUSED2',
     'HIVE_DECODE_FUSED2_STAGES', 'HIVE_DECODE_FUSED3', 'HIVE_DECODE_FUSED3_PACKED_SCALES', 'HIVE_DECODE_GEMV2', 'HIVE_DECODE_HCMIX3',
-    'HIVE_DECODE_HOST_FAST', 'HIVE_DECODE_IDXSCORE2', 'HIVE_DECODE_PDL', 'HIVE_DECODE_PREFETCH',
+    'HIVE_DECODE_HOST_FAST', 'HIVE_DECODE_IDXSCORE2', 'HIVE_DECODE_IDXSCORE_TC', 'HIVE_DECODE_PDL', 'HIVE_DECODE_PREFETCH',
     'HIVE_DECODE_PREGATE', 'HIVE_DECODE_PREGATE_SPIN_US', 'HIVE_DECODE_QKV3', 'HIVE_DECODE_ROUTER3',
     'HIVE_DECODE_SPARSE3', 'HIVE_DECODE_SPARSE3_FP4_PAIR', 'HIVE_DECODE_SPARSE3_G', 'HIVE_DECODE_SPLIT', 'HIVE_DECODE_STAGE_HIT',
     'HIVE_DECODE_STEP_GRAPH', 'HIVE_DECODE_STEP_POLL_US', 'HIVE_DECODE_STEP_SPIN_US', 'HIVE_DECODE_STEP_TIMEOUT_MS',

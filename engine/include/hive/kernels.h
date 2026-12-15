@@ -44,6 +44,9 @@ void indexer_scores_tc(const uint8_t* q_packed, const uint8_t* k_packed, const b
 //   score[m, kb*bs] (indexed by candidate position). Hi % 16 == 0, Hi <= 64.
 void indexer_scores_cand_tc(const uint8_t* q_packed, const uint8_t* k_packed, const uint8_t* const* k_ptrs, const int32_t* T_rows, const bf16* w, int M,
                             int Hi, const int32_t* cand, int cand_stride, int kb, int bs, const int32_t* visible, bf16* score, cudaStream_t st);
+// Tensor-core full-T indexer scores for batched/per-row decode (L2/8/14/20): same mma_mx_e2m1_e2m1 math as indexer_scores_tc, per-row k_ptrs/T_rows.
+void indexer_scores_full_tc(const uint8_t* q_packed, const uint8_t* const* k_ptrs, const int32_t* T_rows, const bf16* w, int M,
+                            int Hi, int Tmax, const int32_t* visible, bf16* score, cudaStream_t st);
 
 // Decode grouped expert GEMV — all resident experts of a layer in one launch (8 launches per expert -> 6 per layer).
 // Group g = one expert: weight pointers + row range [row0, row0+n) of the gathered activation buffer (n <= 8).

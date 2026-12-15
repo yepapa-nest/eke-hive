@@ -153,15 +153,18 @@ class ExpertStore {
   int elastic_slots() const { return n_elastic_; }
   int base_slots() const { return n_elastic_ ? n_base_ : n_slots_; }
   bool elastic_lent() const { return n_elastic_ > 0 && n_slots_ > n_base_; }
+  bool elastic_all_lent() const { return n_elastic_ > 0 && n_slots_ == n_base_ + n_elastic_; }
+  int elastic_reclaimed_slots() const { return n_elastic_ > 0 ? (n_base_ + n_elastic_ - n_slots_) : 0; }
   uint8_t* elastic_base() const {  // start of the elastic range (n_el·total bytes) · the separately allocated range if elastic was given up · nullptr if not requested or before a deferred store allocates
     return n_elastic_ ? slots_.as<uint8_t>() + (size_t)n_base_ * lay_.total : elastic_own_.as<uint8_t>();
   }
-  // Reclaim: wait for promotions targeting elastic slots (after issuing all their pieces) up to their batch event and drop them
-  //   (pending → 'D'), then evict residents ('E'). Returns the number of residents evicted.
+  // Reclaim: wait for promotions targeting the reclaimed tail of elastic slots (after issuing all their pieces) up to their batch event
+  //   and drop them (pending → 'D'), then evict residents ('E'). need_slots < 0 reclaims all elastic slots (default); need_slots >= 0
+  //   reclaims only the trailing min(need_slots, n_elastic_) slots, keeping [n_base_, target) resident. Returns the number of residents evicted.
   //   ⚠️Precondition: the caller has synchronized the streams that issued kernels reading elastic slots and place() copies
   //   (runtime calls this after synchronizing st_ and side_).
-  int elastic_reclaim();
-  // Lend: turn the elastic slots back into empty slots (n_slots() = all). ⚠️Precondition: the caller has synchronized the streams that used that range as a work buffer.
+  int elastic_reclaim(int need_slots = -1);
+  // Lend: turn any reclaimed elastic slots back into empty slots (n_slots() = all). ⚠️Precondition: the caller has synchronized the streams that used that range as a work buffer.
   void elastic_lend();
   struct ElasticStats { uint64_t reclaims = 0, lends = 0, evicted = 0, dropped = 0; double wait_ms = 0; };
   const ElasticStats& elastic_stats() const { return el_stats_; }

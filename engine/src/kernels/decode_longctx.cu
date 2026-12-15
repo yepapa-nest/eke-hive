@@ -55,6 +55,7 @@ void scores2_launch(int kpt, const bf16* q, const bf16* w, const DecRow* tab, in
 
 bool decode_topk2_on() { static const bool on = lctx_env_on("HIVE_DECODE_TOPK2"); return on; }
 bool decode_idxscore2_on() { static const bool on = lctx_env_on("HIVE_DECODE_IDXSCORE2"); return on; }
+bool decode_idxscore_tc_on() { static const bool on = [] { const char* v = getenv("HIVE_DECODE_IDXSCORE_TC"); return !(v && *v && atoi(v) == 0); }(); return on; }
 int decode_idxscore2_kpt() {
   static const int kpt = [] {
     const char* v = getenv("HIVE_DECODE_IDXSCORE2_KPT");

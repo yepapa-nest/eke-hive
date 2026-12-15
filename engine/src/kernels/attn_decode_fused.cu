@@ -885,7 +885,8 @@ static bool indexer_stage(const DecAttnArgs& a, cudaStream_t st) {
   const int M = a.M;
   const bool cand_src = (a.layer == a.cand_source_layer);
   const bool uses_cand = (a.cand_source_layer >= 0 && a.cand_source_layer < a.layer);
-  const bool pack_q = uses_cand && a.idx_mode == 1;  // pack_dec (HIVE_IDX_TC, candidate-pool layers)
+  const bool tc_full = !uses_cand && a.idx_mode == 1 && a.lctx < 0 && decode_idxscore_tc_on();
+  const bool pack_q = (uses_cand || tc_full) && a.idx_mode == 1;  // pack_dec (HIVE_IDX_TC: candidate-pool layers + full-T layers when HIVE_DECODE_IDXSCORE_TC is on)
   const int lm = a.lctx >= 0 ? a.lctx : ((decode_idxscore2_on() ? 1 : 0) | (decode_topk2_on() ? 2 : 0));
   const bool sc2 = (lm & 1) != 0, tk2 = (lm & 2) != 0;
   bool produced = false;
@@ -911,7 +912,12 @@ static bool indexer_stage(const DecAttnArgs& a, cudaStream_t st) {
                                   a.scratch_bytes, a.attn_cnt, st)))
       topk_launch<bf16, 16>(a.iscore, M, ncand, false, a.tab, topk, ncand, a.idx + a.win, a.idx_stride, a.cand, CB, bs, off, true, st);
     } else {
-      if (!(sc2 && dec_idx_scores2(a.iq, a.iw, a.tab, M, a.Tmax, false, nullptr, 0, 1, a.iscore, 0, st)))
+      if (tc_full) {
+        char* sb = reinterpret_cast<char*>(a.soa);
+        indexer_scores_full_tc(a.iqp, reinterpret_cast<const uint8_t* const*>(sb + offsetof(DecSoA, kptr)),
+                               reinterpret_cast<const int32_t*>(sb + offsetof(DecSoA, trows)), a.iw, M, a.Hi, a.Tmax,
+                               reinterpret_cast<const int32_t*>(sb + offsetof(DecSoA, visible)), a.iscore, st);
+      } else if (!(sc2 && dec_idx_scores2(a.iq, a.iw, a.tab, M, a.Tmax, false, nullptr, 0, 1, a.iscore, 0, st)))
       dec_idx_scores_kernel<false><<<dim3((a.Tmax + IDX_T - 1) / IDX_T, M), IDX_T, 0, st>>>(a.iq, a.iw, a.tab, a.Tmax, nullptr, 0, 1, a.iscore);
       launch_check("scores");
       if (cand_src) {
@@ -939,7 +945,8 @@ bool dec_attention_front(const DecAttnArgs& a, Blas* blas, cudaStream_t st) {
   const bool idx_on = a.ratio && a.index_source && a.Tmax > 0;
   if (idx_on) HIVE_CHECK(a.Hi == IHI && a.Di == IDI && a.Di % OUT_I == 0 && (a.Di - a.rd) % OUT_I == 0 && a.Di == kvp::IDX_D, "dec indexer shape (Hi 32 · Di 128)");
   const bool uses_cand = idx_on && (a.cand_source_layer >= 0 && a.cand_source_layer < a.layer);
-  const bool pack_q = uses_cand && a.idx_mode == 1;  // pack_dec (HIVE_IDX_TC, candidate-pool layers)
+  const bool tc_full = idx_on && !uses_cand && a.idx_mode == 1 && a.lctx < 0 && decode_idxscore_tc_on();
+  const bool pack_q = (uses_cand || tc_full) && a.idx_mode == 1;  // pack_dec (HIVE_IDX_TC: candidate-pool layers + full-T layers when HIVE_DECODE_IDXSCORE_TC is on)
   if (pack_q) HIVE_CHECK(a.iqp, "dec idx tc: iqp");
   const bool xf_on = a.ratio > 1 && a.kv_source;
   const bool vtab_dev = a.vgrp && a.src.ring;  // HIVE_VERIFY_TAB_DEV (the caller stages the ring table only when the switch is on)
@@ -1034,7 +1041,8 @@ bool dec_indexer_stage(const DecAttnArgs& a, cudaStream_t st) {
   if (!idx_on) return false;
   HIVE_CHECK(a.M >= 1 && a.M <= MMAX && a.tab, "dec_indexer_stage shape");
   HIVE_CHECK(a.Hi == IHI && a.Di == IDI && a.Di == kvp::IDX_D, "dec indexer shape (Hi 32 · Di 128)");
-  if ((a.cand_source_layer >= 0 && a.cand_source_layer < a.layer) && a.idx_mode == 1) HIVE_CHECK(a.iqp, "dec idx tc: iqp");
+  const bool uses_cand = a.cand_source_layer >= 0 && a.cand_source_layer < a.layer;
+  if ((uses_cand || (!uses_cand && a.lctx < 0 && decode_idxscore_tc_on())) && a.idx_mode == 1) HIVE_CHECK(a.iqp, "dec idx tc: iqp");
   return indexer_stage(a, st);
 }
 

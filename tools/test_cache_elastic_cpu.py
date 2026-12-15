@@ -63,6 +63,9 @@ def contracts(failures):
     for head in ('    if (!E.on) return;\n    if (!force', '    if (!E.on || E.depth > 0', '    if (!E.on) return;\n    view(r, false);'):
         if head not in body:
             failures.append(f'ElasticScope default-off guard missing: {head!r}')
+    es_ctor = rt[rt.index('ElasticScope(Runtime& rt, int M, bool force)'):rt.index('~ElasticScope()')]
+    if not (0 <= es_ctor.index('bind(r);') < es_ctor.index('E.mid_slots')):
+        failures.append('ElasticScope ctor must call bind(r) before reading E.mid_slots / E.work_slots (HIVE_CACHE_FIT deferred bind)')
     print('elastic: switch/text contracts checked')
 
 

@@ -172,6 +172,55 @@ void test_cycles(int rounds, bool pace, const std::string& trace) {
          pace ? " (E4 paced promotions)" : "", rounds, reclaims, evicted, (unsigned long long)es.dropped, lends);
 }
 
+void test_partial_reclaim(int rounds, const std::string& trace) {
+  World& w = world();
+  const size_t rec = rec_total();
+  setenv("HIVE_CACHE_EVENTS", trace.c_str(), 1);
+  ExpertStore A(w.cfg, L, 3 * rec, 1, 0);
+  unsetenv("HIVE_CACHE_EVENTS");
+  ExpertStore R(w.cfg, L, 0, 1, 0);
+  load_all({&A, &R});
+  EXPECT(A.elastic_reserve(4 * rec) == 4, "partial: reserve");
+  const int base = A.base_slots(), el = A.elastic_slots(), total = base + el;
+  cudaStream_t st = nullptr, promo = nullptr;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&promo, cudaStreamNonBlocking));
+  std::mt19937 rng(73);
+  long preserved_hits = 0;
+  for (int r = 0; r < rounds && fails == 0; ++r) {
+    for (int i = 0; i < 6; ++i) A.observe((int)(rng() % L), (int)(rng() % E), 1.f + (float)(rng() % 3));
+    A.promote(4, 0.5f, promo);
+    A.commit_all();
+    CUDA_CHECK(cudaStreamSynchronize(promo));
+    // Partial reclaim: take only the trailing 1 slot (slots [total-1, total)) — slots [base, total-1) must stay resident and intact
+    A.elastic_reclaim(1);
+    EXPECT(A.n_slots() == total - 1 && A.elastic_lent() && !A.elastic_all_lent() && A.elastic_reclaimed_slots() == 1,
+           "round %d: partial(1) slots %d reclaimed %d", r, A.n_slots(), A.elastic_reclaimed_slots());
+    for (size_t k = 0; k < A.slot_table_size(); ++k) {
+      const int s = A.slot_table()[k];
+      EXPECT(s < total - 1, "round %d: key %zu maps to reclaimed tail slot %d", r, k, s);
+      if (s >= base && s < total - 1) ++preserved_hits;
+    }
+    std::memset(A.elastic_base() + (size_t)(el - 1) * rec, 0xEE, rec);  // overwrite only the reclaimed tail
+    check_bytes(A, R, "partial(1)", r);
+    // Escalate to 2 trailing slots while already partially reclaimed
+    A.elastic_reclaim(2);
+    EXPECT(A.n_slots() == total - 2 && A.elastic_reclaimed_slots() == 2, "round %d: escalate(2) slots %d", r, A.n_slots());
+    for (size_t k = 0; k < A.slot_table_size(); ++k) EXPECT(A.slot_table()[k] < total - 2, "round %d: escalate(2) tail leak %d", r, A.slot_table()[k]);
+    std::memset(A.elastic_base() + (size_t)(el - 2) * rec, 0xDD, 2 * rec);
+    check_bytes(A, R, "partial(2)", r);
+    // Re-requesting smaller tier while already deeper must be a no-op
+    EXPECT(A.elastic_reclaim(1) == 0 && A.n_slots() == total - 2, "round %d: smaller reclaim must not shrink or fail", r);
+    // Lend restores all slots
+    A.elastic_lend();
+    EXPECT(A.n_slots() == total && A.elastic_all_lent() && A.elastic_reclaimed_slots() == 0, "round %d: lend after partial", r);
+    check_bytes(A, R, "partial(lent)", r);
+  }
+  EXPECT(preserved_hits > 0, "partial: never observed preserved elastic residents");
+  cudaStreamDestroy(st); cudaStreamDestroy(promo);
+  printf("elastic CPU: partial reclaim (1 -> 2 escalation -> lend) over %d rounds: preserved_hits %ld · ok\n", rounds, preserved_hits);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -182,6 +231,7 @@ int main(int argc, char** argv) {
   test_lent_equals_plain(rounds);
   test_cycles(rounds, false, tmp + "/elastic-events.csv");
   test_cycles(rounds, true, tmp + "/elastic-events-paced.csv");
+  test_partial_reclaim(rounds / 2 > 0 ? rounds / 2 : 20, tmp + "/elastic-events-partial.csv");
   if (fails) { fprintf(stderr, "elastic CPU: %d failure(s)\n", fails); return 1; }
   printf("elastic CPU suite OK\n");
   return 0;

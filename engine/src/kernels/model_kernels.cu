@@ -1139,6 +1139,40 @@ __global__ void engram_dequant_kernel(const uint8_t* __restrict__ vals, const ui
   out[i] = f2bf(e4m3_to_f32(vals[i]) * e8m0_to_f32(scales[row * (hd / 32) + d / 32]));
 }
 
+// Fused engram_dequant + act_quant_fp8: one thread = one 32-element block. Reads 32B via two uint4 loads (safe for vals == out_q in-place) and matches
+// engram_dequant_kernel -> act_quant_fp8_kernel bit for bit.
+__global__ void engram_dequant_quant_kernel(const uint8_t* vals, const uint8_t* scales, int M, int nb, uint8_t* out_q, uint8_t* out_s) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= M * nb) return;
+  const uint8_t* vp = vals + (size_t)idx * 32;
+  const uint4 r0 = *reinterpret_cast<const uint4*>(vp);
+  const uint4 r1 = *reinterpret_cast<const uint4*>(vp + 16);
+  const float in_sc = e8m0_to_f32(scales[idx]);
+  alignas(16) uint8_t raw[32];
+  *reinterpret_cast<uint4*>(raw) = r0;
+  *reinterpret_cast<uint4*>(raw + 16) = r1;
+  float v[32];
+  float amax = 0.f;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    v[i] = bf2f(f2bf(e4m3_to_f32(raw[i]) * in_sc));
+    amax = fmaxf(amax, fabsf(v[i]));
+  }
+  amax = fmaxf(amax, 1e-4f);
+  const uint8_t code = f32_ceil_pow2_e8m0(amax * (1.0f / 448.0f));
+  const float sc = e8m0_to_f32(code);
+  alignas(16) uint8_t qout[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const float t = fminf(fmaxf(v[i] / sc, -448.f), 448.f);
+    qout[i] = f32_to_e4m3(t);
+  }
+  uint8_t* qp = out_q + (size_t)idx * 32;
+  *reinterpret_cast<uint4*>(qp) = *reinterpret_cast<const uint4*>(qout);
+  *reinterpret_cast<uint4*>(qp + 16) = *reinterpret_cast<const uint4*>(qout + 16);
+  out_s[idx] = code;
+}
+
 // engram gate: block = (token m, copy c), 256 threads. dot = Σ_d h·w·key · rstd(h)·rstd(key)·dim^-0.5
 __global__ void engram_gate_kernel(const bf16* __restrict__ kv, const float* __restrict__ qk, const int8_t* __restrict__ is_image,
                                    int hc, int dim, float eps, bf16* __restrict__ h) {
@@ -1509,6 +1543,11 @@ void gather_rows_u8(const uint8_t* src, const int32_t* rows, int n, int row_byte
 }
 void engram_dequant(const uint8_t* vals, const uint8_t* scales, int M, int cols, int hd, bf16* out, cudaStream_t st) {
   engram_dequant_kernel<<<grid1d((size_t)M * cols * hd), 256, 0, st>>>(vals, scales, M, cols, hd, out);
+}
+void engram_dequant_quant(const uint8_t* vals, const uint8_t* scales, int M, int cols, int hd, uint8_t* out_q, uint8_t* out_s, cudaStream_t st) {
+  HIVE_CHECK(hd % 32 == 0, "engram_dequant_quant hd%32");
+  const int nb = (cols * hd) / 32;
+  engram_dequant_quant_kernel<<<grid1d((size_t)M * nb), 256, 0, st>>>(vals, scales, M, nb, out_q, out_s);
 }
 void engram_gate(const bf16* kv, const float* qk_weight, const int8_t* is_image, int M, int hc, int dim, float eps, bf16* h,
                  cudaStream_t st) {

@@ -211,6 +211,8 @@ void gather_rows_u8(const uint8_t* src, const int32_t* rows, int n, int row_byte
 // ---- Engram -------------------------------------------------------------------------------------------------------------
 // looked-up rows (fp8 [M, cols, hd] + e8m0 [M, cols, hd/32]) → bf16 [M, cols·hd]
 void engram_dequant(const uint8_t* vals, const uint8_t* scales, int M, int cols, int hd, bf16* out, cudaStream_t st);
+// Fused engram_dequant (bf16 round-trip) + act_quant_fp8 in one pass (16B coalesced loads, supports in-place vals == out_q; bit-identical to the two-kernel chain).
+void engram_dequant_quant(const uint8_t* vals, const uint8_t* scales, int M, int cols, int hd, uint8_t* out_q, uint8_t* out_s, cudaStream_t st);
 // gate: kv [M, dim·(hc+1)] bf16 (key = first hc·dim, value = last dim), qk_weight [hc, dim] fp32 (q·k product), h [M,hc,dim] in place
 // tokens with is_image[m] == 1 are left untouched (reference token_mask → gate 0)
 void engram_gate(const bf16* kv, const float* qk_weight, const int8_t* is_image, int M, int hc, int dim, float eps, bf16* h,

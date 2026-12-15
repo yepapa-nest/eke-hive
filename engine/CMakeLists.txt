@@ -247,6 +247,8 @@ add_executable(test_decode_attn3 tests/test_decode_attn3.cu)
 target_link_libraries(test_decode_attn3 hive_core)
 add_executable(test_decode_longctx tests/test_decode_longctx.cu)  # long-context decode indexer (TOPK2, IDXSCORE2) vs the previous kernels + timing
 target_link_libraries(test_decode_longctx hive_core)
+add_executable(test_ds_decode_opts tests/test_ds_decode_opts.cu)  # full-T FP4 TC indexer scores + fused engram dequant-quant bit-identity and timing
+target_link_libraries(test_ds_decode_opts hive_core)
 # HIVE_DECODE_STEP_GRAPH: per-layer expert handshake (GPU plan + CPU dispatcher) vs the host-synchronized chain (synthetic layer stack, N-step bit comparison + step time)
 add_executable(test_decode_step_graph tests/test_decode_step_graph.cu)
 target_link_libraries(test_decode_step_graph hive_core)

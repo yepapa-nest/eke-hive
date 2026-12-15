@@ -444,12 +444,13 @@ struct Runtime::Work {
   // Q1 HIVE_CACHE_ELASTIC (off = on false, lists empty — never read): see the comment above Runtime::ElasticScope
   struct Elastic {
     bool on = false, big = false, bound = false, lendable = false;
-    int S = 0, depth = 0;            // S = small-layout row count (forwards with rows ≤ S use the small layout); depth = nesting of big-layout forwards (forward → forward_multi)
+    int S = 0, M_mid = 0, tier = 0, parked_tier = 0, depth = 0;  // tier: 0 small, 1 mid (<= M_mid), 2 full Work; depth = nesting of big-layout forwards (forward -> forward_multi)
+    int mid_slots = 0, work_slots = 0;                           // trailing elastic slots needed for tier 1 (mid Work) and tier 2 (full single-chunk Work)
     bool complete = true;            // T11b: every allocated member of setup's list got two layouts (q/o included) — intra-layer yields rely on it
-    size_t bytes = 0;                // bytes placed in the elastic region (big layout + buffers used only by big forwards)
+    size_t bytes = 0, fixed_end = 0, work_bytes = 0, mid_bytes = 0;  // elastic region layout: [0, fixed_end) tiles/mbufs/stage · trailing work_bytes (full) / mid_bytes (mid overlay)
     uint8_t* base = nullptr;         // elastic region (tail of the store's slot area — own when it cannot be obtained)
     DevBuf own;                      // fallback: a separately allocated region when the store could not provide elastic slots (never lent = same VRAM as without the switch)
-    struct Ent { DevBuf* b; size_t off, n; void* alt; size_t alt_n; };  // Work member — swapped with the idle layout (alt) (the small layout is owned by the member)
+    struct Ent { DevBuf* b; size_t off, n, mid_off, mid_n; void* small_p; size_t small_n; void* mid_p; void* full_p; };  // Work member across small / mid / full layouts
     std::vector<Ent> work;
     struct Fix { DevBuf* b; size_t off, n; };  // buffers only big forwards use (tile slots, H3 mbufs) — always inside the elastic region (not owned)
     std::vector<Fix> fixed;
@@ -486,20 +487,37 @@ struct Runtime::ElasticScope {
   Runtime& r;
   bool on = false;
   int ex = 0;
+  int prev_tier = 0;
   ElasticScope(Runtime& rt, int M, bool force) : r(rt), ex(std::uncaught_exceptions()) {
     Work::Elastic& E = r.w_->el;
     if (!E.on) return;
     if (!force && M <= E.S && E.depth == 0) { lend_if_idle(r); return; }  // small forward: lend here once a multi-chunk prefill has finished (promotions fill it afterwards)
     on = true;
-    if (E.depth++ > 0) return;
-    reclaim(r);
+    prev_tier = E.tier;
     bind(r);
-    view(r, true);
+    // Partial reclaim tiers: single-chunk M <= M_mid reclaims only mid_slots; single-chunk M <= w.M reclaims work_slots (sparing tiles/staging);
+    //   tiled/multi forwards (force || M > w.M) reclaim all elastic slots. Inside a layer-yield pause (parked_tier > 0), keep at least parked_tier
+    //   so inner prefills write the exact same Work buffer offsets whose leading R rows park/unpark saved.
+    int want_tier = (force || M > r.w_->M) ? 3 : ((E.M_mid > 0 && M <= E.M_mid) ? 1 : 2);
+    if (E.parked_tier > 0 && want_tier < E.parked_tier) want_tier = E.parked_tier;
+    const int need_slots = want_tier == 1 ? E.mid_slots : (want_tier == 2 ? E.work_slots : -1);
+    const int view_tier = want_tier == 1 ? 1 : 2;
+    HIVE_CHECK(!E.lendable || need_slots < 0 || need_slots > 0, "elastic partial reclaim need_slots");
+    if (E.depth++ > 0) {
+      if (need_slots < 0 || need_slots > r.store_.elastic_reclaimed_slots()) reclaim(r, need_slots);
+      if (view_tier > E.tier) view(r, view_tier);
+      return;
+    }
+    reclaim(r, need_slots);
+    view(r, view_tier);
   }
   ~ElasticScope() {
     if (!on) return;
     Work::Elastic& E = r.w_->el;
-    if (--E.depth > 0) return;
+    if (--E.depth > 0) {
+      if (E.tier != prev_tier) view(r, prev_tier);
+      return;
+    }
     view(r, false);
     if (std::uncaught_exceptions() > ex) return;  // exception: work may remain on the streams — the next idle point (head of a forward with rows ≤ S, forward_batch, warm_cache) lends after a sync
     lend_if_idle(r);
@@ -534,8 +552,10 @@ struct Runtime::ElasticScope {
       fprintf(stderr, "[runtime] ⚠️elastic cache off: small rows %d ≥ min(prefill_threshold %d, max_chunk %d)\n", S, thr, M);
       return;
     }
+    const int M_mid = (M > 4096 && 4096 > S) ? 4096 : 0;
     const size_t Mrows = (size_t)std::max(M, std::min(std::max(r.opt_.max_batch, thr), M) * k);  // rows of the constructor's expert intermediate buffers (same formula)
     const size_t Srows = (size_t)std::max(S, std::min(std::max(r.opt_.max_batch, thr), S) * k);
+    const size_t Mrows_mid = M_mid ? (size_t)std::max(M_mid, std::min(std::max(r.opt_.max_batch, thr), M_mid) * k) : 0;
     std::vector<std::pair<DevBuf*, int>> list;  // (member, 0 = proportional to M, 1 = proportional to Mrows)
     for (DevBuf* b : {&w.h, &w.x, &w.xn, &w.attn_out, &w.ffn_out, &w.xf, &w.xq, &w.xs, &w.qr, &w.qrn, &w.qrq, &w.kv, &w.latent, &w.ckv, &w.cscore,
                       &w.cout, &w.ik, &w.iq, &w.iw, &w.idx, &w.attn_mx, &w.attn_sum, &w.og, &w.ogq, &w.ogs, &w.scores, &w.acc, &w.cand})
@@ -553,19 +573,10 @@ struct Runtime::ElasticScope {
     if (qo) { list.push_back({&w.q, 0}); list.push_back({&w.o, 0}); }
     else E.complete = false;  // T11b: q (live inside attention) would stay shared with decode
     for (DevBuf* b : {&w.gate, &w.up, &w.y, &w.yq, &w.ys, &w.eout, &w.g_xq, &w.g_xs}) list.push_back({b, 1});
+    // Place fixed/multi-only buffers (tiles, mbufs, host staging) at the front [0, fixed_end), and Work buffers at the trailing end of the elastic
+    //   region so single-chunk prefills only reclaim the trailing slots and keep tiles/staging slots resident in the expert cache.
     size_t off = 0, small = 0;
     auto place = [&](size_t n) { off = align_up(off, 256); const size_t o = off; off += n; return o; };
-    for (auto& [b, kind] : list) {
-      const size_t R = kind ? Mrows : (size_t)M, Rs = kind ? Srows : (size_t)S;
-      if (!b->p || b->n == 0) continue;
-      if (b->n % R != 0) { E.complete = false; continue; }  // sizes that are not proportional (configuration-specific formulas) are left alone (T11b: then not complete)
-      const size_t n = b->n, ns = n / R * Rs;
-      E.work.push_back({b, place(n), n, nullptr, 0});
-      b->free();
-      b->alloc(ns);
-      small += ns;
-    }
-    eg_alias_rows(w, c, S);
     for (TileSlot& t : r.tiles_)
       for (DevBuf* b : {&t.h, &t.pre_mix, &t.idx, &t.xq, &t.xs, &t.acc, &t.pre_f, &t.post_f, &t.comb_f})
         if (b->p && b->n) { E.fixed.push_back({b, place(b->n), b->n}); b->free(); }
@@ -574,59 +585,103 @@ struct Runtime::ElasticScope {
         if (b->p && b->n) { E.fixed.push_back({b, place(b->n), b->n}); b->free(); }
     if (r.stager_)
       for (int b = 0; b < r.stager_->n_stage(); ++b) { E.stage.push_back({b, place(r.stager_->bytes())}); r.stager_->rebind_stage(b, nullptr); }
-    E.bytes = align_up(off, 256);
+    E.fixed_end = align_up(off, 256);
+    size_t woff = 0, moff = 0;
+    auto place_w = [&](size_t n) { woff = align_up(woff, 256); const size_t o = woff; woff += n; return o; };
+    auto place_m = [&](size_t n) { moff = align_up(moff, 256); const size_t o = moff; moff += n; return o; };
+    for (auto& [b, kind] : list) {
+      const size_t R = kind ? Mrows : (size_t)M, Rs = kind ? Srows : (size_t)S;
+      const size_t Rm = kind ? Mrows_mid : (size_t)M_mid;
+      if (!b->p || b->n == 0) continue;
+      if (b->n % R != 0) { E.complete = false; continue; }  // sizes that are not proportional (configuration-specific formulas) are left alone (T11b: then not complete)
+      const size_t n = b->n, ns = n / R * Rs, nm = M_mid ? (n / R * Rm) : n;
+      b->free();
+      b->alloc(ns);
+      small += ns;
+      E.work.push_back({b, place_w(n), n, M_mid ? place_m(nm) : 0, nm, b->p, ns, nullptr, nullptr});
+    }
+    eg_alias_rows(w, c, S);
+    E.work_bytes = align_up(woff, 256);
+    E.mid_bytes = M_mid ? align_up(moff, 256) : E.work_bytes;
+    E.bytes = align_up(E.fixed_end + E.work_bytes + (E.fixed_end ? 256 : 0), 256);
     E.S = S;
+    E.M_mid = M_mid;
     E.on = true;
     r.work_addr_[0] = w.h.p; r.work_addr_[1] = w.acc.p;  // the small layout is now the "original address" (TileGuard/MultiGuard invariant)
     const int n_el = r.store_.elastic_reserve(E.bytes);
-    fprintf(stderr, "[runtime] elastic cache on: small rows %d (%.0f MiB kept) · prefill-only %.0f MiB (%zu work + %zu tile/stage buffers) → %d elastic slots%s\n", S,
-            small / 1048576.0, E.bytes / 1048576.0, E.work.size(), E.fixed.size() + E.stage.size(), n_el,
+    const size_t rec = r.store_.layout().total;
+    const int ws = rec ? (int)((E.work_bytes + 255 + rec - 1) / rec) : n_el;
+    const int ms = rec ? (int)((E.mid_bytes + 255 + rec - 1) / rec) : n_el;
+    fprintf(stderr, "[runtime] elastic cache on: small rows %d (%.0f MiB kept) · prefill-only %.0f MiB (%zu work + %zu tile/stage buffers) → %d elastic slots (partial: M≤%d %d · M≤%d %d)%s\n",
+            S, small / 1048576.0, E.bytes / 1048576.0, E.work.size(), E.fixed.size() + E.stage.size(), n_el,
+            M_mid ? M_mid : M, M_mid ? std::min(n_el, ms) : std::min(n_el, ws), M, std::min(n_el, ws),
             r.store_.cache_deferred() ? " (placed when the deferred cache is sized)" : "");
     if (!r.store_.cache_deferred()) bind(r);  // store already allocated: bind now (if no elastic slots were granted, the store's separate region — the VRAM peak stays at startup)
   }
   static void bind(Runtime& r) {
     Work::Elastic& E = r.w_->el;
     if (!E.on || E.bound) return;
+    const size_t rec = r.store_.layout().total;
+    const int el_slots = r.store_.elastic_slots();
     E.base = r.store_.elastic_base();  // elastic slot region; if the store gave up on elasticity, a same-size region it allocated separately (never lent)
-    E.lendable = E.base != nullptr && r.store_.elastic_slots() > 0 && (size_t)r.store_.elastic_slots() * r.store_.layout().total >= E.bytes;
+    E.lendable = E.base != nullptr && el_slots > 0 && (size_t)el_slots * rec >= E.bytes;
     if (!E.base) {  // deferred store not allocated yet (big forward before alloc_cache — does not happen in hived's order): allocate separately (fallback, never lent)
       fprintf(stderr, "[runtime] ⚠️elastic cache: store region not ready — prefill work buffers allocated separately (%.0f MiB, no lending)\n", E.bytes / 1048576.0);
       E.own.alloc(E.bytes);
       E.base = E.own.as<uint8_t>();
       E.lendable = false;
     }
-    for (auto& e : E.work) { e.alt = E.base + e.off; e.alt_n = e.n; }
+    const size_t el_end = E.lendable ? (size_t)el_slots * rec : E.bytes;
+    const size_t work_start = ((el_end - E.work_bytes) / 256) * 256;
+    const size_t mid_start = ((el_end - E.mid_bytes) / 256) * 256;
+    E.work_slots = (E.lendable && rec) ? (int)std::min<size_t>((size_t)el_slots, (el_end - work_start + rec - 1) / rec) : el_slots;
+    E.mid_slots = (E.lendable && rec && E.M_mid > 0) ? (int)std::min<size_t>((size_t)el_slots, (el_end - mid_start + rec - 1) / rec) : E.work_slots;
+    for (auto& e : E.work) {
+      e.full_p = E.base + work_start + e.off;
+      e.mid_p = E.M_mid > 0 ? (E.base + mid_start + e.mid_off) : e.full_p;
+    }
     for (auto& f : E.fixed) { f.b->p = E.base + f.off; f.b->n = f.n; }
     for (auto& [b, o] : E.stage) r.stager_->rebind_stage(b, E.base + o);
     E.bound = true;
   }
-  static void view(Runtime& r, bool big) {
+  static void view(Runtime& r, int tier) {  // 0 = small (false), 1 = mid (M <= M_mid), 2 = full Work (true / >1)
     Work& w = *r.w_;
     Work::Elastic& E = w.el;
-    if (E.big == big) return;
-    for (auto& e : E.work) { std::swap(e.b->p, e.alt); std::swap(e.b->n, e.alt_n); }
-    eg_alias_rows(w, r.model_.cfg(), big ? w.M : E.S);
+    const int t = tier <= 0 ? 0 : (tier == 1 && E.M_mid > 0 ? 1 : 2);
+    if (E.tier == t) return;
+    for (auto& e : E.work) {
+      if (t == 0) { e.b->p = e.small_p; e.b->n = e.small_n; }
+      else if (t == 1) { e.b->p = e.mid_p; e.b->n = e.mid_n; }
+      else { e.b->p = e.full_p; e.b->n = e.n; }
+    }
+    eg_alias_rows(w, r.model_.cfg(), t == 0 ? E.S : (t == 1 ? E.M_mid : w.M));
     r.work_addr_[0] = w.h.p; r.work_addr_[1] = w.acc.p;
-    E.big = big;
+    E.tier = t;
+    E.big = t > 0;
   }
-  static void reclaim(Runtime& r) {
+  static void reclaim(Runtime& r, int need_slots = -1) {
     Work::Elastic& E = r.w_->el;
     if (!r.store_.elastic_lent() || (E.bound && !E.lendable)) return;
+    const int n_el = r.store_.elastic_slots();
+    const int want = (need_slots < 0 || need_slots > n_el) ? n_el : need_slots;
+    const int target = r.store_.base_slots() + n_el - want;
+    const int prev_slots = r.store_.n_slots();
+    if (prev_slots <= target) return;
     const double t0 = now_ms();
     CUDA_CHECK(cudaStreamSynchronize(r.st_));   // kernels that read elastic slots (st_)
     CUDA_CHECK(cudaStreamSynchronize(r.side_)); // copies issued by place() and demand DMA (side_)
-    const int ev = r.store_.elastic_reclaim();
+    const int ev = r.store_.elastic_reclaim(want);
     ++E.reclaims;
     const double ms = now_ms() - t0;
     E.reclaim_ms += ms;
     const auto& st = r.store_.elastic_stats();
     fprintf(stderr, "[runtime] elastic reclaim #%llu: evicted %d · dropped promotions %llu (total) · %.2f ms · slots %d → %d\n", (unsigned long long)E.reclaims, ev,
-            (unsigned long long)st.dropped, ms, r.store_.base_slots() + r.store_.elastic_slots(), r.store_.n_slots());
+            (unsigned long long)st.dropped, ms, prev_slots, r.store_.n_slots());
   }
   static void lend_if_idle(Runtime& r) {
     Work::Elastic& E = r.w_->el;
     // T11: never lend inside a layer-boundary yield (ly_.depth > 0) — the outer prefill's big layout (inter-layer state) lives in the elastic region (it was only switched to the small layout temporarily)
-    if (!E.on || E.depth > 0 || E.big || r.prefill_pending_ || r.ly_.depth > 0 || r.store_.elastic_slots() == 0 || r.store_.elastic_lent() || (E.bound && !E.lendable)) return;
+    if (!E.on || E.depth > 0 || E.big || r.prefill_pending_ || r.ly_.depth > 0 || r.store_.elastic_slots() == 0 || r.store_.elastic_all_lent() || (E.bound && !E.lendable)) return;
     CUDA_CHECK(cudaStreamSynchronize(r.st_));    // kernels that wrote to the big layout
     CUDA_CHECK(cudaStreamSynchronize(r.side_));
     if (r.stager_) r.stager_->sync();            // H2 staging uploads/downloads
@@ -883,6 +938,7 @@ Runtime::Runtime(Model& model, ExpertStore& store, const EngramHash* eh, const R
   verify2_ = env_on("HIVE_MTP_VERIFY2");        // R1: run forward_verify on the decode path (verify_decode — usability is v2_ok_ at the end of the constructor)
   mtp_batch_ = env_on("HIVE_MTP_BATCH");        // R1: multi-sequence verify (forward_verify_batch — hived speculates with ≥ 2 active)
   verify_rowind_ = env_on("HIVE_MTP_VERIFY_ROWIND");  // R1: make verify rows' expert sums row-independent (see the comment at the top of moe_decode_experts)
+  eg_pf_.on = [] { const char* v = getenv("HIVE_DECODE_ENGRAM_PREFETCH"); return !(v && *v && atoi(v) == 0); }();
   if (model_.n_gpu_layers() < model_.n_loaded_layers()) {  // layer-level placement: paths that assume every layer on the GPU are off (logged at the end)
     batch_prefill_ = step_graph_ = ubatch_ = verify2_ = mtp_batch_ = false;
     opt_.mtp = false;
@@ -1312,6 +1368,12 @@ Runtime::Runtime(Model& model, ExpertStore& store, const EngramHash* eh, const R
             C->need_cand ? "from the GPU" : "own", C->engram ? "on the CPU" : "on the GPU");
     cpul_ = std::move(C);
   }
+  eg_pf_.count = 0;
+  for (int l = 0; l < gpu_layers() && eg_pf_.count < EngramPrefetch::kMax; ++l)
+    if (model_.layer(l).engram) eg_pf_.layers[eg_pf_.count++] = l;
+  eg_pf_.M_cap = std::min(32, std::max({opt_.max_batch, v2_rows_, 1}));
+  eg_pf_.on = eg_pf_.on && eh_ != nullptr && !store_.engram_ssd() && opt_.dump_dir.empty() && opt_.inject_dir.empty() && !step_graph_ &&
+              c.engram_head_dim % 32 == 0 && eg_pf_.count > 0;
 }
 
 // Layer-level placement: the CPU block of one forward (runtime.h). Work rows [0, M) hold this forward's rows after the last GPU layer's tail.
@@ -1539,6 +1601,7 @@ Runtime::~Runtime() {
   dov_.reset();  // O1 events
   if (snapshot_st_) { cudaStreamSynchronize(snapshot_st_); cudaStreamDestroy(snapshot_st_); }
   if (xtrace_) { fclose(xtrace_); xtrace_ = nullptr; }
+  engram_prefetch_teardown();
   if (w_) tile_select(0);  // restore Work before freeing any pinned memory (if left swapped, slot buffers would be freed twice)
   if (w_) ElasticScope::teardown(*this);  // Q1: back to the small layout, detach non-owned buffers inside the elastic region (off = does nothing)
   if (w_) {
@@ -2554,7 +2617,7 @@ struct Runtime::LyPark {
   std::vector<ly::RowBuf> dev, hst;
   bool warned = false;
   const uint8_t* comp_kv = nullptr; const uint8_t* index_k = nullptr;
-  int topk_cols = 0, mh_n = 0, tile_cur = 0, el_depth = 0;
+  int topk_cols = 0, mh_n = 0, tile_cur = 0, el_depth = 0, el_tier = 0, el_parked = 0;
   bool have_cand = false, in_prefill = false, score_prefill = false, small_fwd = false, prefill_pending = false, el_big = false;
   int64_t win_min = 0, mh_pos0 = 0;
   std::vector<int64_t> hashes;
@@ -2804,8 +2867,8 @@ void Runtime::layer_yield_point(int kind, int layer, bool last) {
     P.in_prefill = in_prefill_; P.score_prefill = score_prefill_; P.small_fwd = small_fwd_; P.prefill_pending = prefill_pending_;
     std::swap(P.prof, prof_);  // the inner forward starts from an empty table (the outer one is kept)
     P.pprof = std::move(pprof_);
-    P.el_depth = w.el.depth; P.el_big = w.el.big;
-    if (w.el.on) { w.el.depth = 0; ElasticScope::view(*this, false); }  // the inner forward picks its own layout (decode = small layout = the addresses graphs captured)
+    P.el_depth = w.el.depth; P.el_big = w.el.big; P.el_tier = w.el.tier; P.el_parked = w.el.parked_tier;
+    if (w.el.on) { w.el.depth = 0; w.el.parked_tier = std::max(w.el.parked_tier, w.el.tier); ElasticScope::view(*this, false); }  // the inner forward picks its own layout (decode = small layout = the addresses graphs captured)
     in_prefill_ = false; score_prefill_ = false; small_fwd_ = false;
     prefill_pending_ = true;  // pauses promotion (with HIVE_PREFILL_PAUSE_PROMOTE), blocks elastic lending
     if (intra) {  // T11b: keep the paused layer's pre-copies (restored by unpark) and hold the staging ring while they are outstanding
@@ -2819,7 +2882,7 @@ void Runtime::layer_yield_point(int kind, int layer, bool last) {
   auto unpark = [&](int R) {
     drain();
     deferred_flush();  // T11b (5): a decode step that failed mid-layer may leave a deferred batch pending — add it here (decode layout), never into the prefill's h
-    if (w.el.on) { ElasticScope::view(*this, P.el_big); w.el.depth = P.el_depth; }  // back to the layout at park time (restore address = parked address)
+    if (w.el.on) { ElasticScope::view(*this, P.el_tier); w.el.depth = P.el_depth; w.el.parked_tier = P.el_parked; }  // back to the layout at park time (restore address = parked address)
     ly::unpark(P.dev, R, P.stash, [&](void* d, const void* src, size_t n) { CUDA_CHECK(cudaMemcpyAsync(d, src, n, cudaMemcpyHostToDevice, st_)); });
     ly::unpark(P.hst, R, P.host.data(), [](void* d, const void* src, size_t n) { memcpy(d, src, n); });
     shared_comp_kv_ = P.comp_kv; shared_index_k_ = P.index_k; shared_topk_cols_ = P.topk_cols; have_candidates_ = P.have_cand; win_min_pos_ = P.win_min;
@@ -3123,16 +3186,19 @@ size_t Runtime::sleep_release() {
   if (vision_) { vision_.reset(); fprintf(stderr, "[runtime] sleep: vision encoder released (reloads on the next image)\n"); }
   Work::Elastic& E = w.el;
   if (E.on && E.bound) {  // detach non-owned buffers inside the elastic region (the store frees the region; the small layout owned by members stays)
-    for (auto& e : E.work) { e.alt = nullptr; e.alt_n = 0; }
+    for (auto& e : E.work) { e.mid_p = nullptr; e.full_p = nullptr; }
     for (auto& f : E.fixed) { f.b->p = nullptr; f.b->n = 0; }
     for (auto& [b, o] : E.stage) stager_->rebind_stage(b, nullptr);
     E.own.free();
     E.base = nullptr;
+    E.mid_slots = 0; E.work_slots = 0;
     E.bound = false;
   }
   sg_.reset();
   if (bmiss_) bmiss_->track = bmiss::StageTrack{};
   pf_.clear(); pf_l_ = -1;
+  eg_pf_.cur_M = 0; eg_pf_.active_slot = -1;
+  for (int i = 0; i < EngramPrefetch::kMax; ++i) { eg_pf_.host_done[i] = false; eg_pf_.gpu_issued[i] = false; }
   warm_left_ = 0; warm_steps_ = 0; warm_done_ = 0;  // an open deferred-warm quota ends here (wake warms the cache itself)
   const size_t freed = store_.sleep_release();
   asleep_ = true;
@@ -3614,7 +3680,8 @@ int Runtime::decode_host_prep(std::vector<Seq*>& seqs, int l, int M, ForwardStat
   const LayerWeights& L = model_.layer(l);
   Work& w = *w_;
   const double th0 = now_ms();
-  if (L.engram) engram_host(L, M, w.ids_h, &seqs, nullptr);
+  const int eg_slot = eg_pf_.cur_M == M ? eg_pf_.slot_for_layer(l) : -1;
+  if (L.engram && !(eg_slot >= 0 && eg_pf_.host_done[eg_slot])) engram_host(L, M, w.ids_h, &seqs, nullptr);
   const int Tmax = vdec_ ? attention_verify_host(L, l, M) : attention_decode_host(seqs, L, l, M);  // R1 (engram_host unchanged — seqs repeats the same sequence per row, so history accumulates in row order)
   const double dt = now_ms() - th0;
   if (stats) stats->ms_host += dt;
@@ -3682,6 +3749,11 @@ void Runtime::decode_layer(std::vector<Seq*>& seqs, int l, int M, ForwardStats* 
   else Tmax = decode_host_prep(seqs, l, M, stats);
   int Tb = 0;
   if (c.ratio(l) && c.is_index_source(l)) Tb = graphs_ ? std::min(w.Tcap, std::max(1024, next_pow2(Tmax))) : Tmax;
+  const int eg_slot = eg_pf_.cur_M == M ? eg_pf_.slot_for_layer(l) : -1;
+  if (eg_slot >= 0) {
+    if (!eg_pf_.gpu_issued[eg_slot]) engram_prefetch_issue(eg_slot, M);
+    CUDA_CHECK(cudaStreamWaitEvent(st_, eg_pf_.done[eg_slot], 0));
+  }
   // S1 HIVE_DECODE_EARLY_ROUTE (see the comment at the top of hive/early_route.h): receive routing as a publish right after the router and, while the shared
   //   expert runs, do classification, DMA, tables and the GPU expert launch (in stream order after the front — same kernels, inputs and order = bit-identical).
   //   CPU unpacking, which needs activations, and the pool start come after the front ends. Conditions = switch, fused router path (fuse_ && M ≤ 8 —
@@ -3730,7 +3802,7 @@ void Runtime::decode_layer(std::vector<Seq*>& seqs, int l, int M, ForwardStats* 
     }
     const bool prof = profile_ && !(profile_every_ > 1 && step_ % profile_every_ != 0);  // same sample-step decision as pmark
     struct Ops {
-      Runtime& r; DecodeOverlap& D; Work& w; const LayerWeights& L; std::vector<Seq*>& seqs; int M, Tb, slot; ForwardStats* s; bool prof;
+      Runtime& r; DecodeOverlap& D; Work& w; const LayerWeights& L; std::vector<Seq*>& seqs; int M, Tb, slot, eg_slot; ForwardStats* s; bool prof;
       MoePend q{};
       bool trust = true;
       void prep(int) {}  // done above (prefilled by HOST_FAST at the previous layer, or just now by decode_host_prep)
@@ -3741,7 +3813,9 @@ void Runtime::decode_layer(std::vector<Seq*>& seqs, int l, int M, ForwardStats* 
         D.er_arm = true;
         {
           struct PgArm { DecodeOverlap& D; ~PgArm() { D.pg_arm = false; } } pg_arm{D};  // P1 (even on an exception, never leak into decode_front of other paths)
+          struct EgArm { EngramPrefetch& e; ~EgArm() { e.active_slot = -1; } } eg_arm{r.eg_pf_};
           D.pg_arm = r.pregate_k_ > 0;
+          r.eg_pf_.active_slot = eg_slot;
           r.run_graph(l, M, Tb, [&] { r.decode_front(l, M, Tb, r.opt_.cpu_for_misses); });
         }
         D.er_arm = false;
@@ -3810,6 +3884,7 @@ void Runtime::decode_layer(std::vector<Seq*>& seqs, int l, int M, ForwardStats* 
         r.moe_decode_start_cpu(q);
       }
       void prep_next(int l) {  // O1 B HOST_FAST: after front (l) has ended (wait_front) — same precondition as the base path
+        if (const int nxt = r.eg_pf_.cur_M == M ? r.eg_pf_.slot_for_layer(l + 1) : -1; nxt >= 0) r.engram_prefetch_issue(nxt, M);
         if (r.host_fast_ && l + 1 < r.gpu_layers()) { D.pre_Tmax = r.decode_host_prep(seqs, l + 1, M, s); D.pre_l = l + 1; }
       }
       void finish(int l) {
@@ -3833,13 +3908,17 @@ void Runtime::decode_layer(std::vector<Seq*>& seqs, int l, int M, ForwardStats* 
                   a.recall(), a.precision(), ps.req, ps.experts, ps.kib / 1024.0, ps.finished, ps.aborted);
         }
       }
-    } ops{*this, D, w, L, seqs, M, Tb, slot, stats, prof};
+    } ops{*this, D, w, L, seqs, M, Tb, slot, eg_slot, stats, prof};
     er::run_layer(l, /*prepped=*/true, ops);
     return;
   }
   // 2) graph A
   D.mark(slot, DecodeOverlap::kPre, st_);
-  run_graph(l, M, Tb, [&] { decode_front(l, M, Tb, opt_.cpu_for_misses); });
+  {
+    struct EgArm { EngramPrefetch& e; ~EgArm() { e.active_slot = -1; } } eg_arm{eg_pf_};
+    eg_pf_.active_slot = eg_slot;
+    run_graph(l, M, Tb, [&] { decode_front(l, M, Tb, opt_.cpu_for_misses); });
+  }
   D.mark(slot, DecodeOverlap::kFront, st_);
   // Host metadata must be restored on graph replay, not only while capturing.
   // Graph replay and have_candidates_: the body (attention_decode_dev) runs with argument Tb — the Tmax of the indexer block `if (Tmax > 0)` is exactly this
@@ -3862,6 +3941,7 @@ void Runtime::decode_layer(std::vector<Seq*>& seqs, int l, int M, ForwardStats* 
   p.jobs = &w.cpu_jobs;
   p.slot = slot;
   moe_decode_experts(L, l, M, stats, p, true, true, true);
+  if (const int nxt = eg_pf_.cur_M == M ? eg_pf_.slot_for_layer(l + 1) : -1; nxt >= 0) engram_prefetch_issue(nxt, M);
   // O1 B HOST_FAST: the next layer's host tables while GPU/CPU experts run (before the wait) — front graph (l) has finished per the sync above and the next front is not issued yet
   if (host_fast_ && l + 1 < gpu_layers()) { D.pre_Tmax = decode_host_prep(seqs, l + 1, M, stats); D.pre_l = l + 1; }
   moe_decode_finish(p, stats);
@@ -4396,6 +4476,10 @@ void Runtime::indexer(Seq& seq, const LayerWeights& L, int l, int M, int64_t sta
 
 // ---------------------------------------------------------------------------------------------------------------------
 void Runtime::engram_host(const LayerWeights& L, int M, const int32_t* ids_host, std::vector<Seq*>* seqs, Seq* seq) {
+  engram_host_into(L, M, ids_host, seqs, seq, w_->eg_v_h, w_->eg_s_h);
+}
+
+void Runtime::engram_host_into(const LayerWeights& L, int M, const int32_t* ids_host, std::vector<Seq*>* seqs, Seq* seq, uint8_t* dst_v, uint8_t* dst_s) {
   const Config& c = model_.cfg();
   Work& w = *w_;
   const EngramWeights& E = *L.engram;
@@ -4427,7 +4511,7 @@ void Runtime::engram_host(const LayerWeights& L, int M, const int32_t* ids_host,
     // HIVE_ENGRAM_SSD: from the file with the same hashes and the same output layout (cache + read-ahead). The first engram layer (layer 1) starts reads of
     //   the later table's (layer 14) rows — overlapping layers 2–13 (if engram_ssd_hint at the forward head already started them, they are assumed cached and only protection is refreshed). Bookkeeping and waits run in parallel (the pool is idle — same reasoning as L2).
     if (E.hash_index == 0 && nL > 1) ssd->prefetch_hashes(hashes.data(), M, nL, cols, 1);
-    const EngramSsd::GatherInfo g = ssd->gather(hashes.data(), M, nL, E.hash_index, cols, hd, T->rows, w.eg_v_h, w.eg_s_h, host_par_threads_);
+    const EngramSsd::GatherInfo g = ssd->gather(hashes.data(), M, nL, E.hash_index, cols, hd, T->rows, dst_v, dst_s, host_par_threads_);
     // where and how long we waited: large lookups (prefill chunks — rows ≥ 256) get one line each, the rest (decode) a summary line every 30 s
     if (M >= 256)
       fprintf(stderr, "[engram-ssd] layer %d rows %d: lookups %llu · cached %llu · in-flight %llu · read now %llu · uncached %llu · waited %.1f ms\n", L.id,
@@ -4448,12 +4532,81 @@ void Runtime::engram_host(const LayerWeights& L, int M, const int32_t* ids_host,
               (unsigned long long)st.retries, (unsigned long long)st.failed);
     }
   } else {
-    engram_gather(hashes.data(), M, nL, E.hash_index, cols, hd, T->rows, T->vals.base, T->scales.base, w.eg_v_h, w.eg_s_h, engram_par_ ? host_par_threads_ : 1);
+    engram_gather(hashes.data(), M, nL, E.hash_index, cols, hd, T->rows, T->vals.base, T->scales.base, dst_v, dst_s, engram_par_ ? host_par_threads_ : 1);
   }
   if (engram_digest_) {  // HIVE_ENGRAM_DIGEST: two logs of the same request run in RAM and SSD mode must match in line order and values (bit-identity check)
-    const uint64_t dv = engram_digest(w.eg_v_h, (size_t)M * cols * hd), ds = engram_digest(w.eg_s_h, (size_t)M * cols * (hd / 32));
+    const uint64_t dv = engram_digest(dst_v, (size_t)M * cols * hd), ds = engram_digest(dst_s, (size_t)M * cols * (hd / 32));
     fprintf(stderr, "[engram-digest] layer %d rows %d vals %016llx scales %016llx\n", L.id, M, (unsigned long long)dv, (unsigned long long)ds);
   }
+}
+
+void Runtime::engram_prefetch_init() {
+  if (eg_pf_.inited) return;
+  const Config& c = model_.cfg();
+  const int cols = c.n_hash_cols(), hd = c.engram_head_dim, M = eg_pf_.M_cap;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&eg_pf_.st, cudaStreamNonBlocking));
+  size_t dev_bytes = 0;
+  for (int i = 0; i < eg_pf_.count; ++i) {
+    const EngramWeights& E = *model_.layer(eg_pf_.layers[i]).engram;
+    CUDA_CHECK(cudaEventCreateWithFlags(&eg_pf_.done[i], cudaEventDisableTiming));
+    eg_pf_.vh[i] = pinned_mapped<uint8_t>((size_t)M * cols * hd, &eg_pf_.vd[i]);
+    eg_pf_.sh[i] = pinned_mapped<uint8_t>((size_t)M * cols * hd / 32, &eg_pf_.sd[i]);
+    eg_pf_.dq[i].alloc((size_t)M * cols * hd);
+    eg_pf_.ds[i].alloc((size_t)M * cols * hd / 32);
+    eg_pf_.dkv[i].alloc((size_t)M * E.wkv.N * 2);
+    dev_bytes += eg_pf_.dq[i].n + eg_pf_.ds[i].n + eg_pf_.dkv[i].n;
+  }
+  eg_pf_.inited = true;
+  fprintf(stderr, "[runtime] decode engram prefetch on (%d layers · M_cap %d · %.2f MiB VRAM)\n", eg_pf_.count, M, dev_bytes / 1048576.0);
+}
+
+void Runtime::engram_prefetch_begin(std::vector<Seq*>& seqs, int M, ForwardStats* stats) {
+  eg_pf_.cur_M = 0;
+  eg_pf_.active_slot = -1;
+  if (!eg_pf_.on || M <= 0 || M > eg_pf_.M_cap) return;
+  if (!eg_pf_.inited) engram_prefetch_init();
+  const cudaError_t q = cudaStreamQuery(eg_pf_.st);
+  if (q == cudaErrorNotReady) CUDA_CHECK(cudaStreamSynchronize(eg_pf_.st));
+  else if (q != cudaSuccess) CUDA_CHECK(q);
+  const double th0 = now_ms();
+  Work& w = *w_;
+  for (int i = 0; i < eg_pf_.count; ++i) {
+    eg_pf_.host_done[i] = false;
+    eg_pf_.gpu_issued[i] = false;
+    engram_host_into(model_.layer(eg_pf_.layers[i]), M, w.ids_h, &seqs, nullptr, eg_pf_.vh[i], eg_pf_.sh[i]);
+    eg_pf_.host_done[i] = true;
+  }
+  const double dt = now_ms() - th0;
+  if (stats) stats->ms_host += dt;
+  if (dov_ && dov_->on) dov_->h_hprep += dt;
+  eg_pf_.cur_M = M;
+  if (const int s0 = eg_pf_.slot_for_layer(0); s0 >= 0) engram_prefetch_issue(s0, M);
+}
+
+void Runtime::engram_prefetch_issue(int idx, int M) {
+  if (idx < 0 || idx >= eg_pf_.count || !eg_pf_.host_done[idx] || eg_pf_.gpu_issued[idx]) return;
+  const Config& c = model_.cfg();
+  const EngramWeights& E = *model_.layer(eg_pf_.layers[idx]).engram;
+  const int cols = c.n_hash_cols(), hd = c.engram_head_dim;
+  k::engram_dequant_quant(eg_pf_.vd[idx], eg_pf_.sd[idx], M, cols, hd, eg_pf_.dq[idx].as<uint8_t>(), eg_pf_.ds[idx].as<uint8_t>(), eg_pf_.st);
+  if (!(M <= 16 && k::mxtc_gemv(eg_pf_.dq[idx].as<uint8_t>(), eg_pf_.ds[idx].as<uint8_t>(), E.wkv.w.as<uint8_t>(), E.wkv.s.as<uint8_t>(), M, E.wkv.N, cols * hd,
+                                eg_pf_.dkv[idx].as<bf16>(), eg_pf_.st)))
+    k::gemm_bs(eg_pf_.dq[idx].as<uint8_t>(), eg_pf_.ds[idx].as<uint8_t>(), E.wkv.w.as<uint8_t>(), E.wkv.s.as<uint8_t>(), false, M, E.wkv.N, cols * hd,
+               eg_pf_.dkv[idx].as<bf16>(), nullptr, eg_pf_.st);
+  CUDA_CHECK(cudaEventRecord(eg_pf_.done[idx], eg_pf_.st));
+  eg_pf_.gpu_issued[idx] = true;
+}
+
+void Runtime::engram_prefetch_teardown() {
+  if (eg_pf_.st) { cudaStreamSynchronize(eg_pf_.st); cudaStreamDestroy(eg_pf_.st); eg_pf_.st = nullptr; }
+  for (int i = 0; i < EngramPrefetch::kMax; ++i) {
+    if (eg_pf_.done[i]) { cudaEventDestroy(eg_pf_.done[i]); eg_pf_.done[i] = nullptr; }
+    if (eg_pf_.vh[i]) { cudaFreeHost(eg_pf_.vh[i]); eg_pf_.vh[i] = nullptr; eg_pf_.vd[i] = nullptr; }
+    if (eg_pf_.sh[i]) { cudaFreeHost(eg_pf_.sh[i]); eg_pf_.sh[i] = nullptr; eg_pf_.sd[i] = nullptr; }
+    eg_pf_.dq[i].free(); eg_pf_.ds[i].free(); eg_pf_.dkv[i].free();
+    eg_pf_.host_done[i] = false; eg_pf_.gpu_issued[i] = false;
+  }
+  eg_pf_.inited = false; eg_pf_.cur_M = 0; eg_pf_.active_slot = -1;
 }
 
 void Runtime::engram_ssd_hint(const int32_t* ids, const int8_t* is_image, int M, Seq* const* row_seqs, Seq* seq) {
@@ -4505,6 +4658,10 @@ void Runtime::engram_dev(const LayerWeights& L, int M) {
   const Config& c = model_.cfg();
   Work& w = *w_;
   const EngramWeights& E = *L.engram;
+  if (eg_pf_.active_slot >= 0) {
+    k::engram_gate(eg_pf_.dkv[eg_pf_.active_slot].as<bf16>(), E.qk.as<float>(), w.is_image_d, M, c.hc, c.dim, c.norm_eps, w.h.as<bf16>(), st_);
+    return;
+  }
   const int cols = c.n_hash_cols(), hd = c.engram_head_dim;
   // HIVE_PF_ENGRAM_DEV: engram_dequant read the mapped pinned lookup rows one byte per thread (~100 MB per 16K-row unit at each engram layer —
   //   2026-11-11, found by reading the code). Prefill (M > 8) sends them to the device once. No new buffer: eg_q and eg_sc have exactly the sizes of
@@ -4516,8 +4673,12 @@ void Runtime::engram_dev(const LayerWeights& L, int M) {
     CUDA_CHECK(cudaMemcpyAsync(w.eg_sc.p, w.eg_s_h, (size_t)M * cols * hd / 32, cudaMemcpyHostToDevice, st_));
     eg_v = w.eg_q.as<uint8_t>(); eg_s = w.eg_sc.as<uint8_t>();
   }
-  k::engram_dequant(eg_v, eg_s, M, cols, hd, w.eg_vals.as<bf16>(), st_);
-  k::act_quant_fp8(w.eg_vals.as<bf16>(), M, cols * hd, w.eg_q.as<uint8_t>(), w.eg_sc.as<uint8_t>(), st_);
+  if (hd % 32 == 0) {
+    k::engram_dequant_quant(eg_v, eg_s, M, cols, hd, w.eg_q.as<uint8_t>(), w.eg_sc.as<uint8_t>(), st_);
+  } else {
+    k::engram_dequant(eg_v, eg_s, M, cols, hd, w.eg_vals.as<bf16>(), st_);
+    k::act_quant_fp8(w.eg_vals.as<bf16>(), M, cols * hd, w.eg_q.as<uint8_t>(), w.eg_sc.as<uint8_t>(), st_);
+  }
   if (!(M <= 16 && k::mxtc_gemv(w.eg_q.as<uint8_t>(), w.eg_sc.as<uint8_t>(), E.wkv.w.as<uint8_t>(), E.wkv.s.as<uint8_t>(), M, E.wkv.N, cols * hd,
                                 w.eg_kv.as<bf16>(), st_)))
     k::gemm_bs(w.eg_q.as<uint8_t>(), w.eg_sc.as<uint8_t>(), E.wkv.w.as<uint8_t>(), E.wkv.s.as<uint8_t>(), false, M, E.wkv.N, cols * hd,
@@ -5457,15 +5618,16 @@ void Runtime::moe_experts_multi(const LayerWeights& L, int l, const std::vector<
       for (int e = 0; e < E; ++e) if (!by_e[e].empty() && (store_.slot_of(l, e) >= 0 || pf_slot[e] >= 0)) gpu_fixed += (int)by_e[e].size();
       const int t = split_type;
       const ps::Costs cst{split_job_ms_[t], split_rec_ms_[t], split_row_ms_[t], split_has_job_[t], split_has_rec_[t], split_has_row_[t]};
-      split_dec = ps::decide(cst, pm, gpu_fixed, w.M);
+      split_dec = ps::decide(cst, pm, gpu_fixed, (w.el.on && w.el.tier == 1) ? w.el.M_mid : w.M);
       n_dma = (int)miss.size() - split_dec.n_cpu;  // the loop below re-applies the same row cap and yields the same count (capped_cpu = that loop)
       split_on_layer = true;
       if (stats) { ++stats->split_layers; stats->split_share_sum += split_dec.share; if (split_dec.cold) ++stats->split_cold; }
     }
+    const int cap_M = (w.el.on && w.el.tier == 1) ? w.el.M_mid : w.M;
     const int n_cpu = std::max(0, (int)miss.size() - n_dma);
     int n_cpu_taken = 0;
     for (int i = 0; i < n_cpu; ++i) {
-      if (cpu_rows_total + miss[i].first > w.M) break;
+      if (cpu_rows_total + miss[i].first > cap_M) break;
       to_cpu_e[miss[i].second] = 1;
       cpu_rows_total += miss[i].first;
       ++n_cpu_taken;
@@ -5546,7 +5708,8 @@ void Runtime::moe_experts_multi(const LayerWeights& L, int l, const std::vector<
       }
     }
     job_rows_begin[S] = g;
-    HIVE_CHECK(g == cpu_rows_total && g <= w.M, "cpu rows");
+    const int cap_M_run = (w.el.on && w.el.tier == 1) ? w.el.M_mid : w.M;
+    HIVE_CHECK(g == cpu_rows_total && g <= cap_M_run, "cpu rows");
     CUDA_CHECK(cudaMemcpyAsync(w.xq_h, w.g_xq.p, (size_t)g * dim, cudaMemcpyDeviceToHost, st_));
     CUDA_CHECK(cudaMemcpyAsync(w.xs_h, w.g_xs.p, (size_t)g * (dim / 32), cudaMemcpyDeviceToHost, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));  // g_xq/g_xs are rewritten by the GPU loop below — only after the copy has finished
@@ -5595,6 +5758,7 @@ void Runtime::moe_experts_multi(const LayerWeights& L, int l, const std::vector<
     k::accum_bf16_rows(w.eout.as<bf16>(), rows_d, n, dim, subs[s].acc_d, st_);
   };
   static const bool tile_group_gemm = env_on("HIVE_TILE_GROUP_GEMM");
+  const int cap_M_gpu = (w.el.on && w.el.tier == 1) ? w.el.M_mid : w.M;
   auto run_joined_expert = [&](const uint8_t* rec, const std::vector<Ref>& refs) {
     // Bounded by the existing scratch row capacity: joining subchunks does not
     // increase startup VRAM. Gather/compute/scatter stay ordered on st_.
@@ -5603,9 +5767,9 @@ void Runtime::moe_experts_multi(const LayerWeights& L, int l, const std::vector<
       const int begin_off=hoff;
       int n=0;
       std::vector<Part> parts;
-      while(i<refs.size() && n<w.M) {
+      while(i<refs.size() && n<cap_M_gpu) {
         const int s=refs[i].s, off=hoff, begin=n;
-        while(i<refs.size() && refs[i].s==s && n<w.M) {
+        while(i<refs.size() && refs[i].s==s && n<cap_M_gpu) {
           const Ref& r=refs[i++];w.g_rows_h[hoff]=r.m;w.g_rw_h[hoff]=subs[s].rw_h[r.m*k+r.j];++hoff;++n;
         }
         const int count=n-begin;
@@ -5647,7 +5811,7 @@ void Runtime::moe_experts_multi(const LayerWeights& L, int l, const std::vector<
       if (refs.empty() || to_cpu_e[e]) continue;
       gp::Expert X{};
       X.seg_begin = (int)seg_rows.size();
-      if (joined) for (size_t i = 0; i < refs.size(); i += (size_t)w.M) { seg_i0.push_back((int)i); seg_rows.push_back((int)std::min(refs.size() - i, (size_t)w.M)); }
+      if (joined) for (size_t i = 0; i < refs.size(); i += (size_t)cap_M_gpu) { seg_i0.push_back((int)i); seg_rows.push_back((int)std::min(refs.size() - i, (size_t)cap_M_gpu)); }
       else for (size_t i = 0; i < refs.size();) {
         size_t j = i;
         while (j < refs.size() && refs[j].s == refs[i].s) ++j;
@@ -5661,7 +5825,7 @@ void Runtime::moe_experts_multi(const LayerWeights& L, int l, const std::vector<
     }
     const int SS = store_.staging_slots();
     std::vector<gp::Action> acts;
-    gp::plan_batches(gex, seg_rows, w.M, std::max(1, SS / 2), SS, stage_next_, acts);  // stage_next_ advances by 1 per streaming expert (as in the per-expert loop)
+    gp::plan_batches(gex, seg_rows, cap_M_gpu, std::max(1, SS / 2), SS, stage_next_, acts);  // stage_next_ advances by 1 per streaming expert (as in the per-expert loop)
     if (!w.gmoe || w.gmoe->max_subs() < S) w.gmoe = std::make_unique<k::GroupedMoe>(w.M, std::max(S, std::max(1, prefill_slots())));
     std::vector<const uint8_t*> xq_sub(S), xs_sub(S);
     std::vector<float*> acc_sub(S);
@@ -6229,6 +6393,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   batch_ = &seqs;
   struct BatchGuard { Runtime* r; std::vector<Seq*>* ss; int ex; ~BatchGuard() {
     r->batch_ = nullptr;
+    r->eg_pf_.cur_M = 0; r->eg_pf_.active_slot = -1;
     if (std::uncaught_exceptions() > ex) for (Seq* q : *ss) q->broken = true;  // an exception mid-layer leaves compressor state and engram history half advanced
   } } bguard{this, &seqs, std::uncaught_exceptions()};
   const int nL = gpu_layers();
@@ -6252,7 +6417,10 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   // G1 HIVE_DECODE_STEP_GRAPH: when on and the conditions hold, all layers + head run as one step graph (forward_batch_step). Otherwise the layer loop + head graph.
   const bool stepped = step_graph_ && forward_batch_step(seqs, M, head_body, stats);
   if (!stepped && ub) decode_layers_ubatch(seqs, M, stats);  // O1 C
-  else if (!stepped) for (int l = 0; l < nL; ++l) decode_layer(seqs, l, M, stats);  // the embedding goes into layer 0's graph, each layer tail into the next layer's graph
+  else if (!stepped) {
+    engram_prefetch_begin(seqs, M, stats);
+    for (int l = 0; l < nL; ++l) decode_layer(seqs, l, M, stats);  // the embedding goes into layer 0's graph, each layer tail into the next layer's graph
+  }
   batch_ = nullptr;
   for (int m = 0; m < M; ++m) { seqs[m]->tokens.push_back(ids[m]); seqs[m]->pos += 1; }
   next.assign(M, -1);
@@ -7104,6 +7272,7 @@ void Runtime::verify_decode(std::vector<VerifyPart>& parts, std::vector<float>& 
     Runtime* r; int ex;
     ~Guard() {
       r->verify_ = false; r->vdec_ = false;
+      r->eg_pf_.cur_M = 0; r->eg_pf_.active_slot = -1;
       if (std::uncaught_exceptions() > ex) { for (VPart& p : r->vparts_) p.seq->broken = true; r->vparts_.clear(); r->vseqs_.clear(); r->v_M_ = 0; }
     }
   } guard{this, std::uncaught_exceptions()};
@@ -7135,6 +7304,7 @@ void Runtime::verify_decode(std::vector<VerifyPart>& parts, std::vector<float>& 
   dov_->pre_l = -1; dov_->dma_armed = false;
   dov_->begin(prof, nL, false);
   if (host_fast_) pin_engine_thread_once();
+  engram_prefetch_begin(vseqs_, M, stats);
   for (int l = 0; l < nL; ++l) decode_layer(vseqs_, l, M, stats);  // batch_ stays null (the B2 batched-miss policy is not used, as in the base verify)
   auto head_body = [&] {  // same as forward_batch's head body (last layer tail + head + sampler candidates)
     layer_tail(nL - 1, M);

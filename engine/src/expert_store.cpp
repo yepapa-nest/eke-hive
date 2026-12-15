@@ -711,18 +711,21 @@ int ExpertStore::elastic_reserve(size_t bytes) {
   return n_el;
 }
 
-int ExpertStore::elastic_reclaim() {
-  if (!elastic_lent()) return 0;
+int ExpertStore::elastic_reclaim(int need_slots) {
+  if (n_elastic_ == 0) return 0;
+  const int want = (need_slots < 0 || need_slots > n_elastic_) ? n_elastic_ : need_slots;
+  const int target = n_base_ + n_elastic_ - want;
+  if (n_slots_ <= target) return 0;
   const auto t0 = hive::SteadyClock::now();
   flush_promotions();  // E4: a coordinated batch has an event only after all its pieces are issued (no-op when off)
   for (PromoBatch& b : promo_q_) {
     bool hit = false;
-    for (int s : b.slots) hit = hit || s >= n_base_;
+    for (int s : b.slots) hit = hit || s >= target;
     if (!hit) continue;
     // This batch's copies (H2D, REUSE_STAGE D2D — join_reuse joins them ahead of the batch event) must finish before that range can be handed to the work buffer
     CUDA_CHECK(cudaEventSynchronize(b.evt));
     auto keep = std::remove_if(b.slots.begin(), b.slots.end(), [&](int s) {
-      if (s < n_base_) return false;
+      if (s < target) return false;
       const int key = pending_[s];
       if (key >= 0) {
         if (pending_slot_[key] == s) pending_slot_[key] = -1;
@@ -735,14 +738,14 @@ int ExpertStore::elastic_reclaim() {
     b.slots.erase(keep, b.slots.end());
   }
   int ev = 0;
-  for (int s = n_base_; s < n_base_ + n_elastic_; ++s) {
+  for (int s = target; s < n_slots_; ++s) {
     const int key = expert_of_slot_[s];
     if (key >= 0 && slot_of_[key] == s) { slot_of_[key] = -1; ++evictions_; ++ev; trace_event('E', key, s); }
     expert_of_slot_[s] = -1;
     pending_[s] = -1;
     slot_last_use_[s] = 0;
   }
-  n_slots_ = n_base_;
+  n_slots_ = target;
   ++el_stats_.reclaims;
   el_stats_.evicted += (uint64_t)ev;
   el_stats_.wait_ms += hive::ms_since(t0);
@@ -750,8 +753,8 @@ int ExpertStore::elastic_reclaim() {
 }
 
 void ExpertStore::elastic_lend() {
-  if (n_elastic_ == 0 || elastic_lent()) return;
-  for (int s = n_base_; s < n_base_ + n_elastic_; ++s) { expert_of_slot_[s] = -1; pending_[s] = -1; slot_last_use_[s] = 0; }
+  if (n_elastic_ == 0 || elastic_all_lent()) return;
+  for (int s = n_slots_; s < n_base_ + n_elastic_; ++s) { expert_of_slot_[s] = -1; pending_[s] = -1; slot_last_use_[s] = 0; }
   n_slots_ = n_base_ + n_elastic_;
   ++el_stats_.lends;
 }

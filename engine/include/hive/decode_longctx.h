@@ -43,9 +43,10 @@ namespace hive::k {
 
 struct DecRow;
 
-// Switches (env_on: unset/""/"0" = off) — decode_longctx.cu
+// Switches (env_on: unset/""/"0" = off; default-on: only "0" = off) — decode_longctx.cu
 bool decode_topk2_on();       // HIVE_DECODE_TOPK2
 bool decode_idxscore2_on();   // HIVE_DECODE_IDXSCORE2
+bool decode_idxscore_tc_on(); // HIVE_DECODE_IDXSCORE_TC (default on: full-T decode indexer layers L2/8/14/20 use mma_mx_e2m1_e2m1 when HIVE_IDX_TC=1)
 int decode_idxscore2_kpt();   // HIVE_DECODE_IDXSCORE2_KPT (1/2/4, default 2)
 
 // Chunk plan (host — the CPU test uses the same function). T_in = number of columns (the bucket under graphs — fixed with the graph key),
