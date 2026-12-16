@@ -19,7 +19,7 @@ Qwen3.8-Flash-Next and Qwen3.8-27B — that runs them on whatever GPU memory you
 5. **Six models, not all models.** Eke Hive supports the most popular and useful open models only — Qwen4-35B-A3B, Tencent Hy4 Flash,
    DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next and Qwen3.8-27B — and follows new versions of these families. Beside them, a
    real-time voice set that shares the card: Gemma 4 12B (chat), Qwen3-ASR 1.7B (speech recognition) and Qwen3-TTS 1.7B
-   (speech synthesis).
+   (speech synthesis), plus a native **System One** multimodal decision engine (`Karpo Decision 31B NVFP4`, [docs/decision.md](docs/decision.md)) that co-resides on the same GPU.
 6. **We pick and optimize; we do not fine-tune.** Model quality scores are the model authors'; we run a quality suite only to
    prove a quantization or optimization did not regress. Performance is measured the same way, with one harness, at every
    VRAM size (96 / 72 / 48 / 32 GB on sm_120 cards).
@@ -350,6 +350,7 @@ yourself; they are not part of this repository. Licenses as stated in each relea
 | Gemma 4 12B (voice chat) | Google ([`google`](https://huggingface.co/google)) | `google/gemma-4-12B-it-qat-w4a16-ct` + the MTP assistant `google/gemma-4-12B-it-qat-q4_0-unquantized-assistant` (text and images; the audio projection is not loaded) | int4 group 32 (compressed-tensors, quantization-aware trained) · assistant BF16 | Apache-2.0 |
 | Qwen3-ASR 1.7B | Qwen ([`Qwen`](https://huggingface.co/Qwen)) | `Qwen/Qwen3-ASR-1.7B` | BF16 | Apache-2.0 |
 | Qwen3-TTS 12 Hz 1.7B CustomVoice | Qwen ([`Qwen`](https://huggingface.co/Qwen)) | `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` (speech tokenizer included) | BF16 | Apache-2.0 |
+| Karpo Decision 31B NVFP4 (System One decision) | MachinePulse ([`MachinePulseAI`](https://huggingface.co/MachinePulseAI)) | `MachinePulseAI/karpo-decision-31B-NVFP4` (Gemma 4 31B-it + 27L ViT + 255-way FP32 readout) | NVFP4 W4A4 (`compressed-tensors`, SmoothQuant 0.5) · vision BF16 · readout FP32 | Apache-2.0 + Gemma 4 |
 
 ## Requirements (short version)
 
@@ -427,6 +428,15 @@ HIVE_CKPT=/models/GLM-5.3-Flash-NVFP4 scripts/hive-start.sh
 The launcher sees a GLM checkpoint, starts `hived_glm` and uses `config/glm.env` (`HIVE_CONFIG=config/glm.env` also works);
 see [docs/glm.md](docs/glm.md#quick-start).
 
+For **Karpo Decision 31B NVFP4** (System One `/v1/systemone` multimodal decision engine — co-resides on `:8442` beside `Qwen4-35B-A3B` in `23.4 GiB` VRAM for `16,384` tokens; single-stream `12,002 tok/s` vs official PyTorch+Triton 8-client packed `9,007 tok/s` on the same RTX PRO 6000):
+
+```bash
+huggingface-cli download MachinePulseAI/karpo-decision-31B-NVFP4 --local-dir /models/karpo-decision-31B-NVFP4
+HIVE_CKPT=/models/karpo-decision-31B-NVFP4 scripts/decision-start.sh --wait
+```
+
+Full benchmarks, official server comparison, and Decision Index tables: [docs/decision.md](docs/decision.md).
+
 Full instructions, smaller-RAM (SSD) mode and running as a service: [docs/install.md](docs/install.md).
 
 ## Reasoning levels and budget
@@ -469,11 +479,12 @@ Details: [docs/configuration.md](docs/configuration.md#http-request-fields). GLM
 | [docs/gemma.md](docs/gemma.md) | Gemma 4 12B for voice chat: int4 GEMV, paged fp8 KV with sliding-window release, Frozen-KV MTP, measurements |
 | [docs/qasr.md](docs/qasr.md) · [validation](docs/qasr-validation-20261018.md) | Qwen3-ASR 1.7B: `/generate` server, engine library, accuracy and latency against the reference server |
 | [docs/qtts.md](docs/qtts.md) · [validation](docs/qtts-validation-20261018.md) | Qwen3-TTS 1.7B: streaming `/ws/speak` server, engine library, first-chunk latency and quality |
+| [docs/decision.md](docs/decision.md) | Karpo Decision 31B NVFP4: native SM120 NVFP4 W4A4 + FlashAttention v2 System One (`/v1/systemone`) engine, official PyTorch+Triton comparison, Decision Index quality, and Qwen4 co-residency |
 
 ## Status
 
-Eke Hive is a dedicated engine for six models (Qwen4-35B-A3B-FP8, Tencent Hy4 Flash, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B) and a voice set (Gemma 4 12B,
-Qwen3-ASR, Qwen3-TTS) on one machine type that we own, put
+Eke Hive is a dedicated engine for six models (Qwen4-35B-A3B-FP8, Tencent Hy4 Flash, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B), a voice set (Gemma 4 12B,
+Qwen3-ASR, Qwen3-TTS), and a co-resident System One decision engine (Karpo Decision 31B NVFP4) on one machine type that we own, put
 together from the parts we had. It is shared as-is: it works for us every day, and the documentation says exactly what was
 and was not measured. Other models and other GPUs are not planned; faster memory and PCIe would help most.
 
