@@ -161,6 +161,9 @@ hive_load_config() {
     elif [ "${HIVE_MODEL_FAMILY:-}" = qtts ] || { [ -z "${HIVE_MODEL_FAMILY:-}" ] && [ -n "${HIVE_CKPT:-}" ] &&
         grep -q '"model_type"[[:space:]]*:[[:space:]]*"qwen3_tts"' "$HIVE_CKPT/config.json" 2>/dev/null; }; then
       cfg=$HIVE_ROOT/config/qtts.env
+    elif [ "${HIVE_MODEL_FAMILY:-}" = decision ] || { [ -z "${HIVE_MODEL_FAMILY:-}" ] && [ -n "${HIVE_CKPT:-}" ] &&
+        [ -f "$HIVE_CKPT/decision_config.json" ]; }; then
+      cfg=$HIVE_ROOT/config/decision.env
     fi
   fi
   case "$cfg" in /*) ;; *) [ -f "$cfg" ] || cfg=$HIVE_ROOT/$cfg ;; esac
@@ -209,6 +212,7 @@ hive_detect_family() {
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"hy_v4_flash"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=hy4
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"qwen3_asr"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=qasr
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"qwen3_tts"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=qtts
+    elif [ -f "$HIVE_CKPT/decision_config.json" ]; then HIVE_MODEL_FAMILY=decision
     else HIVE_MODEL_FAMILY=deepseek; fi
   fi
   case "$HIVE_MODEL_FAMILY" in
@@ -219,8 +223,9 @@ hive_detect_family() {
     hy4) HIVE_DAEMON_BIN=hived_hy4 ;;
     qasr) HIVE_DAEMON_BIN=libhive_qasr.so ;;  # speech recognition: a library behind server/speech/asr_server.py (scripts/qasr-start.sh)
     qtts) HIVE_DAEMON_BIN=libhive_qtts.so ;;  # text-to-speech: a library behind server/speech/tts_server.py (scripts/qtts-start.sh)
+    decision) HIVE_DAEMON_BIN=libhive_decision.so ;;  # System One decision engine behind server/decision/decision_server.py (scripts/decision-start.sh)
     deepseek) HIVE_DAEMON_BIN=hived ;;
-    *) echo "HIVE_MODEL_FAMILY must be deepseek, glm, qwen, qwen4, q27, gemma, hy4, qasr or qtts (got '$HIVE_MODEL_FAMILY')" >&2; exit 1 ;;
+    *) echo "HIVE_MODEL_FAMILY must be deepseek, glm, qwen, qwen4, q27, gemma, hy4, qasr, qtts or decision (got '$HIVE_MODEL_FAMILY')" >&2; exit 1 ;;
   esac
   export HIVE_MODEL_FAMILY HIVE_DAEMON_BIN
 }

@@ -32,6 +32,7 @@ python3 tools/test_glm_experts_step_cpu.py  # GlmExperts (GLM / Qwen expert cach
 python3 tools/test_gemma_family_cpu.py  # Gemma 4 family: thinking mapping, template (tool-response branch), tool-call / thought-channel parsing, stop ids, defaults
 python3 tools/test_qasr_frontend_cpu.py  # Qwen3-ASR front end: audio token count, WAV decoding, log-mel vs the reference extractor (when transformers is installed)
 python3 tools/test_qtts_server_cpu.py  # Qwen3-TTS server: /ws/speak protocol, barge-in, queueing, /health, voice / language resolution (fake engine)
+python3 tools/test_decision_cpu.py  # Gemma 4 NVFP4 System One decision engine: protocol validation, block/branch tokenization, wire framing, image patchify, readout formatting
 T=$(mktemp -d)/qwen_ple; g++ -std=c++20 -O1 -Itools/cpu_fake/include -Iengine/include -Iengine/third_party engine/tests/test_qwen_ple_cpu.cpp -DHIVE_SOURCE_DIR_HINT="\"$ROOT/engine\"" -o "$T" && "$T"  # PLE n-gram hash == oracle vectors, split == whole
 python3 tools/test_qwen_ple_ssd_cpu.py  # HIVE_QWEN_PLE=ssd: single-file and multi-file FP8 shard reader == RAM byte for byte (head_dim 128/160)
 python3 tools/test_qwen_ple_shared_cpu.py  # HIVE_QWEN_PLE_SHARED=1: multi-process shared RAM PLE table publish/attach byte-identical (fp8 + nvfp4)

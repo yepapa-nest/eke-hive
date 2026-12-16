@@ -20,6 +20,8 @@ hive_load_config; hive_need_ckpt; hive_detect_family
 [ "$HIVE_MODEL_FAMILY" = qasr ] && exec "$(dirname "$0")/qasr-start.sh" "$@"
 # Qwen3-TTS (qwen3_tts) likewise: server/speech/tts_server.py on libhive_qtts.so in its own container (docs/qtts.md)
 [ "$HIVE_MODEL_FAMILY" = qtts ] && exec "$(dirname "$0")/qtts-start.sh" "$@"
+# System One decision engine (decision_config.json): server/decision/decision_server.py on libhive_decision.so
+[ "$HIVE_MODEL_FAMILY" = decision ] && exec "$(dirname "$0")/decision-start.sh" "$@"
 BUILD=build
 read -r -a EXTRA <<< "${HIVE_DAEMON_ARGS:-}"
 while [ $# -gt 0 ]; do
