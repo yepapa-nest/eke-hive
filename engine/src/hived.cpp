@@ -6,7 +6,8 @@
 // Requests (one JSON object per line):
 //   {"op":"generate","rid":"<client request id>","session":"s1","ids":[...],"max_tokens":256 (omitted or 0 = the rest of the context),"temperature":1.0,"top_p":0.95,"top_k":0,"min_p":0,
 //    "stop_ids":[1],"seed":0, "images":[{"start":12,"n_vit_h":..,"n_vit_w":..,"nbytes":..,"types":[...]}], "bin":<byte count of the bf16 image patches>,
-//    optional thinking cap: "think_cap":N,"think_end_id":id,"think_start_id":id,"think_open":true,"think_exit_ids":[...]; optional "prefix_extra":1;
+//    optional thinking cap: "think_cap":N,"think_end_id":id,"think_start_id":id,"think_open":true,"think_exit_ids":[...] (without a cap, "think_count":true
+//    with the same ids only counts the thinking tokens: done.think_tokens); optional "prefix_extra":1;
 //    optional "stages":true (adds {"admitted":true,"cached":c,"total":n} once the reuse is decided — sent only to requests that ask)}
 //   {"op":"cancel","rid":...} · {"op":"flush"} · {"op":"sleep","level":1|2|3} · {"op":"wake"} · {"op":"stats"}
 //   -> response lines: [{"admitted":...} with "stages"] {"progress":i,"total":n} after each prefill chunk · {"id":123} ... {"done":true,"n":k,"finish":"stop|length","prefill_ms":..,"decode_ms":..,"cached_prefix":p,"restore_ms":..} (restore_ms = host image restores, part of prefill_ms)
@@ -18,6 +19,7 @@
 //   (optional) generate's "boundaries":[offset...] — read only with HIVE_PREFIX_SHARE (boundary snapshots). Otherwise ignored like any unknown field.
 //   {"op":"set","mtp_batch":1|0|-1} -> {"ok":true,"mtp_batch":v} — run-time HIVE_MTP_BATCH override (-1 = startup value; needs the verify decode path allocated at startup)
 //   {"op":"set","sample_drafts":1|0|-1} -> {"ok":true,"sample_drafts":v} — run-time HIVE_MTP_SAMPLE_DRAFTS override (-1 = startup value)
+//   {"op":"set","block_verify":1|0|-1} / {"op":"set","suffix_sampled":1|0|-1} — the same for HIVE_MTP_BLOCK_VERIFY and HIVE_SUFFIX_DRAFT_SAMPLED
 //   {"op":"flush"} — drop every reusable prompt state (session tokens/checkpoints/history, archived sessions, shared boundary snapshots)
 //     when no request is decoding; replies {"ok":true,...} or {"error":"not idle",...}. The expert VRAM cache (weights) is kept.
 //   {"op":"where","sessions":["s1",...]} -> {"ok":true,"sessions":{"s1":{"where":"vram|ram|ssd|none","tokens":N,"bytes":B,"tiers":{...}[,"loading":true]}}}
@@ -339,6 +341,23 @@ std::atomic<int> g_sample_drafts_override{-1};
 bool sample_drafts_on() {
   static const bool env = env_on("HIVE_MTP_SAMPLE_DRAFTS");
   const int ov = g_sample_drafts_override.load(std::memory_order_relaxed);
+  return ov < 0 ? env : ov > 0;
+}
+// {"op":"set","block_verify":0|1|-1}: HIVE_MTP_BLOCK_VERIFY (default on, "0" = off) — sampled draft chains are verified jointly
+//   (hive/spec_sample.h block_accept) instead of token by token. Same output distribution; a different use of the request's random stream.
+std::atomic<int> g_block_verify_override{-1};
+bool block_verify_on() {
+  static const bool env = [] { const char* v = getenv("HIVE_MTP_BLOCK_VERIFY"); return !(v && strcmp(v, "0") == 0); }();
+  const int ov = g_block_verify_override.load(std::memory_order_relaxed);
+  return ov < 0 ? env : ov > 0;
+}
+// {"op":"set","suffix_sampled":0|1|-1}: HIVE_SUFFIX_DRAFT_SAMPLED (env_on, default off) — the exact suffix drafter (hive/suffix_draft.h) also
+//   proposes at temperature > 0. A copied continuation is a point-mass draft: accepted with the target's own probability of that token, the
+//   correction drawn from the target without it (hive/spec_sample.h dist_point) — the output distribution is unchanged.
+std::atomic<int> g_suffix_sampled_override{-1};
+bool suffix_sampled_on() {
+  static const bool env = env_on("HIVE_SUFFIX_DRAFT_SAMPLED");
+  const int ov = g_suffix_sampled_override.load(std::memory_order_relaxed);
   return ov < 0 ? env : ov > 0;
 }
 int g_stop_pipe_w = -1;
@@ -1814,6 +1833,16 @@ int main(int argc, char** argv) {
           g_sample_drafts_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
         }
         out["sample_drafts"] = g_sample_drafts_override.load();
+        if (j.contains("block_verify") && j["block_verify"].is_number()) {
+          const double v = j["block_verify"].get<double>();
+          g_block_verify_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["block_verify"] = g_block_verify_override.load();
+        if (j.contains("suffix_sampled") && j["suffix_sampled"].is_number()) {
+          const double v = j["suffix_sampled"].get<double>();
+          g_suffix_sampled_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["suffix_sampled"] = g_suffix_sampled_override.load();
         send_json(fd, out);
         finish_socket(fd); incoming.erase(fd);
         continue;
@@ -2017,6 +2046,8 @@ int main(int argc, char** argv) {
         //   think_cap, the next token is forced to think_end (</think>). think_n = tokens emitted in the thinking span (excluding </think>) ·
         //   think_forced = number of times it was forced.
     int think_cap = 0, think_n = 0, think_forced = 0;
+    bool think_count = false;   // no cap, but the server named the thinking span (think_end_id): think_n is counted and reported (done.think_tokens)
+    int sfx_steps = 0, sfx_drafted = 0, sfx_accepted = 0;   // verify steps whose drafts were a copied continuation (hive/suffix_draft.h)
     int prio = 0;            // the request's "priority" (lower runs first, default 0) — decode_step steps only the best priority present
     long held_steps = 0;     // decode steps this request sat out for a better-priority request
     int32_t think_end = -1, think_start = -1;
@@ -2138,6 +2169,29 @@ int main(int argc, char** argv) {
       done["think_cap"] = A.think_cap;
       done["think_tokens"] = A.think_n;
       done["think_forced"] = A.think_forced > 0;
+    } else if (A.think_count) {
+      done["think_tokens"] = A.think_n;   // an uncapped thinking request: the count only
+    }
+    if (A.sfx_steps > 0) done["suffix_draft"] = {{"steps", A.sfx_steps}, {"drafted", A.sfx_drafted}, {"accepted", A.sfx_accepted}};
+    // A long output's last tokens, without their content: how many distinct tokens the last 512 hold and the smallest period (<= 128) the
+    //   last 256 repeat with (0 = none). Separates a repeating loop (few distinct tokens, a period) from a long answer in the request log.
+    if (A.S && A.n >= 2048) {
+      const auto& tk = A.S->tokens;
+      const size_t w = std::min<size_t>({(size_t)512, (size_t)A.n, tk.size()});
+      if (w >= 64) {
+        std::vector<int32_t> tail(tk.end() - (std::ptrdiff_t)w, tk.end());
+        std::vector<int32_t> u = tail;
+        std::sort(u.begin(), u.end());
+        const size_t distinct = (size_t)(std::unique(u.begin(), u.end()) - u.begin());
+        const size_t span = std::min<size_t>(256, w / 2);
+        int period = 0;
+        for (size_t pr = 1; pr <= 128 && pr + span <= w && !period; ++pr) {
+          bool same = true;
+          for (size_t i = w - span; i < w && same; ++i) same = tail[i] == tail[i - pr];
+          if (same) period = (int)pr;
+        }
+        done["tail"] = {{"window", (int)w}, {"distinct", (int)distinct}, {"period", period}};
+      }
     }
     publish_stats(true);  // done — publish before sending, so a client asking for stats right after done already sees this request
     // a request cancelled because the graceful-stop deadline passed: report a shutdown error so a truncated answer does not look like a normal finish
@@ -2505,8 +2559,15 @@ int main(int argc, char** argv) {
        //   the vocabulary, the feature is off · think_open absent = true (a thinking-mode prompt ends with <think> — DS encoding.py) ·
        //   think_start_id is optional (a <think> emitted later in the body re-enters the thinking span — the cap is cumulative).
       const auto ic = q.find("think_cap"), ie = q.find("think_end_id"), is = q.find("think_start_id"), io = q.find("think_open");
+      const auto in = q.find("think_count");   // boolean true: no cap, count the span only (done.think_tokens)
       const double cap = ic != q.end() && ic->is_number() ? ic->get<double>() : 0.0;
       const double end = ie != q.end() && ie->is_number() ? ie->get<double>() : -1.0;
+      if (!(cap >= 1.0) && in != q.end() && in->is_boolean() && in->get<bool>() && end >= 0.0 && end < (double)c.vocab) {   // count only (nothing is forced)
+        A->think_count = true;
+        A->think_end = (int32_t)end;
+        A->think_start = is != q.end() && is->is_number() && is->get<double>() >= 0.0 && is->get<double>() < (double)c.vocab ? (int32_t)is->get<double>() : -1;
+        A->in_think = io == q.end() || !io->is_boolean() || io->get<bool>();
+      }
       if (cap >= 1.0 && end >= 0.0 && end < (double)c.vocab) {
         A->think_cap = (int)std::min(cap, 1e9);
         A->think_end = (int32_t)end;
@@ -3769,7 +3830,7 @@ int main(int argc, char** argv) {
     A.tool.feed(tok);
     A.jmask.feed(tok);
     A.pres.feed(tok, (int)c.vocab);
-    if (A.think_cap > 0) {  // thinking cap: count tokens in the thinking span (closed by </think>, reopened by <think>)
+    if (A.think_cap > 0 || A.think_count) {  // thinking cap / count: tokens in the thinking span (closed by </think>, reopened by <think>)
       if (A.in_think) { if (tok == A.think_end) A.in_think = false; else ++A.think_n; }
       else if (tok == A.think_start) A.in_think = true;
     }
@@ -3907,10 +3968,16 @@ int main(int argc, char** argv) {
       const bool want_sd = sample_drafts_on() && A.temperature > 0.f && (dev_pen || !A.pres.active()) && !A.tool.on && !A.jmask.active();   // (grammar-constrained rows keep the greedy rule; device penalties keep lossless sampled drafts active)
       std::vector<hive::spec::Dist> qd;   // the distribution each draft was drawn from (empty = greedy drafts)
       // Hybrid exact suffix drafter (hive/suffix_draft.h, greedy only): on code edits / structured repetition, propose continuations in ~10 us on CPU and skip the GPU MTP forward.
+      //   HIVE_SUFFIX_DRAFT_SAMPLED (default off): also on a sampled request — each copied token is a point-mass draft (hive/spec_sample.h
+      //   dist_point), verified by the sampled rule below, so the output distribution is unchanged.
       bool suffix_hit = false;
-      if (hive::suffix::enabled() && A.temperature <= 0.f && !A.pres.active()) {
+      const bool suffix_sd = want_sd && suffix_sampled_on() && !A.jmask.on;
+      if (hive::suffix::enabled() && (A.temperature <= 0.f || suffix_sd) && !A.pres.active()) {
         const int smax = std::min(rt.mtp_block(), mtp_max);
-        if (hive::suffix::draft(A.S->tokens, tok, smax, drafts, conf) > 0) suffix_hit = true;
+        if (hive::suffix::draft(A.S->tokens, tok, smax, drafts, conf) > 0) {
+          suffix_hit = true;
+          if (suffix_sd) for (int32_t d : drafts) qd.push_back(hive::spec::dist_point(d));
+        }
       }
       // Staged draft chain (runtimes with mtp_draft_stage, HIVE_MTP_DRAFT_STAGE = drafts of the first stage · unset / 0 = the whole chain at
       //   once; config/qwen4.env: 2): the gate verified one or two drafts on four steps out of five (Qwen4 production trace 2026-12-04, 20,027 steps: k = 1 28 %,
@@ -4062,7 +4129,33 @@ int main(int argc, char** argv) {
         // Sampled drafts (HIVE_MTP_SAMPLE_DRAFTS): draft i was drawn from qd[i]; row i's target distribution p (the same rule, from the device
         //   candidates and the full row) accepts it with probability min(1, p/q), else the correction token comes from norm(max(0, p − q)).
         const bool sd = want_sd && qd.size() >= (size_t)k && (!vrows.empty() || lazy_rows);
-        for (int i = 0; i < k; ++i) {
+        // Block verification (HIVE_MTP_BLOCK_VERIFY, default on; hive/spec_sample.h block_accept): the sampled chain is verified jointly and
+        //   the longest surviving prefix is kept, so a chain can go on past a draft the token-wise rule would have stopped at. The same
+        //   output distribution, never fewer tokens kept in expectation. Sparse distributions only (top_k or a nucleus); a request whose
+        //   rows can turn grammar-constrained (jmask) or a dense row keeps the token-wise loop below. n_cmp for the gate: the kept drafts
+        //   plus the one that ended the chain.
+        bool block_done = false;
+        if (sd && k >= 2 && block_verify_on() && !A.jmask.on) {
+          static thread_local std::vector<hive::spec::Dist> pd;
+          pd.clear();
+          bool ok = true;
+          for (int i = 0; i < k && ok; ++i) {
+            snapshot_cands(rt, i, rc);
+            const float* rowp = vrows.empty() ? nullptr : vrows.data() + (size_t)i * V;
+            if (!rowp && (!rc.valid || A.top_k <= 0 || A.top_k > (int)rc.idx.size())) rowp = rt_verify_row(rt, i);
+            pd.push_back(hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p));
+            ok = hive::spec::block_ok(pd.back()) && hive::spec::block_ok(qd[i]);
+          }
+          if (ok) {
+            double w = 1.0;
+            const int tau = hive::spec::block_accept(pd.data(), qd.data(), drafts.data(), k, A.rng, w);
+            for (int i = 0; i < tau && cont; ++i) { ++n_keep; cont = emit(A, drafts[i]); }
+            n_cmp = cont ? std::min(k, tau + 1) : n_keep - 1;
+            if (cont && tau < k) nxt = hive::spec::block_residual_draw(pd[tau], qd[tau], w, A.rng);
+            block_done = true;
+          }
+        }
+        for (int i = 0; i < k && !block_done; ++i) {
           int32_t t;
           ++n_cmp;
           if (sd && !A.jmask.active()) {
@@ -4094,6 +4187,7 @@ int main(int argc, char** argv) {
         A.pending_tok = cont ? nxt : -1;
         A.logits.clear();
         ++A.mtp_steps; A.mtp_drafted += k; A.mtp_accepted += n_keep - 1;
+        if (suffix_hit) { ++A.sfx_steps; A.sfx_drafted += k; A.sfx_accepted += n_keep - 1; }
         ++tot_mtp_steps; tot_mtp_drafted += k; tot_mtp_accepted += n_keep - 1; tot_mtp_tokens += n_keep;
         A.ds.n_hit += ds.n_hit; A.ds.n_cpu += ds.n_cpu; A.ds.n_dma_rows += ds.n_dma_rows;
         A.ds.ms_cpu_wait += ds.ms_cpu_wait; A.ds.ms_cpu_span += ds.ms_cpu_span; A.ds.ms_total += ds.ms_total;
@@ -4153,6 +4247,7 @@ int main(int argc, char** argv) {
       std::vector<std::vector<int32_t>> bdr(S);
       std::vector<std::vector<float>> bcf(S);
       std::vector<std::vector<hive::spec::Dist>> bqd(S);   // HIVE_MTP_SAMPLE_DRAFTS: the distribution each draft of sequence s was drawn from
+      std::vector<char> bsfx(S, 0);                         // this part's drafts are a copied continuation (hive/suffix_draft.h)
       const double td = now_ms();
       int n_drafts_made = 0;
       const bool any_sampled = b_any_sampled;
@@ -4165,8 +4260,13 @@ int main(int argc, char** argv) {
           Active& As = *stepping[s];
           Seq& q = *As.S->seq;
           if (!q.mtp_hidden_valid) continue;  // no hidden state -> one row without drafts
-          if (hive::suffix::enabled() && As.temperature <= 0.f && !As.pres.active()) {
-            if (hive::suffix::draft(As.S->tokens, step_ids[s], std::min(rt.mtp_block(), mtp_max), bdr[s], bcf[s]) > 0) continue;
+          const bool sfx_sd = suffix_sampled_on() && sample_drafts_on() && As.temperature > 0.f && !As.tool.on && !As.jmask.on;   // HIVE_SUFFIX_DRAFT_SAMPLED: point-mass drafts (see the single path)
+          if (hive::suffix::enabled() && (As.temperature <= 0.f || sfx_sd) && !As.pres.active()) {
+            if (hive::suffix::draft(As.S->tokens, step_ids[s], std::min(rt.mtp_block(), mtp_max), bdr[s], bcf[s]) > 0) {
+              if (sfx_sd) for (int32_t d : bdr[s]) bqd[s].push_back(hive::spec::dist_point(d));
+              bsfx[s] = 1;
+              continue;
+            }
           }
           qv.push_back(&q); tv2.push_back(step_ids[s]); at.push_back(s);
         }
@@ -4319,7 +4419,28 @@ int main(int argc, char** argv) {
             return sample_cands(rc, rp, rv, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           };
           const bool sd = A.temperature > 0.f && (dev_pen_vb || !A.pres.active()) && bqd[s].size() >= (size_t)ch.k[s] && (candidates_only || !brows.empty());   // bqd[s] is filled only when the drafts were sampled
-          for (int i = 0; i < ch.k[s]; ++i) {  // same acceptance rule as the single path
+          bool block_done = false;   // block verification: the same rule and conditions as the single path
+          if (sd && ch.k[s] >= 2 && block_verify_on() && !A.jmask.on) {
+            static thread_local std::vector<hive::spec::Dist> pd;
+            pd.clear();
+            const int kb = ch.k[s];
+            bool ok = true;
+            for (int i = 0; i < kb && ok; ++i) {
+              snapshot_cands(rt, brow0[s] + i, rc);
+              const float* rowp = brows.empty() ? nullptr : brows.data() + (size_t)(brow0[s] + i) * V;
+              pd.push_back(hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p));
+              ok = hive::spec::block_ok(pd.back()) && hive::spec::block_ok(bqd[s][i]);
+            }
+            if (ok) {
+              double w = 1.0;
+              const int tau = hive::spec::block_accept(pd.data(), bqd[s].data(), bdr[s].data(), kb, A.rng, w);
+              for (int i = 0; i < tau && bcont[s]; ++i) { ++bkeep[s]; bcont[s] = emit(A, bdr[s][i]); }
+              bcmp[s] = bcont[s] ? std::min(kb, tau + 1) : bkeep[s] - 1;
+              if (bcont[s] && tau < kb) bnxt[s] = hive::spec::block_residual_draw(pd[tau], bqd[s][tau], w, A.rng);
+              block_done = true;
+            }
+          }
+          for (int i = 0; i < ch.k[s] && !block_done; ++i) {  // same acceptance rule as the single path
             int32_t t;
             ++bcmp[s];
             if (sd && !A.jmask.active()) {
@@ -4358,6 +4479,7 @@ int main(int argc, char** argv) {
           A.logits.clear();
           if (ch.k[s] > 0) {
             ++A.mtp_steps; A.mtp_drafted += ch.k[s]; A.mtp_accepted += bkeep[s] - 1;
+            if (bsfx[s]) { ++A.sfx_steps; A.sfx_drafted += ch.k[s]; A.sfx_accepted += bkeep[s] - 1; }
             ++tot_mtp_steps; tot_mtp_drafted += ch.k[s]; tot_mtp_accepted += bkeep[s] - 1; tot_mtp_tokens += bkeep[s];
           }
           for (int r = brow0[s]; r < brow0[s] + ch.k[s] + 1; ++r) {

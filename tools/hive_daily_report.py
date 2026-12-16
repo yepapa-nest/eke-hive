@@ -220,11 +220,15 @@ def summarize_thinking(server, top=10):
     return {"by_effort": out, "requests": len(server), "completed": len(done), "with_cap": len(allcap),
             "forced": sum(1 for r in allcap if r.get("think_forced") is True),
             "capped_share": round(sum(1 for r in allcap if r.get("think_forced") is True) / len(allcap), 4) if allcap else None,
-            "longest": [{"effort": effort_key(r), "completion": (r.get("done") or {}).get("n"), "think_tokens": r.get("think_tokens"),
+            "longest": [{"effort": effort_key(r), "completion": (r.get("done") or {}).get("n"),
+                         "think_tokens": r.get("think_tokens") if r.get("think_tokens") is not None else (r.get("done") or {}).get("think_tokens"),
+                         "tail": (r.get("done") or {}).get("tail"),
                          "forced": r.get("think_forced"), "finish": (r.get("done") or {}).get("finish"), "session": r.get("session"),
                          "prompt": r.get("prompt_tokens"), "latency_s": round((_ms(r.get("t_done")) - _ms(r.get("t_recv"))) / 1000.0, 1)
                          if _ms(r.get("t_done")) and _ms(r.get("t_recv")) else None} for r in longest],
-            "note": "think_tokens and forced cover only requests that received a cap (think_cap) — uncapped thinking requests show only their output tokens (completion)"}
+            "note": "the per-effort think-token columns and forced cover only requests that received a cap (think_cap); in the top list an uncapped "
+                    "thinking request shows the daemon's own count (done.think_tokens) when the build reports it. tail = distinct tokens among the "
+                    "last 512 / repeat period of the last 256 (outputs of 2048 tokens or more; period 0 = no repeat) — a loop has few distinct tokens and a period"}
 
 
 def bucket_of(pt):
@@ -629,8 +633,9 @@ def render_md(day, S, cmp_, prev_day):
             L.append(f"| {key} | {v['n']} | {f(v['completion_p50'],0)} | {f(v['completion_p95'],0)} | {f(v['completion_max'])} | {f(v['completion_sum'])} | "
                      f"{f(v['latency_s_p50'])} | {f(v['latency_s_p95'])} | {','.join(map(str, v['caps'])) or '–'} | {v['forced']} | "
                      f"{f(v['forced_share'] and 100*v['forced_share'],1)}% | {f(v['think_tokens_p50'],0)} | {f(v['think_tokens_p95'],0)} | {v['finish']} |")
-        L += ["", "| top output tokens | mode/effort | output | think tokens | reached | finish | latency s | prompt | session |", "|---:|---|---:|---:|---|---|---:|---:|---|"]
-        L += [f"| {i+1} | {t['effort']} | {f(t['completion'])} | {f(t['think_tokens'])} | {t['forced'] if t['forced'] is not None else '–'} | {t['finish']} | "
+        tail_of = lambda t: f"{t['tail'].get('distinct')} / {t['tail'].get('period')}" if isinstance(t.get("tail"), dict) else "–"
+        L += ["", "| top output tokens | mode/effort | output | think tokens | tail distinct / period | reached | finish | latency s | prompt | session |", "|---:|---|---:|---:|---|---|---|---:|---:|---|"]
+        L += [f"| {i+1} | {t['effort']} | {f(t['completion'])} | {f(t['think_tokens'])} | {tail_of(t)} | {t['forced'] if t['forced'] is not None else '–'} | {t['finish']} | "
               f"{f(t['latency_s'])} | {f(t['prompt'])} | `{t['session']}` |" for i, t in enumerate(th["longest"])]
         L += ["", f"- {th['note']}", ""]
     if "reread" in S:

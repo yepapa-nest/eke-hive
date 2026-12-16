@@ -4586,6 +4586,13 @@ async def chat(request: Request):
             sampling.update({"think_cap": think_cap, "think_end_id": t_end, "think_open": think_open_at_end(ids, t_start),
                              **({"think_start_id": t_start} if t_start is not None else {}),
                              **({"think_exit_ids": ex} if (ex := think_exit_ids()) else {})})
+    if think_cap is None and thinking_mode == "thinking":
+        # No cap: still name the thinking span, so the daemon counts its tokens (done.think_tokens — nothing is forced). The request log
+        #   can then tell a long answer from thinking that never closed.
+        t_start, t_end = think_token_ids()
+        if t_end is not None:
+            sampling.update({"think_count": True, "think_end_id": t_end, "think_open": think_open_at_end(ids, t_start),
+                             **({"think_start_id": t_start} if t_start is not None else {})})
     hanja_mode = hanja_filter_mode(body, getattr(request, "headers", None))
     if hanja_mode[0] == "on":
         t_start, t_end = think_token_ids()
@@ -4657,6 +4664,9 @@ async def chat(request: Request):
                **({"images": len(images), "image_bytes": len(blob)} if images else {}),
                # record thinking mode and effort so it can be checked whether the requested effort actually arrived
                "thinking_mode": thinking_mode, "effort": effort,
+               # assistant turns of the history that arrived with their reasoning (reasoning_content, or Anthropic thinking blocks)
+               **({"hist_reasoning": hr} if (hr := sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "assistant"
+                                                       and (m.get("reasoning_content") or m.get("reasoning")))) else {}),
                # thinking cap as received (null if none) — whether it was forced is done.think_forced (daemon), also lifted to the top level below
                "think_cap": think_cap,
                # requested mode — whether the daemon actually served the filter is done.token_mask, lifted to "hanja_filter_served" where the
@@ -5179,9 +5189,17 @@ async def anthropic_stream(response):
 
 
 # ---- Anthropic Messages ---------------------------------------------------------------
+# HIVE_ANTHROPIC_KEEP_THINKING (default on, "0" = off): an assistant turn's thinking blocks, which Anthropic clients replay with the
+#   history, become that turn's reasoning_content — the same field the chat endpoint takes. Families whose template keeps history
+#   reasoning (Qwen4: preserve_thinking) then render the turn as the model generated it, so the next prompt continues the session's own
+#   tokens instead of falling back to the prompt checkpoint and reading the answer again. Off: the blocks are dropped as before.
+ANTHROPIC_KEEP_THINKING = os.environ.get("HIVE_ANTHROPIC_KEEP_THINKING", "1") != "0"
+
+
 def anthropic_to_openai(body: dict) -> tuple[list[dict], list | None]:
     """Anthropic messages -> OpenAI chat messages. One turn stays one message: its text (and images) plus every tool_use block as
-    tool_calls; tool_result blocks become the tool messages that follow it (their block lists are reduced to their text)."""
+    tool_calls; tool_result blocks become the tool messages that follow it (their block lists are reduced to their text). An assistant
+    turn's thinking blocks become its reasoning_content (HIVE_ANTHROPIC_KEEP_THINKING)."""
     msgs = []
     if body.get("system"):
         sys_text = body["system"] if isinstance(body["system"], str) else "".join(b.get("text", "") for b in body["system"] if isinstance(b, dict))
@@ -5193,13 +5211,16 @@ def anthropic_to_openai(body: dict) -> tuple[list[dict], list | None]:
         if not isinstance(blocks, list):
             msgs.append({"role": role, "content": blocks})
             continue
-        parts, tool_calls, after = [], [], []
+        parts, tool_calls, after, think = [], [], [], []
         for b in blocks:
             if not isinstance(b, dict):
                 continue
             t = b.get("type")
             if t == "text":
                 parts.append({"type": "text", "text": b.get("text", "")})
+            elif t == "thinking":
+                if isinstance(b.get("thinking"), str) and b["thinking"]:
+                    think.append(b["thinking"])
             elif t == "image":
                 parts.append({"type": "image", "source": b.get("source")})
             elif t == "tool_result":
@@ -5214,6 +5235,8 @@ def anthropic_to_openai(body: dict) -> tuple[list[dict], list | None]:
             msg = {"role": role, "content": parts if any(p["type"] == "image" for p in parts) else "".join(p["text"] for p in parts if p["type"] == "text")}
             if tool_calls:
                 msg["tool_calls"] = tool_calls
+            if think and role == "assistant" and ANTHROPIC_KEEP_THINKING:
+                msg["reasoning_content"] = "".join(think)
             msgs.append(msg)
         msgs.extend(after)
     tools = None

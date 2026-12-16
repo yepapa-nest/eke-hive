@@ -112,6 +112,28 @@ def daemon_checks(exe, td, tag, env):
         check(f'[{tag}] think_open false: nothing forced', r['tokens'] == T.oracle(ids, 25) and (r['done'] or {}).get('think_forced') is False, str(r['done']))
         r = gen(h, 'big', ids, 20, CAP(500))
         check(f'[{tag}] cap beyond the answer: nothing forced', r['tokens'] == T.oracle(ids, 20) and (r['done'] or {}).get('think_tokens') == 20, str(r['done']))
+        # count only (think_count true, no cap): nothing is forced, done carries the thinking tokens and no cap fields
+        r = gen(h, 'count', ids, 20, {'think_count': True, 'think_end_id': END, 'think_start_id': START, 'think_open': True})
+        d = r['done'] or {}
+        check(f'[{tag}] count only: oracle tokens, think_tokens reported', r['tokens'] == T.oracle(ids, 20) and r['error'] is None and d.get('think_tokens') == 20
+              and 'think_cap' not in d and 'think_forced' not in d, f"{r['error']} {d}")
+        r = gen(h, 'count-closed', ids, 20, {'think_count': True, 'think_end_id': END, 'think_open': False})
+        check(f'[{tag}] count only, span closed: zero', r['tokens'] == T.oracle(ids, 20) and (r['done'] or {}).get('think_tokens') == 0, str(r['done']))
+        # a long output carries a content-free signature of its last tokens (done.tail): distinct tokens among the last 512 and the smallest
+        #   period (<= 128) the last 256 repeat with. The session's token list can trail the last emitted token by one.
+        def tail_sig(seq):
+            w = seq[-512:]
+            per = next((p for p in range(1, 129) if all(w[i] == w[i - p] for i in range(256, 512))), 0)
+            return {'window': 512, 'distinct': len(set(w)), 'period': per}
+        r = gen(h, 'long', ids, 2100)
+        d, tk = r['done'] or {}, r['tokens']
+        check(f'[{tag}] long output: tail signature', r['error'] is None and len(tk) == 2100 and d.get('tail') in (tail_sig(tk), tail_sig(tk[:-1])),
+              f"{r['error']} {len(tk)} {d.get('tail')} vs {tail_sig(tk) if len(tk) >= 513 else None}")
+        check(f'[{tag}] short output: no tail', 'tail' not in (gen(h, 'short', ids, 40)['done'] or {}))
+        for badc in ({'think_count': 1, 'think_end_id': END}, {'think_count': 'x', 'think_end_id': END}, {'think_count': True, 'think_end_id': 999999}, {'think_count': True}):
+            r = gen(h, 'badcount', ids, 20, badc)
+            check(f'[{tag}] count absorbed {badc}', r['tokens'] == T.oracle(ids, 20) and r['error'] is None and not any(k.startswith('think') for k in (r['done'] or {})),
+                  f"{r['error']} {r['done']}")
         for bad in ({'think_cap': 0, 'think_end_id': END}, {'think_cap': -3, 'think_end_id': END}, {'think_cap': 'x', 'think_end_id': END},
                     {'think_cap': 5, 'think_end_id': 999999}, {'think_cap': 5}):
             r = gen(h, 'bad', ids, 20, bad)
@@ -271,7 +293,9 @@ def server_checks():
         s.DAEMON = D({})
         await s.chat(Req({'messages': msgs}))
         base = dict(s.DAEMON.reqs[-1])
-        check('server: default request has no think fields', not any(k.startswith('think') for k in base), str(base))
+        check('server: default thinking request names the span for counting only (no cap, no exit phrase)',
+              base.get('think_count') is True and base.get('think_end_id') == 5 and base.get('think_start_id') == 6 and base.get('think_open') is True
+              and 'think_cap' not in base and 'think_exit_ids' not in base, str(base))
         check('server: default record think_cap null', recs[-1].get('think_cap') is None and 'think_forced' not in recs[-1], str(recs[-1]))
         s.DAEMON = D({'think_cap': 1, 'think_tokens': 1, 'think_forced': True})
         out = await s.chat(Req({'messages': msgs, 'max_thinking_tokens': 1}))
@@ -286,7 +310,8 @@ def server_checks():
             check('server: HIVE_THINK_EXIT_TEXT empty = no exit ids (previous behaviour)', 'think_exit_ids' not in s.DAEMON.reqs[-1] and s.DAEMON.reqs[-1].get('think_cap') == 1, str(s.DAEMON.reqs[-1]))
         finally:
             del os.environ['HIVE_THINK_EXIT_TEXT']
-        check('server: other sampling fields unchanged', {k: v for k, v in sent.items() if not k.startswith('think')} == base, f'{sent} vs {base}')
+        check('server: capped request carries no think_count', 'think_count' not in sent, str(sent))
+        check('server: other sampling fields unchanged', {k: v for k, v in sent.items() if not k.startswith('think')} == {k: v for k, v in base.items() if not k.startswith('think')}, f'{sent} vs {base}')
         check('server: record think_forced', recs[-1].get('think_cap') == 1 and recs[-1].get('think_forced') is True and recs[-1].get('think_tokens') == 1, str(recs[-1]))
         check('server: response hive think fields', out['hive'].get('think_forced') is True and out['hive'].get('think_cap') == 1, str(out.get('hive')))
         check('server: thinking mode / effort still logged', recs[-1].get('thinking_mode') == 'thinking' and recs[-1].get('effort') == 75, str(recs[-1]))

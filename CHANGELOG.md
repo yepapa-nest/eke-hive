@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-16 — Qwen4 block verification, replayed reasoning on `/v1/messages`, long-output signatures
+
+- **Block verification of sampled drafts (`HIVE_MTP_BLOCK_VERIFY`, default on; `hive/spec_sample.h`, `hived.cpp`):** a sampled draft chain is verified jointly and the longest surviving prefix is kept (Sun et al., arXiv:2403.10444), on the single and batched paths, for sparse sampling rules. Same output distribution (`tests/test_sampler_cpu.cpp` (8), four header mutants). Measured at high effort and temperature 1.0: single request 2.289 → 2.313 tokens per step and 365.7 → 370.6 tok/s, four concurrent 899.1 → 906.3 tok/s, eight concurrent unchanged.
+- **Replayed reasoning on the messages endpoint (`HIVE_ANTHROPIC_KEEP_THINKING`, default on; `server/hive_server.py`):** an assistant turn's `thinking` blocks become its `reasoning_content` instead of being dropped, so a template that keeps history reasoning renders the turn as it was generated and the next prompt continues the session's tokens. A 16-task tool loop used 8,415 output tokens against 14,042, read 5,847 prompt tokens again against 8,689 and took 18.7 s against 32.2 s.
+- **Copied continuations on sampled requests (`HIVE_SUFFIX_DRAFT_SAMPLED`, opt-in, on in `config/qwen4.env`):** the exact suffix drafter proposes at temperature > 0 as point-mass drafts. A code-edit workload decoded at 670.9 tok/s against 651.0, with 99.1% of 19,420 copied drafts accepted.
+- **Request log:** `done.think_tokens` for uncapped thinking requests, `done.tail` (distinct tokens and repeat period of a long output's last tokens), `done.suffix_draft`, and `hist_reasoning` on the server record. The daily report lists think tokens and the tail signature for the longest outputs. Run-time switches `{"op":"set","block_verify":…}` and `{"op":"set","suffix_sampled":…}`.
+- See the [measurements and their limits](docs/performance.md#qwen4-block-verification-and-replayed-reasoning-2026-12-16).
+
+
 ## 2026-12-12 — Qwen4 adaptive decoding and image reuse
 
 - Pack sampled draft transfers, parallelize the 32K draft head and avoid redundant batch verification copies.

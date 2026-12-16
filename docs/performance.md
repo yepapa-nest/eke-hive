@@ -1,8 +1,114 @@
 # Performance and how we got there
 
-The Qwen4 results below use a dedicated HTTP workload. The later sections trace
+The Qwen4 results below use dedicated HTTP workloads. The later sections trace
 DeepSeek-V4.1-Flash and GLM-5.3-Flash on their reference machine. See
 [benchmarks.md](benchmarks.md) for the real-chat benchmark.
+
+## Qwen4 block verification and replayed reasoning (2026-12-16)
+
+One RTX PRO 6000 Blackwell 96 GB at 450 W ran Qwen4-35B-A3B-NVFP4 with native MTP, a 32K draft
+vocabulary, BF16 KV, all 10,240 expert slots resident and a 65,536 MiB engine budget. Every
+comparison alternated its two settings inside one running daemon through the run-time switches, so
+both sides shared the build, the process and the machine state. No other request reached the
+engine. Other work on the host used about ten of its 64 CPU cores during the runs. The GPU peaked
+at 410 W and 67 °C with no Xid or AER events.
+
+### Block verification of sampled drafts
+
+`HIVE_MTP_BLOCK_VERIFY` (default on) verifies a sampled draft chain jointly and keeps the longest
+surviving prefix (Sun et al., arXiv:2403.10444). The token-wise rule stops at the first rejected
+draft. The workload was the twelve prompts of `tools/bench_chat.py` with thinking at high effort,
+temperature 1.0, top-p 0.95, top-k 20 and 600 output tokens, sent without streaming. Four rounds
+alternated the order of the two rules.
+
+| Measure | Token-wise | Block | Change |
+| --- | ---: | ---: | ---: |
+| Single request, tokens per decode step | 2.289 | 2.313 | +1.0% |
+| Single request, decode tok/s | 365.7 | 370.6 | +1.3% |
+| Single request, drafts accepted | 40.76% | 41.73% | +0.97 pt |
+| Four concurrent, tok/s over wall time | 899.1 | 906.3 | +0.8% |
+| Eight concurrent, tok/s over wall time | 1,185.4 | 1,264.9 | inside the spread |
+
+Single requests decoded 28.7K tokens per side, the concurrent rows 57.4K. Three of the four
+single-request rounds favoured the block rule. The eight-way rounds read 1,226, 1,008, 1,278 and
+1,275 tok/s token-wise against 1,265, 1,226, 1,280 and 1,290, so that row shows no change. The
+gain is small next to the 5–8% the paper reports for separate draft models. Chains here are short:
+3.3 drafts per step with 41% of them accepted on this workload.
+
+**Distribution check.** A short sampled answer (five random integers at temperature 1.0, top-p
+0.95, top-k 20) was requested 21,902 times with three rules interleaved in one daemon: the
+token-wise rule (9,998 answers), the block rule (9,920) and an exact reference in which a draft
+survives only when the target's own sample equals it (1,984). Chi-square tests over nine features
+of the answers (each of the five numbers, three adjacent pairs, the answer's shape) found no
+difference: block against token-wise p 0.43 to 0.85, block against the reference p 0.34 to 0.54,
+token-wise against the reference p 0.15 to 0.74. This checks the engine path end to end. The
+argument for the rule itself is the CPU test, which compares emitted sequences with plain sampling
+and catches four deliberately broken variants of the header.
+
+### Copied continuations on sampled requests
+
+`HIVE_SUFFIX_DRAFT_SAMPLED` (opt-in, set in `config/qwen4.env`) lets the exact suffix drafter
+propose at temperature > 0. A copied token is a point-mass draft, accepted with the target's own
+probability of that token. The code workload gave six source files of 70 to 170 lines and asked
+for the whole file back with one comment line added, at high effort and temperature 1.0. Two
+rounds alternated the switch.
+
+| Measure | Off | On |
+| --- | ---: | ---: |
+| Code edit, decode tok/s | 651.0 | 670.9 (+3.1%) |
+| Code edit, drafts accepted | 78.6% | 92.7% |
+| Code edit, tokens per decode step | 5.22 | 4.18 |
+| Code edit, suffix steps / drafts / accepted | – | 5,800 / 19,420 / 99.1% |
+| Chat, decode tok/s | 368.3 | 376.7 |
+| Chat, suffix steps / drafts / accepted | – | 20 / 85 / 38.8% |
+
+The chat difference is inside the spread: 20 of about 6,000 steps used a copied draft. On the code
+edit a step carries fewer drafts with the drafter on (3.4 against 5.4) and still runs faster,
+because it skips the draft forward. The gate sizes a verify from the acceptance it learned for MTP
+drafts of that confidence, not from the 99% the copied drafts get. Sizing it from the suffix
+drafter's own record is left open.
+
+### Replayed reasoning on the messages endpoint
+
+Anthropic clients send an assistant turn's thinking blocks back with the history. The server used
+to drop them, so every earlier turn was rendered with an empty thinking block and the next prompt
+left the session's own tokens at the start of the answer. With `HIVE_ANTHROPIC_KEEP_THINKING`
+(default on) the blocks become the turn's `reasoning_content`. A two-turn check on the chat
+endpoint shows the mechanism: with the reasoning replayed the second prompt continued all 297
+tokens of the first exchange, without it none.
+
+The agent loop below ran 16 tasks over `/v1/messages` at high effort. Each task follows a ledger
+through six to eight tool calls, and the next key depends on the parity of a running total. The
+same tasks ran with the client replaying its thinking blocks and with the client stripping them,
+which reproduces the earlier server behaviour. The order alternated per task.
+
+| Measure | Stripped | Kept |
+| --- | ---: | ---: |
+| Tasks solved | 15 / 16 | 16 / 16 |
+| Turns | 155 | 138 |
+| Output tokens | 14,042 | 8,415 (−40%) |
+| Prompt tokens read again | 8,689 | 5,847 (−33%) |
+| Wall time | 32.2 s | 18.7 s (−42%) |
+
+Without its earlier reasoning the model worked the running total out again on every turn. This is
+one synthetic task family. It shows the mechanism and is not an agent benchmark.
+
+### Long outputs in the request log, and a session-store study that changed nothing
+
+Five days of serving logs (12,574 requests) held two runaway generations: 128,000 tokens that ran
+into the output limit and 149,755 tokens that the client cancelled. Together they took 8.8% of the
+period's decode time. Both decoded at 175 to 195 tok/s with 14 to 18% of drafts accepted, unlike a
+plain repetition loop, which accepts over 96%. The log could not say whether the thinking span had
+closed. The daemon now counts thinking tokens for uncapped requests (`done.think_tokens`) and
+gives outputs of 2,048 tokens or more a content-free signature of their last tokens
+(`done.tail`: distinct tokens among the last 512 and the repeat period of the last 256).
+`tools/hive_daily_report.py` shows both in its top-output table. Nothing is cut or forced.
+
+The same logs showed the session store at its 600 GB budget, with 25,149 snapshots writing
+3,356 GB in nine and a half days. Snapshots of prefixes under 1K tokens were 2.2% of those bytes,
+and restoring one from the SSD took 68 ms at the median, about what reading the tokens again
+costs. Long prompts read again from the start numbered 12 in five days, 48 s of prefill. The store
+was left as it is.
 
 ## Qwen4 adaptive decoding and image reuse (2026-12-12)
 

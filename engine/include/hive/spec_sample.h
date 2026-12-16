@@ -259,5 +259,82 @@ inline int32_t residual_draw(const Dist& p, const Dist& q, std::mt19937_64& rng)
   return last >= 0 ? last : draw(p, rng);
 }
 
+// Block verification (HIVE_MTP_BLOCK_VERIFY; Sun et al., "Block Verification Accelerates Speculative Decoding", arXiv:2403.10444).
+//   The chain x_1..x_k (x_i ~ q_{i-1}, 0-based distributions) is verified jointly instead of token by token. With w_0 = 1,
+//   w_i = min(1, w_{i-1} · p_{i-1}(x_i) / q_{i-1}(x_i)) and the residual mass s_i = Σ_x max(0, w_i · p_i(x) − q_i(x)), prefix i survives its own
+//   uniform draw with probability h_i = s_i / (s_i + 1 − w_i) for i < k and h_k = w_k. The longest surviving prefix τ is kept — a later prefix
+//   can survive after an earlier one failed, which the token-wise rule (stop at the first rejection) cannot use. The next token comes from
+//   norm(max(0, w_τ · p_τ − q_τ)) for τ < k and from p_k (the caller's bonus row) for τ = k. The emitted tokens follow the target distribution
+//   exactly and the expected number kept is never below the token-wise rule's (the paper's Theorems 1 and 2; tests/test_sampler_cpu.cpp (8)).
+//   Sparse distributions only (top_k or a nucleus — the serving defaults): a dense row would need one vocabulary pass per prefix, so the
+//   callers keep the token-wise rule there (block_ok). k = 1 is the token-wise rule itself.
+inline bool block_ok(const Dist& d) { return d.valid() && !d.dense; }
+
+// A draft that was not sampled (a copied continuation — hive/suffix_draft.h): q is a point mass on x, so it is accepted with probability p(x)
+//   and the correction comes from p without x.
+inline Dist dist_point(int32_t x) {
+  Dist d;
+  d.kept.push_back({x, 1.0f});
+  d.total = 1.0;
+  d.argmax = x;
+  return d;
+}
+
+// Σ_x max(0, w · p(x) − q(x)) over p's kept tokens (outside them the term is 0). Both sparse, kept lists sorted by token id.
+inline double block_residual_mass(const Dist& p, const Dist& q, double w) {
+  double s = 0;
+  size_t j = 0;
+  for (const auto& kv : p.kept) {
+    while (j < q.kept.size() && q.kept[j].first < kv.first) ++j;
+    const double qt = (j < q.kept.size() && q.kept[j].first == kv.first) ? q.kept[j].second / q.total : 0.0;
+    s += std::max(0.0, w * (kv.second / p.total) - qt);
+  }
+  return s;
+}
+
+// The number of drafts kept, τ in [0, k], and its weight w_τ. p[i] / q[i]: the target / draft distribution of draft x[i]; all block_ok.
+//   Draws exactly k uniforms.
+inline int block_accept(const Dist* p, const Dist* q, const int32_t* x, int k, std::mt19937_64& rng, double& w_tau) {
+  std::uniform_real_distribution<double> U(0.0, 1.0);
+  int tau = 0;
+  double w = 1.0;
+  w_tau = 1.0;
+  for (int i = 1; i <= k; ++i) {
+    const double px = p[i - 1].prob(x[i - 1]), qx = q[i - 1].prob(x[i - 1]);
+    w = (px > 0 && w > 0) ? (qx > 0 ? std::min(1.0, w * px / qx) : 1.0) : 0.0;
+    const double eta = U(rng);
+    double h = w;
+    if (i < k) {
+      const double s = block_residual_mass(p[i], q[i], w), den = s + 1.0 - w;
+      h = den > 0 ? s / den : 0.0;   // den = 0: w = 1 and p_i = q_i — the next draft keeps w = 1, so a later prefix survives with certainty
+    }
+    if (eta < h) { tau = i; w_tau = w; }
+  }
+  return tau;
+}
+
+// The correction token after block_accept kept τ < k drafts: from norm(max(0, w · p − q)) with p = p[τ], q = q[τ], w = w_τ. An empty residual
+//   (rounding only — block_accept does not stop on one) draws from p.
+inline int32_t block_residual_draw(const Dist& p, const Dist& q, double w, std::mt19937_64& rng) {
+  if (!block_ok(p)) return draw(p, rng);
+  static thread_local std::vector<double> r;
+  r.resize(p.kept.size());
+  double sum = 0;
+  size_t j = 0;
+  for (size_t i = 0; i < p.kept.size(); ++i) {
+    while (j < q.kept.size() && q.kept[j].first < p.kept[i].first) ++j;
+    const double qt = (j < q.kept.size() && q.kept[j].first == p.kept[i].first) ? q.kept[j].second / q.total : 0.0;
+    r[i] = std::max(0.0, w * (p.kept[i].second / p.total) - qt);
+    sum += r[i];
+  }
+  if (!(sum > 0)) return draw(p, rng);
+  std::uniform_real_distribution<double> U(0.0, sum);
+  const double u = U(rng);
+  double cum = 0;
+  for (size_t i = 0; i < p.kept.size(); ++i) { cum += r[i]; if (r[i] > 0 && u <= cum) return p.kept[i].first; }
+  for (size_t i = p.kept.size(); i-- > 0;) if (r[i] > 0) return p.kept[i].first;
+  return draw(p, rng);
+}
+
 }  // namespace spec
 }  // namespace hive

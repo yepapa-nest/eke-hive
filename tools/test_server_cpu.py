@@ -123,6 +123,31 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         for expected in ('thinking_delta','text_delta','input_json_delta','"stop_reason": "tool_use"','"input_tokens": 7','"output_tokens": 5','event: message_stop'):
             self.assertIn(expected,out)
 
+    async def test_anthropic_history_keeps_thinking(self):
+        # an assistant turn's replayed thinking blocks become its reasoning_content (HIVE_ANTHROPIC_KEEP_THINKING, default on)
+        body={'system':'sys','messages':[
+            {'role':'user','content':'q1'},
+            {'role':'assistant','content':[{'type':'thinking','thinking':'plan '},{'type':'thinking','thinking':'more'},
+                                           {'type':'redacted_thinking','data':'x'},{'type':'text','text':'calling'},
+                                           {'type':'tool_use','id':'t1','name':'f','input':{'x':1}}]},
+            {'role':'user','content':[{'type':'tool_result','tool_use_id':'t1','content':'ok'},
+                                      {'type':'thinking','thinking':'not an assistant turn'},{'type':'text','text':'next'}]},
+            {'role':'assistant','content':[{'type':'text','text':'plain'}]}]}
+        msgs,_=s.anthropic_to_openai(body)
+        asst=[m for m in msgs if m['role']=='assistant']
+        self.assertEqual(asst[0].get('reasoning_content'),'plan more')
+        self.assertEqual(asst[0]['content'],'calling')
+        self.assertEqual(asst[0]['tool_calls'][0]['function']['name'],'f')
+        self.assertNotIn('reasoning_content',asst[1])
+        self.assertTrue(all('reasoning_content' not in m for m in msgs if m['role']!='assistant'))
+        keep=s.ANTHROPIC_KEEP_THINKING
+        try:
+            s.ANTHROPIC_KEEP_THINKING=False   # "0": the blocks are dropped as before
+            msgs,_=s.anthropic_to_openai(body)
+            self.assertTrue(all('reasoning_content' not in m for m in msgs))
+        finally:
+            s.ANTHROPIC_KEEP_THINKING=keep
+
     async def test_cached_prefix_usage(self):
         # the daemon's cached_prefix → OpenAI prompt_tokens_details.cached_tokens (capped at the prompt) and the Anthropic split
         class CachedDaemon(Daemon):

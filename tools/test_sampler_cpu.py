@@ -38,6 +38,10 @@ SPEC_MUTANTS = [
     ('dist_cands skips the full fallback', '  if (top_k <= 0 && mass < need) return dist_full(logits, V, temperature, top_p, top_k, min_p);  // mass outside the candidates is needed — full path',
      '  (void)need;'),
     ('dense draw never leaves the candidates', '    if (u < ec || nvalid >= V) {', '    if (true) {'),
+    ('block residual ignores the prefix weight', '    r[i] = std::max(0.0, w * (p.kept[i].second / p.total) - qt);', '    r[i] = std::max(0.0, (p.kept[i].second / p.total) - qt);'),
+    ('block survival ignores the residual mass', '      h = den > 0 ? s / den : 0.0;', '      h = w;'),
+    ('block residual mass ignores the prefix weight', '    s += std::max(0.0, w * (kv.second / p.total) - qt);', '    s += std::max(0.0, (kv.second / p.total) - qt);'),
+    ('block weight never capped at 1', '(qx > 0 ? std::min(1.0, w * px / qx) : 1.0)', '(qx > 0 ? w * px / qx : 1.0)'),
 ]
 
 

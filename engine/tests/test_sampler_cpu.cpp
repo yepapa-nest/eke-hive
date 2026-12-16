@@ -14,6 +14,11 @@
 //       (deterministic) — the mechanism behind 64/64 identical answers in an evaluation sampled at T 0.7, top_p 0.9. With the same logits the serving
 //       settings (T 1.0, top_p 0.95) give varied answers.
 //   (5) request_seed: 0 = a different seed per call (even for back-to-back calls), non-zero seed = that value (reproducible).
+//   (8) Block verification (hive/spec_sample.h block_accept / block_residual_draw — the HIVE_MTP_BLOCK_VERIFY rule of hived.cpp): the emitted
+//       sequence distribution == AR sampling of the target for sampled drafts and for point-mass (copied) drafts; the mean number of drafts
+//       kept is not below the token-wise rule's; a negative control (the prefix weight used as its survival probability) is caught. On fixed
+//       three-token tables, chosen so that a kept prefix carries a weight well below 1, the first two emitted tokens match the exact target
+//       probabilities (this is the test that catches a residual drawn without the prefix weight).
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -424,6 +429,132 @@ static void test_spec_sampled(bool quick) {
   }
 }
 
+// (8) Block verification. draft: 0 = sampled from the perturbed target (draft_logits) · 1 = point mass on the draft model's argmax (a copied
+//   continuation). bad: 0 = the rule · 2 = prefix i survives with probability w_i (residual mass ignored) · 3 = the token-wise rule (the
+//   reference for the kept count). kept/steps: accepted drafts.
+static std::vector<int> spec_generate_block(int L, int k, int draft, float T, float top_p, int top_k, std::mt19937_64& rng, int bad, long* kept, long* steps) {
+  std::vector<int> out;
+  int pending = -1;
+  auto dist_of = [&](const std::vector<float>& l) { return hive::spec::dist_full(l.data(), (int)l.size(), T, top_p, top_k, 0.f); };
+  { auto l = target_logits(out); out.push_back(sample(l, T, top_p, top_k, 0.f, rng)); }
+  while ((int)out.size() < L) {
+    if (pending >= 0) { out.push_back(pending); pending = -1; if ((int)out.size() >= L) break; }
+    std::vector<int> ctx = out;
+    std::vector<int32_t> drafts;
+    std::vector<hive::spec::Dist> q, p;
+    for (int i = 0; i < k; ++i) {
+      const auto dl = draft_logits(ctx);
+      int d;
+      if (draft == 1) { d = (int)(std::max_element(dl.begin(), dl.end()) - dl.begin()); q.push_back(hive::spec::dist_point(d)); }
+      else { q.push_back(dist_of(dl)); d = hive::spec::draw(q.back(), rng); }
+      drafts.push_back(d); ctx.push_back(d);
+    }
+    std::vector<int> pre = out;
+    for (int i = 0; i < k; ++i) { p.push_back(dist_of(target_logits(pre))); pre.push_back(drafts[i]); }
+    for (int i = 0; i < k; ++i) EXPECT(hive::spec::block_ok(p[i]) && hive::spec::block_ok(q[i]), "block test needs sparse distributions");
+    int tau = 0, nxt = -1;
+    double w = 1.0;
+    if (bad == 3) {
+      for (; tau < k; ++tau) if (!hive::spec::accept(p[tau], q[tau], drafts[tau], rng)) { nxt = hive::spec::residual_draw(p[tau], q[tau], rng); break; }
+    } else if (bad == 2) {
+      std::uniform_real_distribution<double> U(0.0, 1.0);
+      double wi = 1.0;
+      for (int i = 1; i <= k; ++i) {
+        const double px = p[i - 1].prob(drafts[i - 1]), qx = q[i - 1].prob(drafts[i - 1]);
+        wi = (px > 0 && wi > 0) ? (qx > 0 ? std::min(1.0, wi * px / qx) : 1.0) : 0.0;
+        if (U(rng) < wi) { tau = i; w = wi; }
+      }
+    } else {
+      tau = hive::spec::block_accept(p.data(), q.data(), drafts.data(), k, rng, w);
+    }
+    if (kept) { *kept += tau; ++*steps; }
+    bool cont = true;
+    for (int i = 0; i < tau && cont; ++i) { out.push_back(drafts[i]); cont = (int)out.size() < L; }
+    if (cont && nxt < 0) {
+      std::vector<int> c2 = out;
+      if (tau == k) nxt = hive::spec::draw(dist_of(target_logits(c2)), rng);
+      else nxt = hive::spec::block_residual_draw(p[tau], q[tau], w, rng);
+    }
+    pending = cont ? nxt : -1;
+  }
+  out.resize(L);
+  return out;
+}
+static void test_spec_block(bool quick) {
+  const int L = 4, Lc = 3;   // Lc: the negative controls on a shorter sequence (fewer outcomes — a lower noise floor for the smaller of the two errors)
+  const long N = quick ? 120000 : 400000;
+  struct Case { int k, draft; float T, top_p; int top_k; };
+  const Case cases[] = {{3, 0, 1.0f, 0.95f, 0}, {4, 0, 1.0f, 1.0f, 5}, {2, 0, 0.7f, 0.9f, 0}, {3, 1, 1.0f, 0.95f, 0}, {4, 1, 1.0f, 1.0f, 5}};
+  for (const auto& cs : cases) {
+    if (quick && cs.k == 2) continue;
+    std::mt19937_64 r1(111), r2(222), r3(333), r4(444), r5(555), r6(666);
+    std::map<std::vector<int>, long> blk, ar, ar2, bad2, ar_q, ar_q2;
+    long kb = 0, sb = 0, kt = 0, st = 0;
+    auto ar_gen = [&](std::mt19937_64& g, int len) {
+      std::vector<int> out;
+      while ((int)out.size() < len) { auto l = target_logits(out); out.push_back(sample(l, cs.T, cs.top_p, cs.top_k, 0.f, g)); }
+      return out;
+    };
+    std::mt19937_64 r7(777), r8(888);
+    for (long i = 0; i < N; ++i) {
+      ++blk[spec_generate_block(L, cs.k, cs.draft, cs.T, cs.top_p, cs.top_k, r1, 0, &kb, &sb)];
+      ++ar[ar_gen(r2, L)];
+      ++ar2[ar_gen(r3, L)];
+      ++bad2[spec_generate_block(Lc, cs.k, cs.draft, cs.T, cs.top_p, cs.top_k, r5, 2, nullptr, nullptr)];
+      ++ar_q[ar_gen(r7, Lc)];
+      ++ar_q2[ar_gen(r8, Lc)];
+      if (i < N / 4) spec_generate_block(L, cs.k, cs.draft, cs.T, cs.top_p, cs.top_k, r6, 3, &kt, &st);
+    }
+    const double noise = seq_tv(ar, ar2, N), d = seq_tv(blk, ar, N);
+    const double noise_q = seq_tv(ar_q2, ar_q, N), d2 = seq_tv(bad2, ar_q, N);
+    const double mb = (double)kb / std::max(1L, sb), mt = (double)kt / std::max(1L, st);
+    EXPECT(d < 1.5 * noise + 0.003, "block verification k %d draft %d T %.1f top_p %.2f top_k %d: TV(block, AR) %.4f vs noise %.4f", cs.k, cs.draft, cs.T, cs.top_p, cs.top_k, d, noise);
+    EXPECT(d2 > 3 * noise_q, "negative control (prefix weight as survival probability) not detected (k %d draft %d): TV %.4f vs noise %.4f", cs.k, cs.draft, d2, noise_q);
+    EXPECT(mb > mt - 0.01, "block verification keeps fewer drafts than the token-wise rule (k %d draft %d): %.4f vs %.4f", cs.k, cs.draft, mb, mt);
+    printf("  block verify k %d %-7s T %.1f top_p %.2f top_k %d: TV(block,AR) %.4f · AR noise %.4f · wrong survival TV %.4f (noise %.4f) · kept/step %.3f vs token-wise %.3f\n",
+           cs.k, cs.draft == 0 ? "sampled" : "point", cs.T, cs.top_p, cs.top_k, d, noise, d2, noise_q, mb, mt);
+  }
+}
+// (8) on fixed tables: V = 3, k = 2. q over-proposes token 0 (p0 0.2 against q0 0.6), so a chain starting with it carries w_1 = 1/3 and its
+//   residual max(0, w_1 · p1 − q1) differs from max(0, p1 − q1); after token 2 the two models agree (the "p = q" branch of block_accept).
+static hive::spec::Dist table_dist(const std::vector<double>& pr) {
+  hive::spec::Dist d;
+  double best = -1;
+  for (int t = 0; t < (int)pr.size(); ++t) if (pr[t] > 0) { d.kept.push_back({t, (float)pr[t]}); d.total += (float)pr[t]; if (pr[t] > best) { best = pr[t]; d.argmax = t; } }
+  return d;
+}
+static void test_spec_block_exact(bool quick) {
+  const std::vector<double> p0 = {0.2, 0.5, 0.3}, q0 = {0.6, 0.3, 0.1};
+  const std::vector<std::vector<double>> p1 = {{0.5, 0.5, 0.0}, {0.1, 0.6, 0.3}, {0.3, 0.3, 0.4}}, q1 = {{0.2, 0.0, 0.8}, {0.4, 0.4, 0.2}, {0.3, 0.3, 0.4}};
+  const long N = quick ? 200000 : 600000;
+  std::mt19937_64 rng(4242);
+  const hive::spec::Dist P0 = table_dist(p0), Q0 = table_dist(q0);
+  std::vector<hive::spec::Dist> P1, Q1;
+  for (int t = 0; t < 3; ++t) { P1.push_back(table_dist(p1[t])); Q1.push_back(table_dist(q1[t])); }
+  double cnt[3][3] = {};
+  long kept = 0;
+  for (long i = 0; i < N; ++i) {
+    int32_t x[2];
+    x[0] = hive::spec::draw(Q0, rng);
+    x[1] = hive::spec::draw(Q1[x[0]], rng);
+    const hive::spec::Dist p[2] = {P0, P1[x[0]]}, q[2] = {Q0, Q1[x[0]]};
+    double w = 1.0;
+    const int tau = hive::spec::block_accept(p, q, x, 2, rng, w);
+    kept += tau;
+    int a, b;
+    if (tau == 2) { a = x[0]; b = x[1]; }
+    else if (tau == 1) { a = x[0]; b = hive::spec::block_residual_draw(p[1], q[1], w, rng); }
+    else { a = hive::spec::block_residual_draw(p[0], q[0], w, rng); b = hive::spec::draw(P1[a], rng); }   // the next step starts from the target's own state
+    cnt[a][b] += 1;
+  }
+  double tv = 0;
+  for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) tv += std::fabs(cnt[a][b] / N - p0[a] * p1[a][b]);
+  tv /= 2;
+  const double tol = 4.0 / std::sqrt((double)N);
+  EXPECT(tv < tol, "block verification on fixed tables: TV(emitted pair, target) %.5f (tolerance %.5f)", tv, tol);
+  printf("  block verify fixed tables (V 3, k 2): TV(emitted pair, target) %.5f (tolerance %.5f) · kept/step %.3f\n", tv, tol, (double)kept / N);
+}
+
 // Candidate ordering affects which token a fixed uniform draw selects. Exercise
 // ties inside the prefix and across its boundary, including both fast-path limits.
 static void test_candidate_prefix() {
@@ -477,6 +608,8 @@ int main(int argc, char** argv) {
   if (spec) {
     test_spec_dist(true);
     test_spec_sampled(true);
+    test_spec_block(true);
+    test_spec_block_exact(true);
     if (fails) { fprintf(stderr, "sampler CPU (spec): %d failures\n", fails); return 1; }
     printf("sampler CPU (spec): ok\n");
     return 0;
@@ -485,7 +618,7 @@ int main(int argc, char** argv) {
   test_candidates_without_logits();
   test_sample_paths();
   if (!quick) test_speculative();
-  if (!quick) { test_spec_dist(false); test_spec_sampled(false); }
+  if (!quick) { test_spec_dist(false); test_spec_sampled(false); test_spec_block(false); test_spec_block_exact(false); }
   test_peaked_truncation();
   test_seed();
   if (fails) { fprintf(stderr, "sampler CPU: %d failures\n", fails); return 1; }
