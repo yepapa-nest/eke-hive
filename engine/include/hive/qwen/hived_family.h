@@ -281,8 +281,8 @@ class Runtime {
   void apply_penalties_dev(int rows);
   // asynchronous checkpoint copies: a job copies host segments from device sources (immutable KV rows, or a device snapshot of the
   //   per-step state) on its own stream and thread
-  struct CkptJob { std::vector<std::tuple<uint8_t*, const uint8_t*, size_t>> parts; int slot = -1; cudaEvent_t ready = nullptr;
-                   std::shared_ptr<CkptFence> seq_fence, img_fence;
+  struct CkptJob { std::vector<std::tuple<uint8_t*, const uint8_t*, size_t>> parts; size_t slot_parts = 0; int slot = -1; cudaEvent_t ready = nullptr;
+                   std::shared_ptr<CkptFence> seq_fence, img_fence, dep_fence;
                    std::vector<std::shared_ptr<uint8_t>> keep; };   // references to the destination pieces until the copy is done
   mutable std::mutex ckpt_mu_;
   mutable std::condition_variable ckpt_cv_;

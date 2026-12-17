@@ -77,6 +77,7 @@
 #include "hive/presence.h"
 #include "hive/token_mask.h"
 #include "hive/json_mask.h"
+#include "hive/loop_guard.h"
 #include "hive/suffix_draft.h"
 #include "hive/tool_mask.h"
 #include "hive/vram_limit.h"
@@ -366,6 +367,14 @@ std::atomic<int> g_suffix_adaptive_override{-1};
 bool suffix_adaptive_on() {
   static const bool env = [] { const char* v = getenv("HIVE_SUFFIX_ADAPTIVE"); return !(v && strcmp(v, "0") == 0); }();
   const int ov = g_suffix_adaptive_override.load(std::memory_order_relaxed);
+  return ov < 0 ? env : ov > 0;
+}
+// {"op":"set","loop_guard":0|1|-1}: HIVE_LOOP_GUARD (env_on, default off) — escape unbroken exact periodic repetition loops
+//   (period 1..32 across 512 generated tokens): force </think> once inside a thinking span, or stop outside thinking (hive/loop_guard.h).
+std::atomic<int> g_loop_guard_override{-1};
+bool loop_guard_on() {
+  static const bool env = env_on("HIVE_LOOP_GUARD");
+  const int ov = g_loop_guard_override.load(std::memory_order_relaxed);
   return ov < 0 ? env : ov > 0;
 }
 int g_stop_pipe_w = -1;
@@ -1856,6 +1865,11 @@ int main(int argc, char** argv) {
           g_suffix_adaptive_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
         }
         out["suffix_adaptive"] = g_suffix_adaptive_override.load();
+        if (j.contains("loop_guard") && j["loop_guard"].is_number()) {
+          const double v = j["loop_guard"].get<double>();
+          g_loop_guard_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["loop_guard"] = g_loop_guard_override.load();
         send_json(fd, out);
         finish_socket(fd); incoming.erase(fd);
         continue;
@@ -2062,6 +2076,7 @@ int main(int argc, char** argv) {
     bool think_count = false;   // no cap, but the server named the thinking span (think_end_id): think_n is counted and reported (done.think_tokens)
     int sfx_steps = 0, sfx_drafted = 0, sfx_accepted = 0;   // verify steps whose drafts were a copied continuation (hive/suffix_draft.h)
     hive::suffix::AdaptiveState sfx_adapt;                 // per-request suffix acceptance EMA and miss backoff
+    hive::loopguard::State lguard;                         // HIVE_LOOP_GUARD: exact periodic repetition loop detector
     int prio = 0;            // the request's "priority" (lower runs first, default 0) — decode_step steps only the best priority present
     long held_steps = 0;     // decode steps this request sat out for a better-priority request
     int32_t think_end = -1, think_start = -1;
@@ -2187,6 +2202,18 @@ int main(int argc, char** argv) {
       done["think_tokens"] = A.think_n;   // an uncapped thinking request: the count only
     }
     if (A.sfx_steps > 0) done["suffix_draft"] = {{"steps", A.sfx_steps}, {"drafted", A.sfx_drafted}, {"accepted", A.sfx_accepted}};
+    if (A.lguard.triggered()) {
+      json lg = json::object();
+      if (A.lguard.think_escaped_period > 0) {
+        lg["think_escaped_period"] = A.lguard.think_escaped_period;
+        lg["think_escaped_at"] = A.lguard.think_escaped_at;
+      }
+      if (A.lguard.stop_period > 0) {
+        lg["stop_period"] = A.lguard.stop_period;
+        lg["stop_at"] = A.lguard.stop_at;
+      }
+      done["loop_guard"] = std::move(lg);
+    }
     // A long output's last tokens, without their content: how many distinct tokens the last 512 hold and the smallest period (<= 128) the
     //   last 256 repeat with (0 = none). Separates a repeating loop (few distinct tokens, a period) from a long answer in the request log.
     if (A.S && A.n >= 2048) {
@@ -2961,13 +2988,19 @@ int main(int argc, char** argv) {
     //   service: a 425K session image (~400 MB) loaded and then replaced by a snapshot 2 tokens deeper, 364 ms). A pending load is completed on
     //   every path out of setup (early returns, exceptions), so the session's tokens and its sequence never disagree.
     struct DeferredLoad {
-      std::function<void(const SeqImage&)> load; Seq* seq = nullptr;
+      std::function<void(const SeqImage&)> load;
+      std::function<void()> do_reset;
+      Seq* seq = nullptr;
       std::shared_ptr<SeqImage> img;
-      void flush() { if (auto i = std::move(img)) load(*i); }
+      bool reset = false;
+      void flush() {
+        if (auto i = std::move(img)) { reset = false; load(*i); }
+        else if (reset) { reset = false; do_reset(); }
+      }
       ~DeferredLoad() { try { flush(); } catch (...) { if (seq) seq->broken = true; } }  // broken: the next request cannot take the half-restored state as live
-    } deferred{timed_load, S->seq.get(), nullptr};
+    } deferred{timed_load, [&] { rt.reset_seq(*S->seq); }, S->seq.get(), nullptr, false};
     if (pick == 0 || pick == 2 || pick == 3) {
-      if (pick == 0) { rt.reset_seq(*S->seq); S->img_sig.clear(); }
+      if (pick == 0) { deferred.reset = true; S->img_sig.clear(); }
       else {
         const auto& img = pick == 2 ? S->ckpt : S->live;
         if (archived_rw) timed_load(*img);  // a rewinding family cuts the loaded state back right away (its result decides common below)
@@ -3038,7 +3071,7 @@ int main(int argc, char** argv) {
           for (const auto& o : S->img_sig) if (o.start == r.start && o.end == r.end && o.hash == r.hash) { found = true; break; }
           if (!found) sig_ok = false;
         }
-        if ((!image_ckpt && span_after) || !sig_ok) { deferred.img.reset(); rt.reset_seq(*S->seq); S->tokens.clear(); S->img_sig.clear(); common = 0; pick = 0; }
+        if ((!image_ckpt && span_after) || !sig_ok) { deferred.img.reset(); deferred.reset = false; rt.reset_seq(*S->seq); S->tokens.clear(); S->img_sig.clear(); common = 0; pick = 0; }
       }
     }
     // prefill (chunks) — A->t0 was taken before the restores above
@@ -3143,6 +3176,7 @@ int main(int argc, char** argv) {
       }
       if (best) {
         deferred.img.reset();  // the deeper shared snapshot replaces the session's own state — one load instead of two
+        deferred.reset = false;  // preserve live GPU KV lineage until load_image inspects it (HIVE_QWEN_LOAD_INPLACE)
         timed_load(*best->image);
         // the restored rows are exact: this request's later boundary snapshots and its prompt checkpoint share them (HIVE_CKPT_DELTA) instead of
         //   copying the whole prompt again (measured 2026-10-15 GLM 145K: 2.8 GB per checkpoint after a shared-prefix restore, 147 MB with a base)
@@ -3851,6 +3885,16 @@ int main(int argc, char** argv) {
     const bool stop = std::find(A.stop_ids.begin(), A.stop_ids.end(), tok) != A.stop_ids.end();
     if (!send_json(A.r.fd, {{"id", tok}})) { A.client_ok = false; return false; }
     if (stop) { A.finish = "stop"; return false; }
+    if (loop_guard_on()) {
+      const int lg_act = A.lguard.feed(tok, A.n, A.in_think, A.think_end >= 0);
+      if (lg_act == 1) {
+        fprintf(stderr, "[hived] %s: repetition loop (period=%d, n=%d) inside thinking — forcing </think>\n", A.sid.c_str(), A.lguard.think_escaped_period, A.n);
+      } else if (lg_act == 2) {
+        fprintf(stderr, "[hived] %s: repetition loop (period=%d, n=%d) — stopping\n", A.sid.c_str(), A.lguard.stop_period, A.n);
+        A.finish = "length";
+        return false;
+      }
+    }
     return A.n < A.max_tokens;
   };
   // HIVE_PROFILE=N: host time of decode steps, one [step-host <kind>] line per N steps of a kind (tools/hive_monitor.py). Kinds: spec (one
@@ -3915,6 +3959,9 @@ int main(int argc, char** argv) {
                 //   </think> itself in the middle of the phrase, that closes the span.
         tok = A->think_exit_pos < A->think_exit.size() ? A->think_exit[A->think_exit_pos++] : A->think_end;
         ++A->think_forced;
+      } else if (A->lguard.force_think_end && A->in_think && A->think_end >= 0) {
+        tok = A->think_end;
+        A->lguard.force_think_end = false;
       }
       if (!emit(*A, tok)) continue;
       stepping.push_back(A.get());
@@ -4083,6 +4130,7 @@ int main(int argc, char** argv) {
         }
       }
       if (A.think_cap > 0 && A.in_think) k = std::min(k, std::max(0, A.think_cap - A.think_n));  // thinking cap: accepted drafts must not exceed the cap (the next token is forced above)
+      if (A.lguard.force_think_end && A.in_think) k = 0;  // loop guard: force </think> on the very next token without speculating past it
       if (k == 0) {  // no expected gain -> regular decode (batch path), rest 8 steps
         if (mtp_gate2) A.g2.on_decline(tv - td, !gate2.can_profit(A.temperature > 0.f, mtp_max)); else A.mtp_skip = 8;
         if (trace_mtp && mtp_gate2) fprintf(stderr, "[mtp] pos %lld draft %.1f ms · gate2 no draft (conf0 %.2f · T1 %.1f T2 %.1f T6 %.1f ms · skip %d)\n", (long long)seq.pos, tv - td,
@@ -4353,8 +4401,10 @@ int main(int argc, char** argv) {
         nd[s] = (int)std::min(bdr[s].size(), bcf[s].size());
         rem[s] = stepping[s]->max_tokens - stepping[s]->n;
       }
-      for (int s = 0; s < S; ++s)  // thinking cap: per-request draft cap (accepted drafts must not exceed the cap — the next token is forced above)
+      for (int s = 0; s < S; ++s) {  // thinking cap & loop guard: per-request draft cap
         if (stepping[s]->think_cap > 0 && stepping[s]->in_think) rem[s] = std::min(rem[s], std::max(0, stepping[s]->think_cap - stepping[s]->think_n));
+        if (stepping[s]->lguard.force_think_end && stepping[s]->in_think) rem[s] = 0;
+      }
       mtpg::BatchChoice ch = mtpg::choose_batch(gate_b, S, smp, cfp, nd, mtp_max, mtp_conf, rem, rt.mtp_batch_rows());
       // HIVE_MTP_BATCH_FULL (measurement, default off): verify every draft the chain made (up to --mtp-max, the request's remaining budget and
       //   the confidence threshold) instead of the gate's choice — the C8 profile 2026-10-31 (31.7 of 40 rows per step, 2.1 accepted per

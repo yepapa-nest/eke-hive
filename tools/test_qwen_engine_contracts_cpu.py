@@ -145,6 +145,33 @@ def scratch_vmm_and_batch_sd():
         'mtp_draft_batch_sampled: graph key must not hold a sequence pointer'
 
 
+def qwen_ckpt_inplace_and_chain():
+    rt_src = (ROOT / 'engine/src/qwen/qwen_runtime.cpp').read_text()
+    hv_src = (ROOT / 'engine/src/hived.cpp').read_text()
+    # HIVE_QWEN_LOAD_INPLACE: load_image must require same generation, !broken, matching prefix, and mapped_ok before skipping KV H2D
+    ld = fn(rt_src, 'void Runtime::load_image(')
+    assert 'HIVE_QWEN_LOAD_INPLACE' in ld and '!s.broken && s.generation != 0 && s.generation == img.generation' in ld, \
+        'load_image: in-place KV reuse must guard on !broken and exact generation match'
+    assert 'keep_mtp = (size_t)std::min<int64_t>({(int64_t)keep_pos, s.mtp_written, img.mtp_written})' in ld, \
+        'load_image: MTP KV reuse must be bounded by min(keep_pos, s.mtp_written, img.mtp_written)'
+    assert 's.ckpt_fence->wait();' in ld and ld.index('s.ckpt_fence->wait();') < ld.index('stage_h2d_begin();'), \
+        'load_image: must wait on s.ckpt_fence before overwriting mutable states or suffix rows'
+    # HIVE_QWEN_CKPT_CHAIN: save_image chains base->fence onto worker dep_fence and orders per-step slot parts first
+    sv = fn(rt_src, 'void Runtime::save_image(')
+    wk = fn(rt_src, 'void Runtime::ckpt_worker(')
+    assert 'HIVE_QWEN_CKPT_CHAIN' in sv and 'job->dep_fence = base ? base->fence : nullptr;' in sv, \
+        'save_image: must chain base->fence onto worker dep_fence when HIVE_QWEN_CKPT_CHAIN is on'
+    assert 'if (job->dep_fence) job->dep_fence->wait();' in wk and wk.index('job->dep_fence->wait()') < wk.index('job->img_fence->done()'), \
+        'ckpt_worker: must wait dep_fence before signaling img_fence'
+    assert 'if (n_slot > 0 && n_slot < job->parts.size())' in wk and wk.index('drain(0); drain(1);') < wk.index('slot_released = true;'), \
+        'ckpt_worker: must drain staging before early-releasing ckpt_busy_[slot]'
+    # hived.cpp DeferredLoad must defer reset_seq on pick == 0 until after shared_snaps lookup
+    assert 'if (pick == 0) { deferred.reset = true; S->img_sig.clear(); }' in hv_src, \
+        'hived.cpp: pick == 0 must defer reset_seq until after shared_snaps lookup'
+    assert 'deferred.reset = false;' in hv_src, \
+        'hived.cpp: taking a shared-prefix snapshot must clear deferred.reset before load_image'
+
+
 def main():
     n = yield_state()
     qsa_cap()
@@ -152,6 +179,7 @@ def main():
     ple_sync()
     kv_reserve_retry()
     scratch_vmm_and_batch_sd()
+    qwen_ckpt_inplace_and_chain()
     print('Qwen engine text contracts passed (%d per-forward members saved across a layer yield)' % n)
 
 

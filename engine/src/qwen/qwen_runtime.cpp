@@ -519,20 +519,41 @@ void Runtime::ckpt_worker() const {
     size_t c = 0;   // global chunk counter over all parts: staging buffer c & 1
     std::vector<std::pair<uint8_t*, size_t>> pend(2);
     auto drain = [&](int b) { if (pend[b].first) { CUDA_CHECK(cudaEventSynchronize(cstage_ev_[b])); par_memcpy(pend[b].first, cstage_[b], pend[b].second); pend[b] = {}; } };
-    for (auto& [dst, src, n] : job->parts)
-      for (size_t off = 0; off < n; off += kChunk, ++c) {
-        const int b = (int)(c & 1);
-        drain(b);   // the buffer's previous chunk is copied out before it is refilled
-        const size_t len = std::min(kChunk, n - off);
-        CUDA_CHECK(cudaMemcpyAsync(cstage_[b], src + off, len, cudaMemcpyDeviceToHost, ckpt_st_));
-        CUDA_CHECK(cudaEventRecord(cstage_ev_[b], ckpt_st_));
-        pend[b] = {dst + off, len};
-        drain(b ^ 1);
+    auto run_range = [&](size_t from, size_t to) {
+      for (size_t idx = from; idx < to; ++idx) {
+        auto& [dst, src, n] = job->parts[idx];
+        for (size_t off = 0; off < n; off += kChunk, ++c) {
+          const int b = (int)(c & 1);
+          drain(b);   // the buffer's previous chunk is copied out before it is refilled
+          const size_t len = std::min(kChunk, n - off);
+          CUDA_CHECK(cudaMemcpyAsync(cstage_[b], src + off, len, cudaMemcpyDeviceToHost, ckpt_st_));
+          CUDA_CHECK(cudaEventRecord(cstage_ev_[b], ckpt_st_));
+          pend[b] = {dst + off, len};
+          drain(b ^ 1);
+        }
       }
+    };
+    const size_t n_slot = std::min(job->slot_parts, job->parts.size());
+    bool slot_released = false;
+    if (n_slot > 0 && n_slot < job->parts.size()) {
+      // Copy device-snapshot (per-step) parts first, drain staging, and release the scratch slot immediately
+      // so subsequent multi-chunk snapshots do not block while large immutable KV segments finish D2H.
+      run_range(0, n_slot);
+      drain(0); drain(1);
+      { std::lock_guard<std::mutex> lk(ckpt_mu_); ckpt_busy_[job->slot] = false; }
+      ckpt_cv_.notify_all();
+      slot_released = true;
+      run_range(n_slot, job->parts.size());
+    } else {
+      run_range(0, job->parts.size());
+    }
     drain(0); drain(1);
     CUDA_CHECK(cudaEventDestroy(job->ready));
-    { std::lock_guard<std::mutex> lk(ckpt_mu_); ckpt_busy_[job->slot] = false; }
-    ckpt_cv_.notify_all();
+    if (!slot_released) {
+      { std::lock_guard<std::mutex> lk(ckpt_mu_); ckpt_busy_[job->slot] = false; }
+      ckpt_cv_.notify_all();
+    }
+    if (job->dep_fence) job->dep_fence->wait();
     job->img_fence->done();
     job->seq_fence->done();
   }
@@ -561,12 +582,16 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   if (!delta || !base || base == &img || base->generation != s.generation || base->pos > s.pos || base->bufs.size() != n_bufs ||
       fp8_image(*base) != s.kv_fp8 || base->tokens.size() > s.tokens.size() ||
       !std::equal(base->tokens.begin(), base->tokens.end(), s.tokens.begin())) base = nullptr;
-  if (base && base->fence) base->fence->wait();   // its segments are shared below: their copies must be complete
   // HIVE_QWEN_CKPT_ASYNC (default on): the host copy runs on a worker thread and stream — the per-step state (conv, recurrent, PLE, last
   //   hidden) is first snapshotted on the device (~120 MB, ~0.1 ms); the KV rows below pos are never rewritten while the copy runs (reset_seq,
   //   load_image and ~Seq wait for it). A 64K prompt-end checkpoint (2.1 GB) cost the decode 1.3 s synchronous (pageable) / 0.27 s staged.
   static const bool async = !(getenv("HIVE_QWEN_CKPT_ASYNC") && strcmp(getenv("HIVE_QWEN_CKPT_ASYNC"), "0") == 0);
+  // HIVE_QWEN_CKPT_CHAIN (default on): defer base->fence wait onto the async worker thread and copy per-step scratch parts first so the
+  //   scratch slot frees immediately without stalling the engine thread between multi-chunk prefill snapshots.
+  static const bool chain = !(getenv("HIVE_QWEN_CKPT_CHAIN") && strcmp(getenv("HIVE_QWEN_CKPT_CHAIN"), "0") == 0);
+  if ((!async || !chain) && base && base->fence) base->fence->wait();   // its segments are shared below: their copies must be complete
   std::shared_ptr<CkptJob> job;
+  std::vector<std::tuple<uint8_t*, const uint8_t*, size_t>> slot_parts_q, dev_parts_q;
   size_t mut_bytes = 0, kv_all = 0;
   bool snap_all = false;
   if (async) {
@@ -618,8 +643,10 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
       std::shared_ptr<uint8_t> q = hive::reaped_bytes(bytes - prefix);   // freed off the engine thread (hive/image_reaper.h)
       if (job) {
         const uint8_t* src = static_cast<const uint8_t*>(p) + prefix;
-        if (per_step || snap_all) src = snap(src, bytes - prefix);
-        job->parts.emplace_back(q.get(), src, bytes - prefix);
+        const bool use_slot = per_step || snap_all;
+        if (use_slot) src = snap(src, bytes - prefix);
+        if (chain) (use_slot ? slot_parts_q : dev_parts_q).emplace_back(q.get(), src, bytes - prefix);
+        else job->parts.emplace_back(q.get(), src, bytes - prefix);
         job->keep.push_back(q);   // the piece outlives the copy even if the image is dropped first (reaper safety rule)
       } else {
         stage_d2h(q.get(), static_cast<const uint8_t*>(p) + prefix, bytes - prefix);
@@ -663,6 +690,14 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   }
   if (s.tail) { out.tail = s.tail->save_bytes(); for (const auto& t : out.tail) { copied += t.size(); total += t.size(); } }
   if (job) {
+    if (chain) {
+      job->slot_parts = slot_parts_q.size();
+      job->parts = std::move(slot_parts_q);
+      job->parts.insert(job->parts.end(), dev_parts_q.begin(), dev_parts_q.end());
+      job->dep_fence = base ? base->fence : nullptr;
+    } else {
+      job->slot_parts = job->parts.size();
+    }
     CUDA_CHECK(cudaEventCreateWithFlags(&job->ready, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventRecord(job->ready, eng_->stream()));   // after the snapshots and every earlier write of the KV rows
     job->seq_fence = snap_all ? std::make_shared<CkptFence>() : s.ckpt_fence;   // snap_all: the job reads only the device snapshot
@@ -680,29 +715,66 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
 }
 
 void Runtime::load_image(Seq& s, const SeqImage& img) const {
-  struct T { double t0; ~T() { if (trace_host()) fprintf(stderr, "[qwen-host] load_image %.2f ms\n", hive::mono_ms() - t0); } } tr{hive::mono_ms()};
+  const double t0 = hive::mono_ms();
+  struct T { double t0; ~T() { if (trace_host()) fprintf(stderr, "[qwen-host] load_image %.2f ms\n", hive::mono_ms() - t0); } } tr{t0};
   if (fp8_image(img) != s.kv_fp8) throw std::runtime_error("qwen image KV format mismatch (HIVE_QWEN_KV_FP8)");
   HIVE_CHECK(img.pos <= s.cap, "qwen image longer than the sequence capacity");
   if (img.fence) img.fence->wait();   // its copies finished
   s.ckpt_fence->wait();               // no copy still reads this sequence's rows (they are rewritten below)
   eng_->kv_reserve(s, std::min<int64_t>(s.cap, img.pos + QwenEngine::kKvSlack));
+  const QwenConfig& c = model_.qm().cfg();
+  const size_t row_kv = qsa_kv_row_bytes(s.kv_fp8), row_i = (size_t)c.idx_dim * 2, R = (size_t)c.idx_ratio;
+  // HIVE_QWEN_LOAD_INPLACE (default on): when restoring an image from the same sequence lineage (same generation,
+  //   not broken, matching prefix tokens), the append-only GPU KV/RoPE/MTP rows below the common prefix are already
+  //   exact in VRAM and need not be re-uploaded from host memory. Only the mutable per-step states (conv, recurrent,
+  //   PLE, h_last) and any unshared suffix rows are copied H2D.
+  static const bool inplace = !(getenv("HIVE_QWEN_LOAD_INPLACE") && strcmp(getenv("HIVE_QWEN_LOAD_INPLACE"), "0") == 0);
+  size_t keep_pos = 0, keep_mtp = 0;
+  if (inplace && !s.broken && s.generation != 0 && s.generation == img.generation && s.pos > 0 && img.pos > 0 &&
+      s.tokens.size() >= (size_t)s.pos && img.tokens.size() >= (size_t)img.pos) {
+    const size_t lim = (size_t)std::min(s.pos, img.pos);
+    size_t m = 0;
+    while (m < lim && s.tokens[m] == img.tokens[m]) ++m;
+    const bool mapped_ok = s.rope.mapped >= m * 12 &&
+                           (s.attn.empty() || (s.attn[0].k.mapped >= m * row_kv && s.attn[0].ik.mapped >= m * row_i));
+    if (mapped_ok) {
+      keep_pos = m;
+      keep_mtp = (size_t)std::min<int64_t>({(int64_t)keep_pos, s.mtp_written, img.mtp_written});
+    }
+  }
   const size_t n_bufs = img.bufs.size() - (s.kv_fp8 ? 1 : 0);
   stage_h2d_begin();
-  size_t k = 0;
-  auto put = [&](void* p, size_t cap) {
+  size_t k = 0, copied = 0, total = 0;
+  auto put = [&](void* p, size_t cap, size_t skip = 0) {
     HIVE_CHECK(k < n_bufs && img.bufs[k].size() <= cap, "qwen image layout mismatch");
+    const size_t bsz = img.bufs[k].size();
+    skip = std::min(skip, bsz);
     size_t off = 0;
     for (const auto& sg : img.bufs[k].segments) {
-      stage_h2d_push(static_cast<uint8_t*>(p) + off, sg.data.get(), sg.n);
-      off += sg.n;
+      const size_t end = off + sg.n;
+      if (end > skip) {
+        const size_t s_off = skip > off ? skip - off : 0;
+        const size_t n = sg.n - s_off;
+        stage_h2d_push(static_cast<uint8_t*>(p) + off + s_off, sg.data.get() + s_off, n);
+        copied += n;
+      }
+      off = end;
     }
+    total += bsz;
     ++k;
   };
   for (size_t i = 0; i < s.conv.size(); ++i) { put(s.conv[i].p, s.conv[i].n); put(s.state[i].p, s.state[i].n); }
   if (s.ple_state.p) put(s.ple_state.p, s.ple_state.n);
-  put(s.rope.p, s.rope.mapped);
-  for (AttnCache& a : s.attn) { put(a.k.p, a.k.mapped); put(a.v.p, a.v.mapped); put(a.ik.p, a.ik.mapped); put(a.gk.p, a.gk.mapped); }
-  if (s.h_last.p) { put(s.mtp.k.p, s.mtp.k.mapped); put(s.mtp.v.p, s.mtp.v.mapped); put(s.mtp.ik.p, s.mtp.ik.mapped); put(s.mtp.gk.p, s.mtp.gk.mapped); put(s.h_last.p, s.h_last.n); }
+  put(s.rope.p, s.rope.mapped, keep_pos * 12);
+  for (AttnCache& a : s.attn) {
+    put(a.k.p, a.k.mapped, keep_pos * row_kv); put(a.v.p, a.v.mapped, keep_pos * row_kv);
+    put(a.ik.p, a.ik.mapped, keep_pos * row_i); put(a.gk.p, a.gk.mapped, (keep_pos / R) * row_i);
+  }
+  if (s.h_last.p) {
+    put(s.mtp.k.p, s.mtp.k.mapped, keep_mtp * row_kv); put(s.mtp.v.p, s.mtp.v.mapped, keep_mtp * row_kv);
+    put(s.mtp.ik.p, s.mtp.ik.mapped, keep_mtp * row_i); put(s.mtp.gk.p, s.mtp.gk.mapped, (keep_mtp / R) * row_i);
+    put(s.h_last.p, s.h_last.n);
+  }
   if (s.dflash2) {
     for (int l = 0; l < QwenDFlash2Config::layers; ++l) {
       put(s.dflash2->key[l].p, s.dflash2->key[l].mapped);
@@ -717,6 +789,10 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   s.pos = img.pos; s.tokens = img.tokens; s.generation = img.generation; s.broken = false; s.rope_delta = img.rope_delta;
   s.engram_history.clear();
   s.h_last_valid = img.h_last_valid && s.h_last.p; s.mtp_written = img.mtp_written; s.mtp_hidden_valid = eng_->draft_ready(s);
+  static const bool trace = getenv("HIVE_PROFILE") && atoi(getenv("HIVE_PROFILE")) > 0;
+  if (trace)
+    fprintf(stderr, "[qwen-ckpt] load pos %lld keep %zu (mtp %zu) · copied %.1f of %.1f MB · %.1f ms\n", (long long)img.pos, keep_pos, keep_mtp,
+            copied / 1e6, total / 1e6, hive::mono_ms() - t0);
 }
 
 // Every expert fits the cache (the whole card, no budget): the slots are allocated after this runtime (hived sizes them after the session
