@@ -360,6 +360,14 @@ bool suffix_sampled_on() {
   const int ov = g_suffix_sampled_override.load(std::memory_order_relaxed);
   return ov < 0 ? env : ov > 0;
 }
+// {"op":"set","suffix_adaptive":0|1|-1}: HIVE_SUFFIX_ADAPTIVE (default on, "0" = off) — size suffix drafts from the request's own
+//   suffix acceptance rate (D ~= 0) and yield to the neural MTP drafter on repeated misses (hive/suffix_draft.h AdaptiveState).
+std::atomic<int> g_suffix_adaptive_override{-1};
+bool suffix_adaptive_on() {
+  static const bool env = [] { const char* v = getenv("HIVE_SUFFIX_ADAPTIVE"); return !(v && strcmp(v, "0") == 0); }();
+  const int ov = g_suffix_adaptive_override.load(std::memory_order_relaxed);
+  return ov < 0 ? env : ov > 0;
+}
 int g_stop_pipe_w = -1;
 volatile sig_atomic_t g_stop_seen = 0;
 void on_stop_signal(int sig) {
@@ -1843,6 +1851,11 @@ int main(int argc, char** argv) {
           g_suffix_sampled_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
         }
         out["suffix_sampled"] = g_suffix_sampled_override.load();
+        if (j.contains("suffix_adaptive") && j["suffix_adaptive"].is_number()) {
+          const double v = j["suffix_adaptive"].get<double>();
+          g_suffix_adaptive_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["suffix_adaptive"] = g_suffix_adaptive_override.load();
         send_json(fd, out);
         finish_socket(fd); incoming.erase(fd);
         continue;
@@ -2048,6 +2061,7 @@ int main(int argc, char** argv) {
     int think_cap = 0, think_n = 0, think_forced = 0;
     bool think_count = false;   // no cap, but the server named the thinking span (think_end_id): think_n is counted and reported (done.think_tokens)
     int sfx_steps = 0, sfx_drafted = 0, sfx_accepted = 0;   // verify steps whose drafts were a copied continuation (hive/suffix_draft.h)
+    hive::suffix::AdaptiveState sfx_adapt;                 // per-request suffix acceptance EMA and miss backoff
     int prio = 0;            // the request's "priority" (lower runs first, default 0) — decode_step steps only the best priority present
     long held_steps = 0;     // decode steps this request sat out for a better-priority request
     int32_t think_end = -1, think_start = -1;
@@ -3972,7 +3986,8 @@ int main(int argc, char** argv) {
       //   dist_point), verified by the sampled rule below, so the output distribution is unchanged.
       bool suffix_hit = false;
       const bool suffix_sd = want_sd && suffix_sampled_on() && !A.jmask.on;
-      if (hive::suffix::enabled() && (A.temperature <= 0.f || suffix_sd) && !A.pres.active()) {
+      const bool sfx_adapt = suffix_adaptive_on();
+      if (hive::suffix::enabled() && (A.temperature <= 0.f || suffix_sd) && !A.pres.active() && (!sfx_adapt || A.sfx_adapt.should_try())) {
         const int smax = std::min(rt.mtp_block(), mtp_max);
         if (hive::suffix::draft(A.S->tokens, tok, smax, drafts, conf) > 0) {
           suffix_hit = true;
@@ -4049,6 +4064,12 @@ int main(int argc, char** argv) {
       if (fixed_k > 0) {
         k = std::min({fixed_k, (int)drafts.size(), mtp_max, A.max_tokens - A.n});
         g2_e = 1.0; g2_ms = mtp_gate2 ? gate2.vcost(k + 1) : ema_verify_ms[std::min(8, k + 1)];
+      } else if (suffix_hit && sfx_adapt && mtp_gate2) {
+        const int cap = std::min({(int)drafts.size(), mtp_max, A.max_tokens - A.n, 14});
+        double vc[16] = {};
+        for (int j = 1; j <= cap + 1; ++j) vc[j] = gate2.vcost(j);
+        k = A.sfx_adapt.choose_k((int)drafts.size(), std::min(mtp_max, 14), A.max_tokens - A.n, vc, gate2.cost(1), &g2_e, &g2_ms);
+        if (k == 0) A.sfx_adapt.skip = std::max(A.sfx_adapt.skip, 4);
       } else if (mtp_gate2) {
         k = gate2.choose_k(A.temperature > 0.f, conf.data(), (int)std::min(drafts.size(), conf.size()), mtp_max, mtp_conf, A.max_tokens - A.n, &g2_e, &g2_ms, incl_draft);
       } else {
@@ -4187,7 +4208,10 @@ int main(int argc, char** argv) {
         A.pending_tok = cont ? nxt : -1;
         A.logits.clear();
         ++A.mtp_steps; A.mtp_drafted += k; A.mtp_accepted += n_keep - 1;
-        if (suffix_hit) { ++A.sfx_steps; A.sfx_drafted += k; A.sfx_accepted += n_keep - 1; }
+        if (suffix_hit) {
+          ++A.sfx_steps; A.sfx_drafted += k; A.sfx_accepted += n_keep - 1;
+          if (sfx_adapt) A.sfx_adapt.observe(k, n_keep - 1);
+        }
         ++tot_mtp_steps; tot_mtp_drafted += k; tot_mtp_accepted += n_keep - 1; tot_mtp_tokens += n_keep;
         A.ds.n_hit += ds.n_hit; A.ds.n_cpu += ds.n_cpu; A.ds.n_dma_rows += ds.n_dma_rows;
         A.ds.ms_cpu_wait += ds.ms_cpu_wait; A.ds.ms_cpu_span += ds.ms_cpu_span; A.ds.ms_total += ds.ms_total;
@@ -4261,7 +4285,8 @@ int main(int argc, char** argv) {
           Seq& q = *As.S->seq;
           if (!q.mtp_hidden_valid) continue;  // no hidden state -> one row without drafts
           const bool sfx_sd = suffix_sampled_on() && sample_drafts_on() && As.temperature > 0.f && !As.tool.on && !As.jmask.on;   // HIVE_SUFFIX_DRAFT_SAMPLED: point-mass drafts (see the single path)
-          if (hive::suffix::enabled() && (As.temperature <= 0.f || sfx_sd) && !As.pres.active()) {
+          const bool b_sfx_adapt = suffix_adaptive_on();
+          if (hive::suffix::enabled() && (As.temperature <= 0.f || sfx_sd) && !As.pres.active() && (!b_sfx_adapt || As.sfx_adapt.should_try())) {
             if (hive::suffix::draft(As.S->tokens, step_ids[s], std::min(rt.mtp_block(), mtp_max), bdr[s], bcf[s]) > 0) {
               if (sfx_sd) for (int32_t d : bdr[s]) bqd[s].push_back(hive::spec::dist_point(d));
               bsfx[s] = 1;
@@ -4479,7 +4504,10 @@ int main(int argc, char** argv) {
           A.logits.clear();
           if (ch.k[s] > 0) {
             ++A.mtp_steps; A.mtp_drafted += ch.k[s]; A.mtp_accepted += bkeep[s] - 1;
-            if (bsfx[s]) { ++A.sfx_steps; A.sfx_drafted += ch.k[s]; A.sfx_accepted += bkeep[s] - 1; }
+            if (bsfx[s]) {
+              ++A.sfx_steps; A.sfx_drafted += ch.k[s]; A.sfx_accepted += bkeep[s] - 1;
+              if (suffix_adaptive_on()) A.sfx_adapt.observe(ch.k[s], bkeep[s] - 1);
+            }
             ++tot_mtp_steps; tot_mtp_drafted += ch.k[s]; tot_mtp_accepted += bkeep[s] - 1; tot_mtp_tokens += bkeep[s];
           }
           for (int r = brow0[s]; r < brow0[s] + ch.k[s] + 1; ++r) {

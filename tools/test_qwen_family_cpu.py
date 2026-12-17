@@ -299,5 +299,26 @@ finally:
     qwen._bf16_bytes = _orig_bf16
     qwen._VIDEO_CACHE.clear()
 
+# Image uint8->bf16 LUT patchifier matches the float32 reference byte for byte across all 256 pixel values
+try:
+    import io as _io
+    import numpy as _np
+    from PIL import Image as _Image
+    _ramp = _np.arange(256, dtype=_np.uint8)
+    _arr = _np.stack([_np.broadcast_to(_ramp[None, :], (64, 256)),
+                      _np.broadcast_to(_ramp[::-1][None, :], (64, 256)),
+                      _np.broadcast_to(((_ramp * 7) & 255)[None, :], (64, 256))], axis=-1)
+    _buf = _io.BytesIO()
+    _Image.fromarray(_arr, mode="RGB").save(_buf, format="PNG")
+    _png = _buf.getvalue()
+    _lut_bytes, _lgh, _lgw = qwen._image_part_bf16(_png)
+    (_ref_patches, _rgh, _rgw), _ = qwen._image_spans(_png)[0]
+    _u32 = _ref_patches.view(_np.uint32)
+    _ref_bytes = ((_u32 + ((_u32 >> 16) & 1) + 0x7FFF) >> 16).astype(_np.uint16).tobytes()
+    ok((_lgh, _lgw) == (_rgh, _rgw) and _lut_bytes == _ref_bytes,
+       f"image LUT bf16 patchifier byte-exact with float32 reference ({_lgh}x{_lgw}, {len(_lut_bytes)} B)")
+except ImportError:
+    pass
+
 print("ALL OK" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

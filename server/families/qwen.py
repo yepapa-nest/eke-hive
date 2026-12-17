@@ -463,6 +463,44 @@ def patchify(pair) -> tuple[Any, int, int]:
     return x.reshape(gh * gw, c * t * _PATCH * _PATCH), gh, gw
 
 
+_BF16_LUT = None
+
+
+def _bf16_lut():
+    """256-entry uint8 -> bfloat16 (uint16) lookup table for (u8 / 255.0 - 0.5) / 0.5 (round-to-nearest-even, byte-exact with torch.bfloat16)."""
+    global _BF16_LUT
+    if _BF16_LUT is None:
+        import numpy as np
+
+        f = (np.arange(256, dtype=np.float32) / 255.0 - 0.5) / 0.5
+        u32 = f.view(np.uint32)
+        _BF16_LUT = ((u32 + ((u32 >> 16) & 1) + 0x7FFF) >> 16).astype(np.uint16)
+    return _BF16_LUT
+
+
+def _image_part_bf16(data: bytes) -> tuple[bytes, int, int]:
+    """Preprocess one image directly to bf16 patch bytes via uint8 LUT (avoids full-frame float32 normalization and temporal duplication)."""
+    import numpy as np
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+    except UnidentifiedImageError as e:
+        raise ValueError(f"cannot identify image: {len(data)} bytes, starting {data[:16].hex() or '(empty)'}") from e
+    w, h = img.size
+    th, tw = smart_size(h, w, _IMG_MIN_PX, image_max_pixels())
+    if img.size != (tw, th):
+        img = img.resize((tw, th), Image.BICUBIC)
+    gh, gw = th // _PATCH, tw // _PATCH
+    u8 = np.asarray(img, dtype=np.uint8)
+    p1 = u8.reshape(gh // _MERGE, _MERGE, _PATCH, gw // _MERGE, _MERGE, _PATCH, 3).transpose(0, 3, 1, 4, 6, 2, 5)
+    mapped = _bf16_lut()[p1].reshape(gh * gw, 3, _PATCH, _PATCH)
+    out = np.empty((gh * gw, 3, 2, _PATCH, _PATCH), dtype=np.uint16)
+    out[:, :, 0] = mapped
+    out[:, :, 1] = mapped
+    return out.tobytes(), gh, gw
+
+
 def _image_spans(data: bytes):
     import numpy as np
     from PIL import Image, UnidentifiedImageError
@@ -632,8 +670,7 @@ def image_part_bytes(p: dict) -> bytes:
 
 def image_part_patches(data: bytes) -> tuple[bytes, int, int]:
     """(bf16 patch bytes, gh, gw) of one image — the same bytes prepare_inputs sends for it; its span = gh·gw / 4 image pads."""
-    (patches, gh, gw), _ = _image_spans(data)[0]
-    return _bf16_bytes(patches), gh, gw
+    return _image_part_bf16(data)
 
 
 def image_cache_key():
@@ -649,7 +686,7 @@ def prepare_inputs(prompt: str, media: list[dict], tok):
     def _prep_one(p):
         data = _fetch(_part_url(p))
         video = p.get("type") in ("video", "video_url")
-        spans = _video_spans_bf16(data) if video else _image_spans(data)
+        spans = _video_spans_bf16(data) if video else [(_image_part_bf16(data), None)]
         return spans, (vid_id if video else img_id)
 
     if len(media) >= 2:

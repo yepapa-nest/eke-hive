@@ -70,6 +70,34 @@ int main() {
   double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / 100.0;
   assert(hits == 0);
   fprintf(stderr, "[test_suffix_draft_cpu] OK (32K miss latency %.1f us)\n", us);
+
+  // 7. AdaptiveState: high acceptance expands k to full cap; repeated misses trigger backoff to neural MTP
+  {
+    AdaptiveState a;
+    // Realistic verify cost curve (ms): T(1)=5.0, T(2)=5.5, T(3)=6.0, T(4)=6.4, T(5)=6.8, T(6)=7.1, T(7)=7.4, T(8)=7.7
+    const double vc[10] = {0.0, 5.0, 5.5, 6.0, 6.4, 6.8, 7.1, 7.4, 7.7, 8.0};
+    assert(a.should_try());
+    // High acceptance (99% code copy): expands to k=7
+    for (int i = 0; i < 6; ++i) a.observe(7, 7);
+    double e = 0.0, ms = 0.0;
+    int k_hi = a.choose_k(7, 7, 100, vc, 5.0, &e, &ms);
+    assert(k_hi == 7 && e > 6.5);
+    assert(a.skip == 0 && a.should_try());
+    // Repeated misses (0 accepted): drops ema_acc and sets backoff skip > 0
+    a.observe(4, 0);
+    a.observe(4, 0);
+    assert(a.consec_miss == 2 && a.skip >= 8);
+    int skipped = 0;
+    while (!a.should_try()) ++skipped;
+    assert(skipped >= 8);
+    // Low acceptance: chooses a smaller k (or 0) than high acceptance
+    for (int i = 0; i < 6; ++i) a.observe(4, 0);
+    int k_lo = a.choose_k(7, 7, 100, vc, 5.0);
+    assert(k_lo < k_hi);
+    // Hit resets consec_miss
+    a.observe(4, 4);
+    assert(a.consec_miss == 0);
+  }
   return 0;
 }
 '''

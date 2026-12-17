@@ -141,6 +141,259 @@ void bias_gelu(bf16* x, const bf16* bias, int rows, int width, bool tanh_form, c
 
 constexpr int kQTile = 1024;
 
+inline bool vision_fa_enabled() {
+  static const bool on = [] { const char* v = std::getenv("HIVE_QWEN_VISION_FA"); return !(v && std::strcmp(v, "0") == 0); }();
+  return on;
+}
+
+__device__ __forceinline__ uint32_t vit_smem_u32(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void vit_cp_async16(void* dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(vit_smem_u32(dst)), "l"(src));
+}
+__device__ __forceinline__ void vit_cp_async_commit() { asm volatile("cp.async.commit_group;\n"); }
+template <int N>
+__device__ __forceinline__ void vit_cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" : : "n"(N));
+}
+__device__ __forceinline__ void vit_ldmatrix_x4(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(vit_smem_u32(p)));
+}
+__device__ __forceinline__ void vit_ldmatrix_x2(uint32_t (&r)[2], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+               : "=r"(r[0]), "=r"(r[1])
+               : "r"(vit_smem_u32(p)));
+}
+__device__ __forceinline__ void vit_ldmatrix_x4_trans(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(vit_smem_u32(p)));
+}
+__device__ __forceinline__ void vit_mma_bf16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t vit_pack_bf16x2(float a, float b) {
+  const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// Bidirectional BF16 Tensor Core FlashAttention for Qwen ViT (HD=72 padded to 80, M=64, KT=64, 4 warps, 33.8 KB smem).
+// Reads interleaved QKV [N, 3*D] directly and writes ATT [N, D] with zero HBM score materialization.
+__global__ void __launch_bounds__(128, 2)
+qwen_vit_flash_attn_kernel(const bf16* __restrict__ qkv, bf16* __restrict__ att, int N, int heads, float scale_log2e) {
+  constexpr int D_REAL = 72, D_PAD = 80;
+  constexpr int M = 64, KT = 64, NT = 128;
+  constexpr int NQ = KT / 8;       // 8 (8-key tiles per warp)
+  constexpr int NO = D_PAD / 8;    // 10 (even -> paired ldmatrix.x4.trans)
+  constexpr int QS = D_PAD + 8;    // 88 bf16 = 176 B (16B aligned, low bank conflict)
+  constexpr int KS = D_PAD + 8;
+  constexpr int kVecReal = D_REAL / 8;  // 9 x 16B
+  constexpr int kVecPad = D_PAD / 8;    // 10 x 16B
+
+  __shared__ __align__(128) bf16 sQ[M * QS];
+  __shared__ __align__(128) bf16 sK[KT * KS];
+  __shared__ __align__(128) bf16 sV[KT * KS];
+
+  const int r0 = blockIdx.x * M;
+  const int h = blockIdx.y;
+  if (r0 >= N) return;
+
+  const int D = heads * D_REAL;
+  const size_t stride_qkv = (size_t)3 * D;
+  const bf16* Q_base = qkv + (size_t)h * D_REAL;
+  const bf16* K_base = qkv + (size_t)D + (size_t)h * D_REAL;
+  const bf16* V_base = qkv + (size_t)2 * D + (size_t)h * D_REAL;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gq = lane >> 2;
+  const int c = lane & 3;
+  const int rowA = warp * 16 + gq;
+  const int rowB = rowA + 8;
+
+  // Load Q tile [M, 72] -> sQ [M, 80] (pad cols 72..79 zeroed)
+  for (int x = tid; x < M * kVecPad; x += NT) {
+    const int rr = x / kVecPad;
+    const int cv = x % kVecPad;
+    const int row = r0 + rr;
+    bf16* dst = sQ + rr * QS + cv * 8;
+    if (row < N && cv < kVecReal) {
+      vit_cp_async16(dst, Q_base + (size_t)row * stride_qkv + cv * 8);
+    } else {
+      *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+  vit_cp_async_commit();
+
+  const int n_kt = (N + KT - 1) / KT;
+  auto load_kv = [&](int t, bool is_v) {
+    const int j0 = t * KT;
+    const bf16* src_base = is_v ? V_base : K_base;
+    bf16* dst_base = is_v ? sV : sK;
+    for (int x = tid; x < KT * kVecPad; x += NT) {
+      const int kk = x / kVecPad;
+      const int cv = x % kVecPad;
+      const int j = j0 + kk;
+      bf16* dst = dst_base + kk * KS + cv * 8;
+      if (j < N && cv < kVecReal) {
+        vit_cp_async16(dst, src_base + (size_t)j * stride_qkv + cv * 8);
+      } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    vit_cp_async_commit();
+  };
+
+  if (n_kt > 0) load_kv(0, false);
+
+  float mA = -INFINITY, mB = -INFINITY;
+  float lA = 0.f, lB = 0.f;
+  float acc[NO][4];
+#pragma unroll
+  for (int no = 0; no < NO; ++no) acc[no][0] = acc[no][1] = acc[no][2] = acc[no][3] = 0.f;
+
+  const int q_ld_row = warp * 16 + (lane & 15);
+  const int q_ld_col = (lane >> 4) * 8;
+  const int k_ld_row = lane & 7;
+  const int k_ld_col = ((lane >> 3) & 1) * 8;
+  const int v_ld_row = lane & 15;
+  const int v_ld_col = (lane >> 4) * 8;
+
+  for (int t = 0; t < n_kt; ++t) {
+    const int j0 = t * KT;
+    // Wait for K[t] (and Q on t == 0), then overlap V[t] load with Q @ K[t]^T
+    vit_cp_async_wait<0>();
+    __syncthreads();
+    load_kv(t, true);
+
+    float s[NQ][4];
+#pragma unroll
+    for (int nt = 0; nt < NQ; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+
+#pragma unroll
+    for (int d0 = 0; d0 < D_PAD; d0 += 16) {
+      uint32_t qa[4];
+      vit_ldmatrix_x4(qa, sQ + q_ld_row * QS + d0 + q_ld_col);
+#pragma unroll
+      for (int nt = 0; nt < NQ; ++nt) {
+        uint32_t kb[2];
+        vit_ldmatrix_x2(kb, sK + (nt * 8 + k_ld_row) * KS + d0 + k_ld_col);
+        vit_mma_bf16(s[nt], qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+      }
+    }
+
+    const bool full_vis = (j0 + KT <= N);
+    float xA = -INFINITY, xB = -INFINITY;
+#pragma unroll
+    for (int nt = 0; nt < NQ; ++nt) {
+      if (full_vis) {
+        s[nt][0] *= scale_log2e; s[nt][1] *= scale_log2e;
+        s[nt][2] *= scale_log2e; s[nt][3] *= scale_log2e;
+        xA = fmaxf(xA, fmaxf(s[nt][0], s[nt][1]));
+        xB = fmaxf(xB, fmaxf(s[nt][2], s[nt][3]));
+      } else {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int j = j0 + nt * 8 + 2 * c + (e & 1);
+          const float v = (j < N) ? (s[nt][e] * scale_log2e) : -INFINITY;
+          s[nt][e] = v;
+          if (e < 2) xA = fmaxf(xA, v);
+          else xB = fmaxf(xB, v);
+        }
+      }
+    }
+    xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 1));
+    xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 2));
+    xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
+    xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
+
+    const float nA = fmaxf(mA, xA);
+    const float nB = fmaxf(mB, xB);
+    const float scA = (mA == -INFINITY) ? 0.f : exp2f(mA - nA);
+    const float scB = (mB == -INFINITY) ? 0.f : exp2f(mB - nB);
+    mA = nA;
+    mB = nB;
+
+#pragma unroll
+    for (int no = 0; no < NO; ++no) {
+      acc[no][0] *= scA; acc[no][1] *= scA;
+      acc[no][2] *= scB; acc[no][3] *= scB;
+    }
+
+    uint32_t pA_reg[NQ], pB_reg[NQ];
+    float psumA = 0.f, psumB = 0.f;
+#pragma unroll
+    for (int nt = 0; nt < NQ; ++nt) {
+      const float p0 = (s[nt][0] == -INFINITY) ? 0.f : exp2f(s[nt][0] - nA);
+      const float p1 = (s[nt][1] == -INFINITY) ? 0.f : exp2f(s[nt][1] - nA);
+      const float p2 = (s[nt][2] == -INFINITY) ? 0.f : exp2f(s[nt][2] - nB);
+      const float p3 = (s[nt][3] == -INFINITY) ? 0.f : exp2f(s[nt][3] - nB);
+      const uint32_t pkA = vit_pack_bf16x2(p0, p1);
+      const uint32_t pkB = vit_pack_bf16x2(p2, p3);
+      pA_reg[nt] = pkA;
+      pB_reg[nt] = pkB;
+      const __nv_bfloat162 bA = *reinterpret_cast<const __nv_bfloat162*>(&pkA);
+      const __nv_bfloat162 bB = *reinterpret_cast<const __nv_bfloat162*>(&pkB);
+      psumA += __bfloat162float(bA.x) + __bfloat162float(bA.y);
+      psumB += __bfloat162float(bB.x) + __bfloat162float(bB.y);
+    }
+    psumA += __shfl_xor_sync(0xffffffffu, psumA, 1);
+    psumA += __shfl_xor_sync(0xffffffffu, psumA, 2);
+    psumB += __shfl_xor_sync(0xffffffffu, psumB, 1);
+    psumB += __shfl_xor_sync(0xffffffffu, psumB, 2);
+    lA = lA * scA + psumA;
+    lB = lB * scB + psumB;
+
+    // Wait for V[t], then overlap K[t+1] load with P @ V[t]
+    vit_cp_async_wait<0>();
+    __syncthreads();
+    if (t + 1 < n_kt) load_kv(t + 1, false);
+
+#pragma unroll
+    for (int k2 = 0; k2 < NQ; k2 += 2) {
+      const int kk = k2 * 8;
+      const uint32_t pa0 = pA_reg[k2], pa1 = pB_reg[k2], pa2 = pA_reg[k2 + 1], pa3 = pB_reg[k2 + 1];
+#pragma unroll
+      for (int no = 0; no < NO; no += 2) {
+        uint32_t vb[4];
+        vit_ldmatrix_x4_trans(vb, sV + (kk + v_ld_row) * KS + no * 8 + v_ld_col);
+        vit_mma_bf16(acc[no],     pa0, pa1, pa2, pa3, vb[0], vb[1]);
+        vit_mma_bf16(acc[no + 1], pa0, pa1, pa2, pa3, vb[2], vb[3]);
+      }
+    }
+    __syncthreads();
+  }
+
+  const float invA = (lA > 0.f) ? (1.f / lA) : 0.f;
+  const float invB = (lB > 0.f) ? (1.f / lB) : 0.f;
+  if (r0 + rowA < N) {
+    bf16* dstA = att + (size_t)(r0 + rowA) * D + (size_t)h * D_REAL;
+#pragma unroll
+    for (int no = 0; no < NO; ++no) {
+      const int col0 = no * 8 + 2 * c;
+      if (col0 + 1 < D_REAL) {
+        *reinterpret_cast<uint32_t*>(dstA + col0) = vit_pack_bf16x2(acc[no][0] * invA, acc[no][1] * invA);
+      }
+    }
+  }
+  if (r0 + rowB < N) {
+    bf16* dstB = att + (size_t)(r0 + rowB) * D + (size_t)h * D_REAL;
+#pragma unroll
+    for (int no = 0; no < NO; ++no) {
+      const int col0 = no * 8 + 2 * c;
+      if (col0 + 1 < D_REAL) {
+        *reinterpret_cast<uint32_t*>(dstB + col0) = vit_pack_bf16x2(acc[no][2] * invB, acc[no][3] * invB);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 // BF16 tensors are copied. The FP4-Local checkpoint quantizes the linear weights (attention qkv / proj MXFP8, MLP and merger NVFP4 W4A16):
@@ -230,9 +483,10 @@ QwenVision::QwenVision(QwenModel& m) : blas_(nullptr) {
 
 size_t QwenVision::scratch_bytes(int n) {
   const size_t N = (size_t)n, D = 1152, I = 4304, MD = 4 * 1152;
-  // x, xn, att [N,D] · qkv [N,3D] · fc1 [N,I] · one score tile fp32 + bf16 [1024,N] · positions (pos 8 + interp 32 B per row) ·
+  // x, xn, att [N,D] · qkv [N,3D] · fc1 [N,I] · (optional score tile fp32 + bf16 [1024,N] when FA is off) · positions (pos 8 + interp 32 B per row) ·
   //   merger [N/4,4D] · allocator slack
-  return N * D * 2 * 3 + N * 3 * D * 2 + N * I * 2 + (size_t)std::min(kQTile, n) * N * (4 + 2) + N * 40 + (N / 4) * MD * 2 + (64u << 20);
+  const size_t sp_bytes = vision_fa_enabled() ? 0 : (size_t)std::min(kQTile, n) * N * (4 + 2);
+  return N * D * 2 * 3 + N * 3 * D * 2 + N * I * 2 + sp_bytes + N * 40 + (N / 4) * MD * 2 + (64u << 20);
 }
 
 void QwenVision::encode(const bf16* patches, int gh, int gw, bf16* out, cudaStream_t st) {
@@ -250,8 +504,10 @@ void QwenVision::encode(const bf16* patches, int gh, int gw, bf16* out, cudaStre
     next->att.alloc(size_t(N) * D * 2);
     next->qkv.alloc(size_t(N) * 3 * D * 2);
     next->f1.alloc(size_t(N) * inter_ * 2);
-    next->S.alloc(size_t(qt) * N * 4);
-    next->P.alloc(size_t(qt) * N * 2);
+    if (!vision_fa_enabled()) {
+      next->S.alloc(size_t(qt) * N * 4);
+      next->P.alloc(size_t(qt) * N * 2);
+    }
     next->mh.alloc(size_t(NB) * 4 * D * 2);
     if (retain_) {
       next->input.alloc(input_bytes);
@@ -338,21 +594,27 @@ void QwenVision::encode(const bf16* patches, int gh, int gw, bf16* out, cudaStre
     add_bias(X, patch_b_.as<bf16>(), N, D, st);
     add_pos_k<<<N, 256, 0, st>>>(X, pos_.as<bf16>(), cid.as<int32_t>(), cwd.as<float>(), N, D);
     const float scale = 1.f / std::sqrt((float)HD);
+    const float scale_log2e = scale * 1.4426950408889634f;
+    const bool use_fa = vision_fa_enabled();
     for (const Block& B : blocks_) {
       glm::layernorm(X, B.n1w.as<bf16>(), B.n1b.as<bf16>(), eps_, N, D, XN, st);
       blas_.gemm_bf16(XN, B.qkv_w.as<bf16>(), QKV, N, 3 * D, D);
       add_bias(QKV, B.qkv_b.as<bf16>(), N, 3 * D, st);
       qk_rope_k<<<dim3(N, heads_, 2), HD, 0, st>>>(QKV, heads_, posd.as<int32_t>(), inv_freq_.as<float>());
-      for (int h = 0; h < heads_; ++h) {
-        const bf16* Q = QKV + (size_t)h * HD;
-        const bf16* K = QKV + (size_t)D + (size_t)h * HD;
-        const bf16* V = QKV + (size_t)2 * D + (size_t)h * HD;
-        for (int q0 = 0; q0 < N; q0 += qt) {
-          const int rows = std::min(qt, N - q0);
-          blas_.gemm_bf16_f32out_ld(Q + (size_t)q0 * 3 * D, 3 * D, K, 3 * D, S.as<float>(), N, rows, N, HD);
-          if (N <= 4096) softmax_rows_k<16><<<rows, 256, 0, st>>>(S.as<float>(), N, scale, P.as<bf16>());
-          else softmax_rows_k<0><<<rows, 256, 0, st>>>(S.as<float>(), N, scale, P.as<bf16>());
-          blas_.gemm_bf16_nn_ld(P.as<bf16>(), N, V, 3 * D, ATT + (size_t)q0 * D + (size_t)h * HD, D, rows, HD, N);
+      if (use_fa) {
+        qwen_vit_flash_attn_kernel<<<dim3((N + 63) / 64, heads_), 128, 0, st>>>(QKV, ATT, N, heads_, scale_log2e);
+      } else {
+        for (int h = 0; h < heads_; ++h) {
+          const bf16* Q = QKV + (size_t)h * HD;
+          const bf16* K = QKV + (size_t)D + (size_t)h * HD;
+          const bf16* V = QKV + (size_t)2 * D + (size_t)h * HD;
+          for (int q0 = 0; q0 < N; q0 += qt) {
+            const int rows = std::min(qt, N - q0);
+            blas_.gemm_bf16_f32out_ld(Q + (size_t)q0 * 3 * D, 3 * D, K, 3 * D, S.as<float>(), N, rows, N, HD);
+            if (N <= 4096) softmax_rows_k<16><<<rows, 256, 0, st>>>(S.as<float>(), N, scale, P.as<bf16>());
+            else softmax_rows_k<0><<<rows, 256, 0, st>>>(S.as<float>(), N, scale, P.as<bf16>());
+            blas_.gemm_bf16_nn_ld(P.as<bf16>(), N, V, 3 * D, ATT + (size_t)q0 * D + (size_t)h * HD, D, rows, HD, N);
+          }
         }
       }
       blas_.gemm_bf16_acc(ATT, B.proj_w.as<bf16>(), X, N, D, D);  // x += proj(att)

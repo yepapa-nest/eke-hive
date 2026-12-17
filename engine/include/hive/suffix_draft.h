@@ -83,4 +83,67 @@ inline int draft(const std::vector<int32_t>& hist, int32_t cur_tok, int max_k,
   return avail;
 }
 
+// Per-request adaptive gate & backoff for suffix drafts (HIVE_SUFFIX_ADAPTIVE, default on):
+//   Suffix drafting runs on CPU in ~10 us (D ~= 0) and exhibits bimodal acceptance (high on code copies/tables,
+//   low on incidental short matches). Rather than sizing k with the neural MTP acceptance table + GPU draft cost,
+//   track each request's geometric acceptance rate via MLE (accepted / min(drafted, accepted + 1)), pick k to
+//   maximize expected tokens / vcost(k+1), and yield back to the neural MTP drafter for a short cooldown when
+//   suffix matches repeatedly miss. Output distribution is unchanged (greedy bit-exact; sampled point-mass verify).
+struct AdaptiveState {
+  double ema_acc = 0.75;   // per-token acceptance probability estimate
+  int skip = 0;            // remaining steps to yield to neural MTP after repeated misses
+  int consec_miss = 0;     // consecutive suffix verify steps with 0 accepted tokens
+
+  bool should_try() {
+    if (skip > 0) {
+      --skip;
+      return false;
+    }
+    return true;
+  }
+
+  // Pick k in [0..min(n_drafts, mtp_max, rem_tokens)] maximizing (1 + sum_{i=1..k} p^i) / vcost[k + 1]
+  // against the single-step baseline 1 / t1_ms. vcost must be indexed [1 .. cap + 1] with positive ms values.
+  int choose_k(int n_drafts, int mtp_max, int rem_tokens, const double* vcost, double t1_ms,
+               double* out_e = nullptr, double* out_ms = nullptr) const {
+    const int cap = std::min({n_drafts, mtp_max, rem_tokens});
+    if (cap <= 0 || t1_ms <= 0.0) return 0;
+    const double p = std::clamp(ema_acc, 0.05, 0.995);
+    double best_rate = 1.0 / t1_ms;
+    double best_e = 1.0, best_ms = t1_ms;
+    int best_k = 0;
+    double chain = 1.0, expect = 1.0;
+    for (int j = 1; j <= cap; ++j) {
+      chain *= p;
+      expect += chain;
+      const double c = vcost[j + 1];
+      if (c <= 0.0) continue;
+      const double rate = expect / c;
+      if (rate > best_rate) {
+        best_rate = rate;
+        best_e = expect;
+        best_ms = c;
+        best_k = j;
+      }
+    }
+    if (out_e) *out_e = best_e;
+    if (out_ms) *out_ms = best_ms;
+    return best_k;
+  }
+
+  void observe(int drafted, int accepted) {
+    if (drafted <= 0) return;
+    const int n_cmp = std::min(drafted, accepted + 1);
+    const double sample_p = (double)accepted / (double)n_cmp;
+    ema_acc = std::clamp(0.7 * ema_acc + 0.3 * sample_p, 0.05, 0.995);
+    if (accepted == 0) {
+      ++consec_miss;
+      if (consec_miss >= 2 || ema_acc < 0.35) skip = std::min(16, 4 * consec_miss);
+    } else {
+      consec_miss = 0;
+      if (ema_acc < 0.30) skip = 4;
+    }
+  }
+};
+
 }  // namespace hive::suffix
