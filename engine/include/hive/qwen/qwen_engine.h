@@ -20,6 +20,7 @@
 
 #include "hive/cublas_ops.h"
 #include "hive/grow_buf.h"
+#include "hive/token_mask.h"
 #include "hive/glm/glm_experts.h"
 #include "hive/qwen/fn_mx.h"
 #include "hive/qwen/gdn.h"
@@ -304,11 +305,11 @@ class QwenEngine {
   DevBuf mask_ids_;
   float* mask_flags_ = nullptr;       // mapped pinned [64]: per-row shift
   float* mask_flags_d_ = nullptr;
-  std::vector<int32_t> cond_host_[3];   // context lists: 0 "kor", 1 "glue", 2 "eng" — ids, device copy, per-row shifts
+  std::vector<int32_t> cond_host_[hive::tmask::kCtxLists];   // context lists: 0 "kor", 1 "glue", 2 "eng", 3 "other" (split from kor via ctx)
   std::vector<uint8_t> ctx_host_;
-  DevBuf cond_ids_[3];
-  float* cond_flags_[3] = {nullptr, nullptr, nullptr};
-  float* cond_flags_d_[3] = {nullptr, nullptr, nullptr};
+  DevBuf cond_ids_[hive::tmask::kCtxLists];
+  float* cond_flags_[hive::tmask::kCtxLists] = {};
+  float* cond_flags_d_[hive::tmask::kCtxLists] = {};
   float eng_cap_ = 5.f;
   float para_cap_ = 3.5f;
   bool mask_armed_ = false;

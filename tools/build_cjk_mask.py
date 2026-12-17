@@ -95,13 +95,15 @@ def context_class(text: str, han_lead: bool = False) -> int:
     bits 0–1: 1 the token leaves the output in Korean context (a Hangul syllable, and nothing after it that ends the context) · 2 it
     ends the context (RESET) · 3 it ends the context and begins a foreign passage (kana, a letter of another script, an ideograph after a
     RESET) · 0 it keeps the state; bit 2 (4): its last character is a Hangul syllable (when st==1), or straight double-quote end (when st==2);
-    bit 3 (8): it holds an ideograph and nothing else that decides (when st==0), or toggles a ``` code fence (when st==2); bit 4 (16): a
+    bit 3 (8): it holds an ideograph and nothing else that decides (when st==0), or toggles a ``` code fence (when st==2); bits 2+3 (12)
+    with st==2: markdown table bar '|' (keeps line_kor across the bar so a Korean table row restores para_* after a newline); bit 4 (16): a
     Latin letter or a digit after its last Hangul; bit 5 (32): it opens a bracket that it does not close; bit 6 (64): it closes a bracket
     it did not open — the engine then restores the context the bracket was opened in, so only the characters after the closing bracket count;
     bit 7 (128): it holds a line break."""
     st, han, latin, depth, close, line = 0, False, False, 0, False, False
     fence = "```" in text
     quote_only = False
+    pipe_only = False
     for c in list(text) + (["\u4e00"] if han_lead else []):
         if c == "\ufffd":
             continue
@@ -111,31 +113,35 @@ def context_class(text: str, han_lead: bool = False) -> int:
             if depth > 0:
                 depth -= 1   # a pair inside the token: what it held stays decided as scanned (rare; "(a)" style pieces)
             else:
-                close, st, han, latin, quote_only = True, 0, False, False, False
+                close, st, han, latin, quote_only, pipe_only = True, 0, False, False, False, False
             continue
         if c in OPENERS:
             depth += 1
         if is_hangul(c):
-            st, latin, quote_only = 1, False, False
+            st, latin, quote_only, pipe_only = 1, False, False, False
         elif _in(c, KANA) or other_script(c):
-            st, quote_only = 3, False
+            st, quote_only, pipe_only = 3, False, False
         elif _in(c, HAN):
             if st == 2:
-                st, quote_only = 3, False
+                st, quote_only, pipe_only = 3, False, False
             elif st == 0:
                 han = True
         elif c in RESET:
             if st != 3:
                 if c == '"' and not line and st != 2:
-                    st, quote_only = 2, True
+                    st, quote_only, pipe_only = 2, True, False
+                elif c == "|" and not line and st != 2:
+                    st, quote_only, pipe_only = 2, False, True
+                elif c in "\n\r" and pipe_only:
+                    st = 2
                 else:
-                    st, quote_only = 2, False
+                    st, quote_only, pipe_only = 2, False, False
         elif is_latin(c) or (c.isascii() and c.isdigit()):
             latin = True
     if fence:
         return (2 | 8 | (16 if latin else 0) | (128 if line else 0))
-    b2 = 4 if ((st == 1 and text and is_hangul(text[-1]) and not han_lead) or (st == 2 and quote_only)) else 0
-    b3 = 8 if (st == 0 and han) else 0
+    b2 = 4 if ((st == 1 and text and is_hangul(text[-1]) and not han_lead) or (st == 2 and (quote_only or pipe_only))) else 0
+    b3 = 8 if ((st == 0 and han) or (st == 2 and pipe_only)) else 0
     return (st | b2 | b3 | (16 if latin else 0) | (32 if depth > 0 else 0) | (64 if close else 0) | (128 if line else 0))
 
 
@@ -143,7 +149,7 @@ def context_class(text: str, han_lead: bool = False) -> int:
 EXT_KEEP = {"pdf", "txt", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "hwp", "hwpx", "jpg", "jpeg", "png", "gif", "svg", "bmp", "webp", "heic", "mp", "mov",
             "avi", "mkv", "wav", "zip", "rar", "tar", "gz", "csv", "tsv", "json", "xml", "html", "htm", "css", "js", "ts", "jsx", "tsx", "py", "md", "sh",
             "sql", "yaml", "yml", "toml", "ini", "log", "exe", "apk", "ipa", "dmg", "iso", "com", "net", "org", "kr", "co", "io", "ai", "dev", "app", "edu", "gov",
-            "go", "rs", "rb", "cc", "hs", "kt", "pl", "db", "so", "id", "me", "tv", "us", "uk", "jp", "cn", "de", "fr"}
+            "go", "rs", "rb", "cc", "hs", "kt", "pl", "db", "so", "id", "tv", "us", "uk", "jp", "cn", "de", "fr"}
 GLUE_PUNCT = "-._/,~·"
 
 
@@ -153,9 +159,9 @@ def _latin_text(text):
 
 def glue_piece(text: str) -> bool:
     """a Latin word piece with no leading space: two lowercase letters first ("staging", "tokenId"), or a capital and two lowercase
-    ("Within"), or one of - . _ / , ~ · and two lowercase letters ("-simple", ".help", "_special", "/weather", "/qu" — 생각보다-simple한,
-    아마.help가). Single letters and capitals ("C", "SE", "S24") are left alone — 비타민C, 아이폰SE, 제n항 — and so are file extensions and
-    domain suffixes ("pdf", ".txt", "com")."""
+    ("Within"), or a 5+ char CamelCase identifier ("InBackground", "ToString"), or one of - . _ / , ~ · and two lowercase letters
+    ("-simple", ".help", "_special", "/weather", "/qu" — 생각보다-simple한, 아마.help가). Single letters, capitals and 4-char brands
+    ("C", "SE", "S24", "WiFi", "eSIM") are left alone — 비타민C, 아이폰SE, 제n항 — and so are file extensions and domain suffixes ("pdf", ".txt", "com")."""
     if len(text) < 2 or not _latin_text(text):
         return False
     if text[0] in GLUE_PUNCT:
@@ -166,7 +172,12 @@ def glue_piece(text: str) -> bool:
     a, b = text[0], text[1]
     if is_latin(a) and is_latin(b) and a.islower() and b.islower():
         return True
-    return len(text) >= 3 and is_latin(a) and a.isupper() and is_latin(b) and b.islower() and is_latin(text[2]) and text[2].islower()
+    if len(text) >= 3 and is_latin(a) and a.isupper() and is_latin(b) and b.islower():
+        if is_latin(text[2]) and text[2].islower():
+            return True
+        if len(text) >= 5 and is_latin(text[2]) and text[2].isupper() and is_latin(text[3]) and text[3].islower():
+            return True
+    return False
 
 
 # lowercase units written after a number and a space ("300 kcal"): not English words in a Korean sentence
@@ -191,17 +202,30 @@ ENG_NAMES = {"beijing", "nanjing", "chongqing", "sterling", "fleming", "browning
              "jinping", "lansing", "rowling"}
 
 
+# Non-Western-European Latin letters (Vietnamese, Turkish, East European): short 1-2 char lowercase tokens holding one (e.g. " dữ", " lạ",
+# " eğ") are foreign leaks inside Korean prose, while Western European accents (" à", " é", " ü") stay outside the short-token rule.
+_RARE_LATIN = frozenset("đơưăğışčřłőűćńśźżěůďťňșțţąę")
+
+
+def is_rare_latin(c: str) -> bool:
+    o = ord(c)
+    return (0x1E00 <= o <= 0x1EFF) or (c in _RARE_LATIN)
+
+
 def eng_word(text: str) -> bool:
-    """an English word (or its first piece) with a leading space, three letters or more. Lowercase: " basically", " later", " yester",
-    " período". With a capital only what is not a name: a closed-class word (" However", " Nobody") or a word with a derivational suffix
-    (" Basically", " Interesting", " Information", " Sitting"); " Python", " Galaxy", " Apple", " I", " API" are left alone. Two-letter pieces (" kg",
-    " cm", " ls"), units and pieces with digits or symbols are left alone as well."""
+    """an English word (or its first piece) with a leading space, three letters or more — plus 1-2 char lowercase tokens carrying a
+    Vietnamese / Turkish / East-European letter (" dữ", " lạ", " eğ"). Lowercase: " basically", " later", " yester", " período". With a
+    capital only what is not a name: a closed-class word (" However", " Nobody") or a word with a derivational suffix (" Basically",
+    " Interesting", " Information", " Sitting"); " Python", " Galaxy", " Apple", " I", " API" are left alone. Two-letter ASCII pieces
+    (" kg", " cm", " ls"), units and pieces with digits or symbols are left alone as well."""
     w = text[1:]
-    if text[:1] != " " or len(w) < 3 or not w.isalpha() or not all(is_latin(c) for c in w):
+    if text[:1] != " " or not w or not w.isalpha() or not all(is_latin(c) for c in w):
         return False
     if w.islower():
-        return w not in ENG_KEEP
-    if w[0].isupper() and w[1:].islower() and w.isascii():
+        if len(w) >= 3:
+            return w not in ENG_KEEP
+        return any(is_rare_latin(c) for c in w)
+    if len(w) >= 3 and w[0].isupper() and w[1:].islower() and w.isascii():
         lw = w.lower()
         if lw in ENG_NAMES:
             return False

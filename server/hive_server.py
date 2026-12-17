@@ -440,14 +440,16 @@ def hanja_filter_mode(body: dict, headers) -> tuple:
     return ("off", "default")
 
 
-_HANJA_CJK = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_HANJA_CJK = re.compile(
+    "[\u0400-\u052f\u0530-\u058f\u0590-\u05ff\u0600-\u06ff\u0700-\u074f\u0900-\u0dff\u0e00-\u0eff\u10a0-\u10ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
+)
 _HANJA_HANGUL = re.compile("[\uac00-\ud7a3]")
 
 
 def hanja_foreign_start(messages) -> bool:
-    """The last user message holds ideographs or kana and no Hangul syllable: the answer is expected in that language, so the filter's
-    state starts inside a foreign passage (engine/include/hive/token_mask.h) — the first Chinese / Japanese token does not pay the shift.
-    A message with Hangul, or with Latin text only, starts as before."""
+    """The last user message holds ideographs, kana, or another non-Latin script and no Hangul syllable: the answer is expected in that
+    language, so the filter's state starts inside a foreign passage (engine/include/hive/token_mask.h) — the first foreign token does not
+    pay the shift. A message with Hangul, or with Latin text only, starts as before."""
     for m in reversed(messages if isinstance(messages, list) else []):
         if isinstance(m, dict) and m.get("role") == "user":
             c = m.get("content")

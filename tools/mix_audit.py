@@ -20,10 +20,15 @@ def load(prefix, base, eng=True):
 
 def replay(L, ids, foreign0=False, kor_prompt=False):
     A, K, G, E, C = L["A"], L["K"], L["G"], L["E"], L["C"]
-    kor = ke = kseen = peng = pkor = in_code = False; fo = foreign0; depth = 0; saved = (False, False, False); kor_u8 = 0; tags = []
+    kor = ke = kseen = lkor = peng = pkor = in_code = False; fo = foreign0; depth = 0; saved = (False, False, False); kor_u8 = 0; tags = []
     for t in ids:
         if t in A: tag = "A" if not fo else "a:foreign-passage"
-        elif t in K: tag = "K" if (kor or pkor) else "k:not-korean-context"
+        elif t in K:
+            is_other = ((C[t] & 3) == 3) and not (C[t] & 32)
+            if kor or pkor or (is_other and kor_prompt and kseen and not fo and not in_code and depth == 0):
+                tag = "O" if is_other else "K"
+            else:
+                tag = "k:not-korean-context"
         elif t in E: tag = "E" if (ke or peng) else "e:after-letter-or-digit"
         elif t in G: tag = "G" if (ke or peng) else "g:after-letter-or-digit"
         else: tag = "-:unlisted"
@@ -36,11 +41,12 @@ def replay(L, ids, foreign0=False, kor_prompt=False):
                 step = 2 if (c & 8) else 1
                 kor_u8 = 0 if kor_u8 <= step else kor_u8 - step
                 if kor_u8 == 0:
-                    kor = kseen = ke = True; fo = peng = pkor = False
+                    kor = kseen = lkor = ke = True; fo = peng = pkor = False
             continue
         kor_u8 = 0
-        is_fence = (e == 2) and bool(c & 8)
-        is_quote = (e == 2) and bool(c & 4) and not is_fence
+        is_pipe = (e == 2) and bool(c & 4) and bool(c & 8)
+        is_fence = (e == 2) and bool(c & 8) and not bool(c & 4)
+        is_quote = (e == 2) and bool(c & 4) and not bool(c & 8)
         was_kor = kor or pkor
         if c & 128: depth = 0
         if c & 64 and depth > 0:
@@ -50,21 +56,27 @@ def replay(L, ids, foreign0=False, kor_prompt=False):
             if depth == 0: saved = (kor, ke, fo)
             depth += 1
         if is_fence:
-            in_code = not in_code; kor = ke = peng = pkor = False
+            in_code = not in_code; kor = ke = peng = pkor = lkor = False
         elif e == 1:
-            kor = True; kseen = True; fo = False; peng = pkor = False; ke = not (c & 16)
+            kor = True; kseen = True; lkor = True; fo = False; peng = pkor = False; ke = not (c & 16)
         elif is_quote:
             ke = False
             if c & 16: peng = False
         else:
             if e == 2:
                 kor = ke = False
-                if (c & 128) and kor_prompt and kseen and was_kor and not fo and not in_code and depth == 0:
-                    peng = pkor = True
+                if c & 128:
+                    was_prose = was_kor or lkor
+                    lkor = False
+                    if kor_prompt and kseen and was_prose and not fo and not in_code and depth == 0:
+                        peng = pkor = True
+                    else:
+                        peng = pkor = False
                 else:
+                    if not is_pipe: lkor = False
                     peng = pkor = False
             elif e == 3:
-                kor = ke = peng = pkor = False; fo = True
+                kor = ke = peng = pkor = lkor = False; fo = True
             elif (c & 8) and not kor and not pkor:
                 fo = True
             if c & 16: ke = peng = False
@@ -114,7 +126,7 @@ for f in args.files:
         for i, kind in sp:
             j = next((k for k, (a, b) in enumerate(off) if a <= i < b), None)
             if j is None: j = next((k for k, (a, b) in enumerate(off) if b > i), len(ids) - 1)
-            tag = tags[j]; key = (kind, "shifted" if tag in ("A", "K", "E", "G") else tag)
+            tag = tags[j]; key = (kind, "shifted" if tag in ("A", "K", "O", "E", "G") else tag)
             cnt[key] += 1
             if len(ex[key]) < 6: ex[key].append(t[max(0, i - 12):i + 10].replace("\n", "⏎") + " «" + tok.decode([ids[j]]).replace("\n", "⏎") + "»")
     print("==", f.split("/")[-1], "chars", n, "spots", sum(cnt.values()), "(%.3f per 1,000)" % (1000 * sum(cnt.values()) / max(n, 1)))

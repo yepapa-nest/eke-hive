@@ -4527,7 +4527,7 @@ int main(int argc, char** argv) {
         if (rt_token_ctx(rt)) {   // context lists: Korean context after this step's token · rows whose input token ends in Hangul
           std::vector<float> mc[hive::tmask::kCtxLists];
           for (auto& v : mc) v.resize(stepping.size());
-          for (size_t i = 0; i < stepping.size(); ++i) { const auto& m = stepping[i]->mstate; mc[0][i] = m.row_kor(); mc[1][i] = m.row_glue(); mc[2][i] = m.row_eng(); }
+          for (size_t i = 0; i < stepping.size(); ++i) { const auto& m = stepping[i]->mstate; mc[0][i] = m.row_kor(); mc[1][i] = m.row_glue(); mc[2][i] = m.row_eng(); mc[3][i] = m.row_other(); }
           rt_set_row_mask_ctx(rt, mc);
         }
       }

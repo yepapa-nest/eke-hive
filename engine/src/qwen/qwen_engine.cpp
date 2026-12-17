@@ -137,10 +137,23 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
       for (int k = 0; k < 3 && !ctx_host_.empty(); ++k) {
         const char* fn = getenv(envs[k]);
         if (!(fn && *fn && strcmp(fn, "0") != 0)) continue;
-        std::vector<int32_t>& v = cond_host_[k];
-        if (FILE* f = fopen(fn, "rb")) { int32_t x; while (fread(&x, 4, 1, f) == 1) if (x >= 0 && x < c.vocab) v.push_back(x); fclose(f); }
-        std::sort(v.begin(), v.end());
-        v.erase(std::unique(v.begin(), v.end()), v.end());
+        std::vector<int32_t> raw;
+        if (FILE* f = fopen(fn, "rb")) { int32_t x; while (fread(&x, 4, 1, f) == 1) if (x >= 0 && x < c.vocab) raw.push_back(x); fclose(f); }
+        std::sort(raw.begin(), raw.end());
+        raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+        if (k == 0) {
+          // Split non-CJK foreign-script tokens (kCtxForeign without kCtxOpen) into slot 3 ("other") while keeping single ideographs in slot 0 ("kor")
+          for (int32_t x : raw) {
+            const uint8_t cb = ctx_host_[x];
+            if ((cb & 3) == hive::tmask::kCtxForeign && !(cb & hive::tmask::kCtxOpen)) cond_host_[3].push_back(x);
+            else cond_host_[0].push_back(x);
+          }
+        } else {
+          cond_host_[k] = std::move(raw);
+        }
+      }
+      for (int k = 0; k < hive::tmask::kCtxLists && !ctx_host_.empty(); ++k) {
+        const auto& v = cond_host_[k];
         if (v.empty()) continue;
         al(cond_ids_[k], v.size() * 4);
         CUDA_CHECK(cudaMemcpy(cond_ids_[k].p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
@@ -148,9 +161,11 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
         std::memset(cond_flags_[k], 0, 64 * sizeof(float));
         CUDA_CHECK(cudaHostGetDevicePointer((void**)&cond_flags_d_[k], cond_flags_[k], 0));
       }
-      if (cond_host_[0].empty() && cond_host_[1].empty() && cond_host_[2].empty()) ctx_host_.clear();
-      fprintf(stderr, "[qwen] answer-span token filter, context lists: %zu tokens in Korean context · %zu right after Hangul · %zu English words after Korean text "
-              "(shift cap %g) (class table %s%s)\n", cond_host_[0].size(), cond_host_[1].size(), cond_host_[2].size(), (double)token_eng_cap(), cx,
+      bool any_cond = false;
+      for (int k = 0; k < hive::tmask::kCtxLists; ++k) any_cond = any_cond || !cond_host_[k].empty();
+      if (!any_cond) ctx_host_.clear();
+      fprintf(stderr, "[qwen] answer-span token filter, context lists: %zu ideographs in Korean context · %zu other-script · %zu right after Hangul · %zu English words after Korean text "
+              "(shift cap %g) (class table %s%s)\n", cond_host_[0].size(), cond_host_[3].size(), cond_host_[1].size(), cond_host_[2].size(), (double)token_eng_cap(), cx,
               ctx_host_.empty() ? " — not usable" : "");
     }
   }
@@ -414,7 +429,7 @@ QwenEngine::~QwenEngine() {
   for (void* p : {(void*)emb_pin_, (void*)ple_rows_pin_, (void*)rope_pin_, (void*)rope_dst_pin_, (void*)qrows_pin_, (void*)gdn_ptr_pin_,
                   (void*)ple_ptr_pin_, (void*)vpt_pin_, (void*)rb_pin_, (void*)rids_h_, (void*)rw_h_, (void*)snap_ptr_pin_, (void*)mtp_emb_pin_,
                   (void*)mtpkv_emb_pin_, (void*)mtpkv_qrows_pin_, (void*)df2_emb_pin_,
-                  (void*)tail_pin_, (void*)hyb_x_, (void*)hyb_y_, (void*)mask_flags_, (void*)cond_flags_[0], (void*)cond_flags_[1], (void*)cond_flags_[2],
+                  (void*)tail_pin_, (void*)hyb_x_, (void*)hyb_y_, (void*)mask_flags_, (void*)cond_flags_[0], (void*)cond_flags_[1], (void*)cond_flags_[2], (void*)cond_flags_[3],
                   (void*)mtp_sd_params_pin_, (void*)single_results_, (void*)batch_results_, (void*)greedy_results_, (void*)draft_presence_pin_})
     if (p) cudaFreeHost(p);
   if (mtpkv_done_) cudaEventDestroy(mtpkv_done_);
@@ -1310,7 +1325,7 @@ void QwenEngine::head(const bf16* h, int rows, float* logits_host) {
   head_logits(xfin_.as<bf16>(), rows, logits_dev_.as<float>());
   if (mask_armed_ && mask_flags_d_)
     mask_logits(logits_dev_.as<float>(), rows, c_.vocab, mask_flags_d_, mask_ids_.as<int32_t>(), (int)mask_host_.size(), stream_);
-  for (int k = 0; k < 3; ++k)   // the context lists (all lists are disjoint)
+  for (int k = 0; k < hive::tmask::kCtxLists; ++k)   // the context lists (all lists are disjoint)
     if (mask_armed_ && cond_flags_d_[k])
       mask_logits(logits_dev_.as<float>(), rows, c_.vocab, cond_flags_d_[k], cond_ids_[k].as<int32_t>(), (int)cond_host_[k].size(), stream_);
   if (logits_host) CUDA_CHECK(cudaMemcpyAsync(logits_host, logits_dev_.p, (size_t)rows * c_.vocab * 4, cudaMemcpyDeviceToHost, stream_));
@@ -1321,7 +1336,7 @@ void QwenEngine::arm_mask(const float* pen, int rows, const float* const* ctx) {
   HIVE_CHECK(rows >= 0 && rows <= 64, "qwen: token mask rows");
   std::memset(mask_flags_, 0, 64 * sizeof(float));
   if (pen && rows > 0) std::memcpy(mask_flags_, pen, (size_t)rows * sizeof(float));
-  for (int k = 0; k < 3; ++k) {
+  for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
     if (!cond_flags_[k]) continue;
     std::memset(cond_flags_[k], 0, 64 * sizeof(float));
     if (ctx && ctx[k] && rows > 0) std::memcpy(cond_flags_[k], ctx[k], (size_t)rows * sizeof(float));

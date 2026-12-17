@@ -48,7 +48,7 @@ namespace hive::tmask {
 //   so far never removes a token (a single ideograph a Korean sentence talks about, a Russian word after Korean text stay writable
 //   under Δ = ∞).
 constexpr uint8_t kCtxKor = 1, kCtxEnd = 2, kCtxForeign = 3, kCtxGlue = 4, kCtxHan = 8, kCtxLatin = 16, kCtxOpen = 32, kCtxClose = 64, kCtxLine = 128;
-constexpr int kCtxLists = 3;   // 0 "kor" · 1 "glue" · 2 "eng"
+constexpr int kCtxLists = 4;   // 0 "kor" (ideographs) · 1 "glue" · 2 "eng" · 3 "other" (other scripts: Cyrillic, Thai, Arabic, ...)
 constexpr float kCtxMaxShift = 5.f;   // the measured operating point (2026-12-04, docs/qwen.md)
 constexpr float kCtxParaShift = 3.5f; // gentle paragraph-start shift against English drift inside Korean answers (2026-12-05)
 
@@ -68,6 +68,7 @@ struct State {
   bool kor_eng = false;   // … and no ASCII letter or digit since the last Hangul syllable (the "glue" and "eng" lists)
   bool kor_prompt = false; // the last user message holds Hangul ("mask_kor_prompt")
   bool kor_seen = false;  // the answer itself has emitted at least one Hangul syllable
+  bool line_kor = false;  // the current line has emitted Hangul (kept across table bars '|' so a Korean table row restores para_* after newline)
   bool para_eng = false;  // fresh line start after Korean prose: gentle shift on glue/eng until the first ASCII letter/digit
   bool para_kor = false;  // fresh line/quote start after Korean prose: keep single-ideograph/other-script shift active
   bool in_code = false;   // inside a fenced code block (``` ... ```)
@@ -89,23 +90,24 @@ struct State {
           const uint8_t step = (c & kCtxHan) ? 2 : 1;
           kor_u8 = (kor_u8 <= step) ? 0 : (uint8_t)(kor_u8 - step);
           if (kor_u8 == 0) {
-            kor = true; kor_seen = true; foreign = false; para_eng = para_kor = false;
+            kor = true; kor_seen = true; line_kor = true; foreign = false; para_eng = para_kor = false;
             kor_eng = true;
           }
         }
       } else {
         kor_u8 = 0;
-        const bool is_fence = (e == kCtxEnd) && (c & kCtxHan);
-        const bool is_quote = (e == kCtxEnd) && (c & kCtxGlue) && !is_fence;
+        const bool is_pipe = (e == kCtxEnd) && (c & kCtxGlue) && (c & kCtxHan);
+        const bool is_fence = (e == kCtxEnd) && (c & kCtxHan) && !(c & kCtxGlue);
+        const bool is_quote = (e == kCtxEnd) && (c & kCtxGlue) && !(c & kCtxHan);
         const bool was_kor = kor || para_kor;
         if (c & kCtxLine) depth = 0;
         if ((c & kCtxClose) && depth > 0 && --depth == 0) { kor = saved & 1; kor_eng = saved & 2; foreign = saved & 4; para_eng = para_kor = false; }
         if (c & kCtxOpen) { if (depth == 0) saved = (uint8_t)((kor ? 1 : 0) | (kor_eng ? 2 : 0) | (foreign ? 4 : 0)); if (depth < 255) ++depth; }
         if (is_fence) {
           in_code = !in_code;
-          kor = kor_eng = para_eng = para_kor = false;
+          kor = kor_eng = para_eng = para_kor = line_kor = false;
         } else if (e == kCtxKor) {
-          kor = true; kor_seen = true; foreign = false; para_eng = para_kor = false;
+          kor = true; kor_seen = true; line_kor = true; foreign = false; para_eng = para_kor = false;
           kor_eng = !(c & kCtxLatin);
         } else if (is_quote) {
           kor_eng = false;
@@ -113,14 +115,21 @@ struct State {
         } else {
           if (e == kCtxEnd) {
             kor = kor_eng = false;
-            if ((c & kCtxLine) && kor_prompt && kor_seen && was_kor && !foreign && !in_code && depth == 0) {
-              para_eng = true;
-              para_kor = true;
+            if (c & kCtxLine) {
+              const bool was_prose = was_kor || line_kor;
+              line_kor = false;
+              if (kor_prompt && kor_seen && was_prose && !foreign && !in_code && depth == 0) {
+                para_eng = true;
+                para_kor = true;
+              } else {
+                para_eng = para_kor = false;
+              }
             } else {
+              if (!is_pipe) line_kor = false;
               para_eng = para_kor = false;
             }
           } else if (e == kCtxForeign) {
-            kor = kor_eng = para_eng = para_kor = false; foreign = true;
+            kor = kor_eng = para_eng = para_kor = line_kor = false; foreign = true;
           } else if ((c & kCtxHan) && !kor && !para_kor) {
             foreign = true;
           }
@@ -128,13 +137,20 @@ struct State {
         }
       }
     }
-    if (in_think) { if (t == end) { in_think = false; kor = kor_eng = kor_seen = para_eng = para_kor = in_code = false; foreign = foreign0; depth = 0; kor_u8 = 0; } }   // the answer starts outside the context of the thinking text
+    if (in_think) { if (t == end) { in_think = false; kor = kor_eng = kor_seen = line_kor = para_eng = para_kor = in_code = false; foreign = foreign0; depth = 0; kor_u8 = 0; } }   // the answer starts outside the context of the thinking text
     else if (start >= 0 && t == start) in_think = true;
   }
   bool active() const { return on && !in_think; }
   float row() const { return active() && !(foreign && std::isfinite(penalty)) ? penalty : 0.f; }   // the unconditional list's shift (0 = untouched)
   float ctx_shift(float cap = kCtxMaxShift) const { return penalty < cap ? penalty : cap; }
   float row_kor() const { return active() && (kor || para_kor) ? ctx_shift() : 0.f; }
+  float row_other() const {
+    if (!active()) return 0.f;
+    if (kor || para_kor) return ctx_shift();
+    // Outside brackets/code/foreign passages, a Korean answer keeps non-CJK foreign scripts (Cyrillic, Thai, Arabic, ...) shifted across table bars and punctuation
+    if (kor_prompt && kor_seen && !foreign && !in_code && depth == 0) return ctx_shift();
+    return 0.f;
+  }
   float row_glue() const {
     if (!active()) return 0.f;
     if (kor_eng) return ctx_shift();
@@ -165,6 +181,7 @@ inline void verify_flags_ctx(State s, const int32_t* inputs, int n, std::vector<
     out[0].push_back(s.row_kor());
     out[1].push_back(s.row_glue());
     out[2].push_back(s.row_eng());
+    out[3].push_back(s.row_other());
   }
 }
 

@@ -3619,5 +3619,13 @@ class HanjaDefaultTests(unittest.TestCase):
         s.FAMILY = 'deepseek_v4'
         self.assertEqual(s.hanja_filter_mode({}, {}), ('off', 'family'))
 
+    def test_foreign_start_includes_other_scripts(self):
+        self.assertTrue(s.hanja_foreign_start([{'role': 'user', 'content': 'Привет! Как дела?'}]))
+        self.assertTrue(s.hanja_foreign_start([{'role': 'user', 'content': 'สวัสดีครับ'}]))
+        self.assertTrue(s.hanja_foreign_start([{'role': 'user', 'content': 'مرحبا كيف حالك'}]))
+        self.assertTrue(s.hanja_foreign_start([{'role': 'user', 'content': '请用中文回答'}]))
+        self.assertFalse(s.hanja_foreign_start([{'role': 'user', 'content': '\ud55c\uae00 \u041f\u0440\u0438\u0432\u0435\u0442'}]))
+        self.assertFalse(s.hanja_foreign_start([{'role': 'user', 'content': 'Explain α + β in English'}]))
+
 
 if __name__=='__main__': unittest.main()

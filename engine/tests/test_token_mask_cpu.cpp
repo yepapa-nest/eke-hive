@@ -134,13 +134,13 @@ int main() {
     std::vector<float> mf, mc[tmask::kCtxLists];
     tmask::verify_flags(v, in, 8, mf);
     tmask::verify_flags_ctx(v, in, 8, mc);
-    const float want_a[8] = {5, 5, 5, 5, 0, 5, 0, 0}, want_k[8] = {5, 5, 5, 0, 0, 5, 0, 0}, want_g[8] = {5, 0, 5, 0, 0, 5, 0, 0} /* the same condition as the eng list */, want_e[8] = {5, 0, 5, 0, 0, 5, 0, 0};
-    bool rows_ok = mf.size() == 8 && mc[0].size() == 8 && mc[1].size() == 8 && mc[2].size() == 8;
-    for (int i = 0; rows_ok && i < 8; ++i) rows_ok = mf[i] == want_a[i] && mc[0][i] == want_k[i] && mc[1][i] == want_g[i] && mc[2][i] == want_e[i];
-    EXPECT(rows_ok, "context: verify rows follow the drafts (all four lists)");
+    const float want_a[8] = {5, 5, 5, 5, 0, 5, 0, 0}, want_k[8] = {5, 5, 5, 0, 0, 5, 0, 0}, want_g[8] = {5, 0, 5, 0, 0, 5, 0, 0} /* the same condition as the eng list */, want_e[8] = {5, 0, 5, 0, 0, 5, 0, 0}, want_o[8] = {5, 5, 5, 0, 0, 5, 0, 0};
+    bool rows_ok = mf.size() == 8 && mc[0].size() == 8 && mc[1].size() == 8 && mc[2].size() == 8 && mc[3].size() == 8;
+    for (int i = 0; rows_ok && i < 8; ++i) rows_ok = mf[i] == want_a[i] && mc[0][i] == want_k[i] && mc[1][i] == want_g[i] && mc[2][i] == want_e[i] && mc[3][i] == want_o[i];
+    EXPECT(rows_ok, "context: verify rows follow the drafts (all five lists)");
     // the sequential state reaches the same flags as the verify rows
     tmask::State q = v; bool same = true;
-    for (int i = 0; i < 8; ++i) { if (i > 0) q.feed(in[i]); same = same && q.row() == mf[i] && q.row_kor() == mc[0][i] && q.row_glue() == mc[1][i] && q.row_eng() == mc[2][i]; }
+    for (int i = 0; i < 8; ++i) { if (i > 0) q.feed(in[i]); same = same && q.row() == mf[i] && q.row_kor() == mc[0][i] && q.row_glue() == mc[1][i] && q.row_eng() == mc[2][i] && q.row_other() == mc[3][i]; }
     EXPECT(same, "context: verify rows == the state fed token by token");
     // a verify call whose inputs cross </think>: rows inside thinking untouched, the first answer row starts without context
     { tmask::State t2; t2.on = true; t2.penalty = 5.f; t2.cls = cls; t2.n_cls = 10; t2.eng_cap = 5.f; t2.end = 9; t2.in_think = true; t2.feed(0);
@@ -202,8 +202,31 @@ int main() {
       const int32_t pin[5] = {0, 1, 3, 7, 2};
       std::vector<float> pa, pc[tmask::kCtxLists]; tmask::verify_flags(pv, pin, 5, pa); tmask::verify_flags_ctx(pv, pin, 5, pc);
       tmask::State pq = pv; bool pok = true;
-      for (int i = 0; i < 5; ++i) { if (i > 0) pq.feed(pin[i]); pok = pok && pq.row() == pa[i] && pq.row_kor() == pc[0][i] && pq.row_glue() == pc[1][i] && pq.row_eng() == pc[2][i]; }
+      for (int i = 0; i < 5; ++i) { if (i > 0) pq.feed(pin[i]); pok = pok && pq.row() == pa[i] && pq.row_kor() == pc[0][i] && pq.row_glue() == pc[1][i] && pq.row_eng() == pc[2][i] && pq.row_other() == pc[3][i]; }
       EXPECT(pok, "para: verify_flags_ctx == sequential feed");
+    }
+    // markdown table bar '|' keeps line_kor for newline para_* recovery and row_other() stays active across table bars in Korean answers (2026-12-17)
+    {
+      // 0: Hangul (1|4) · 1: "|" (2|4|8=14) · 2: "\n\n" (2|128) · 3: "Name" (16) · 4: "(" (2|32) · 5: "При" (3) · 6: "```" (2|8) · 7: ":" (2)
+      const uint8_t tb[8] = {1 | 4, 2 | 4 | 8, 2 | 128, 16, 2 | 32, 3, 2 | 8, 2};
+      tmask::State t; t.on = true; t.penalty = 5.f; t.cls = tb; t.n_cls = 8; t.eng_cap = 5.f; t.para_cap = 3.5f; t.kor_prompt = true;
+      t.feed(1); t.feed(0); t.feed(1);
+      EXPECT(!t.kor && t.line_kor && t.row_kor() == 0.f && t.row_other() == 5.f, "table: bar clears row_kor (ideograph cell allowed) but keeps line_kor and row_other");
+      t.feed(2);
+      EXPECT(t.para_eng && t.para_kor && !t.line_kor && t.row_eng() == 3.5f && t.row_other() == 5.f, "table: newline after Korean table row restores para_eng/para_kor");
+      // pure English table row does not trigger para_eng after newline
+      t.feed(1); t.feed(3); t.feed(1); t.feed(2);
+      EXPECT(!t.para_eng && !t.para_kor && t.row_eng() == 0.f, "table: pure English table row leaves para_eng off after newline");
+      // colon still suppresses para_eng after newline
+      t.feed(0); t.feed(7); t.feed(2);
+      EXPECT(!t.para_eng && !t.para_kor, "table: colon clears line_kor so newline does not enable para_eng");
+      // brackets, code fences, and foreign passage all disable row_other
+      t.feed(0); t.feed(4); EXPECT(t.row_other() == 0.f, "other: inside brackets row_other is 0");
+      t.feed(2); t.feed(0); t.feed(6); EXPECT(t.in_code && t.row_other() == 0.f, "other: inside code fence row_other is 0");
+      t.feed(6); t.feed(0); t.feed(5); EXPECT(t.foreign && t.row_other() == 0.f, "other: foreign token enters foreign passage and clears row_other");
+      // Δ = ∞ keeps row_other finite (Russian word after Korean text stays writable)
+      tmask::State tinf = t; tinf.penalty = INFINITY; tinf.feed(0); tinf.feed(1);
+      EXPECT(tinf.row_other() == tmask::kCtxMaxShift, "other: Δ = ∞ caps row_other at kCtxMaxShift");
     }
     // split Hangul UTF-8 byte fragments (e==0 && kCtxGlue): completing a 3-byte syllable restores kor & kor_eng after ASCII letters
     {

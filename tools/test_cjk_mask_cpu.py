@@ -19,20 +19,26 @@ def expect(ok, what):
         print("FAIL:", what)
 
 
-def kor_listed(t):   # the "kor" list: a single-ideograph token (not on the unconditional list) or a letter of another script
-    return classify(t, single=True) == "han1" or (classify(t, single=True) is None and any(other_script(c) for c in t))
+def kor_listed(t):   # the "kor" list: single-ideograph tokens (not on the unconditional list)
+    return classify(t, single=True) == "han1"
+
+
+def other_listed(t):   # non-CJK foreign scripts (Cyrillic, Thai, Arabic, ...): stored in kor.bin and split into slot 3 via ctx
+    return classify(t, single=True) is None and any(other_script(c) for c in t)
 
 
 def walk(pieces, foreign0=False, kor_prompt=False):
     """the engine's state (hive/token_mask.h State::feed and the row shifts), piece by piece: which pieces would be shifted —
-    'A' unconditional list, 'K' Korean context, 'G' right after Hangul, 'E' English word after Korean text, '.' none"""
-    kor = kor_eng = kor_seen = para_eng = para_kor = in_code = False
+    'A' unconditional list, 'K' Korean context, 'O' other-script context, 'G' right after Hangul, 'E' English word after Korean text, '.' none"""
+    kor = kor_eng = kor_seen = line_kor = para_eng = para_kor = in_code = False
     foreign, depth, saved = foreign0, 0, (False, False, False)
     out = []
     for p in pieces:
         if classify(p):
             tag = "." if foreign else "A"
         elif (kor or para_kor) and kor_listed(p):
+            tag = "K"
+        elif other_listed(p) and (kor or para_kor or (kor_prompt and kor_seen and not foreign and not in_code and depth == 0)):
             tag = "K"
         elif (kor_eng or para_eng) and eng_word(p):
             tag = "E"
@@ -43,8 +49,9 @@ def walk(pieces, foreign0=False, kor_prompt=False):
         out.append(tag)
         c = context_class(p)
         e = c & 3
-        is_fence = (e == 2) and bool(c & 8)
-        is_quote = (e == 2) and bool(c & 4) and not is_fence
+        is_pipe = (e == 2) and bool(c & 4) and bool(c & 8)
+        is_fence = (e == 2) and bool(c & 8) and not bool(c & 4)
+        is_quote = (e == 2) and bool(c & 4) and not bool(c & 8)
         was_kor = kor or para_kor
         if c & 128:
             depth = 0
@@ -59,9 +66,9 @@ def walk(pieces, foreign0=False, kor_prompt=False):
             depth += 1
         if is_fence:
             in_code = not in_code
-            kor = kor_eng = para_eng = para_kor = False
+            kor = kor_eng = para_eng = para_kor = line_kor = False
         elif e == 1:
-            kor, kor_seen, foreign, para_eng, para_kor = True, True, False, False, False
+            kor, kor_seen, line_kor, foreign, para_eng, para_kor = True, True, True, False, False, False
             kor_eng = not (c & 16)
         elif is_quote:
             kor_eng = False
@@ -70,12 +77,19 @@ def walk(pieces, foreign0=False, kor_prompt=False):
         else:
             if e == 2:
                 kor = kor_eng = False
-                if (c & 128) and kor_prompt and kor_seen and was_kor and not foreign and not in_code and depth == 0:
-                    para_eng = para_kor = True
+                if c & 128:
+                    was_prose = was_kor or line_kor
+                    line_kor = False
+                    if kor_prompt and kor_seen and was_prose and not foreign and not in_code and depth == 0:
+                        para_eng = para_kor = True
+                    else:
+                        para_eng = para_kor = False
                 else:
+                    if not is_pipe:
+                        line_kor = False
                     para_eng = para_kor = False
             elif e == 3:
-                kor = kor_eng = para_eng = para_kor = False
+                kor = kor_eng = para_eng = para_kor = line_kor = False
                 foreign = True
             elif (c & 8) and not kor and not para_kor:
                 foreign = True
@@ -86,7 +100,7 @@ def walk(pieces, foreign0=False, kor_prompt=False):
 
 # class byte
 for t, want in (("한글", 5), ("한 ", 1), (" ", 0), (",", 0), (".", 0), ("abc", 16), ("123", 16), ("而", 8), ("漢字", 8), ("(", 34), ("\n", 130), (":", 2),
-                ("|", 2), ("→", 2), ("`", 2), ("```", 10), ("```python", 26), ("5", 16), ("한5", 17), ("é", 16), ("に", 3), ("при", 3), ("ทำ", 3), ("다(", 34), ("(가", 37), ("(漢", 35), ("한a", 17), ("a한", 5), ("\ufffd", 0),
+                ("|", 14), (" |", 14), (" |\n", 142), ("→", 2), ("`", 2), ("```", 10), ("```python", 26), ("5", 16), ("한5", 17), ("é", 16), ("に", 3), ("при", 3), ("ทำ", 3), ("다(", 34), ("(가", 37), ("(漢", 35), ("한a", 17), ("a한", 5), ("\ufffd", 0),
                 ("", 0), ("ℝ", 0), ("α", 0), ("ₙ", 0), (")", 64), (")의", 69), ("字)", 64), ("학)", 64), ("()", 2), (")(", 98), ("”", 64), ("“", 34),
                 ("'", 2), ('"', 6), ("’", 0), ("한\n", 130)):
     expect(context_class(t) == want, f"context_class({t!r}) = {context_class(t)}, want {want}")
@@ -106,13 +120,13 @@ expect(len(tb) == 256 and tb["a"] == 0x61 and tb["Ġ"] == 0x20 and sorted(tb.val
 expect(not any(other_script(c) for c in "ℝℕℤℚℂℓₙᵢⁿ𝑥αβπΩㄱㅏＡa1é한漢あ"), "other_script: formula / Greek / jamo / Latin letters")
 expect(all(other_script(c) for c in "пЖทअعש"), "other_script: Cyrillic, Thai, Devanagari, Arabic, Hebrew")
 # glue pieces: Latin word pieces; single letters, capitals, digits, pieces with a leading space are not
-expect(all(glue_piece(t) for t in ("staging", "didn", "report", "Within", "https", "-simple", ".help", "_special", "/weather", ",museum", "/qu", "_ne", "período")), "glue_piece: word pieces")
-expect(not any(glue_piece(t) for t in ("C", "SE", "S24", "n", "k", " staging", "i", "GB", "24", "한", "é", "pdf", "txt", "com", ".pdf", ".com", ".kr", ".py", "-x", ".Help", "..help", "- simple", "한글", "漢字")), "glue_piece: left alone")
-# English words after Korean text: lowercase, leading space, three letters or more
-expect(all(eng_word(t) for t in (" basically", " later", " yesterday", " while", " git", " yester", " período", " política", " nguyên", " café")), "eng_word: words")
+expect(all(glue_piece(t) for t in ("staging", "didn", "report", "Within", "InBackground", "ToString", "OnClickListener", "https", "-simple", ".help", ".me", "_special", "/weather", ",museum", "/qu", "_ne", "período")), "glue_piece: word pieces")
+expect(not any(glue_piece(t) for t in ("C", "SE", "S24", "WiFi", "ToDo", "eSIM", "n", "k", " staging", "i", "GB", "24", "한", "é", "pdf", "txt", "com", ".pdf", ".com", ".kr", ".py", "-x", ".Help", "..help", "- simple", "한글", "漢字")), "glue_piece: left alone")
+# English words after Korean text: lowercase, leading space, three letters or more (plus 1-2 char rare non-Western Latin)
+expect(all(eng_word(t) for t in (" basically", " later", " yesterday", " while", " git", " yester", " período", " política", " nguyên", " café", " dữ", " lạ", " eğ", " để")), "eng_word: words")
 expect(all(eng_word(t) for t in (" However", " Nobody", " Perhaps", " Basically", " Interesting", " Information", " Beautiful", " Technically", " Movement", " Sitting", " Running", " Waiting")), "eng_word: capitals that are not names")
 expect(not any(eng_word(t) for t in ("later", " Python", " Galaxy", " Apple", " Google", " Samsung", " Tesla", " Korea", " Montesquieu", " Beijing", " Hawking", " Jinping", " Rowling", " Will", " May",
-                                     " I", " API", " iPhone", " kg", " cm", " ls", " kcal", " rpm", " v2", " e-mail", " 한", " ", " Dream", " Music")), "eng_word: left alone")
+                                     " I", " API", " iPhone", " kg", " cm", " ls", " à", " é", " ü", " ö", " kcal", " rpm", " v2", " e-mail", " 한", " ", " Dream", " Music")), "eng_word: left alone")
 # sentences, piece by piece
 for pieces, want in ((["체", "계를", "习", "得", "하기"], "..KK."),                       # an ideograph inside a Korean word, and the one after it
                      (["손", "놀림을", " continued", "而", "而", "而"], "..EKKK"),          # an English word, then a run of ideographs: all shifted
@@ -167,6 +181,20 @@ expect(walk(["한국어로", " ", '"', "hello", '"', "라고"], kor_prompt=True)
 expect(walk(["번역", ":", "\n", "我是", "韩国", "人"], kor_prompt=True) == "...A..", "walk: colon before newline still allows foreign translation")
 expect(walk(["코드입니다.", "\n", "```python", "\n", "for", " i", " in", " range", "\n", "```", "\n", "설명입니다."], kor_prompt=True) == "............", "walk: fenced code block stays unshifted")
 expect(walk(["The", " sky", " split", "\n\n", "And", " then"], kor_prompt=True) == "......", "walk: pure English answer (no Hangul seen) stays unshifted")
+# Table bars, other-script cells, short rare-Latin leaks, CamelCase glue, and .me (2026-12-17)
+expect(walk(["|", " 구분", " |", " 모델", " |", " бесплат", " 핵심", " |"], kor_prompt=True) == ".....K..", "walk: Cyrillic inside a Korean markdown table cell is shifted")
+expect(walk(["|", " 정말", " |", " 本", " |"], kor_prompt=True) == ".....", "walk: single ideograph inside a table cell stays unshifted")
+expect(walk(["|", " 미확인", " |", "\n\n", "**", " licensed", " 유념"], kor_prompt=True) == ".....E.", "walk: Korean table row restores para_eng after trailing bar + newline")
+expect(walk(["|", " 한글", "\n", "|", " Name", " |", " Value", " |", "\n\n", "Note", " here"], kor_prompt=True) == "...........", "walk: pure English table row does not trigger para_eng after newline")
+expect(walk(["어제자", " dữ", " liệu", "라"], kor_prompt=True) == ".E..", "walk: 2-char Vietnamese leak shifted")
+expect(walk(["데이터로", " eğ", "it", "한"], kor_prompt=True) == ".E..", "walk: 2-char Turkish leak shifted")
+expect(walk(["파리", " à", " la", " carte"], kor_prompt=True) == "....", "walk: Western European 1-char accent stays unshifted")
+expect(walk(["위해", "InBackground", " 브라우저"], kor_prompt=True) == ".G.", "walk: 5+ char CamelCase glued to Hangul shifted")
+expect(walk(["공공", "WiFi", " 및", " 도시락", "eSIM"], kor_prompt=True) == ".....", "walk: WiFi and eSIM glued to Hangul stay unshifted")
+expect(walk(["가족", ".me", "ins", " 목록"], kor_prompt=True) == ".G..", "walk: .me glued to Hangul shifted")
+expect(walk(["링크", " t", ".me", "/abc"], kor_prompt=True) == "....", "walk: ASCII domain t.me stays unshifted")
+expect(walk(["При", "вет", "!", "\n", "Как"], foreign0=True, kor_prompt=False) == ".....", "walk: Russian prompt starts in foreign passage (unshifted)")
+expect(walk(["한국어", " ", "(", "При", "вет", ")", "입니다"], kor_prompt=True) == ".......", "walk: parenthesized Russian gloss stays unshifted")
 if fails:
     print(f"test_cjk_mask_cpu: {fails} failure(s)")
     sys.exit(1)
