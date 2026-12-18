@@ -75,6 +75,8 @@ void ml5_concat_bf16(const bf16* a, const bf16* b, bf16* out, int M, int D, cuda
 
 // Non-gated MXFP4 routed expert helpers (gather, scatter-add) and batched row scatter / GDP snap restore.
 void ml5_gather_rows_bf16(const bf16* x, const int32_t* rows, int n, int H, bf16* out, cudaStream_t st);
+void ml5_gather_rows_u8(const uint8_t* x, const int32_t* rows, int n, int H, uint8_t* out, cudaStream_t st);
+void ml5_gather_rows_f32(const float* x, const int32_t* rows, int n, int H, float* out, cudaStream_t st);
 void ml5_scatter_rows_bf16(const bf16* src, bf16* const* dst_ptrs, int B, int D, cudaStream_t st);
 void ml5_gather_ptrs_bf16(const bf16* const* src_ptrs, bf16* dst, int B, int D, cudaStream_t st);
 void ml5_gdp_restore_snaps(bf16* const* conv_dst, const bf16* const* conv_src, size_t conv_elems,

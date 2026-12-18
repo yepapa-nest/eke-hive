@@ -702,8 +702,9 @@ __global__ void concat_bf16_k(const bf16* __restrict__ a, const bf16* __restrict
   out[idx] = (c < D) ? a[(int64_t)m * D + c] : b[(int64_t)m * D + (c - D)];
 }
 
-__global__ void gather_rows_bf16_k(const bf16* __restrict__ x, const int32_t* __restrict__ rows,
-                                   int n, int H, bf16* __restrict__ out) {
+template <typename T>
+__global__ void gather_rows_k(const T* __restrict__ x, const int32_t* __restrict__ rows,
+                              int n, int H, T* __restrict__ out) {
   const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= (int64_t)n * H) return;
   const int i = (int)(idx / H);
@@ -1428,7 +1429,19 @@ void ml5_concat_bf16(const bf16* a, const bf16* b, bf16* out, int M, int D, cuda
 void ml5_gather_rows_bf16(const bf16* x, const int32_t* rows, int n, int H, bf16* out, cudaStream_t st) {
   const int64_t total = (int64_t)n * H;
   if (total <= 0) return;
-  gather_rows_bf16_k<<<(int)((total + 255) / 256), 256, 0, st>>>(x, rows, n, H, out);
+  gather_rows_k<bf16><<<(int)((total + 255) / 256), 256, 0, st>>>(x, rows, n, H, out);
+}
+
+void ml5_gather_rows_u8(const uint8_t* x, const int32_t* rows, int n, int H, uint8_t* out, cudaStream_t st) {
+  const int64_t total = (int64_t)n * H;
+  if (total <= 0) return;
+  gather_rows_k<uint8_t><<<(int)((total + 255) / 256), 256, 0, st>>>(x, rows, n, H, out);
+}
+
+void ml5_gather_rows_f32(const float* x, const int32_t* rows, int n, int H, float* out, cudaStream_t st) {
+  const int64_t total = (int64_t)n * H;
+  if (total <= 0) return;
+  gather_rows_k<float><<<(int)((total + 255) / 256), 256, 0, st>>>(x, rows, n, H, out);
 }
 
 void ml5_scatter_rows_bf16(const bf16* src, bf16* const* dst_ptrs, int B, int D, cudaStream_t st) {

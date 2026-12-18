@@ -258,6 +258,8 @@ class Ml5Engine {
   DevBuf moe_latent_d_, moe_acc_f32_d_, moe_latent_out_d_, moe_latent_norm_d_;
   DevBuf linear_deq_d_;
   size_t linear_deq_elems_ = 0;
+  DevBuf side_linear_deq_d_;
+  size_t side_linear_deq_elems_ = 0;
 
   // MTP scratch buffers
   DevBuf mtp_ne_d_, mtp_nh_d_, mtp_cat_d_, mtp_x_d_, mtp_res_d_, mtp_h_out_d_;

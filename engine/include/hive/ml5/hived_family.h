@@ -3,14 +3,19 @@
 // Mistral Large 5 (NemoChonk) family for hived (built as hived_ml5 with -DHIVE_FAMILY_ML5).
 // Wraps Ml5Model, Ml5Experts, Ml5Engine, and Ml5Vision into the shared hived.cpp daemon contract.
 #pragma once
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -156,6 +161,18 @@ struct PrefillPart {
   int tail_rows = 0;
 };
 
+// Asynchronous checkpoint fence (Runtime::save_image, HIVE_ML5_CKPT_ASYNC):
+// tracks in-flight D2H copies for a sequence or host image so resets, KV reallocs,
+// loads, and destruction wait cleanly before touching device/host buffers.
+struct CkptFence {
+  std::mutex m;
+  std::condition_variable cv;
+  int n = 0;
+  void add() { std::lock_guard<std::mutex> lk(m); ++n; }
+  void done() { { std::lock_guard<std::mutex> lk(m); --n; } cv.notify_all(); }
+  void wait() { std::unique_lock<std::mutex> lk(m); cv.wait(lk, [&] { return n == 0; }); }
+};
+
 struct Seq : Ml5Seq {
   static uint32_t next_uid() { static uint32_t n = 0; return ++n; }
   uint32_t uid = next_uid();
@@ -165,6 +182,8 @@ struct Seq : Ml5Seq {
   bool mtp_hidden_valid = false;
   bool broken = false;
   std::vector<int32_t> verify_ids;
+  std::shared_ptr<CkptFence> ckpt_fence = std::make_shared<CkptFence>();
+  ~Seq() { ckpt_fence->wait(); }
 };
 
 struct SeqImage {
@@ -177,13 +196,14 @@ struct SeqImage {
   std::vector<int64_t> engram_history;
   bool mtp_hidden_valid = false;
   std::vector<HostImageBuffer> bufs;
+  std::shared_ptr<CkptFence> fence;
 
   template <class A>
   void fields(A& a) {
     a.i64(pos); a.i64(rope_delta); a.flag(h_last_valid); a.i64(mtp_written);
     a.u32(generation); a.vi32(tokens); a.vi64(engram_history); a.flag(mtp_hidden_valid); a.bufs(bufs);
   }
-  void wait_ready() const {}
+  void wait_ready() const { if (fence) fence->wait(); }
   size_t allocated_bytes(std::set<const void*>& seen) const {
     if (!seen.insert(this).second) return 0;
     size_t b = sizeof(*this) + tokens.capacity() * 4 + bufs.capacity() * sizeof(HostImageBuffer);
@@ -241,6 +261,7 @@ class Runtime {
   int promote_after_step() { return 0; }
   int warm_from_keys(const std::vector<int32_t>& keys) { return store_.experts().warm_from_keys(keys); }
   size_t sleep_release() {
+    ckpt_drain_all();
     if (eng_) {
       CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
       eng_->clear_decode_graphs();
@@ -327,6 +348,19 @@ class Runtime {
   long timing_warmup_samples() const { return 0; }
 
  private:
+  struct CkptJob {
+    int slot = 0;
+    size_t slot_parts = 0;
+    cudaEvent_t ready = nullptr;
+    std::vector<std::tuple<uint8_t*, const uint8_t*, size_t>> parts;
+    std::vector<std::shared_ptr<uint8_t>> keep;
+    std::shared_ptr<CkptFence> seq_fence, img_fence, dep_fence;
+  };
+  void stage_d2h(void* dst, const void* src, size_t n) const;
+  int ckpt_slot(size_t bytes) const;
+  void ckpt_worker() const;
+  void ckpt_drain_all() const;
+  void wait_kv_grow(const Seq& s, int extra) const;
   void cands_dev(int M, bool argmax_only = false);
   void copy_verify_logits(int rows, std::vector<float>& out);
   void stats_delta(ForwardStats* st, const Ml5CacheStats& before) const;
@@ -370,6 +404,19 @@ class Runtime {
   float* logits_pin_ = nullptr;
   DevBuf cand_results_, cand_ws_;
   DevBuf vis_emb_d_;
+
+  mutable uint8_t* stage_buf_ = nullptr;
+  mutable size_t stage_cap_ = 0;
+  mutable std::mutex ckpt_mu_;
+  mutable std::condition_variable ckpt_cv_;
+  mutable std::thread ckpt_thr_;
+  mutable bool ckpt_stop_ = false;
+  mutable cudaStream_t ckpt_st_ = nullptr;
+  mutable std::deque<std::shared_ptr<CkptJob>> ckpt_q_;
+  mutable bool ckpt_busy_[2] = {false, false};
+  mutable DevBuf ckpt_scratch_[2];
+  mutable uint8_t* cstage_[2] = {nullptr, nullptr};
+  mutable cudaEvent_t cstage_ev_[2] = {nullptr, nullptr};
 };
 
 }  // namespace hive::ml5::fam

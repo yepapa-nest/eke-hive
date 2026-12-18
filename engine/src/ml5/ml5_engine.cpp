@@ -487,11 +487,23 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
   }
   const bool sc_moe_dec = moe_overlap_on_ && b.spec.ffn == FfnKind::MoE && cfg_.shortcut_moe_pos1 && M <= 32;
   const bool sc_moe_pre = prefill_moe_overlap && moe_overlap_on_ && b.spec.ffn == FfnKind::MoE &&
-                          cfg_.shortcut_moe_pos1 && M > 32 && M <= 4096 && experts_.mx_direct_on() &&
-                          !b.moe.down_proj.is_mxfp8 && !b.moe.up_proj.is_mxfp8;
+                          cfg_.shortcut_moe_pos1 && M > 32 && M <= 4096 && experts_.mx_direct_on();
   const bool gpu_side_overlap = (sc_moe_dec && experts_.mx_direct_on()) || sc_moe_pre;
   const bool cpu_side_overlap = sc_moe_dec && !experts_.all_resident() && !pos0_d;
   Ml5Experts::ShortcutPending sc_pend{};
+
+  bf16* side_deq = nullptr;
+  size_t side_deq_elems = 0;
+  if (sc_moe_pre && (b.moe.down_proj.is_mxfp8 || b.moe.up_proj.is_mxfp8)) {
+    const size_t need_elems = std::max((size_t)b.moe.down_proj.N * (size_t)b.moe.down_proj.K,
+                                       (size_t)b.moe.up_proj.N * (size_t)b.moe.up_proj.K);
+    if (side_linear_deq_elems_ < need_elems) {
+      side_linear_deq_d_.alloc(need_elems * sizeof(bf16));
+      side_linear_deq_elems_ = need_elems;
+    }
+    side_deq = static_cast<bf16*>(side_linear_deq_d_.p);
+    side_deq_elems = side_linear_deq_elems_;
+  }
 
   static const bool prof_prefill = [] {
     const char* v = getenv("HIVE_ML5_PROF_PREFILL");
@@ -511,7 +523,7 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
     ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), b.moe.router_biases,
                             M, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
                             static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), moe_side_stream_);
-    ml5_linear(b.moe.down_proj, shortcut, M, static_cast<bf16*>(moe_latent_d_.p), nullptr, nullptr, 0, moe_side_stream_);
+    ml5_linear(b.moe.down_proj, shortcut, M, static_cast<bf16*>(moe_latent_d_.p), nullptr, side_deq, side_deq_elems, moe_side_stream_);
     experts_.run_layer(b.spec.moe_idx, M,
                        static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
                        static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), moe_side_stream_);
@@ -520,7 +532,7 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
     k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), b.moe.latent_norm, cfg_.norm_eps,
                M, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), moe_side_stream_);
     ml5_linear(b.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), M,
-               static_cast<bf16*>(routed_out_d_.p), nullptr, nullptr, 0, moe_side_stream_);
+               static_cast<bf16*>(routed_out_d_.p), nullptr, side_deq, side_deq_elems, moe_side_stream_);
     CUDA_CHECK(cudaEventRecord(ev_moe_join_, moe_side_stream_));
   } else if (cpu_side_overlap) {
     run_router(b.moe, shortcut, M, static_cast<float*>(moe_router_logits_d_.p), stream_);
@@ -1181,6 +1193,17 @@ void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, 
 }
 
 void Ml5Engine::compute_lm_head(const bf16* h_normed, int rows) {
+  if (model_.has_lm_head_q()) {
+    const int V = cfg_.vocab_size, D = cfg_.dim;
+    float* out = static_cast<float*>(logits_dev_.p);
+    for (int r0 = 0; r0 < rows; r0 += 64) {
+      const int rc = std::min(64, rows - r0);
+      hive::qwen::fn_gemv8(model_.lm_head_q(), model_.lm_head_s(), 2, 128,
+                           V, D, h_normed + (size_t)r0 * D, D, rc, nullptr, V, stream_,
+                           out + (size_t)r0 * V);
+    }
+    return;
+  }
   static const bool use_fn_head = !(getenv("HIVE_ML5_FN_GEMV_TC") && strcmp(getenv("HIVE_ML5_FN_GEMV_TC"), "0") == 0);
   if (use_fn_head && rows == 1 && (cfg_.dim % 32) == 0 &&
       ((reinterpret_cast<uintptr_t>(model_.lm_head()) & 15u) == 0) &&
@@ -1203,6 +1226,14 @@ int Ml5Engine::compute_draft_head(const bf16* h_normed, int rows, float* out_f32
   }
   if (out_f32 == static_cast<float*>(logits_dev_.p)) {
     compute_lm_head(h_normed, rows);
+  } else if (model_.has_lm_head_q()) {
+    const int V = cfg_.vocab_size, D = cfg_.dim;
+    for (int r0 = 0; r0 < rows; r0 += 64) {
+      const int rc = std::min(64, rows - r0);
+      hive::qwen::fn_gemv8(model_.lm_head_q(), model_.lm_head_s(), 2, 128,
+                           V, D, h_normed + (size_t)r0 * D, D, rc, nullptr, V, stream_,
+                           out_f32 + (size_t)r0 * V);
+    }
   } else {
     auto& blas = engine_blas(stream_);
     blas.gemm_bf16_f32out(h_normed, model_.lm_head(), out_f32, rows, cfg_.vocab_size, cfg_.dim);

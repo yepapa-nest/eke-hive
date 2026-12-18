@@ -9,6 +9,7 @@
 #include <string>
 
 #include "hive/clock.h"
+#include "hive/image_reaper.h"
 #include "hive/model_kernels.h"
 
 namespace hive::ml5::fam {
@@ -107,9 +108,139 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
 }
 
 Runtime::~Runtime() {
+  if (ckpt_thr_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lk(ckpt_mu_);
+      ckpt_stop_ = true;
+    }
+    ckpt_cv_.notify_all();
+    ckpt_thr_.join();
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (cstage_[i]) { cudaFreeHost(cstage_[i]); cstage_[i] = nullptr; }
+    if (cstage_ev_[i]) { cudaEventDestroy(cstage_ev_[i]); cstage_ev_[i] = nullptr; }
+  }
+  if (ckpt_st_) { cudaStreamDestroy(ckpt_st_); ckpt_st_ = nullptr; }
+  if (stage_buf_) { cudaFreeHost(stage_buf_); stage_buf_ = nullptr; }
   if (eng_) cudaStreamSynchronize(eng_->stream());
   for (void* p : {(void*)cand_it_h_, (void*)next_h_, (void*)logits_pin_, (void*)mask_flags_h_}) {
     if (p) cudaFreeHost(p);
+  }
+}
+
+void Runtime::stage_d2h(void* dst, const void* src, size_t n) const {
+  if (n == 0) return;
+  constexpr size_t kChunk = (size_t)16 << 20;
+  if (!stage_buf_) {
+    stage_cap_ = kChunk;
+    CUDA_CHECK(cudaMallocHost(&stage_buf_, stage_cap_));
+  }
+  uint8_t* out = static_cast<uint8_t*>(dst);
+  const uint8_t* in = static_cast<const uint8_t*>(src);
+  for (size_t off = 0; off < n; off += stage_cap_) {
+    const size_t len = std::min(stage_cap_, n - off);
+    CUDA_CHECK(cudaMemcpy(stage_buf_, in + off, len, cudaMemcpyDeviceToHost));
+    std::memcpy(out + off, stage_buf_, len);
+  }
+}
+
+int Runtime::ckpt_slot(size_t bytes) const {
+  std::unique_lock<std::mutex> lk(ckpt_mu_);
+  if (!ckpt_thr_.joinable()) {
+    CUDA_CHECK(cudaStreamCreateWithFlags(&ckpt_st_, cudaStreamNonBlocking));
+    ckpt_thr_ = std::thread([this] { ckpt_worker(); });
+  }
+  ckpt_cv_.wait(lk, [&] { return !ckpt_busy_[0] || !ckpt_busy_[1]; });
+  const int sl = ckpt_busy_[0] ? 1 : 0;
+  ckpt_busy_[sl] = true;
+  lk.unlock();
+  if (ckpt_scratch_[sl].n < bytes) ckpt_scratch_[sl].alloc(bytes);
+  return sl;
+}
+
+void Runtime::ckpt_drain_all() const {
+  std::unique_lock<std::mutex> lk(ckpt_mu_);
+  ckpt_cv_.wait(lk, [&] { return ckpt_q_.empty() && !ckpt_busy_[0] && !ckpt_busy_[1]; });
+  ckpt_scratch_[0].free();
+  ckpt_scratch_[1].free();
+}
+
+void Runtime::wait_kv_grow(const Seq& s, int extra) const {
+  if (extra <= 0) return;
+  if (s.pos + extra > s.kv_cap || (eng_->mtp_on() && s.pos + extra > s.mtp_kv_cap)) {
+    s.ckpt_fence->wait();
+  }
+}
+
+void Runtime::ckpt_worker() const {
+  constexpr size_t kChunk = (size_t)16 << 20;
+  CUDA_CHECK(cudaSetDevice(0));
+  for (int i = 0; i < 2; ++i) {
+    CUDA_CHECK(cudaMallocHost(&cstage_[i], kChunk));
+    CUDA_CHECK(cudaEventCreateWithFlags(&cstage_ev_[i], cudaEventDisableTiming));
+  }
+  for (;;) {
+    std::shared_ptr<CkptJob> job;
+    {
+      std::unique_lock<std::mutex> lk(ckpt_mu_);
+      ckpt_cv_.wait(lk, [&] { return ckpt_stop_ || !ckpt_q_.empty(); });
+      if (ckpt_q_.empty()) return;
+      job = ckpt_q_.front();
+      ckpt_q_.pop_front();
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(ckpt_st_, job->ready, 0));
+    size_t c = 0;
+    std::pair<uint8_t*, size_t> pend[2] = {{nullptr, 0}, {nullptr, 0}};
+    auto drain = [&](int b) {
+      if (pend[b].first) {
+        CUDA_CHECK(cudaEventSynchronize(cstage_ev_[b]));
+        std::memcpy(pend[b].first, cstage_[b], pend[b].second);
+        pend[b] = {nullptr, 0};
+      }
+    };
+    auto run_range = [&](size_t from, size_t to) {
+      for (size_t idx = from; idx < to; ++idx) {
+        auto& [dst, src, n] = job->parts[idx];
+        for (size_t off = 0; off < n; off += kChunk, ++c) {
+          const int b = (int)(c & 1);
+          drain(b);
+          const size_t len = std::min(kChunk, n - off);
+          CUDA_CHECK(cudaMemcpyAsync(cstage_[b], src + off, len, cudaMemcpyDeviceToHost, ckpt_st_));
+          CUDA_CHECK(cudaEventRecord(cstage_ev_[b], ckpt_st_));
+          pend[b] = {dst + off, len};
+          drain(b ^ 1);
+        }
+      }
+    };
+    const size_t n_slot = std::min(job->slot_parts, job->parts.size());
+    bool slot_released = false;
+    if (n_slot > 0 && n_slot < job->parts.size()) {
+      run_range(0, n_slot);
+      drain(0);
+      drain(1);
+      {
+        std::lock_guard<std::mutex> lk(ckpt_mu_);
+        ckpt_busy_[job->slot] = false;
+      }
+      ckpt_cv_.notify_all();
+      slot_released = true;
+      run_range(n_slot, job->parts.size());
+    } else {
+      run_range(0, job->parts.size());
+    }
+    drain(0);
+    drain(1);
+    CUDA_CHECK(cudaEventDestroy(job->ready));
+    if (!slot_released) {
+      {
+        std::lock_guard<std::mutex> lk(ckpt_mu_);
+        ckpt_busy_[job->slot] = false;
+      }
+      ckpt_cv_.notify_all();
+    }
+    if (job->dep_fence) job->dep_fence->wait();
+    job->img_fence->done();
+    job->seq_fence->done();
   }
 }
 
@@ -121,6 +252,7 @@ std::unique_ptr<Seq> Runtime::new_seq() const {
 }
 
 void Runtime::reset_seq(Seq& s) const {
+  s.ckpt_fence->wait();
   eng_->reset_seq(s);
   s.generation = Seq::next_uid();
   s.tokens.clear();
@@ -144,18 +276,157 @@ void Runtime::ensure_vision() {
   }
 }
 
-void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* /*base*/) const {
+void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) const {
+  const Ml5Config& c = model_.ml5().cfg();
+  const bool mtp = eng_->mtp_on();
+  const size_t n_bufs = (size_t)c.n_gdp * 2 + (size_t)c.n_dsa * 2 + 1 + (mtp ? 2 : 0);
+  static const bool delta = [] {
+    const char* v = getenv("HIVE_CKPT_DELTA");
+    return v && *v && atoi(v) != 0;
+  }();
+  if (!delta || !base || base == &img || base->generation != s.generation || base->pos > s.pos ||
+      base->bufs.size() != n_bufs || base->tokens.size() > s.tokens.size() ||
+      !std::equal(base->tokens.begin(), base->tokens.end(), s.tokens.begin())) {
+    base = nullptr;
+  }
+  static const bool async = [] {
+    const char* v = getenv("HIVE_ML5_CKPT_ASYNC");
+    return !(v && *v && atoi(v) == 0);
+  }();
+  static const bool chain = [] {
+    const char* v = getenv("HIVE_ML5_CKPT_CHAIN");
+    return !(v && *v && atoi(v) == 0);
+  }();
+  if ((!async || !chain) && base && base->fence) base->fence->wait();
+
+  std::shared_ptr<CkptJob> job;
+  std::vector<std::tuple<uint8_t*, const uint8_t*, size_t>> slot_parts_q, dev_parts_q;
+  bool snap_all = false;
+  if (async) {
+    size_t mut_bytes = 0;
+    for (int i = 0; i < c.n_gdp; ++i) mut_bytes += s.gdp_conv[i].n + s.gdp_ssm[i].n + 512;
+    mut_bytes += s.h_last.n + 512;
+    const size_t P = (size_t)s.pos;
+    const size_t BP = base ? (size_t)base->pos : 0;
+    const size_t dP = P > BP ? (P - BP) : 0;
+    const size_t BM = base ? (size_t)std::min<int64_t>({base->pos, base->mtp_written, s.mtp_pos}) : 0;
+    const size_t dM = (size_t)s.mtp_pos > BM ? ((size_t)s.mtp_pos - BM) : 0;
+    size_t kv_delta = dP * ((size_t)kMl5KvRowBytes + (size_t)kMl5IdxRowBytes) * (size_t)c.n_dsa + 512 * (size_t)c.n_dsa;
+    if (mtp) kv_delta += dM * ((size_t)kMl5KvRowBytes + (size_t)kMl5IdxRowBytes) + 1024;
+    static const size_t snap_budget = [] {
+      const char* v = getenv("HIVE_ML5_CKPT_SNAP_MB");
+      const double mb = (v && *v) ? atof(v) : 192.0;
+      return (size_t)(mb > 0.0 ? mb * 1048576.0 : 0.0);
+    }();
+    snap_all = (mut_bytes + kv_delta <= snap_budget);
+    job = std::make_shared<CkptJob>();
+    job->slot = ckpt_slot(snap_all ? (mut_bytes + kv_delta) : mut_bytes);
+  } else {
+    CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
+  }
+
+  size_t snap_off = 0;
+  auto snap = [&](const void* p, size_t n) -> const uint8_t* {
+    uint8_t* d = ckpt_scratch_[job->slot].as<uint8_t>() + snap_off;
+    CUDA_CHECK(cudaMemcpyAsync(d, p, n, cudaMemcpyDeviceToDevice, eng_->stream()));
+    snap_off += (n + 255) / 256 * 256;
+    return d;
+  };
+
   SeqImage out;
+  out.pos = s.pos;
   out.generation = s.generation;
   out.tokens = s.tokens;
   out.engram_history = s.engram_history;
+  out.h_last_valid = s.h_last_valid;
+  out.mtp_written = s.mtp_pos;
   out.mtp_hidden_valid = s.mtp_hidden_valid;
-  eng_->save_image(s, out.bufs, out.pos, out.h_last_valid, out.mtp_written);
+  out.bufs.reserve(n_bufs);
+
+  auto grab = [&](const void* p, size_t bytes, size_t keep, bool per_step = false) {
+    HostImageBuffer dst;
+    size_t prefix = 0;
+    if (base && keep > 0) {
+      keep = std::min(keep, bytes);
+      for (const auto& sg : base->bufs[out.bufs.size()].segments) {
+        if (prefix >= keep) break;
+        const size_t n = std::min(sg.n, keep - prefix);
+        dst.segments.push_back({sg.data, n});
+        prefix += n;
+      }
+    }
+    if (bytes > prefix) {
+      std::shared_ptr<uint8_t> q = hive::reaped_bytes(bytes - prefix);
+      if (job) {
+        const uint8_t* src = static_cast<const uint8_t*>(p) + prefix;
+        const bool use_slot = per_step || snap_all;
+        if (use_slot) src = snap(src, bytes - prefix);
+        if (chain) (use_slot ? slot_parts_q : dev_parts_q).emplace_back(q.get(), src, bytes - prefix);
+        else job->parts.emplace_back(q.get(), src, bytes - prefix);
+        job->keep.push_back(q);
+      } else {
+        stage_d2h(q.get(), static_cast<const uint8_t*>(p) + prefix, bytes - prefix);
+      }
+      dst.segments.push_back({std::move(q), bytes - prefix});
+    }
+    out.bufs.push_back(std::move(dst));
+  };
+
+  const size_t P = (size_t)s.pos;
+  const size_t BP = base ? (size_t)base->pos : 0;
+  const size_t BM = base ? (size_t)std::min<int64_t>({base->pos, base->mtp_written, s.mtp_pos}) : 0;
+  for (int i = 0; i < c.n_gdp; ++i) {
+    grab(s.gdp_conv[i].p, s.gdp_conv[i].n, 0, true);
+    grab(s.gdp_ssm[i].p, s.gdp_ssm[i].n, 0, true);
+  }
+  const size_t kv_bytes = P * kMl5KvRowBytes, kv_keep = BP * kMl5KvRowBytes;
+  const size_t idx_bytes = P * kMl5IdxRowBytes, idx_keep = BP * kMl5IdxRowBytes;
+  for (int i = 0; i < c.n_dsa; ++i) {
+    grab(s.dsa_kv[i].p, kv_bytes, kv_keep);
+    if (s.dsa_idx_k[i].n > 0) {
+      grab(s.dsa_idx_k[i].p, idx_bytes, idx_keep);
+    } else {
+      grab(nullptr, 0, 0);
+    }
+  }
+  grab(s.h_last.p, s.h_last.n, 0, true);
+  if (mtp) {
+    grab(s.mtp_kv.p, (size_t)s.mtp_pos * kMl5KvRowBytes, BM * kMl5KvRowBytes);
+    grab(s.mtp_idx_k.p, (size_t)s.mtp_pos * kMl5IdxRowBytes, BM * kMl5IdxRowBytes);
+  }
+
+  if (job) {
+    if (chain) {
+      job->slot_parts = slot_parts_q.size();
+      job->parts = std::move(slot_parts_q);
+      job->parts.insert(job->parts.end(), dev_parts_q.begin(), dev_parts_q.end());
+      job->dep_fence = base ? base->fence : nullptr;
+    } else {
+      job->slot_parts = job->parts.size();
+    }
+    CUDA_CHECK(cudaEventCreateWithFlags(&job->ready, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventRecord(job->ready, eng_->stream()));
+    job->seq_fence = snap_all ? std::make_shared<CkptFence>() : s.ckpt_fence;
+    job->img_fence = std::make_shared<CkptFence>();
+    job->seq_fence->add();
+    job->img_fence->add();
+    out.fence = job->img_fence;
+    {
+      std::lock_guard<std::mutex> lk(ckpt_mu_);
+      ckpt_q_.push_back(job);
+    }
+    ckpt_cv_.notify_all();
+  }
   img = std::move(out);
 }
 
 void Runtime::load_image(Seq& s, const SeqImage& img) const {
-  static const bool inplace_on = !(getenv("HIVE_ML5_LOAD_INPLACE") && strcmp(getenv("HIVE_ML5_LOAD_INPLACE"), "0") == 0);
+  img.wait_ready();
+  s.ckpt_fence->wait();
+  static const bool inplace_on = [] {
+    const char* v = getenv("HIVE_ML5_LOAD_INPLACE");
+    return !(v && *v && atoi(v) == 0);
+  }();
   int64_t keep_kv = 0;
   int64_t keep_mtp = 0;
   if (inplace_on && !s.broken && s.generation != 0 && s.generation == img.generation) {
@@ -240,6 +511,7 @@ void Runtime::layer_yield_point() {
 
 int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images,
                          std::vector<float>* logits_out, ForwardStats* stats, bool upper_needed) {
+  wait_kv_grow(seq, M);
   verify_rows_ = 0;
   const double t0 = hive::mono_ms();
   const Ml5CacheStats before = store_.experts().stats();
@@ -306,7 +578,10 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   const Ml5CacheStats before = store_.experts().stats();
   const int B = (int)seqs.size();
   std::vector<Ml5Seq*> raw(B);
-  for (int i = 0; i < B; ++i) raw[i] = seqs[i];
+  for (int i = 0; i < B; ++i) {
+    wait_kv_grow(*seqs[i], 1);
+    raw[i] = seqs[i];
+  }
 
   eng_->forward_batch(raw, ids);
   for (int i = 0; i < B; ++i) {
@@ -391,6 +666,7 @@ int Runtime::mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<
   const double t0 = hive::mono_ms();
   const Ml5CacheStats before = store_.experts().stats();
   k1 = std::min(k1, draft_limit_);
+  wait_kv_grow(seq, k1 + 1);
   const bool do_sd = (sd != nullptr && qd != nullptr && sd->temperature > 0.f && sd->rng != nullptr);
   if (k0 <= 0 && qd) qd->clear();
 
@@ -431,8 +707,11 @@ void Runtime::mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t
   const Ml5CacheStats before = store_.experts().stats();
   const int S = (int)seqs.size();
   std::vector<Ml5Seq*> raw(S);
-  for (int i = 0; i < S; ++i) raw[i] = seqs[i];
   const int k = std::min(draft_limit_, batch_draft_k_);
+  for (int i = 0; i < S; ++i) {
+    wait_kv_grow(*seqs[i], k + 1);
+    raw[i] = seqs[i];
+  }
   eng_->mtp_draft_batch(raw, toks, k, drafts, conf);
   stats_delta(stats, before);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
@@ -453,6 +732,7 @@ void Runtime::mtp_draft_batch_sampled(std::vector<Seq*>& seqs, const std::vector
   std::vector<Ml5SampleSpec> specs(S);
   std::uniform_real_distribution<float> U(0.f, 1.f);
   for (int i = 0; i < S; ++i) {
+    wait_kv_grow(*seqs[i], k + 1);
     raw[i] = seqs[i];
     specs[i].temperature = sd[i].temperature;
     specs[i].top_p = sd[i].top_p;
@@ -512,6 +792,7 @@ std::span<float> Runtime::forward_verify_view(Seq& seq, const int32_t* ids, int 
 
 void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows,
                              ForwardStats* stats) {
+  wait_kv_grow(seq, M);
   const double t0 = hive::mono_ms();
   const Ml5CacheStats before = store_.experts().stats();
   verify_rows_ = M;
@@ -541,6 +822,7 @@ void Runtime::rollback(Seq& seq, int n_keep) {
   const int keep = std::max(0, std::min(n_keep, total_verified));
   const int drop = total_verified - keep;
   if (drop > 0) {
+    seq.ckpt_fence->wait();
     seq.pos -= total_verified;
     eng_->rollback_gdp(seq, keep, seq.verify_ids.data());
   } else {
@@ -562,6 +844,7 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
   std::vector<Ml5VerifyPart> mp;
   mp.reserve(parts.size());
   for (auto& p : parts) {
+    wait_kv_grow(*p.seq, p.M);
     last_vb_seqs_.push_back(p.seq);
     p.seq->verify_ids.assign(p.ids, p.ids + p.M);
     mp.push_back(Ml5VerifyPart{p.seq, p.ids, p.M});

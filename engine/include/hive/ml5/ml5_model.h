@@ -224,6 +224,9 @@ class Ml5Model {
   const bf16* final_norm() const { return final_norm_; }
   const float* readout_logit() const { return readout_logit_; }
   const bf16* lm_head() const { return lm_head_; }
+  bool has_lm_head_q() const { return lm_head_q_ != nullptr && lm_head_s_ != nullptr; }
+  const uint8_t* lm_head_q() const { return lm_head_q_; }
+  const float* lm_head_s() const { return lm_head_s_; }
 
   // Optional lossless draft-only INT8 (gs=128) head over a compact hybrid vocabulary (top-K + all Hangul)
   // or full vocabulary. Verification always uses the untouched full BF16 lm_head().
@@ -261,6 +264,8 @@ class Ml5Model {
   bf16* final_norm_ = nullptr;
   float* readout_logit_ = nullptr;
   bf16* lm_head_ = nullptr;
+  uint8_t* lm_head_q_ = nullptr;
+  float* lm_head_s_ = nullptr;
   uint8_t* draft_head_q_ = nullptr;
   float* draft_head_s_ = nullptr;
   int32_t* draft_vocab_ids_d_ = nullptr;

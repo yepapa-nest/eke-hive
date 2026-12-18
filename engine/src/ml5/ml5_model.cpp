@@ -148,7 +148,12 @@ void quantize_bf16_dynamic_mxfp8(const uint16_t* bf16_w, int N, int K,
 
 bool trunk_mxfp8_enabled() {
   const char* v = getenv("HIVE_ML5_TRUNK_MXFP8");
-  return v && *v && strcmp(v, "0") != 0;
+  return v && *v && atoi(v) != 0;
+}
+
+bool lm_head_int8_enabled() {
+  const char* v = getenv("HIVE_ML5_LM_HEAD_INT8");
+  return v && *v && atoi(v) != 0;
 }
 
 void tensor_to_bf16_host(const TensorInfo& t, std::vector<bf16>& out) {
@@ -552,7 +557,27 @@ Ml5Model::Ml5Model(const std::string& ckpt_dir, int max_blocks)
 
   final_norm_ = upload_bf16_tensor("norm.weight");
   readout_logit_ = upload_f32_tensor("wide_residual_readout.read_logit");
-  lm_head_ = upload_bf16_tensor(cfg_.tied_embeddings ? emb_name : "output.weight");
+  const std::string lm_name = cfg_.tied_embeddings ? emb_name : "output.weight";
+  if (lm_head_int8_enabled() && hive::qwen::fn_gemv8_ok(cfg_.vocab_size, cfg_.dim, 128, 1)) {
+    std::vector<bf16> host_lm;
+    tensor_to_bf16_host(ckpt_.get(lm_name), host_lm);
+    DevBuf tmp_lm;
+    tmp_lm.alloc(host_lm.size() * 2);
+    CUDA_CHECK(cudaMemcpy(tmp_lm.p, host_lm.data(), host_lm.size() * 2, cudaMemcpyHostToDevice));
+    const int V = cfg_.vocab_size, D = cfg_.dim, ng = (D + 127) / 128;
+    const size_t q_bytes = (size_t)V * D;
+    const size_t s_bytes = (size_t)V * ng * sizeof(float);
+    lm_head_q_ = static_cast<uint8_t*>(alloc_dev(q_bytes));
+    lm_head_s_ = static_cast<float*>(alloc_dev(s_bytes));
+    hive::qwen::fn_quant8(tmp_lm.as<bf16>(), V, D, 2, 128, lm_head_q_, lm_head_s_, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    lm_head_ = nullptr;
+    fprintf(stderr, "[ml5] quantized lm_head to INT8 (gs=128): %.1f MiB (saved %.1f MiB vs BF16)\n",
+            (double)(q_bytes + s_bytes) / (1024.0 * 1024.0),
+            (double)(host_lm.size() * 2 - (q_bytes + s_bytes)) / (1024.0 * 1024.0));
+  } else {
+    lm_head_ = upload_bf16_tensor(lm_name);
+  }
 
   const int nb = (max_blocks > 0 && max_blocks < (int)cfg_.blocks.size())
                      ? max_blocks
@@ -654,7 +679,7 @@ void Ml5Model::load_mtp() {
 }
 
 void Ml5Model::build_draft_head() {
-  if (draft_head_q_ || !lm_head_) return;
+  if (draft_head_q_ || (!lm_head_ && !lm_head_q_)) return;
   if (getenv("HIVE_ML5_DRAFT_HEAD") && strcmp(getenv("HIVE_ML5_DRAFT_HEAD"), "0") == 0) return;
   const int V = cfg_.vocab_size;
   const int D = cfg_.dim;
@@ -731,6 +756,15 @@ void Ml5Model::build_draft_head() {
   const size_t q_bytes = (size_t)Vd * D;
   const size_t s_bytes = (size_t)Vd * ng * sizeof(float);
 
+  if (!compact && lm_head_q_) {
+    draft_head_q_ = lm_head_q_;
+    draft_head_s_ = lm_head_s_;
+    draft_vocab_ids_d_ = nullptr;
+    draft_vocab_n_ = V;
+    fprintf(stderr, "[ml5] draft head aliases full INT8 lm_head: %d tokens (0 extra MiB)\n", V);
+    return;
+  }
+
   draft_head_q_ = static_cast<uint8_t*>(alloc_dev(q_bytes));
   draft_head_s_ = static_cast<float*>(alloc_dev(s_bytes));
   draft_vocab_n_ = Vd;
@@ -738,18 +772,25 @@ void Ml5Model::build_draft_head() {
   if (compact) {
     draft_vocab_ids_d_ = static_cast<int32_t*>(alloc_dev((size_t)Vd * sizeof(int32_t)));
     CUDA_CHECK(cudaMemcpy(draft_vocab_ids_d_, ids.data(), (size_t)Vd * sizeof(int32_t), cudaMemcpyHostToDevice));
-    DevBuf tmp;
-    tmp.alloc((size_t)Vd * D * sizeof(bf16));
-    ml5_gather_rows_bf16(lm_head_, draft_vocab_ids_d_, Vd, D, tmp.as<bf16>(), nullptr);
-    hive::qwen::fn_quant8(tmp.as<bf16>(), Vd, D, 2, 128, draft_head_q_, draft_head_s_, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    if (lm_head_q_) {
+      ml5_gather_rows_u8(lm_head_q_, draft_vocab_ids_d_, Vd, D, draft_head_q_, nullptr);
+      ml5_gather_rows_f32(lm_head_s_, draft_vocab_ids_d_, Vd, ng, draft_head_s_, nullptr);
+      CUDA_CHECK(cudaDeviceSynchronize());
+    } else {
+      DevBuf tmp;
+      tmp.alloc((size_t)Vd * D * sizeof(bf16));
+      ml5_gather_rows_bf16(lm_head_, draft_vocab_ids_d_, Vd, D, tmp.as<bf16>(), nullptr);
+      hive::qwen::fn_quant8(tmp.as<bf16>(), Vd, D, 2, 128, draft_head_q_, draft_head_s_, nullptr);
+      CUDA_CHECK(cudaDeviceSynchronize());
+    }
   } else {
     draft_vocab_ids_d_ = nullptr;
     hive::qwen::fn_quant8(lm_head_, Vd, D, 2, 128, draft_head_q_, draft_head_s_, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
   }
-  fprintf(stderr, "[ml5] built lossless INT8 draft head: %d / %d tokens (%.1f MiB, verify head remains full BF16)\n",
-          Vd, V, (double)(q_bytes + s_bytes) / (1024.0 * 1024.0));
+  fprintf(stderr, "[ml5] built INT8 draft head: %d / %d tokens (%.1f MiB, verify head: %s)\n",
+          Vd, V, (double)(q_bytes + s_bytes) / (1024.0 * 1024.0),
+          lm_head_q_ ? "INT8 gs=128" : "full BF16");
 }
 
 }  // namespace hive::ml5
