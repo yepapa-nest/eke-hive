@@ -790,6 +790,268 @@ inline bool dsa_fp8_tc_enabled() {
   return on;
 }
 
+inline bool dsa_topk_fast_enabled() {
+  static const bool on = [] {
+    const char* v = getenv("HIVE_ML5_DSA_TOPK_FAST");
+    return !(v && *v && atoi(v) == 0);
+  }();
+  return on;
+}
+
+inline bool dsa_adapt_splitk_enabled() {
+  static const bool on = [] {
+    const char* v = getenv("HIVE_ML5_DSA_ADAPT_SPLITK");
+    return !(v && *v && atoi(v) == 0);
+  }();
+  return on;
+}
+
+__device__ __forceinline__ uint32_t dsa_f2ord(float f) {
+  const uint32_t u = __float_as_uint(f);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Single-CTA 11-bit Radix + Ascending Ballot-Scan Top-K selector (replaces 5-kernel launch + 66-barrier bitonic sort).
+// Produces bit-identical ascending indices [0..topk) (-1 padded, smaller-index tie-break) in 1 launch (0B spills).
+template <bool BATCHED>
+__global__ void __launch_bounds__(512, 2)
+dsa_topk_fast_k(const float* __restrict__ scores, int T_stride, int topk,
+                int64_t pos0, const int64_t* __restrict__ pos_d,
+                int32_t* __restrict__ topk_out) {
+  __shared__ int32_t sh_hist[2048];
+  __shared__ uint32_t sh_cand[2048];
+  __shared__ int32_t sh_wsum[16];
+  __shared__ int32_t sh_weq[16];
+  __shared__ int32_t sh_wkeep[16];
+  __shared__ uint32_t sh_thr;
+  __shared__ int32_t sh_bin11;
+  __shared__ int32_t sh_need;
+  __shared__ int32_t sh_b11_cnt;
+  __shared__ int32_t sh_ncand;
+  __shared__ int32_t sh_eq_rem;
+  __shared__ int32_t sh_out_pos;
+
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const uint32_t lane_lt_mask = (1u << lane) - 1u;
+
+  const int64_t vis = BATCHED ? pos_d[m] : ((pos_d ? pos_d[0] : pos0) + m);
+  const int T_vis = (vis < 0) ? 0 : min(T_stride, (int)(vis + 1));
+  const float* kr = scores + (int64_t)m * T_stride;
+  int32_t* out_row = topk_out + (int64_t)m * topk;
+
+  if (T_vis <= topk) {
+    if (tid == 0) sh_out_pos = 0;
+    __syncthreads();
+    for (int t0 = 0; t0 < T_vis; t0 += 512) {
+      const int t = t0 + tid;
+      const bool keep = (t < T_vis) && (kr[t] != -INFINITY);
+      const uint32_t km = __ballot_sync(0xFFFFFFFFu, keep);
+      if (lane == 0) sh_wkeep[warp] = __popc(km);
+      __syncthreads();
+      int koff = 0, tile_keep = 0;
+      #pragma unroll
+      for (int w = 0; w < 16; ++w) {
+        const int wc = sh_wkeep[w];
+        if (w < warp) koff += wc;
+        tile_keep += wc;
+      }
+      const int base = sh_out_pos;
+      if (keep) out_row[base + koff + __popc(km & lane_lt_mask)] = t;
+      __syncthreads();
+      if (tid == 0) sh_out_pos = base + tile_keep;
+      __syncthreads();
+    }
+    for (int i = sh_out_pos + tid; i < topk; i += 512) out_row[i] = -1;
+    return;
+  }
+
+  // 1. 11-bit top-digit histogram over visible range [0..T_vis)
+  for (int b = tid; b < 2048; b += 512) sh_hist[b] = 0;
+  __syncthreads();
+
+  const bool aligned4 = ((reinterpret_cast<uintptr_t>(kr) & 15u) == 0);
+  if (aligned4) {
+    const int n4 = T_vis >> 2;
+    const float4* kr4 = reinterpret_cast<const float4*>(kr);
+    for (int i = tid; i < n4; i += 512) {
+      const float4 v = __ldg(kr4 + i);
+      atomicAdd(&sh_hist[dsa_f2ord(v.x) >> 21], 1);
+      atomicAdd(&sh_hist[dsa_f2ord(v.y) >> 21], 1);
+      atomicAdd(&sh_hist[dsa_f2ord(v.z) >> 21], 1);
+      atomicAdd(&sh_hist[dsa_f2ord(v.w) >> 21], 1);
+    }
+    for (int i = (n4 << 2) + tid; i < T_vis; i += 512) {
+      atomicAdd(&sh_hist[dsa_f2ord(kr[i]) >> 21], 1);
+    }
+  } else {
+    for (int i = tid; i < T_vis; i += 512) {
+      atomicAdd(&sh_hist[dsa_f2ord(kr[i]) >> 21], 1);
+    }
+  }
+  __syncthreads();
+
+  int loc = 0;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) loc += sh_hist[2047 - (tid * 4 + j)];
+  int inc = loc;
+  #pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int v = __shfl_up_sync(0xFFFFFFFFu, inc, o);
+    if (lane >= o) inc += v;
+  }
+  if (lane == 31) sh_wsum[warp] = inc;
+  __syncthreads();
+
+  if (tid == 0) {
+    int acc = 0, bw = 15;
+    for (int w = 0; w < 16; ++w) {
+      if (acc + sh_wsum[w] > topk - 1) { bw = w; break; }
+      acc += sh_wsum[w];
+    }
+    int bin11 = 0, bcnt = 0;
+    for (int r = bw * 128; r < 2048; ++r) {
+      const int c = sh_hist[2047 - r];
+      if (acc + c > topk - 1) { bin11 = 2047 - r; bcnt = c; break; }
+      acc += c;
+    }
+    sh_bin11 = bin11;
+    sh_need = (topk - 1) - acc;
+    sh_b11_cnt = bcnt;
+    sh_ncand = 0;
+    sh_thr = ((uint32_t)bin11) << 21;
+    sh_eq_rem = bcnt;
+    sh_out_pos = 0;
+  }
+  __syncthreads();
+
+  // 2. Refine remaining 21 bits only when boundary bin11 is partially selected
+  if (sh_need + 1 < sh_b11_cnt) {
+    const uint32_t b11 = (uint32_t)sh_bin11;
+    const bool use_cand = (sh_b11_cnt <= 2048);
+    if (use_cand) {
+      if (aligned4) {
+        const int n4 = T_vis >> 2;
+        const float4* kr4 = reinterpret_cast<const float4*>(kr);
+        for (int i = tid; i < n4; i += 512) {
+          const float4 v = __ldg(kr4 + i);
+          const uint32_t u0 = dsa_f2ord(v.x), u1 = dsa_f2ord(v.y);
+          const uint32_t u2 = dsa_f2ord(v.z), u3 = dsa_f2ord(v.w);
+          if ((u0 >> 21) == b11) { const int p = atomicAdd(&sh_ncand, 1); if (p < 2048) sh_cand[p] = u0; }
+          if ((u1 >> 21) == b11) { const int p = atomicAdd(&sh_ncand, 1); if (p < 2048) sh_cand[p] = u1; }
+          if ((u2 >> 21) == b11) { const int p = atomicAdd(&sh_ncand, 1); if (p < 2048) sh_cand[p] = u2; }
+          if ((u3 >> 21) == b11) { const int p = atomicAdd(&sh_ncand, 1); if (p < 2048) sh_cand[p] = u3; }
+        }
+        for (int i = (n4 << 2) + tid; i < T_vis; i += 512) {
+          const uint32_t u = dsa_f2ord(kr[i]);
+          if ((u >> 21) == b11) { const int p = atomicAdd(&sh_ncand, 1); if (p < 2048) sh_cand[p] = u; }
+        }
+      } else {
+        for (int i = tid; i < T_vis; i += 512) {
+          const uint32_t u = dsa_f2ord(kr[i]);
+          if ((u >> 21) == b11) { const int p = atomicAdd(&sh_ncand, 1); if (p < 2048) sh_cand[p] = u; }
+        }
+      }
+      __syncthreads();
+    }
+
+    for (int pass = 0; pass < 3; ++pass) {
+      const int shift = 14 - pass * 7;
+      const uint32_t mask = 0xFFFFFFFFu << (shift + 7);
+      const uint32_t cur_pfx = sh_thr;
+      for (int i = tid; i < 2048; i += 512) sh_hist[i] = 0;
+      __syncthreads();
+      if (use_cand) {
+        const int nc = min(sh_ncand, 2048);
+        for (int c = tid; c < nc; c += 512) {
+          const uint32_t u = sh_cand[c];
+          if ((u & mask) == cur_pfx) atomicAdd(&sh_hist[warp * 128 + ((u >> shift) & 0x7Fu)], 1);
+        }
+      } else {
+        for (int i = tid; i < T_vis; i += 512) {
+          const uint32_t u = dsa_f2ord(kr[i]);
+          if ((u & mask) == cur_pfx) atomicAdd(&sh_hist[warp * 128 + ((u >> shift) & 0x7Fu)], 1);
+        }
+      }
+      __syncthreads();
+      if (tid < 128) {
+        int s = 0;
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) s += sh_hist[w * 128 + tid];
+        sh_hist[tid] = s;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        int acc = 0, bin = 0;
+        const int nd = sh_need;
+        for (int b = 127; b >= 0; --b) {
+          const int c = sh_hist[b];
+          if (acc + c > nd) { bin = b; break; }
+          acc += c;
+        }
+        sh_need = nd - acc;
+        sh_thr = cur_pfx | (((uint32_t)bin) << shift);
+        if (pass == 2) sh_eq_rem = (nd - acc) + 1;
+      }
+      __syncthreads();
+    }
+  }
+
+  // 3. Ascending ballot-scan emit pass (0 bitonic sort barriers!)
+  const uint32_t thr = sh_thr;
+  for (int t0 = 0; t0 < T_vis; t0 += 512) {
+    const int t = t0 + tid;
+    bool is_gt = false, is_eq = false;
+    if (t < T_vis) {
+      const float fv = kr[t];
+      if (fv != -INFINITY) {
+        const uint32_t u = dsa_f2ord(fv);
+        is_gt = (u > thr);
+        is_eq = (u == thr);
+      }
+    }
+    const int eq_rem = sh_eq_rem;
+    bool take_eq = false;
+    int tile_eq = 0;
+    if (eq_rem > 0) {
+      const uint32_t em = __ballot_sync(0xFFFFFFFFu, is_eq);
+      if (lane == 0) sh_weq[warp] = __popc(em);
+      __syncthreads();
+      int eq_off = 0;
+      #pragma unroll
+      for (int w = 0; w < 16; ++w) {
+        const int wc = sh_weq[w];
+        if (w < warp) eq_off += wc;
+        tile_eq += wc;
+      }
+      take_eq = is_eq && ((eq_off + __popc(em & lane_lt_mask)) < eq_rem);
+    }
+    const bool keep = is_gt || take_eq;
+    const uint32_t km = __ballot_sync(0xFFFFFFFFu, keep);
+    if (lane == 0) sh_wkeep[warp] = __popc(km);
+    __syncthreads();
+    int koff = 0, tile_keep = 0;
+    #pragma unroll
+    for (int w = 0; w < 16; ++w) {
+      const int wc = sh_wkeep[w];
+      if (w < warp) koff += wc;
+      tile_keep += wc;
+    }
+    const int base_out = sh_out_pos;
+    const int dst_idx = base_out + koff + __popc(km & lane_lt_mask);
+    if (keep && dst_idx < topk) out_row[dst_idx] = t;
+    __syncthreads();
+    if (tid == 0) {
+      if (tile_eq > 0) sh_eq_rem = max(0, eq_rem - tile_eq);
+      sh_out_pos = base_out + tile_keep;
+    }
+    __syncthreads();
+  }
+  for (int i = sh_out_pos + tid; i < topk; i += 512) out_row[i] = -1;
+}
+
 // Sparse MQA Attention (single-block per (m, h)) using hardware PTX E4M3 conversion.
 template <bool BATCHED>
 __global__ void dsa_sparse_mqa_k(const bf16* __restrict__ qkv, int qkv_stride,
@@ -1129,7 +1391,9 @@ void ml5_dsa_indexer_topk(const bf16* q_idx, const bf16* w_idx, const uint8_t* i
     dsa_idx_scores_k<false><<<g, 128, 0, st>>>(
         q_idx, w_idx, idx_k_cache, nullptr, pos0, pos0_d, Hi, T_stride, w_scale, score_scratch);
   }
-  if (topk_ws && topk_ws_bytes > 0 && M <= 512 && T_stride >= 8192) {
+  if (dsa_topk_fast_enabled() && topk <= 2048 && T_stride <= 262144) {
+    dsa_topk_fast_k<false><<<M, 512, 0, st>>>(score_scratch, T_stride, topk, pos0, pos0_d, topk_out);
+  } else if (topk_ws && topk_ws_bytes > 0 && M <= 512 && T_stride >= 8192) {
     k::topk_select_rows_t_ws(score_scratch, M, nullptr, T_stride, topk, T_stride, topk_out, topk,
                              topk_ws, topk_ws_bytes, st);
   } else {
@@ -1155,7 +1419,9 @@ void ml5_dsa_indexer_topk_batch(const bf16* q_idx, const bf16* w_idx,
     dsa_idx_scores_k<true><<<g, 128, 0, st>>>(
         q_idx, w_idx, nullptr, idx_k_ptrs, 0, pos_d, Hi, T_max, w_scale, score_scratch);
   }
-  if (topk_ws && topk_ws_bytes > 0 && B <= 16 && T_max >= 8192) {
+  if (dsa_topk_fast_enabled() && topk <= 2048 && T_max <= 262144) {
+    dsa_topk_fast_k<true><<<B, 512, 0, st>>>(score_scratch, T_max, topk, 0, pos_d, topk_out);
+  } else if (topk_ws && topk_ws_bytes > 0 && B <= 16 && T_max >= 8192) {
     k::topk_select_rows_t_ws(score_scratch, B, nullptr, T_max, topk, T_max, topk_out, topk,
                              topk_ws, topk_ws_bytes, st);
   } else {
@@ -1175,9 +1441,11 @@ void ml5_dsa_sparse_mqa(const bf16* qkv, int qkv_stride, const uint8_t* kv_cache
   }
   const bool use_splitk = (splitk_scratch != nullptr) && (M <= 8) &&
                           (topk_idx != nullptr || pos0 + M >= 256);
+  const int S = (use_splitk && dsa_adapt_splitk_enabled())
+                    ? ((M == 1) ? 32 : ((M <= 3) ? 16 : kMl5DsaSplitK))
+                    : kMl5DsaSplitK;
   if ((n_heads & 7) == 0) {
     if (use_splitk) {
-      constexpr int S = kMl5DsaSplitK;
       dsa_sparse_mqa_mhead_k<false, true><<<dim3(n_heads / 8, M, S), 256, 0, st>>>(
           qkv, qkv_stride, kv_cache, nullptr, topk_idx, topk, n_heads, pos0, pos0_d, scale, S, nullptr, splitk_scratch);
       dsa_sparse_mqa_reduce_k<<<dim3(n_heads, M), 128, 0, st>>>(splitk_scratch, n_heads, S, out);
@@ -1188,7 +1456,6 @@ void ml5_dsa_sparse_mqa(const bf16* qkv, int qkv_stride, const uint8_t* kv_cache
     return;
   }
   if (use_splitk) {
-    constexpr int S = kMl5DsaSplitK;
     dsa_sparse_mqa_splitk_k<<<dim3(n_heads, M, S), 128, 0, st>>>(
         qkv, qkv_stride, kv_cache, topk_idx, topk, n_heads, pos0, pos0_d, scale, S, splitk_scratch);
     dsa_sparse_mqa_reduce_k<<<dim3(n_heads, M), 128, 0, st>>>(splitk_scratch, n_heads, S, out);
@@ -1202,11 +1469,21 @@ void ml5_dsa_sparse_mqa_batch(const bf16* qkv, int qkv_stride,
                               const uint8_t* const* kv_ptrs, const int64_t* pos_d,
                               const int32_t* topk_idx, int topk,
                               int B, int n_heads, float scale,
-                              bf16* out, cudaStream_t st) {
+                              bf16* out, cudaStream_t st,
+                              float* splitk_scratch, int T_max) {
   if (B <= 0) return;
+  const bool use_splitk = dsa_adapt_splitk_enabled() && (splitk_scratch != nullptr) &&
+                          (B <= 8) && (topk_idx != nullptr || T_max >= 256);
+  const int S = (B <= 2) ? 16 : kMl5DsaSplitK;
   if ((n_heads & 7) == 0) {
-    dsa_sparse_mqa_mhead_k<true, false><<<dim3(n_heads / 8, B), 256, 0, st>>>(
-        qkv, qkv_stride, nullptr, kv_ptrs, topk_idx, topk, n_heads, 0, pos_d, scale, 1, out, nullptr);
+    if (use_splitk) {
+      dsa_sparse_mqa_mhead_k<true, true><<<dim3(n_heads / 8, B, S), 256, 0, st>>>(
+          qkv, qkv_stride, nullptr, kv_ptrs, topk_idx, topk, n_heads, 0, pos_d, scale, S, nullptr, splitk_scratch);
+      dsa_sparse_mqa_reduce_k<<<dim3(n_heads, B), 128, 0, st>>>(splitk_scratch, n_heads, S, out);
+    } else {
+      dsa_sparse_mqa_mhead_k<true, false><<<dim3(n_heads / 8, B), 256, 0, st>>>(
+          qkv, qkv_stride, nullptr, kv_ptrs, topk_idx, topk, n_heads, 0, pos_d, scale, 1, out, nullptr);
+    }
     return;
   }
   dsa_sparse_mqa_k<true><<<dim3(n_heads, B), 128, 0, st>>>(

@@ -56,6 +56,12 @@ void ml5_router_sigmoid_topk(const float* logits, const float* bias, int M, int 
                              float routed_scale, bool bias_on_logits,
                              int32_t* topk_ids, float* topk_w, cudaStream_t st);
 
+// Fused stacked BF16 [gate; down_proj] GEMV (M <= 16) + strided router top-K + FP32->BF16 latent split.
+bool ml5_router_gate_down_fused(const MoeDenseW& moe, const bf16* x, int M, int E, int H_lat, int D,
+                                int K, float routed_scale, bool bias_on_logits,
+                                float* gate_down_f32, int32_t* topk_ids, float* topk_w,
+                                bf16* latent_out, cudaStream_t st);
+
 // Warm per-stream cuBLAS handle outside CUDA Graph capture.
 void ml5_warm_blas(cudaStream_t st);
 
@@ -73,6 +79,19 @@ void ml5_add_f32_inplace(float* dst, const float* src, int64_t n, cudaStream_t s
 void ml5_f32_to_bf16(const float* src, bf16* dst, int64_t n, cudaStream_t st);
 void ml5_concat_bf16(const bf16* a, const bf16* b, bf16* out, int M, int D, cudaStream_t st);
 
+// Fused FP32->BF16 rounding + RMSNorm (exact match to ml5_f32_to_bf16 + k::rmsnorm in 1 launch).
+void ml5_f32_rmsnorm_bf16(const float* src_f32, const bf16* w_norm, float eps, int M, int D,
+                          bf16* out_bf16, cudaStream_t st);
+
+// Fused dual RMSNorm + concat: cat_out[m] = [RMSNorm(a[m], wa), RMSNorm(b[m], wb)] in 1 launch.
+void ml5_rmsnorm2_concat_bf16(const bf16* a, const bf16* wa, const bf16* b, const bf16* wb,
+                              float eps, int M, int D, bf16* cat_out, cudaStream_t st);
+
+// Fused in-place residual add + RMSNorm: res += u1 (+ u2 if non-null, with exact intermediate BF16 rounding),
+// norm_out = RMSNorm(res, w_norm, eps) in 1 launch.
+void ml5_add_rmsnorm_bf16(bf16* res, const bf16* u1, const bf16* u2, const bf16* w_norm,
+                          float eps, int M, int D, bf16* norm_out, cudaStream_t st);
+
 // Non-gated MXFP4 routed expert helpers (gather, scatter-add) and batched row scatter / GDP snap restore.
 void ml5_gather_rows_bf16(const bf16* x, const int32_t* rows, int n, int H, bf16* out, cudaStream_t st);
 void ml5_gather_rows_u8(const uint8_t* x, const int32_t* rows, int n, int H, uint8_t* out, cudaStream_t st);
@@ -88,6 +107,8 @@ void ml5_gdp_restore_snaps(bf16* const* conv_dst, const bf16* const* conv_src, s
                            int n_gdp, cudaStream_t st);
 void ml5_scatter_add_weighted_bf16(const bf16* y, const int32_t* rows, const float* weights,
                                    int n, int H, float* out_f32, cudaStream_t st);
+void ml5_gather_sum_weighted_bf16(const bf16* expert_out, const int32_t* pair_pos, const float* weights,
+                                  int M, int top_k, int H, float* out_f32, cudaStream_t st);
 
 // Fused 2-pass split-V draft top-1 argmax + calibrated softmax probability p = 1/sumexp on [B, V] FP32 logits.
 // Maps argmax index through vocab_map[V] when non-null. part_buf needs >= B * 64 * 3 floats.
@@ -163,14 +184,18 @@ void ml5_gdp_recur_multi(const bf16* mixed_qkv, int qkv_stride, const bf16* deca
 void ml5_gdp_o_norm(const bf16* x, const bf16* gate, int gate_stride, const bf16* weight, float eps,
                     int M, int H, int v_dim, bf16* out, cudaStream_t st);
 
+// Pre-allocate GDP chunkwise WY & 2D-conv prefill workspaces at startup so first prefill has zero cudaMalloc stall.
+void ml5_gdp_prealloc_ws(int max_M, int H, int conv_dim, int num_hh);
+
 // ---- DSA Sparse MQA + FP8 KV Cache + Lightning Indexer (ml5_dsa.cu) -------------------------------
 
 // FP8 KV row layout: 528 bytes per token = [K_e4m3 (256) | V_e4m3 (256) | 4 x fp32 UE8M0 scales (16)].
 static constexpr int kMl5KvRowBytes = 528;
 // FP8 Indexer K row layout: 132 bytes per token = [K_e4m3 (128) | 1 x fp32 UE8M0 scale (4)].
 static constexpr int kMl5IdxRowBytes = 132;
-// FlashDecoding Split-K splits for M <= 4 long-context DSA attention.
+// FlashDecoding Split-K splits for M <= 8 long-context DSA attention (adaptive up to 32 splits at M=1).
 static constexpr int kMl5DsaSplitK = 8;
+static constexpr int kMl5DsaMaxSplitK = 32;
 
 // Write M tokens of K [M, 256] and V [M, 256] (from packed QKV [M, (n_heads+2)*256]) into FP8 KV cache at [pos0..pos0+M).
 // If pos0_d != nullptr, reads base position from *pos0_d on device (for CUDA Graph capture).
@@ -215,11 +240,12 @@ void ml5_dsa_sparse_mqa(const bf16* qkv, int qkv_stride, const uint8_t* kv_cache
                         int M, int n_heads, int64_t pos0, const int64_t* pos0_d, float scale,
                         bf16* out, float* splitk_scratch, cudaStream_t st);
 
-// Batched single-token Sparse MQA decode across B sequences.
+// Batched single-token Sparse MQA decode across B sequences (with optional Split-K scratch).
 void ml5_dsa_sparse_mqa_batch(const bf16* qkv, int qkv_stride,
                               const uint8_t* const* kv_ptrs, const int64_t* pos_d,
                               const int32_t* topk_idx, int topk,
                               int B, int n_heads, float scale,
-                              bf16* out, cudaStream_t st);
+                              bf16* out, cudaStream_t st,
+                              float* splitk_scratch = nullptr, int T_max = 0);
 
 }  // namespace hive::ml5

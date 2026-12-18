@@ -532,18 +532,40 @@ void Ml5Model::load_moe_dense(const std::string& pfx, bool has_wide_shortcut, bo
     out.shortcut_pre_norm = upload_bf16_tensor(pfx + ".shortcut_moe_pre_norm.weight");
   }
   const TensorInfo& gt = ckpt_.get(pfx + ".gate.weight");
-  if (gt.dtype == "BF16") {
-    out.gate_w_bf16 = upload_bf16_tensor(pfx + ".gate.weight");
-  } else {
-    out.gate_w = upload_f32_tensor(pfx + ".gate.weight");
-  }
   if (ckpt_.has(pfx + ".router_biases")) {
     out.router_biases = upload_f32_tensor(pfx + ".router_biases");
   }
   const int mx_mode = trunk_mxfp8_mode();
   const bool keep_latent = mx_mode >= 2;
   const bool keep_shared = mx_mode >= 3;
-  out.down_proj = upload_linear(pfx + ".routed_expert_down_proj", !keep_latent);
+  const std::string dp_pfx = pfx + ".routed_expert_down_proj";
+  const TensorInfo& dpt = ckpt_.get(dp_pfx + ".weight");
+  HIVE_CHECK(dpt.shape.size() == 2 && gt.shape.size() == 2, "Expected 2D MoE gate and down_proj at " + pfx);
+  const bool dp_has_scale = ckpt_.has(dp_pfx + ".qscale_weight") || ckpt_.has(dp_pfx + ".weight_scale");
+  const bool dp_will_mxfp8 = (!keep_latent) && ((int)dpt.shape[1] % 32 == 0) &&
+                             (dp_has_scale || (mx_mode != 0 && (int)dpt.shape[0] >= 256));
+  if (gt.dtype == "BF16" && !dp_will_mxfp8 && gt.shape[1] == dpt.shape[1]) {
+    std::vector<bf16> g_host, d_host;
+    tensor_to_bf16_host(gt, g_host);
+    tensor_to_bf16_host(dpt, d_host);
+    bf16* base = static_cast<bf16*>(alloc_dev((g_host.size() + d_host.size()) * sizeof(bf16)));
+    CUDA_CHECK(cudaMemcpy(base, g_host.data(), g_host.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(base + g_host.size(), d_host.data(), d_host.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+    out.gate_w_bf16 = base;
+    out.down_proj.N = (int)dpt.shape[0];
+    out.down_proj.K = (int)dpt.shape[1];
+    out.down_proj.is_mxfp8 = false;
+    out.down_proj.w = base + g_host.size();
+    out.gate_down_stacked = true;
+  } else {
+    if (gt.dtype == "BF16") {
+      out.gate_w_bf16 = upload_bf16_tensor(pfx + ".gate.weight");
+    } else {
+      out.gate_w = upload_f32_tensor(pfx + ".gate.weight");
+    }
+    out.down_proj = upload_linear(dp_pfx, !keep_latent);
+    out.gate_down_stacked = false;
+  }
   out.latent_norm = upload_bf16_tensor(pfx + ".routed_expert_norm.weight");
   out.up_proj = upload_linear(pfx + ".routed_expert_up_proj", !keep_latent);
   out.shared_w1 = upload_linear(pfx + ".shared_experts.w1", !keep_shared);

@@ -682,6 +682,7 @@ __global__ void __launch_bounds__(TG_THREADS, 2) mx_gemm_tiled_grouped_kernel(co
       }
 #pragma unroll
       for (int mt = 0; mt < 4; ++mt) {
+        if (wm * 64 + mt * 16 >= M) break;
         const int ra = wm * 64 + mt * 16 + r;
         const uint2 va = *reinterpret_cast<const uint2*>(as + ra * 32 + 8 * q);
         const uint2 vb = *reinterpret_cast<const uint2*>(as + (ra + 8) * 32 + 8 * q);

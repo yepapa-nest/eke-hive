@@ -24,6 +24,32 @@ Blas& engine_blas(cudaStream_t st) {
   return b;
 }
 
+bool fused_norms_enabled() {
+  static const bool on = [] {
+    const char* v = getenv("HIVE_ML5_FUSED_NORMS");
+    return !(v && *v && atoi(v) == 0);
+  }();
+  return on;
+}
+
+bool mtp_moe_overlap_enabled() {
+  static const bool on = [] {
+    const char* v = getenv("HIVE_ML5_MTP_MOE_OVERLAP");
+    return !(v && *v && atoi(v) == 0);
+  }();
+  return on;
+}
+
+void latent_f32_rmsnorm(const float* acc_f32, bf16* lat_tmp_bf16, const bf16* w_norm,
+                        float eps, int M, int H_lat, bf16* norm_out, cudaStream_t st) {
+  if (fused_norms_enabled()) {
+    ml5_f32_rmsnorm_bf16(acc_f32, w_norm, eps, M, H_lat, norm_out, st);
+  } else {
+    ml5_f32_to_bf16(acc_f32, lat_tmp_bf16, (int64_t)M * H_lat, st);
+    k::rmsnorm(lat_tmp_bf16, w_norm, eps, M, H_lat, norm_out, st);
+  }
+}
+
 }  // namespace
 
 Ml5Engine::Ml5Engine(Ml5Model& model, Ml5Experts& experts, int64_t max_ctx,
@@ -85,13 +111,19 @@ Ml5Engine::Ml5Engine(Ml5Model& model, Ml5Experts& experts, int64_t max_ctx,
   idx_w_d_.alloc((size_t)Mmax * idx_hi * sizeof(bf16));
   idx_q_fp8_d_.alloc((size_t)Mmax * idx_hi * 128);
   idx_w_eff_d_.alloc((size_t)Mmax * idx_hi * sizeof(float));
+  if (cfg_.n_dsa > 0) {
+    idx_scores_d_.alloc((size_t)std::min(Mmax, 4096) * 4096 * sizeof(float));
+  }
+  if (cfg_.n_gdp > 0) {
+    ml5_gdp_prealloc_ws(Mmax, cfg_.gdp_n_v_heads, cfg_.gdp_conv_dim(), cfg_.gdp_num_householder);
+  }
   topk_idx_d_.alloc((size_t)Mmax * cfg_.dsa_topk * sizeof(int32_t));
   topk_ws_d_.alloc(k::topk_select_ws_bytes(512));
-  // FlashDecoding Split-K scratch for M <= 8: 8 * n_heads * kMl5DsaSplitK * 260 floats (16B aligned)
-  splitk_scratch_d_.alloc((size_t)8 * cfg_.n_heads * kMl5DsaSplitK * 260 * sizeof(float));
+  // FlashDecoding Split-K scratch for M,B <= 8 up to kMl5DsaMaxSplitK=32 splits (16B aligned)
+  splitk_scratch_d_.alloc((size_t)std::max(8, max_batch_) * cfg_.n_heads * kMl5DsaMaxSplitK * 260 * sizeof(float));
 
   dense_mid_d_.alloc((size_t)Mmax * I_dense * sizeof(bf16));
-  moe_router_logits_d_.alloc((size_t)Mmax * cfg_.num_experts * sizeof(float));
+  moe_router_logits_d_.alloc((size_t)Mmax * (cfg_.num_experts + H_lat) * sizeof(float));
   moe_ids_d_.alloc((size_t)Mmax * cfg_.top_k * sizeof(int32_t));
   moe_w_d_.alloc((size_t)Mmax * cfg_.top_k * sizeof(float));
   moe_latent_d_.alloc((size_t)Mmax * H_lat * sizeof(bf16));
@@ -516,30 +548,37 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
     t_prof0 = hive::mono_ms();
   }
 
+  auto dispatch_router_down = [&](const MoeDenseW& moe, const bf16* xin, int rows,
+                                  bf16* d_scr, size_t d_elems, float* r_scr, cudaStream_t st) {
+    if (!ml5_router_gate_down_fused(moe, xin, rows, cfg_.num_experts, cfg_.expert_latent_dim, D,
+                                    cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
+                                    static_cast<float*>(moe_router_logits_d_.p),
+                                    static_cast<int32_t*>(moe_ids_d_.p),
+                                    static_cast<float*>(moe_w_d_.p),
+                                    static_cast<bf16*>(moe_latent_d_.p), st)) {
+      run_router(moe, xin, rows, static_cast<float*>(moe_router_logits_d_.p), st, r_scr);
+      ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), moe.router_biases,
+                              rows, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
+                              static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), st);
+      ml5_linear(moe.down_proj, xin, rows, static_cast<bf16*>(moe_latent_d_.p), nullptr, d_scr, d_elems, st);
+    }
+  };
+
   if (gpu_side_overlap) {
     CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
     CUDA_CHECK(cudaStreamWaitEvent(moe_side_stream_, ev_moe_fork_, 0));
-    run_router(b.moe, shortcut, M, static_cast<float*>(moe_router_logits_d_.p), moe_side_stream_);
-    ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), b.moe.router_biases,
-                            M, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                            static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), moe_side_stream_);
-    ml5_linear(b.moe.down_proj, shortcut, M, static_cast<bf16*>(moe_latent_d_.p), nullptr, side_deq, side_deq_elems, moe_side_stream_);
+    dispatch_router_down(b.moe, shortcut, M, side_deq, side_deq_elems, nullptr, moe_side_stream_);
     experts_.run_layer(b.spec.moe_idx, M,
                        static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
                        static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), moe_side_stream_);
-    ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                    (int64_t)M * cfg_.expert_latent_dim, moe_side_stream_);
-    k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), b.moe.latent_norm, cfg_.norm_eps,
-               M, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), moe_side_stream_);
+    latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                       b.moe.latent_norm, cfg_.norm_eps, M, cfg_.expert_latent_dim,
+                       static_cast<bf16*>(moe_latent_norm_d_.p), moe_side_stream_);
     ml5_linear(b.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), M,
                static_cast<bf16*>(routed_out_d_.p), nullptr, side_deq, side_deq_elems, moe_side_stream_);
     CUDA_CHECK(cudaEventRecord(ev_moe_join_, moe_side_stream_));
   } else if (cpu_side_overlap) {
-    run_router(b.moe, shortcut, M, static_cast<float*>(moe_router_logits_d_.p), stream_);
-    ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), b.moe.router_biases,
-                            M, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                            static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), stream_);
-    ml5_linear(b.moe.down_proj, shortcut, M, static_cast<bf16*>(moe_latent_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+    dispatch_router_down(b.moe, shortcut, M, deq, linear_deq_elems_, nullptr, stream_);
     sc_pend = experts_.begin_shortcut_layer(b.spec.moe_idx, M,
                                             static_cast<const int32_t*>(moe_ids_d_.p),
                                             static_cast<const float*>(moe_w_d_.p),
@@ -694,10 +733,9 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
     } else if (sc_pend.active) {
       experts_.finish_shortcut_layer(sc_pend, static_cast<const bf16*>(moe_latent_d_.p),
                                      static_cast<float*>(moe_acc_f32_d_.p), stream_);
-      ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                      (int64_t)M * cfg_.expert_latent_dim, stream_);
-      k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), b.moe.latent_norm, cfg_.norm_eps,
-                 M, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
+      latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                         b.moe.latent_norm, cfg_.norm_eps, M, cfg_.expert_latent_dim,
+                         static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
       ml5_linear(b.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), M,
                  static_cast<bf16*>(routed_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
     } else {
@@ -705,19 +743,13 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
       float* r_scratch = (M > 8 && linear_deq_d_.n >= (size_t)M * D * sizeof(float))
                              ? static_cast<float*>(linear_deq_d_.p)
                              : nullptr;
-      run_router(b.moe, routed_in, M, static_cast<float*>(moe_router_logits_d_.p), stream_, r_scratch);
-      ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), b.moe.router_biases,
-                              M, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                              static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), stream_);
-
-      ml5_linear(b.moe.down_proj, routed_in, M, static_cast<bf16*>(moe_latent_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+      dispatch_router_down(b.moe, routed_in, M, deq, linear_deq_elems_, r_scratch, stream_);
       experts_.run_layer(b.spec.moe_idx, M,
                          static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
                          static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), stream_);
-      ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                      (int64_t)M * cfg_.expert_latent_dim, stream_);
-      k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), b.moe.latent_norm, cfg_.norm_eps,
-                 M, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
+      latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                         b.moe.latent_norm, cfg_.norm_eps, M, cfg_.expert_latent_dim,
+                         static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
       ml5_linear(b.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), M,
                  static_cast<bf16*>(routed_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
     }
@@ -759,30 +791,37 @@ void Ml5Engine::run_block_batch(std::vector<Ml5Seq*>& seqs, const Ml5BlockW& b, 
   const bool cpu_side_overlap = sc_moe && !experts_.all_resident();
   Ml5Experts::ShortcutPending sc_pend{};
 
+  auto dispatch_router_down = [&](const MoeDenseW& moe, const bf16* xin,
+                                  bf16* d_scr, size_t d_elems, cudaStream_t st) {
+    if (!ml5_router_gate_down_fused(moe, xin, B, cfg_.num_experts, cfg_.expert_latent_dim, D,
+                                    cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
+                                    static_cast<float*>(moe_router_logits_d_.p),
+                                    static_cast<int32_t*>(moe_ids_d_.p),
+                                    static_cast<float*>(moe_w_d_.p),
+                                    static_cast<bf16*>(moe_latent_d_.p), st)) {
+      run_router(moe, xin, B, static_cast<float*>(moe_router_logits_d_.p), st);
+      ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), moe.router_biases,
+                              B, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
+                              static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), st);
+      ml5_linear(moe.down_proj, xin, B, static_cast<bf16*>(moe_latent_d_.p), nullptr, d_scr, d_elems, st);
+    }
+  };
+
   if (gpu_side_overlap) {
     CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
     CUDA_CHECK(cudaStreamWaitEvent(moe_side_stream_, ev_moe_fork_, 0));
-    run_router(b.moe, shortcut, B, static_cast<float*>(moe_router_logits_d_.p), moe_side_stream_);
-    ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), b.moe.router_biases,
-                            B, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                            static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), moe_side_stream_);
-    ml5_linear(b.moe.down_proj, shortcut, B, static_cast<bf16*>(moe_latent_d_.p), nullptr, nullptr, 0, moe_side_stream_);
+    dispatch_router_down(b.moe, shortcut, nullptr, 0, moe_side_stream_);
     experts_.run_layer(b.spec.moe_idx, B,
                        static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
                        static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), moe_side_stream_);
-    ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                    (int64_t)B * cfg_.expert_latent_dim, moe_side_stream_);
-    k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), b.moe.latent_norm, cfg_.norm_eps,
-               B, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), moe_side_stream_);
+    latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                       b.moe.latent_norm, cfg_.norm_eps, B, cfg_.expert_latent_dim,
+                       static_cast<bf16*>(moe_latent_norm_d_.p), moe_side_stream_);
     ml5_linear(b.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), B,
                static_cast<bf16*>(routed_out_d_.p), nullptr, nullptr, 0, moe_side_stream_);
     CUDA_CHECK(cudaEventRecord(ev_moe_join_, moe_side_stream_));
   } else if (cpu_side_overlap) {
-    run_router(b.moe, shortcut, B, static_cast<float*>(moe_router_logits_d_.p), stream_);
-    ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), b.moe.router_biases,
-                            B, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                            static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), stream_);
-    ml5_linear(b.moe.down_proj, shortcut, B, static_cast<bf16*>(moe_latent_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+    dispatch_router_down(b.moe, shortcut, deq, linear_deq_elems_, stream_);
     sc_pend = experts_.begin_shortcut_layer(b.spec.moe_idx, B,
                                             static_cast<const int32_t*>(moe_ids_d_.p),
                                             static_cast<const float*>(moe_w_d_.p),
@@ -855,9 +894,10 @@ void Ml5Engine::run_block_batch(std::vector<Ml5Seq*>& seqs, const Ml5BlockW& b, 
     }
 
     const float scale = 1.0f / sqrtf((float)cfg_.head_dim);
+    float* sk_buf = (B <= 8) ? static_cast<float*>(splitk_scratch_d_.p) : nullptr;
     ml5_dsa_sparse_mqa_batch(qkv, qkv_stride, kv_ptrs_d,
                              static_cast<const int64_t*>(batch_pos_d_.p), topk_ptr, cfg_.dsa_topk,
-                             B, cfg_.n_heads, scale, attn_out, stream_);
+                             B, cfg_.n_heads, scale, attn_out, stream_, sk_buf, T_max);
     ml5_linear(b.dsa.wo, attn_out, B, mixer_out, nullptr, deq, linear_deq_elems_, stream_);
   }
 
@@ -913,27 +953,20 @@ void Ml5Engine::run_block_batch(std::vector<Ml5Seq*>& seqs, const Ml5BlockW& b, 
     } else if (sc_pend.active) {
       experts_.finish_shortcut_layer(sc_pend, static_cast<const bf16*>(moe_latent_d_.p),
                                      static_cast<float*>(moe_acc_f32_d_.p), stream_);
-      ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                      (int64_t)B * cfg_.expert_latent_dim, stream_);
-      k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), b.moe.latent_norm, cfg_.norm_eps,
-                 B, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
+      latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                         b.moe.latent_norm, cfg_.norm_eps, B, cfg_.expert_latent_dim,
+                         static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
       ml5_linear(b.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), B,
                  static_cast<bf16*>(routed_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
     } else {
       const bf16* routed_in = cfg_.shortcut_moe_pos1 ? shortcut : ffn_in;
-      run_router(b.moe, routed_in, B, static_cast<float*>(moe_router_logits_d_.p), stream_);
-      ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), b.moe.router_biases,
-                              B, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                              static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), stream_);
-
-      ml5_linear(b.moe.down_proj, routed_in, B, static_cast<bf16*>(moe_latent_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+      dispatch_router_down(b.moe, routed_in, deq, linear_deq_elems_, stream_);
       experts_.run_layer(b.spec.moe_idx, B,
                          static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
                          static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), stream_);
-      ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                      (int64_t)B * cfg_.expert_latent_dim, stream_);
-      k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), b.moe.latent_norm, cfg_.norm_eps,
-                 B, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
+      latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                         b.moe.latent_norm, cfg_.norm_eps, B, cfg_.expert_latent_dim,
+                         static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
       ml5_linear(b.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), B,
                  static_cast<bf16*>(routed_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
     }
@@ -968,30 +1001,37 @@ void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, 
   const bool cpu_side_overlap = sc_base && !experts_.all_resident() && R <= 32;
   Ml5Experts::ShortcutPending sc_pend{};
 
+  auto dispatch_router_down = [&](const MoeDenseW& moe, const bf16* xin,
+                                  bf16* d_scr, size_t d_elems, float* r_scr, cudaStream_t st) {
+    if (!ml5_router_gate_down_fused(moe, xin, R, cfg_.num_experts, cfg_.expert_latent_dim, D,
+                                    cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
+                                    static_cast<float*>(moe_router_logits_d_.p),
+                                    static_cast<int32_t*>(moe_ids_d_.p),
+                                    static_cast<float*>(moe_w_d_.p),
+                                    static_cast<bf16*>(moe_latent_d_.p), st)) {
+      run_router(moe, xin, R, static_cast<float*>(moe_router_logits_d_.p), st, r_scr);
+      ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), moe.router_biases,
+                              R, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
+                              static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), st);
+      ml5_linear(moe.down_proj, xin, R, static_cast<bf16*>(moe_latent_d_.p), nullptr, d_scr, d_elems, st);
+    }
+  };
+
   if (gpu_side_overlap) {
     CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
     CUDA_CHECK(cudaStreamWaitEvent(moe_side_stream_, ev_moe_fork_, 0));
-    run_router(b.moe, shortcut, R, static_cast<float*>(moe_router_logits_d_.p), moe_side_stream_);
-    ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), b.moe.router_biases,
-                            R, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                            static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), moe_side_stream_);
-    ml5_linear(b.moe.down_proj, shortcut, R, static_cast<bf16*>(moe_latent_d_.p), nullptr, nullptr, 0, moe_side_stream_);
+    dispatch_router_down(b.moe, shortcut, nullptr, 0, nullptr, moe_side_stream_);
     experts_.run_layer(b.spec.moe_idx, R,
                        static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
                        static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), moe_side_stream_);
-    ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                    (int64_t)R * cfg_.expert_latent_dim, moe_side_stream_);
-    k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), b.moe.latent_norm, cfg_.norm_eps,
-               R, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), moe_side_stream_);
+    latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                       b.moe.latent_norm, cfg_.norm_eps, R, cfg_.expert_latent_dim,
+                       static_cast<bf16*>(moe_latent_norm_d_.p), moe_side_stream_);
     ml5_linear(b.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), R,
                static_cast<bf16*>(routed_out_d_.p), nullptr, nullptr, 0, moe_side_stream_);
     CUDA_CHECK(cudaEventRecord(ev_moe_join_, moe_side_stream_));
   } else if (cpu_side_overlap) {
-    run_router(b.moe, shortcut, R, static_cast<float*>(moe_router_logits_d_.p), stream_);
-    ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), b.moe.router_biases,
-                            R, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                            static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), stream_);
-    ml5_linear(b.moe.down_proj, shortcut, R, static_cast<bf16*>(moe_latent_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+    dispatch_router_down(b.moe, shortcut, deq, linear_deq_elems_, nullptr, stream_);
     sc_pend = experts_.begin_shortcut_layer(b.spec.moe_idx, R,
                                             static_cast<const int32_t*>(moe_ids_d_.p),
                                             static_cast<const float*>(moe_w_d_.p),
@@ -1160,10 +1200,9 @@ void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, 
     } else if (sc_pend.active) {
       experts_.finish_shortcut_layer(sc_pend, static_cast<const bf16*>(moe_latent_d_.p),
                                      static_cast<float*>(moe_acc_f32_d_.p), stream_);
-      ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                      (int64_t)R * cfg_.expert_latent_dim, stream_);
-      k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), b.moe.latent_norm, cfg_.norm_eps,
-                 R, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
+      latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                         b.moe.latent_norm, cfg_.norm_eps, R, cfg_.expert_latent_dim,
+                         static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
       ml5_linear(b.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), R,
                  static_cast<bf16*>(routed_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
     } else {
@@ -1171,18 +1210,13 @@ void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, 
       float* r_scratch = (R > 8 && linear_deq_d_.n >= (size_t)R * D * sizeof(float))
                              ? static_cast<float*>(linear_deq_d_.p)
                              : nullptr;
-      run_router(b.moe, routed_in, R, static_cast<float*>(moe_router_logits_d_.p), stream_, r_scratch);
-      ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), b.moe.router_biases,
-                              R, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                              static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), stream_);
-      ml5_linear(b.moe.down_proj, routed_in, R, static_cast<bf16*>(moe_latent_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+      dispatch_router_down(b.moe, routed_in, deq, linear_deq_elems_, r_scratch, stream_);
       experts_.run_layer(b.spec.moe_idx, R,
                          static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
                          static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), stream_);
-      ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                      (int64_t)R * cfg_.expert_latent_dim, stream_);
-      k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), b.moe.latent_norm, cfg_.norm_eps,
-                 R, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
+      latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                         b.moe.latent_norm, cfg_.norm_eps, R, cfg_.expert_latent_dim,
+                         static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
       ml5_linear(b.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), R,
                  static_cast<bf16*>(routed_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
     }
@@ -1550,7 +1584,9 @@ void Ml5Engine::forward_batch(std::vector<Ml5Seq*>& seqs, const int32_t* ids_hos
   const bool can_batch_graph = decode_graph_on_ && experts_.mx_direct_on() && model_.tok_emb_on_gpu() &&
                                B >= 2 && B <= 8 && nb > 0;
   if (can_batch_graph) {
-    const int T_bucket = (T_max <= cfg_.dsa_topk) ? 0 : (int)(((T_max + 2047) / 2048) * 2048);
+    const int T_bucket = (T_max < 256)
+                             ? -1
+                             : ((T_max <= cfg_.dsa_topk) ? 0 : (int)(((T_max + 2047) / 2048) * 2048));
     if (T_bucket > 0) ensure_scratch(idx_scores_d_, (size_t)B * (size_t)T_bucket * sizeof(float));
     ensure_scratch(logits_dev_, (size_t)B * cfg_.vocab_size * sizeof(float));
     std::memcpy(ids_pin_, ids_host, (size_t)B * sizeof(int32_t));
@@ -1570,7 +1606,7 @@ void Ml5Engine::forward_batch(std::vector<Ml5Seq*>& seqs, const int32_t* ids_hos
         if (old.graph) cudaGraphDestroy(old.graph);
         batch_graphs_.erase(batch_graphs_.begin());
       }
-      const int T_arg = (T_bucket > 0) ? T_bucket : cfg_.dsa_topk;
+      const int T_arg = (T_bucket < 0) ? 128 : ((T_bucket == 0) ? cfg_.dsa_topk : T_bucket);
       CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
       bf16* emb = static_cast<bf16*>(emb_d_.p);
       ml5_embed_gather(model_.tok_embeddings(), static_cast<const int32_t*>(ids_dev_.p), B, cfg_.dim, emb, stream_);
@@ -1795,15 +1831,20 @@ void Ml5Engine::run_mtp_kv_only_batch(const bf16* tok_embs_d, int B) {
   bf16* h_in = static_cast<bf16*>(mtp_x_d_.p);
   ml5_gather_ptrs_bf16(static_cast<const bf16* const*>(batch_h_last_d_.p), h_in, B, D, stream_);
 
-  const bf16* ne = tok_embs_d;
-  const bf16* nh = h_in;
-  if (m.norm_e && m.norm_h) {
-    k::rmsnorm(tok_embs_d, m.norm_e, cfg_.norm_eps, B, D, static_cast<bf16*>(mtp_ne_d_.p), stream_);
-    k::rmsnorm(h_in, m.norm_h, cfg_.norm_eps, B, D, static_cast<bf16*>(mtp_nh_d_.p), stream_);
-    ne = static_cast<const bf16*>(mtp_ne_d_.p);
-    nh = static_cast<const bf16*>(mtp_nh_d_.p);
+  if (m.norm_e && m.norm_h && fused_norms_enabled()) {
+    ml5_rmsnorm2_concat_bf16(tok_embs_d, m.norm_e, h_in, m.norm_h, cfg_.norm_eps, B, D,
+                             static_cast<bf16*>(mtp_cat_d_.p), stream_);
+  } else {
+    const bf16* ne = tok_embs_d;
+    const bf16* nh = h_in;
+    if (m.norm_e && m.norm_h) {
+      k::rmsnorm(tok_embs_d, m.norm_e, cfg_.norm_eps, B, D, static_cast<bf16*>(mtp_ne_d_.p), stream_);
+      k::rmsnorm(h_in, m.norm_h, cfg_.norm_eps, B, D, static_cast<bf16*>(mtp_nh_d_.p), stream_);
+      ne = static_cast<const bf16*>(mtp_ne_d_.p);
+      nh = static_cast<const bf16*>(mtp_nh_d_.p);
+    }
+    ml5_concat_bf16(ne, nh, static_cast<bf16*>(mtp_cat_d_.p), B, D, stream_);
   }
-  ml5_concat_bf16(ne, nh, static_cast<bf16*>(mtp_cat_d_.p), B, D, stream_);
   ml5_linear(m.linear, static_cast<const bf16*>(mtp_cat_d_.p), B, static_cast<bf16*>(mtp_res_d_.p),
              nullptr, deq, linear_deq_elems_, stream_);
   bf16* normed = static_cast<bf16*>(normed_d_.p);
@@ -1835,15 +1876,20 @@ void Ml5Engine::run_mtp_kv_only(Ml5Seq& seq, const bf16* tok_embs_d, const bf16*
     const int cm = std::min(kMtpChunk, M - off);
     const bf16* te = tok_embs_d + (size_t)off * D;
     const bf16* hi = h_in_d + (size_t)off * D;
-    const bf16* ne = te;
-    const bf16* nh = hi;
-    if (m.norm_e && m.norm_h) {
-      k::rmsnorm(te, m.norm_e, cfg_.norm_eps, cm, D, static_cast<bf16*>(mtp_ne_d_.p), stream_);
-      k::rmsnorm(hi, m.norm_h, cfg_.norm_eps, cm, D, static_cast<bf16*>(mtp_nh_d_.p), stream_);
-      ne = static_cast<const bf16*>(mtp_ne_d_.p);
-      nh = static_cast<const bf16*>(mtp_nh_d_.p);
+    if (m.norm_e && m.norm_h && fused_norms_enabled()) {
+      ml5_rmsnorm2_concat_bf16(te, m.norm_e, hi, m.norm_h, cfg_.norm_eps, cm, D,
+                               static_cast<bf16*>(mtp_cat_d_.p), stream_);
+    } else {
+      const bf16* ne = te;
+      const bf16* nh = hi;
+      if (m.norm_e && m.norm_h) {
+        k::rmsnorm(te, m.norm_e, cfg_.norm_eps, cm, D, static_cast<bf16*>(mtp_ne_d_.p), stream_);
+        k::rmsnorm(hi, m.norm_h, cfg_.norm_eps, cm, D, static_cast<bf16*>(mtp_nh_d_.p), stream_);
+        ne = static_cast<const bf16*>(mtp_ne_d_.p);
+        nh = static_cast<const bf16*>(mtp_nh_d_.p);
+      }
+      ml5_concat_bf16(ne, nh, static_cast<bf16*>(mtp_cat_d_.p), cm, D, stream_);
     }
-    ml5_concat_bf16(ne, nh, static_cast<bf16*>(mtp_cat_d_.p), cm, D, stream_);
     ml5_linear(m.linear, static_cast<const bf16*>(mtp_cat_d_.p), cm, static_cast<bf16*>(mtp_res_d_.p),
                nullptr, deq, linear_deq_elems_, stream_);
     bf16* normed = static_cast<bf16*>(normed_d_.p);
@@ -1911,11 +1957,17 @@ void Ml5Engine::run_mtp_step(Ml5Seq& seq, const bf16* tok_emb_d, const bf16* h_i
   bf16* deq = static_cast<bf16*>(linear_deq_d_.p);
   if (!pos_d) ensure_mtp_kv_cap(seq, pos + 1);
   if (T_stride <= 0) T_stride = (int)(pos + 1);
+  const bool fnorm = fused_norms_enabled();
 
-  k::rmsnorm(tok_emb_d, m.norm_e, cfg_.norm_eps, 1, D, static_cast<bf16*>(mtp_ne_d_.p), stream_);
-  k::rmsnorm(h_in_d, m.norm_h, cfg_.norm_eps, 1, D, static_cast<bf16*>(mtp_nh_d_.p), stream_);
-  ml5_concat_bf16(static_cast<const bf16*>(mtp_ne_d_.p), static_cast<const bf16*>(mtp_nh_d_.p),
-                  static_cast<bf16*>(mtp_cat_d_.p), 1, D, stream_);
+  if (fnorm && m.norm_e && m.norm_h) {
+    ml5_rmsnorm2_concat_bf16(tok_emb_d, m.norm_e, h_in_d, m.norm_h, cfg_.norm_eps, 1, D,
+                             static_cast<bf16*>(mtp_cat_d_.p), stream_);
+  } else {
+    k::rmsnorm(tok_emb_d, m.norm_e, cfg_.norm_eps, 1, D, static_cast<bf16*>(mtp_ne_d_.p), stream_);
+    k::rmsnorm(h_in_d, m.norm_h, cfg_.norm_eps, 1, D, static_cast<bf16*>(mtp_nh_d_.p), stream_);
+    ml5_concat_bf16(static_cast<const bf16*>(mtp_ne_d_.p), static_cast<const bf16*>(mtp_nh_d_.p),
+                    static_cast<bf16*>(mtp_cat_d_.p), 1, D, stream_);
+  }
   ml5_linear(m.linear, static_cast<const bf16*>(mtp_cat_d_.p), 1, static_cast<bf16*>(mtp_res_d_.p),
              nullptr, deq, linear_deq_elems_, stream_);
 
@@ -1926,6 +1978,38 @@ void Ml5Engine::run_mtp_step(Ml5Seq& seq, const bf16* tok_emb_d, const bf16* h_i
   bf16* shortcut = static_cast<bf16*>(shortcut_d_.p);
   if (m.is_moe && m.has_shortcut && m.moe.shortcut_pre_norm) {
     k::rmsnorm(res, m.moe.shortcut_pre_norm, cfg_.norm_eps, 1, D, shortcut, stream_);
+  }
+
+  auto run_mtp_routed = [&](const bf16* routed_in, bf16* d_scr, size_t d_elems, cudaStream_t st) {
+    if (!ml5_router_gate_down_fused(m.moe, routed_in, 1, cfg_.num_experts, cfg_.expert_latent_dim, D,
+                                    cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
+                                    static_cast<float*>(moe_router_logits_d_.p),
+                                    static_cast<int32_t*>(moe_ids_d_.p),
+                                    static_cast<float*>(moe_w_d_.p),
+                                    static_cast<bf16*>(moe_latent_d_.p), st)) {
+      run_router(m.moe, routed_in, 1, static_cast<float*>(moe_router_logits_d_.p), st);
+      ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), m.moe.router_biases,
+                              1, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
+                              static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), st);
+      ml5_linear(m.moe.down_proj, routed_in, 1, static_cast<bf16*>(moe_latent_d_.p), nullptr, d_scr, d_elems, st);
+    }
+    experts_.run_layer(cfg_.n_moe, 1,
+                       static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
+                       static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), st);
+    latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                       m.moe.latent_norm, cfg_.norm_eps, 1, cfg_.expert_latent_dim,
+                       static_cast<bf16*>(moe_latent_norm_d_.p), st);
+    ml5_linear(m.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), 1,
+               static_cast<bf16*>(routed_out_d_.p), nullptr, d_scr, d_elems, st);
+  };
+
+  const bool sc_mtp_overlap = mtp_moe_overlap_enabled() && moe_overlap_on_ && m.is_moe &&
+                              m.has_shortcut && m.moe.shortcut_pre_norm && experts_.mx_direct_on();
+  if (sc_mtp_overlap) {
+    CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(moe_side_stream_, ev_moe_fork_, 0));
+    run_mtp_routed(shortcut, nullptr, 0, moe_side_stream_);
+    CUDA_CHECK(cudaEventRecord(ev_moe_join_, moe_side_stream_));
   }
 
   const int q_dim = cfg_.n_heads * cfg_.head_dim;
@@ -1965,34 +2049,35 @@ void Ml5Engine::run_mtp_step(Ml5Seq& seq, const bf16* tok_emb_d, const bf16* h_i
                      attn_out, static_cast<float*>(splitk_scratch_d_.p), stream_);
   ml5_linear(m.dsa.wo, attn_out, 1, mixer_out, nullptr, deq, linear_deq_elems_, stream_);
 
-  ml5_add_bf16(res, mixer_out, res, D, stream_);
   bf16* ffn_in = static_cast<bf16*>(ffn_in_d_.p);
-  k::rmsnorm(res, m.ffn_norm, cfg_.norm_eps, 1, D, ffn_in, stream_);
+  if (fnorm) {
+    ml5_add_rmsnorm_bf16(res, mixer_out, nullptr, m.ffn_norm, cfg_.norm_eps, 1, D, ffn_in, stream_);
+  } else {
+    ml5_add_bf16(res, mixer_out, res, D, stream_);
+    k::rmsnorm(res, m.ffn_norm, cfg_.norm_eps, 1, D, ffn_in, stream_);
+  }
 
   bf16* ffn_out = static_cast<bf16*>(ffn_out_d_.p);
   if (m.is_moe) {
-    const bf16* routed_in = (m.has_shortcut && m.moe.shortcut_pre_norm) ? shortcut : ffn_in;
-    run_router(m.moe, routed_in, 1, static_cast<float*>(moe_router_logits_d_.p), stream_);
-    ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), m.moe.router_biases,
-                            1, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                            static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), stream_);
-    ml5_linear(m.moe.down_proj, routed_in, 1, static_cast<bf16*>(moe_latent_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-    experts_.run_layer(cfg_.n_moe, 1,
-                       static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
-                       static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), stream_);
-    ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                    cfg_.expert_latent_dim, stream_);
-    k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), m.moe.latent_norm, cfg_.norm_eps,
-               1, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
-    ml5_linear(m.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), 1,
-               static_cast<bf16*>(routed_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-
+    if (!sc_mtp_overlap) {
+      const bf16* routed_in = (m.has_shortcut && m.moe.shortcut_pre_norm) ? shortcut : ffn_in;
+      run_mtp_routed(routed_in, deq, linear_deq_elems_, stream_);
+    }
     const int shared_I = cfg_.expert_hidden_dim * cfg_.num_shared_experts;
     if (!pos_d) ensure_scratch(dense_mid_d_, (size_t)shared_I * sizeof(bf16));
     bf16* sh_mid = static_cast<bf16*>(dense_mid_d_.p);
     ml5_linear(m.moe.shared_w1, ffn_in, 1, sh_mid, nullptr, deq, linear_deq_elems_, stream_);
     ml5_clamped_relu2(sh_mid, sh_mid, shared_I, cfg_.clamp_scale, stream_);
     ml5_linear(m.moe.shared_w2, sh_mid, 1, static_cast<bf16*>(shared_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+    if (sc_mtp_overlap) {
+      CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_moe_join_, 0));
+    }
+    if (fnorm) {
+      ml5_add_rmsnorm_bf16(res, static_cast<const bf16*>(routed_out_d_.p),
+                           static_cast<const bf16*>(shared_out_d_.p),
+                           m.final_norm, cfg_.norm_eps, 1, D, h_out_d, stream_);
+      return;
+    }
     ml5_add_bf16(static_cast<const bf16*>(routed_out_d_.p), static_cast<const bf16*>(shared_out_d_.p), ffn_out, D, stream_);
   } else {
     if (!pos_d) ensure_scratch(dense_mid_d_, (size_t)cfg_.hidden_dim * sizeof(bf16));
@@ -2000,6 +2085,10 @@ void Ml5Engine::run_mtp_step(Ml5Seq& seq, const bf16* tok_emb_d, const bf16* h_i
     ml5_linear(m.dense_ffn.w1, ffn_in, 1, mid, nullptr, deq, linear_deq_elems_, stream_);
     ml5_clamped_relu2(mid, mid, cfg_.hidden_dim, cfg_.clamp_scale, stream_);
     ml5_linear(m.dense_ffn.w2, mid, 1, ffn_out, nullptr, deq, linear_deq_elems_, stream_);
+    if (fnorm) {
+      ml5_add_rmsnorm_bf16(res, ffn_out, nullptr, m.final_norm, cfg_.norm_eps, 1, D, h_out_d, stream_);
+      return;
+    }
   }
 
   ml5_add_bf16(res, ffn_out, res, D, stream_);
@@ -2012,11 +2101,17 @@ void Ml5Engine::run_mtp_step_batch(std::vector<Ml5Seq*>& seqs, const bf16* tok_e
   const int D = cfg_.dim;
   bf16* deq = static_cast<bf16*>(linear_deq_d_.p);
   const int64_t* pos_ptr = pos_d ? pos_d : static_cast<const int64_t*>(mtp_pos_d_.p);
+  const bool fnorm = fused_norms_enabled();
 
-  k::rmsnorm(tok_embs_d, m.norm_e, cfg_.norm_eps, B, D, static_cast<bf16*>(mtp_ne_d_.p), stream_);
-  k::rmsnorm(h_in_d, m.norm_h, cfg_.norm_eps, B, D, static_cast<bf16*>(mtp_nh_d_.p), stream_);
-  ml5_concat_bf16(static_cast<const bf16*>(mtp_ne_d_.p), static_cast<const bf16*>(mtp_nh_d_.p),
-                  static_cast<bf16*>(mtp_cat_d_.p), B, D, stream_);
+  if (fnorm && m.norm_e && m.norm_h) {
+    ml5_rmsnorm2_concat_bf16(tok_embs_d, m.norm_e, h_in_d, m.norm_h, cfg_.norm_eps, B, D,
+                             static_cast<bf16*>(mtp_cat_d_.p), stream_);
+  } else {
+    k::rmsnorm(tok_embs_d, m.norm_e, cfg_.norm_eps, B, D, static_cast<bf16*>(mtp_ne_d_.p), stream_);
+    k::rmsnorm(h_in_d, m.norm_h, cfg_.norm_eps, B, D, static_cast<bf16*>(mtp_nh_d_.p), stream_);
+    ml5_concat_bf16(static_cast<const bf16*>(mtp_ne_d_.p), static_cast<const bf16*>(mtp_nh_d_.p),
+                    static_cast<bf16*>(mtp_cat_d_.p), B, D, stream_);
+  }
   ml5_linear(m.linear, static_cast<const bf16*>(mtp_cat_d_.p), B, static_cast<bf16*>(mtp_res_d_.p),
              nullptr, deq, linear_deq_elems_, stream_);
 
@@ -2027,6 +2122,38 @@ void Ml5Engine::run_mtp_step_batch(std::vector<Ml5Seq*>& seqs, const bf16* tok_e
   bf16* shortcut = static_cast<bf16*>(shortcut_d_.p);
   if (m.is_moe && m.has_shortcut && m.moe.shortcut_pre_norm) {
     k::rmsnorm(res, m.moe.shortcut_pre_norm, cfg_.norm_eps, B, D, shortcut, stream_);
+  }
+
+  auto run_mtp_routed = [&](const bf16* routed_in, bf16* d_scr, size_t d_elems, cudaStream_t st) {
+    if (!ml5_router_gate_down_fused(m.moe, routed_in, B, cfg_.num_experts, cfg_.expert_latent_dim, D,
+                                    cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
+                                    static_cast<float*>(moe_router_logits_d_.p),
+                                    static_cast<int32_t*>(moe_ids_d_.p),
+                                    static_cast<float*>(moe_w_d_.p),
+                                    static_cast<bf16*>(moe_latent_d_.p), st)) {
+      run_router(m.moe, routed_in, B, static_cast<float*>(moe_router_logits_d_.p), st);
+      ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), m.moe.router_biases,
+                              B, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
+                              static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), st);
+      ml5_linear(m.moe.down_proj, routed_in, B, static_cast<bf16*>(moe_latent_d_.p), nullptr, d_scr, d_elems, st);
+    }
+    experts_.run_layer(cfg_.n_moe, B,
+                       static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
+                       static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), st);
+    latent_f32_rmsnorm(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
+                       m.moe.latent_norm, cfg_.norm_eps, B, cfg_.expert_latent_dim,
+                       static_cast<bf16*>(moe_latent_norm_d_.p), st);
+    ml5_linear(m.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), B,
+               static_cast<bf16*>(routed_out_d_.p), nullptr, d_scr, d_elems, st);
+  };
+
+  const bool sc_mtp_overlap = mtp_moe_overlap_enabled() && moe_overlap_on_ && B <= 8 && m.is_moe &&
+                              m.has_shortcut && m.moe.shortcut_pre_norm && experts_.mx_direct_on();
+  if (sc_mtp_overlap) {
+    CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(moe_side_stream_, ev_moe_fork_, 0));
+    run_mtp_routed(shortcut, nullptr, 0, moe_side_stream_);
+    CUDA_CHECK(cudaEventRecord(ev_moe_join_, moe_side_stream_));
   }
 
   const int q_dim = cfg_.n_heads * cfg_.head_dim;
@@ -2063,43 +2190,52 @@ void Ml5Engine::run_mtp_step_batch(std::vector<Ml5Seq*>& seqs, const bf16* tok_e
     }
   }
   const float scale = 1.0f / sqrtf((float)cfg_.head_dim);
+  float* sk_buf = (B <= 8) ? static_cast<float*>(splitk_scratch_d_.p) : nullptr;
   ml5_dsa_sparse_mqa_batch(qkv, qkv_stride, kv_ptrs_d, pos_ptr,
-                           topk_ptr, cfg_.mtp_dsa_topk, B, cfg_.n_heads, scale, attn_out, stream_);
+                           topk_ptr, cfg_.mtp_dsa_topk, B, cfg_.n_heads, scale, attn_out, stream_,
+                           sk_buf, T_max);
   ml5_linear(m.dsa.wo, attn_out, B, mixer_out, nullptr, deq, linear_deq_elems_, stream_);
 
-  ml5_add_bf16(res, mixer_out, res, (int64_t)B * D, stream_);
   bf16* ffn_in = static_cast<bf16*>(ffn_in_d_.p);
-  k::rmsnorm(res, m.ffn_norm, cfg_.norm_eps, B, D, ffn_in, stream_);
+  if (fnorm) {
+    ml5_add_rmsnorm_bf16(res, mixer_out, nullptr, m.ffn_norm, cfg_.norm_eps, B, D, ffn_in, stream_);
+  } else {
+    ml5_add_bf16(res, mixer_out, res, (int64_t)B * D, stream_);
+    k::rmsnorm(res, m.ffn_norm, cfg_.norm_eps, B, D, ffn_in, stream_);
+  }
 
   bf16* ffn_out = static_cast<bf16*>(ffn_out_d_.p);
   if (m.is_moe) {
-    const bf16* routed_in = (m.has_shortcut && m.moe.shortcut_pre_norm) ? shortcut : ffn_in;
-    run_router(m.moe, routed_in, B, static_cast<float*>(moe_router_logits_d_.p), stream_);
-    ml5_router_sigmoid_topk(static_cast<const float*>(moe_router_logits_d_.p), m.moe.router_biases,
-                            B, cfg_.num_experts, cfg_.top_k, cfg_.routed_scale, cfg_.bias_on_logits,
-                            static_cast<int32_t*>(moe_ids_d_.p), static_cast<float*>(moe_w_d_.p), stream_);
-    ml5_linear(m.moe.down_proj, routed_in, B, static_cast<bf16*>(moe_latent_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-    experts_.run_layer(cfg_.n_moe, B,
-                       static_cast<const int32_t*>(moe_ids_d_.p), static_cast<const float*>(moe_w_d_.p),
-                       static_cast<const bf16*>(moe_latent_d_.p), static_cast<float*>(moe_acc_f32_d_.p), stream_);
-    ml5_f32_to_bf16(static_cast<const float*>(moe_acc_f32_d_.p), static_cast<bf16*>(moe_latent_out_d_.p),
-                    (int64_t)B * cfg_.expert_latent_dim, stream_);
-    k::rmsnorm(static_cast<const bf16*>(moe_latent_out_d_.p), m.moe.latent_norm, cfg_.norm_eps,
-               B, cfg_.expert_latent_dim, static_cast<bf16*>(moe_latent_norm_d_.p), stream_);
-    ml5_linear(m.moe.up_proj, static_cast<const bf16*>(moe_latent_norm_d_.p), B,
-               static_cast<bf16*>(routed_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-
+    if (!sc_mtp_overlap) {
+      const bf16* routed_in = (m.has_shortcut && m.moe.shortcut_pre_norm) ? shortcut : ffn_in;
+      run_mtp_routed(routed_in, deq, linear_deq_elems_, stream_);
+    }
     const int shared_I = cfg_.expert_hidden_dim * cfg_.num_shared_experts;
     bf16* sh_mid = static_cast<bf16*>(dense_mid_d_.p);
     ml5_linear(m.moe.shared_w1, ffn_in, B, sh_mid, nullptr, deq, linear_deq_elems_, stream_);
     ml5_clamped_relu2(sh_mid, sh_mid, (int64_t)B * shared_I, cfg_.clamp_scale, stream_);
     ml5_linear(m.moe.shared_w2, sh_mid, B, static_cast<bf16*>(shared_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+    if (sc_mtp_overlap) {
+      CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_moe_join_, 0));
+    }
+    if (fnorm) {
+      ml5_add_rmsnorm_bf16(res, static_cast<const bf16*>(routed_out_d_.p),
+                           static_cast<const bf16*>(shared_out_d_.p),
+                           m.final_norm, cfg_.norm_eps, B, D, h_out_d, stream_);
+      (void)seqs;
+      return;
+    }
     ml5_add_bf16(static_cast<const bf16*>(routed_out_d_.p), static_cast<const bf16*>(shared_out_d_.p), ffn_out, (int64_t)B * D, stream_);
   } else {
     bf16* mid = static_cast<bf16*>(dense_mid_d_.p);
     ml5_linear(m.dense_ffn.w1, ffn_in, B, mid, nullptr, deq, linear_deq_elems_, stream_);
     ml5_clamped_relu2(mid, mid, (int64_t)B * cfg_.hidden_dim, cfg_.clamp_scale, stream_);
     ml5_linear(m.dense_ffn.w2, mid, B, ffn_out, nullptr, deq, linear_deq_elems_, stream_);
+    if (fnorm) {
+      ml5_add_rmsnorm_bf16(res, ffn_out, nullptr, m.final_norm, cfg_.norm_eps, B, D, h_out_d, stream_);
+      (void)seqs;
+      return;
+    }
   }
 
   ml5_add_bf16(res, ffn_out, res, (int64_t)B * D, stream_);
@@ -2147,7 +2283,7 @@ int Ml5Engine::mtp_draft_stage(Ml5Seq& seq, int32_t last_tok, int k0, int k1,
 
   const int D = cfg_.dim;
   const int Kq = sd_topk_;
-  const int32_t* vmap = model_.has_draft_head() ? model_.draft_vocab_ids() : nullptr;
+  const int32_t* vmap = model_.has_any_draft_head() ? model_.draft_vocab_ids() : nullptr;
   const bool can_mtp_graph = decode_graph_on_ && experts_.mx_direct_on() && model_.tok_emb_on_gpu();
   const int cnt = k1 - k0;
 
@@ -2349,7 +2485,7 @@ void Ml5Engine::mtp_draft_batch(std::vector<Ml5Seq*>& seqs, const std::vector<in
   }
 
   const int D = cfg_.dim;
-  const int32_t* vmap = model_.has_draft_head() ? model_.draft_vocab_ids() : nullptr;
+  const int32_t* vmap = model_.has_any_draft_head() ? model_.draft_vocab_ids() : nullptr;
 
   std::vector<int64_t> base_pos(B);
   int64_t max_base = 0;
@@ -2399,13 +2535,14 @@ void Ml5Engine::mtp_draft_batch(std::vector<Ml5Seq*>& seqs, const std::vector<in
 
   const bool can_batch_graph = decode_graph_on_ && experts_.mx_direct_on() && model_.tok_emb_on_gpu() && B <= 8;
   auto tb_of = [&](int64_t p) -> int {
+    if (p + 1 < 256) return -1;
     return (p + 1 <= cfg_.mtp_dsa_topk) ? 0 : (int)(((p + 1 + 2047) / 2048) * 2048);
   };
   const int tb0 = tb_of(max_base);
   const int tb1 = tb_of(max_base + K - 1);
 
   if (can_batch_graph && tb0 == tb1) {
-    const int T_stride = (tb0 > 0) ? tb0 : (int)(max_base + K);
+    const int T_stride = (tb0 > 0) ? tb0 : ((tb0 == 0) ? cfg_.mtp_dsa_topk : (int)(max_base + K));
     if (tb0 > 0) ensure_scratch(idx_scores_d_, (size_t)B * (size_t)tb0 * sizeof(float));
     MtpBatchGraphEntry* hit = nullptr;
     for (auto& g : mtp_batch_graphs_) {

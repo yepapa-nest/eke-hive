@@ -1780,4 +1780,32 @@ void ml5_gdp_o_norm(const bf16* x, const bf16* gate, int gate_stride, const bf16
       x, gate, gate_stride, weight, eps, M, H, v_dim, out);
 }
 
+void ml5_gdp_prealloc_ws(int max_M, int H, int conv_dim, int num_hh) {
+  if (max_M < 64 || H <= 0) return;
+  auto& ws = gdp_ws();
+  auto ensure = [](DevBuf& b, size_t bytes) {
+    if (b.n < bytes) b.alloc(bytes);
+  };
+  if (gdp_conv2d_enabled() && max_M >= kConvTileM * 2 && conv_dim > 0) {
+    const int n_tiles = (max_M + kConvTileM - 1) / kConvTileM;
+    ensure(ws.conv_halo, (size_t)n_tiles * (size_t)conv_dim * 3 * sizeof(bf16));
+  }
+  if (gdp_wy_enabled() && num_hh == 3) {
+    const int NC = (max_M + kWyBt - 1) / kWyBt;
+    const size_t hc = (size_t)H * (size_t)NC;
+    ensure(ws.g_cum, hc * kWyL * sizeof(float));
+    if (gdp_wy_v2_enabled()) {
+      ensure(ws.k_norm_bf, hc * kWyL * kWyQk * sizeof(bf16));
+      ensure(ws.w_w_bf, hc * kWyL * kWyQk * sizeof(bf16));
+      ensure(ws.u_w_bf, hc * kWyL * kWyVd * sizeof(bf16));
+      ensure(ws.s_hist_bf, hc * kWyVd * kWyQk * sizeof(bf16));
+    } else {
+      ensure(ws.k_norm, hc * kWyL * kWyQk * sizeof(float));
+      ensure(ws.w_w, hc * kWyL * kWyQk * sizeof(float));
+      ensure(ws.u_w, hc * kWyL * kWyVd * sizeof(float));
+      ensure(ws.s_hist, hc * kWyVd * kWyQk * sizeof(float));
+    }
+  }
+}
+
 }  // namespace hive::ml5

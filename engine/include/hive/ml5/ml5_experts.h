@@ -133,7 +133,8 @@ void ml5_mx_prefill_group(const int32_t* ids_d, const float* w_d,
                           int M, int K, int E, int max_descs,
                           int32_t* exp_cnt_d, int32_t* exp_off_d, int32_t* exp_cur_d,
                           int32_t* gather_rows_d, float* scatter_w_d,
-                          void* gdesc_w1_d, void* gdesc_w2_d, cudaStream_t st);
+                          void* gdesc_w1_d, void* gdesc_w2_d, cudaStream_t st,
+                          int32_t* pair_pos_d = nullptr);
 
 class Ml5Experts {
  public:
@@ -184,6 +185,7 @@ class Ml5Experts {
   int warm_from_keys(const std::vector<int32_t>& keys);
 
  private:
+  void prealloc_prefill_scratch(int max_M);
   void load_layer_from_ckpt(int moe_li, int sublayer_idx, bool is_mtp);
   void build_numa_halves(int threads);
   int key_of(int moe_li, int e) const { return moe_li * E_ + e; }
@@ -249,7 +251,7 @@ class Ml5Experts {
   DevBuf x_act_q_, x_act_s_, mid_bf16_, pre_mid_bf16_, mid_q_, mid_s_, out_bf16_;
   DevBuf grp_ptrs_d_, grp_off_d_, grp_cnt_d_, pair_row_d_, pair_w_d_, n_groups_d_;
   DevBuf gather_rows_d_, gather_x_d_, scatter_w_d_, cpu_out_d_, gdesc_w1_d_, gdesc_w2_d_;
-  DevBuf pre_exp_cnt_d_, pre_exp_off_d_, pre_exp_cur_d_;
+  DevBuf pre_exp_cnt_d_, pre_exp_off_d_, pre_exp_cur_d_, pair_pos_d_, x_q_ptrs_d_;
   int32_t* ids_pin_ = nullptr;
   float* w_pin_ = nullptr;
   bf16* x_pin_ = nullptr;

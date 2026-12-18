@@ -175,6 +175,7 @@ struct MoeDenseW {
   bf16* gate_w_bf16 = nullptr;           // BF16 [num_experts, dim] (native disk dtype for Nano/Flash)
   float* router_biases = nullptr;        // FP32 [num_experts]
   LinearW down_proj;                     // [latent_dim, dim]
+  bool gate_down_stacked = false;        // true when gate_w_bf16 and down_proj.w share a contiguous [E+H_lat, dim] BF16 slab
   bf16* latent_norm = nullptr;           // BF16 [latent_dim]
   LinearW up_proj;                       // [dim, latent_dim]
   LinearW shared_w1;                     // [expert_hidden_dim * n_shared, dim]
@@ -236,6 +237,7 @@ class Ml5Model {
   bool has_draft_head_q4() const {
     return draft_head_q4_ != nullptr && draft_head_s4_ != nullptr && draft_vocab_n_ > 0;
   }
+  bool has_any_draft_head() const { return has_draft_head() || has_draft_head_q4(); }
   const uint8_t* draft_head_q4() const { return draft_head_q4_; }
   const bf16* draft_head_s4() const { return draft_head_s4_; }
   const int32_t* draft_vocab_ids() const { return draft_vocab_ids_d_; }  // nullptr if full vocab [0..V)
