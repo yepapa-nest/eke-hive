@@ -1,6 +1,6 @@
 # Eke Hive
 
-**A from-scratch inference engine for six popular open models — Qwen4-35B-A3B, Tencent Hy4 Flash, DeepSeek-V4.1-Flash, GLM-5.3-Flash,
+**A from-scratch inference engine for eight popular open models — Mistral 5 Nano, Mistral 5 Flash, Qwen4-35B-A3B, Tencent Hy4 Flash, DeepSeek-V4.1-Flash, GLM-5.3-Flash,
 Qwen3.8-Flash-Next and Qwen3.8-27B — that runs them on whatever GPU memory you give it, with the CPU and RAM computing the part that does not fit.**
 
 > *eke out* — to make a small supply go a long way. In beekeeping, an *eke* is the extra ring added to a hive
@@ -16,7 +16,7 @@ Qwen3.8-Flash-Next and Qwen3.8-27B — that runs them on whatever GPU memory you
 3. **No compromise with the whole model in VRAM.** The bar: with enough VRAM, each model matches or beats the best dedicated
    engine for it (Qwen3.8-Flash-Next: SGLang · Qwen3.8-27B: NInfer) — see the benchmark docs for where each axis stands.
 4. **Eke out every byte.** Down to 3- and 2-bit quantized builds, each configuration is tuned for the best speed it can reach.
-5. **Six models, not all models.** Eke Hive supports the most popular and useful open models only — Qwen4-35B-A3B, Tencent Hy4 Flash,
+5. **Eight models, not all models.** Eke Hive supports the most popular and useful open models only — Mistral 5 Nano (95B-A7B), Mistral 5 Flash (422B-A24B), Qwen4-35B-A3B, Tencent Hy4 Flash,
    DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next and Qwen3.8-27B — and follows new versions of these families. Beside them, a
    real-time voice set that shares the card: Gemma 4 12B (chat), Qwen3-ASR 1.7B (speech recognition) and Qwen3-TTS 1.7B
    (speech synthesis), plus a native **System One** multimodal decision engine (`Karpo Decision 31B NVFP4`, [docs/decision.md](docs/decision.md)) that co-resides on the same GPU.
@@ -24,7 +24,7 @@ Qwen3.8-Flash-Next and Qwen3.8-27B — that runs them on whatever GPU memory you
    prove a quantization or optimization did not regress. Performance is measured the same way, with one harness, at every
    VRAM size (96 / 72 / 48 / 32 GB on sm_120 cards).
 
-This is not a general-purpose engine. It is built for exactly these four model families and one kind of machine, and it was
+This is not a general-purpose engine. It is built for exactly these model families and one kind of machine, and it was
 pieced together from what we had: one RTX PRO 6000 Blackwell (96 GB), an older 32-core Threadripper PRO 3975WX (Zen 2),
 1 TB of 8-channel **DDR4-2667** and **PCIe 4.0**. No datacenter, no NVLink, no second GPU. Every number below comes from that
 box — on DDR5 and PCIe 5.0 the CPU-side and transfer-side work would get faster (see the hardware note).
@@ -50,6 +50,10 @@ context 262,144, vision on, Threadripper PRO 3975WX + 8-channel DDR4-2667 + PCIe
 
 | Model | VRAM | RAM | c1 | TTFT | c4 | c8 | c16 | 8K / 32K / 64K |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Mistral 5 Nano *(MXFP8 + INT8 `lm_head`, 450 W)* | 96 (55) | 72 | **257.3** *(code **310.4** · think **234.6**)* | **0.04** | **525.6** *(think **486.7**)* | **776.8** *(think **676.3**)* | — | **1.54 (16K) / 3.44 / 3.60** *(64K prefix hit)* |
+| Mistral 5 Nano *(MXFP8 + INT8 `lm_head`, 350 W)* | 96 (55) | 72 | **255.6** *(code **300.5** · think **230.0**)* | **0.04** | **491.4** *(think **455.6**)* | **671.9** *(think **640.5**)* | — | **~1.58 (16K) / ~3.6 / ~6.5** *(59°C peak)* |
+| Mistral 5 Nano *(Lossless BF16 trunk, 450 W)* | 96 (64) | 72 | **206.2–208.4** *(think **181.6–189.6**)* | **0.06** | **427.0–456.8** | **603.2–632.1** | — | **0.67 (7K) / 2.54 (28K) / 5.68–6.14 (64K)** |
+| Mistral 5 Flash *(BF16 + MXFP4 hybrid, 450 W)* | 96 (85–95) | 452 | **48.5** *(think **46.1**)* | 0.44 | **59.4 / 16.1** | **65.3 / 9.7** | — | 6.53 (4K) / 35.07 (32K) / 74.10 (64K) |
 | Qwen4-35B-A3B-NVFP4 *(Native MTP, 450 W)* | 96 (31) | 40–68 | **373.1–394.0** *(43K dec **445.1** · edit **695.1**)* | **0.02** | **780.5 / 240.6** *(think **825.4**)* | **1,194.5 / 180.4** *(think **1,161.5**)* | — | **0.74 (16K) / 2.13 (43K) / 3.47 (64K)** |
 | Qwen4-35B-A3B-FP8 *(450 W)* | 96 (47) | 62–167 | **297.0** | **0.02** | **630.4 / 191.1** | **955.9 / 134.5** | — | **0.47 / 1.08 (17K) / 2.57 (43K)** |
 | | 32 (31) | 63 | **150.3** | **0.26** | **207.2 / 54.1** | **267.1 / 39.1** | — | 1.75 / 4.33 (17K) / — |
@@ -86,6 +90,8 @@ DeepSeek-V4.1-Flash at the same 450 W cap: 85.7 / 123.0 / 172.2 tok/s at c1 / c4
 How speed falls with VRAM depends on the model. For the three MoE models the speed is set by how many of the needed experts are
 in the VRAM cache; the misses are computed by the CPU from RAM.
 
+- **Mistral 5 Nano (95B-A7B)** ([`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), ~59 GiB, 40 layers: 32 GDP + 8 DSA, 28 MoE layers × 512 MXFP4 experts, 30L Pixtral ViT, 1M native context, native sequential MTP) keeps **all 14,848 / 14,848 MXFP4 experts 100% resident in VRAM** on a single 96 GB GPU (`0` evictions) with zero-sync GPU-direct MXFP4 (`B=1..8` CUDA graphs), Shortcut MoE overlap, 69K INT8 draft head + Top-64 GPU draft sampler + zero-copy `O(|q|)` block verification, SM120 FP8 TC DSA Lightning Indexer (`M_tile=512`, `9.34×`, `-14.0 GiB` long-ctx VRAM), 16-head BF16 TC DSA Sparse MQA (`5.08×`), GDP 2D Conv1d (`7.30×`) + Chunkwise WY TF32 TC (`3.60×`), 11-bit `float4` multi-block Top-K (`2.21×`), Pixtral ViT BF16 TC FlashAttention (`5.08×`, 4× 1280×960 PNG warm TTFT `1.222 s`, `prep 4.8 ms`), Tekken `TOKCACHE`/`MEDIATOK`/LUT (`prep` `11.7×`–`61.9×`), and lossless async delta checkpointing (`+6.2K @ 258K` TTFT `5.562 → 0.793 s` `7.0×`, `+916 @ 264K` `0.236 s` / decode `295.7 tok/s`). With optional **`HIVE_ML5_TRUNK_MXFP8=1` + `HIVE_ML5_LM_HEAD_INT8=1`** (`55.3 GiB` idle VRAM, **`40.7 GiB` free**, `48.3 s` cold start), it reaches **Greedy `c1 257.3` (code `310.4`) / `c4 525.6` / `c8 776.8 tok/s`** and **Think `high` (`T=1.0`) `c1 234.6` / `c4 486.7` / `c8 676.3 tok/s`** at 450 W — and even capped at **350 W (`59°C` peak, `~323 W` load)** sustains **Greedy `c1 255.6` (code `300.5`) / `c4 491.4` / `c8 671.9 tok/s`** and **Think `high` `c1 230.0` / `c8 640.5 tok/s`** (+11–27% faster than 450 W lossless BF16) while matching full BF16's exact quality (`quality_eval` **`175/177 = 98.9%`**, RULER 4K–100K **`35/35`**, 398K needle PASS, `0` Han/kana chars in 4,526 Korean QA chars). Details in [docs/ml5.md](docs/ml5.md).
+- **Mistral 5 Flash (422B-A24B)** ([`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview), ~241 GiB, 74 MoE layers × 256 MXFP4 experts top-8, 30L Pixtral ViT, 1M context) runs on a single 96 GB GPU + ~452 GiB host RAM via 2-NUMA interleaved pinned RAM, half-record static row-stripe AVX2 CPU experts (28 threads, `178–182 s` cold start), EWMA LFU-LRU VRAM caching (`4,137–4,496 / 18,944` slots, 22–24% resident), `M<=32` hybrid CPU/DMA overlap, and batched MTP (`K=5 / batch K=3`): Greedy `c1 48.5` / `c2 56.1` / `c4 59.4` / `c8 65.3 tok/s`, Think `high` `c1 46.1` / `c8 64.0 tok/s`, 64K cold prefill `74.10 s` (`871 tok/s`), `quality_eval` `171/172 (99.4%)` completed (`QA 80/80`, `Code 20/20`, `Ops 22/22`, `RULER 4K–64K 28/28`; 100K OOMs on 96 GB with ViT resident). Details in [docs/ml5.md](docs/ml5.md).
 - **Qwen4-35B-A3B-NVFP4** ([`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), single checkpoint — includes updated native MTP weights, no external drafter required) fits all 10,240 NVFP4 routed experts (`16.9 GiB`), native BF16 dense/attention/HC/1M KV, and native MTP (`0.75 GiB` FP8) into **~31 GiB VRAM** (`65+ GiB` free on a 96 GB card; `28.7 GiB` with `KEEP_BF16=0` for **100% resident experts on 32 GB RTX 5090**) at **450 W**: SM120 native `cvt.rn.f16x2.e2m1x2` tensor-core MoE kernels (`gu4_e4m3tc` / `down4_e4m3tc`, `M=5 -48%`, 0 register spills), BF16 tensor-core `qsa_select` (`512K -51%`), dynamic CUDA VMM prefill scratch (`HIVE_QWEN_SCRATCH_VMM=1`, saving **`2.82 GiB` VRAM** with fixed VA and zero CUDA graph invalidation), multi-row QSA prefill (`16K` in `0.74 s`, `21.3K tok/s`; `43K` in `2.13 s`, `20.3K tok/s`), `TemplateCache` incremental rendering (`62K` `4.89 → 0.50 ms`, `9.9×`), 2 MB THP or multi-GPU POSIX shared-memory PLE tables (`HIVE_QWEN_PLE_SHARED=1`, `0 s` attach copy saving `19.1 GiB` RAM per extra GPU) and multi-file `O_DIRECT` SSD PLE (`HIVE_QWEN_PLE=ssd`), optional E4M3 QSA KV (`HIVE_QWEN_KV_FP8=1`, K/V `-46.9%`, 130K RULER `5/5`, 32 GB `97K×4` `+1,139` expert slots), lossless Qwen4-specific 32K draft vocab (`config/qwen4-draft-vocab-32k.bin`, `c1 +9.6%` / `c4 +13.1%`), hybrid exact suffix drafter (`HIVE_SUFFIX_DRAFT`, `9.5 µs` miss, code-edit peak `695.1 tok/s`), native zero-dependency OpenAI `response_format` (`json_object` / `json_schema`) constrained decoding active only outside `<think>...</think>` (`33% → 100%` strict pass), and staged + batched CUDA-graphed native MTP (`mtp_draft_batch_sampled`, lossless `T>0` `min(1, p/q)` verification, `Thinking high` batch `c4 +10.2%` / `c8 +6.4%`) deliver mixed `tools/bench_chat.py` greedy **`c1 366.3–376.5`** · **`c4 773.9–780.5`** · **`c8 1,155.8–1,194.5 tok/s`**, thinking `high` (`T=1.0`) **`c1 373.1–394.0`** (per-stream `377.4–381.5`) · **`c4 791.0–825.4`** · **`c8 1,134.7–1,161.5 tok/s`**, **structured JSON/code `635–695 tok/s`**, and **long-context decode `445.1 tok/s` at 43K**, with 100% bit-exact quality (`quality_eval` 150q QA `77/80`, Code `20/20`, Tool `22/22` at `0.101 s` median, RULER `26/28`, `out≠ 0`, McNemar `p = 1.0000`; GSM8K `99.0%`, HumanEval+ `89.0%`, IFEval strict `84.3/89.6%`). Optional external DFlash2 / DMTP drafters remain supported via `HIVE_QWEN_DFLASH2_DIR` — details and RTX 5090 1-GPU / 2-GPU deployment profiles in [docs/qwen.md](docs/qwen.md#rtx-5090-32-gb-deployment-profiles).
 - **Qwen4-35B-A3B-FP8** keeps all 10,240 original FP8 experts (`30.0 GiB`) in VRAM on 96 GB alongside native BF16 1M KV, vision, and MTP while using only ~47 GiB VRAM (~48 GiB free) and ~62 GiB host RAM: thinking `high` `c1 297.0` (code `350.3`) · `c2 436.1` · `c4 638.0` · `c8 911.6 tok/s`, greedy `c1 286.5` (per-stream `293.0`, code `332.1`) · `c2 443.4` · `c4 630.4` · `c8 955.9 tok/s`, TTFT `0.02 s`, 17K prefill `1.08 s` (`16.1K tok/s`), 152K cold prefill `9.55 s` (`15.9K tok/s`), all at 450 W. Because non-expert weights are only 3.6–4.5 GiB, partial VRAM caching with pinned-RAM PCIe zero-copy offload and dynamic LRU hot-expert promotion scales down cleanly to consumer cards: **32 GB** (`62.3%` VRAM experts, MTP on, 128K ctx) `c1 150.3` / `c8 267.1 tok/s`; **16 GB** (`19.5%`, MTP on, 32K ctx) `c1 53.3 tok/s`; **8 GB** (`3.4%`, MTP off, batch 1) `c1 23.9 tok/s` — details in [docs/qwen.md](docs/qwen.md#qwen4-35b-a3b-fp8-2026-12-04). Korean answers go through an answer-span **language-mixing filter** that is on by default: a soft logit shift (nothing is removed or replaced) on Chinese / Japanese tokens and, inside Korean text only, on single ideographs, other scripts and English words — 161.4 → 0.53 mixing characters per 10,000 on 400 Korean prompts, with requested Japanese / Chinese answers, readings in parentheses, code and verbatim strings left alone; off per request with `"hanja_filter": false` ([docs/qwen.md](docs/qwen.md#language-mixing-filter-context-rules-qwen4-35b-a3b-2026-12-04)).
 - **Tencent Hy4 Flash** quantizes all 20,992 routed experts to MSE MXFP4 (`73.5 GiB`, 100.0% VRAM resident on 96 GB alongside a 1M FP4 KV pool and vision encoder), running zero-sync GPU-direct decode inside 13-segment CUDA graphs with SM120 `FUSED3` and tensor-core indexer scores for long contexts (`c1 103.1` / `c8 238.0 tok/s`, 17K TTFT `2.45 s`, a 131K-token prompt read in `22.8 s`, all at 450 W — 1.2–1.5× the decode throughput of DeepSeek-V4.1-Flash at the same power cap with less than half the host RAM). Under `HIVE_VRAM_GB=32` (24% VRAM cache, 85.5% hit, DFly2 on) it sustains `43.6 tok/s` (`c4 50.8`), and at `HIVE_VRAM_GB=16` (5.2% VRAM cache, 62.0% hit, DFly2 off) it still delivers `21.7 tok/s` via PCIe streaming — full details and quality tables in [docs/hy4.md](docs/hy4.md).
@@ -339,6 +345,8 @@ yourself; they are not part of this repository. Licenses as stated in each relea
 
 | Model | Maker (official page) | Weights loaded | Format | License |
 | --- | --- | --- | --- | --- |
+| Mistral 5 Nano *(95B-A7B)* | Mistral AI ([`mistralai`](https://huggingface.co/mistralai)) | [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (~59 GiB — 40 layers, 28 MoE layers × 512 MXFP4 experts, 30L Pixtral ViT, native MTP, Tekken tokenizer) | MXFP4 routed experts, BF16 dense/attention/head (optional MXFP8 trunk + INT8 `lm_head`) | `mistral-5-ecosystem-open-weight-license` (`LICENSE.md`) |
+| Mistral 5 Flash *(422B-A24B)* | Mistral AI ([`mistralai`](https://huggingface.co/mistralai)) | [`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) (~241 GiB — 74 MoE layers × 256 MXFP4 experts, 30L Pixtral ViT, native MTP, Tekken tokenizer) | MXFP4 routed experts, BF16 dense/attention/head (2-NUMA RAM offload on 96 GB) | `mistral-5-ecosystem-open-weight-license` (`LICENSE.md`) |
 | Qwen4-35B-A3B-NVFP4 *(recommended)* | Qwen / RadixArk | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (~44 GB — 40 layers, 256 NVFP4 experts/layer, layer-1 FP8 PLE table, updated native MTP, vision encoder, tokenizer; single checkpoint, no extra drafter needed) | ModelOpt NVFP4 routed experts, FP8 PLE, BF16 dense/attention/HC/KV (optional INT8 `proj` decode copies) | Apache-2.0 |
 | Qwen4-35B-A3B-FP8 | Qwen ([`Qwen`](https://huggingface.co/Qwen)) | [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (~56 GB — 40 layers, 256 FP8 experts/layer, layer-1 FP8 PLE table, MTP, vision encoder, tokenizer) | original: block-128 FP8 routed experts, FP8 PLE, BF16 dense (optional INT8 `proj` decode copies) | Apache-2.0 |
 | Tencent Hy4 Flash | Tencent ([`tencent`](https://huggingface.co/tencent)) | [`tencent/Hy4-flash-FP8`](https://huggingface.co/tencent/Hy4-flash-FP8) (~268 GB — backbone, 4 Engram layers, ViT vision encoder, DFly2 drafter) | FP8 checkpoint; optional MSE MXFP4 routed experts (default on, 73.5 GiB NVMe cache) + FP4/FP8 sparse KV | Tencent Hy License |
@@ -393,6 +401,21 @@ tail -f run/logs/hived.log
 curl -s localhost:8430/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"hive","messages":[{"role":"user","content":"Hello!"}]}'
 ```
+
+For **Mistral 5 Nano (95B-A7B)** and **Mistral 5 Flash (422B-A24B)** (`scripts/build.sh` builds `hived_ml5` alongside `hived`, `hived_qwen`, `hived_hy4`, and `hived_glm`; no `prepare.sh`):
+
+```bash
+# Mistral 5 Nano (~59 GB, 100% VRAM resident on 96 GB — recommended MXFP8 trunk + INT8 lm_head, ~55.3 GiB VRAM)
+huggingface-cli download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir /models/NemoChonk-Nano-95B-A7B-Preview
+HIVE_MODEL=ml5-nano HIVE_VRAM_GB=96 HIVE_ML5_TRUNK_MXFP8=1 HIVE_ML5_LM_HEAD_INT8=1 \
+  HIVE_CKPT=/models/NemoChonk-Nano-95B-A7B-Preview scripts/hive-start.sh
+
+# Or Mistral 5 Flash (~241 GB, 96 GB GPU + ~452 GB 2-NUMA host RAM hybrid)
+huggingface-cli download mistralai/NemoChonk-Flash-422B-A24B-Preview --local-dir /models/NemoChonk-Flash-422B-A24B-Preview
+HIVE_MODEL=ml5-flash HIVE_VRAM_GB=96 HIVE_CKPT=/models/NemoChonk-Flash-422B-A24B-Preview scripts/hive-start.sh
+```
+
+Full benchmarks (450 W / 350 W / lossless BF16), SM120 prefill/vision kernels, async delta checkpointing, and quality tables: [docs/ml5.md](docs/ml5.md).
 
 For Qwen4-35B-A3B (**NVFP4 recommended** — single checkpoint with updated native MTP, ~44 GB; `scripts/build.sh` builds `hived_qwen` alongside `hived`, `hived_hy4`, and `hived_glm`; no `prepare.sh`):
 
@@ -471,6 +494,7 @@ Details: [docs/configuration.md](docs/configuration.md#http-request-fields). GLM
 | [docs/benchmarks.md](docs/benchmarks.md) | The real-chat benchmark behind the headline numbers, both models |
 | [docs/validation.md](docs/validation.md) | How correctness is checked (oracle, kernel bit-exact tests, quality suite) |
 | [docs/limitations.md](docs/limitations.md) | Known limitations |
+| [docs/ml5.md](docs/ml5.md) | The Mistral Large 5 family (`hived_ml5`): Mistral 5 Nano (95B-A7B) & Flash (422B-A24B), SM120 prefill/vision TC kernels, async delta checkpointing, MXFP8+INT8 `350 W` mode, benchmarks and quality tables |
 | [docs/hy4.md](docs/hy4.md) | The Tencent Hy4 Flash family: MXFP4 100% VRAM & 32/16 GB offload, 1M FP4 KV, CUDA graphs, benchmarks and DeepSeek comparison |
 | [docs/glm.md](docs/glm.md) | The GLM-5.3-Flash family: setup, correctness, performance and its switches |
 | [docs/qwen.md](docs/qwen.md) | The Qwen3.8-Flash-Next family: model layout, routing with a partial expert cache, PLE in RAM or on the SSD, its switches |
@@ -483,7 +507,7 @@ Details: [docs/configuration.md](docs/configuration.md#http-request-fields). GLM
 
 ## Status
 
-Eke Hive is a dedicated engine for six models (Qwen4-35B-A3B-FP8, Tencent Hy4 Flash, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B), a voice set (Gemma 4 12B,
+Eke Hive is a dedicated engine for eight models (Mistral 5 Nano, Mistral 5 Flash, Qwen4-35B-A3B, Tencent Hy4 Flash, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B), a voice set (Gemma 4 12B,
 Qwen3-ASR, Qwen3-TTS), and a co-resident System One decision engine (Karpo Decision 31B NVFP4) on one machine type that we own, put
 together from the parts we had. It is shared as-is: it works for us every day, and the documentation says exactly what was
 and was not measured. Other models and other GPUs are not planned; faster memory and PCIe would help most.
@@ -492,5 +516,5 @@ and was not measured. Other models and other GPUs are not planned; faster memory
 
 MIT — see [LICENSE](LICENSE). Third-party material (DeepSeek reference code, GLM-5.3-Flash, nlohmann/json, the llama.cpp
 nvfp4 dot-product technique) and its licenses are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). Model weights are not part
-of this repository and are distributed by their publishers (DeepSeek, Z.ai, NVIDIA, Qwen, Unsloth, Z Lab) under their own licenses —
+of this repository and are distributed by their publishers (Mistral AI, DeepSeek, Z.ai, NVIDIA, Qwen, Tencent, Unsloth, Z Lab) under their own licenses —
 see [Model sources](#model-sources).
