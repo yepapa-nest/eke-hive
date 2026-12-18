@@ -186,17 +186,20 @@ void ml5_dsa_idx_write_k_batch(const bf16* k_raw, const bf16* ln_w, const bf16* 
 // Compute causal DSA indexer scores and select top-K indices [M, topk] (int32, -1 padded).
 // Single sequence: query m is at causal position (pos0_d ? *pos0_d : pos0) + m; T_stride >= visible_pos + 1.
 // When topk_ws != nullptr, uses multi-block 11-bit radix selection for small-M long-context rows (T >= 8192).
+// When q_fp8_ws (M * Hi * 128 B) and w_eff_ws (M * Hi * 4 B) are provided, uses SM120 FP8 Tensor Core scorer.
 void ml5_dsa_indexer_topk(const bf16* q_idx, const bf16* w_idx, const uint8_t* idx_k_cache,
                           int M, int Hi, int64_t pos0, const int64_t* pos0_d, int T_stride, int topk,
                           float* score_scratch, int32_t* topk_out, cudaStream_t st,
-                          void* topk_ws = nullptr, size_t topk_ws_bytes = 0);
+                          void* topk_ws = nullptr, size_t topk_ws_bytes = 0,
+                          uint8_t* q_fp8_ws = nullptr, float* w_eff_ws = nullptr);
 
 // Batched single-token indexer top-K across B sequences (T_max known on host -> zero host sync).
 void ml5_dsa_indexer_topk_batch(const bf16* q_idx, const bf16* w_idx,
                                 const uint8_t* const* idx_k_ptrs, const int64_t* pos_d,
                                 int B, int Hi, int T_max, int topk,
                                 float* score_scratch, int32_t* topk_out, cudaStream_t st,
-                                void* topk_ws = nullptr, size_t topk_ws_bytes = 0);
+                                void* topk_ws = nullptr, size_t topk_ws_bytes = 0,
+                                uint8_t* q_fp8_ws = nullptr, float* w_eff_ws = nullptr);
 
 // Sparse MQA attention (n_kv_heads = 1, head_dim = 256, scale = 1/sqrt(256)):
 //   If splitk_scratch != nullptr and M <= 4 and (topk_idx != nullptr || pos0 + M >= 256), uses Split-K FlashDecoding.

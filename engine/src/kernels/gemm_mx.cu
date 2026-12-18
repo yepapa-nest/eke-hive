@@ -592,6 +592,7 @@ __global__ void __launch_bounds__(TG_THREADS, 2) mx_gemm_tiled_grouped_kernel(co
   using SM = TgSmem<true, TG_STAGES>;
   extern __shared__ __align__(128) uint8_t tg_smem[];
   const GroupDesc d = tiles[blockIdx.y];
+  if (d.n <= 0) return;
   const int z = blockIdx.z;
   const uint8_t* __restrict__ B = which == 0 ? (z ? d.w3 : d.w1) : d.w2;
   const uint8_t* __restrict__ sb = which == 0 ? (z ? d.s3 : d.s1) : d.s2;

@@ -1109,6 +1109,96 @@ draft_pick_p2_k(const float* __restrict__ part_buf, int parts, const int32_t* __
   }
 }
 
+// Zero-sync GPU-direct prefill grouping kernels for 100%-resident MoE layers (M > 32, E <= 1024).
+__global__ void mx_prefill_count_k(const int32_t* __restrict__ ids_d, int total_pairs, int E,
+                                   int32_t* __restrict__ exp_cnt) {
+  const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (idx >= total_pairs) return;
+  const int e = ids_d[idx];
+  if (e >= 0 && e < E) atomicAdd(&exp_cnt[e], 1);
+}
+
+__global__ void __launch_bounds__(1024)
+mx_prefill_scan_desc_k(const int32_t* __restrict__ exp_cnt, int E, int max_descs,
+                       const uint8_t* layer_slots_base, size_t slot_total,
+                       size_t off_w1, size_t off_s1, size_t off_w2, size_t off_s2,
+                       int32_t* __restrict__ exp_off, int32_t* __restrict__ exp_cur,
+                       k::GroupDesc* __restrict__ g1, k::GroupDesc* __restrict__ g2) {
+  __shared__ int32_t sh_cnt[1024];
+  __shared__ int32_t sh_off[1024];
+  __shared__ int32_t sh_nd[1024];
+  __shared__ int32_t sh_doff[1024];
+  __shared__ int32_t sh_tot_descs;
+
+  const int tid = threadIdx.x;
+  const int c = (tid < E) ? exp_cnt[tid] : 0;
+  sh_cnt[tid] = c;
+  sh_nd[tid] = (c > 0) ? ((c + 127) >> 7) : 0;
+  __syncthreads();
+
+  if (tid == 0) {
+    int p_acc = 0;
+    int d_acc = 0;
+    for (int e = 0; e < E; ++e) {
+      sh_off[e] = p_acc;
+      sh_doff[e] = d_acc;
+      p_acc += sh_cnt[e];
+      d_acc += sh_nd[e];
+    }
+    sh_tot_descs = d_acc;
+  }
+  __syncthreads();
+
+  if (tid < E) {
+    const int p0 = sh_off[tid];
+    const int nd = sh_nd[tid];
+    const int d0 = sh_doff[tid];
+    exp_off[tid] = p0;
+    exp_cur[tid] = p0;
+    if (nd > 0) {
+      const uint8_t* rec = layer_slots_base + (size_t)tid * slot_total;
+      for (int t = 0; t < nd; ++t) {
+        const int off = t * 128;
+        const int n = min(128, c - off);
+        k::GroupDesc d1{};
+        d1.w2 = rec + off_w1;
+        d1.s2 = rec + off_s1;
+        d1.row0 = p0 + off;
+        d1.n = n;
+        g1[d0 + t] = d1;
+
+        k::GroupDesc d2{};
+        d2.w2 = rec + off_w2;
+        d2.s2 = rec + off_s2;
+        d2.row0 = p0 + off;
+        d2.n = n;
+        g2[d0 + t] = d2;
+      }
+    }
+  }
+
+  const int tot_d = sh_tot_descs;
+  for (int i = tot_d + tid; i < max_descs; i += blockDim.x) {
+    k::GroupDesc z{};
+    z.n = 0;
+    g1[i] = z;
+    g2[i] = z;
+  }
+}
+
+__global__ void mx_prefill_scatter_k(const int32_t* __restrict__ ids_d, const float* __restrict__ w_d,
+                                     int total_pairs, int K, int E,
+                                     int32_t* __restrict__ exp_cur,
+                                     int32_t* __restrict__ gather_rows_d, float* __restrict__ scatter_w_d) {
+  const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (idx >= total_pairs) return;
+  const int e = ids_d[idx];
+  if (e < 0 || e >= E) return;
+  const int pos = atomicAdd(&exp_cur[e], 1);
+  gather_rows_d[pos] = idx / K;
+  scatter_w_d[pos] = w_d[idx];
+}
+
 // Per-stream cuBLAS handle map so concurrent Shortcut MoE side-stream and main stream never share one handle!
 Blas& shared_blas(cudaStream_t st) {
   static std::mutex mu;
@@ -1652,6 +1742,28 @@ void ml5_mx_direct_group(const int32_t* ids_d, const float* w_d,
   ml5_mx_direct_group_k<<<1, 256, 0, st>>>(ids_d, w_d, layer_slots_base, L.total, M, K, E,
                                            grp_rec_ptrs_d, grp_off_d, grp_cnt_d,
                                            pair_row_d, pair_w_d, n_groups_d);
+}
+
+void ml5_mx_prefill_group(const int32_t* ids_d, const float* w_d,
+                          const uint8_t* layer_slots_base, const Ml5ExpertLayout& L,
+                          int M, int K, int E, int max_descs,
+                          int32_t* exp_cnt_d, int32_t* exp_off_d, int32_t* exp_cur_d,
+                          int32_t* gather_rows_d, float* scatter_w_d,
+                          void* gdesc_w1_d, void* gdesc_w2_d, cudaStream_t st) {
+  const int total_pairs = M * K;
+  HIVE_CHECK(M >= 1 && K >= 1 && E >= 1 && E <= 1024 && max_descs >= E,
+             "ml5_mx_prefill_group: invalid shape");
+  CUDA_CHECK(cudaMemsetAsync(exp_cnt_d, 0, (size_t)E * sizeof(int32_t), st));
+  const int blocks = (total_pairs + 255) / 256;
+  mx_prefill_count_k<<<blocks, 256, 0, st>>>(ids_d, total_pairs, E, exp_cnt_d);
+  const int scan_threads = (E <= 512) ? 512 : 1024;
+  mx_prefill_scan_desc_k<<<1, scan_threads, 0, st>>>(
+      exp_cnt_d, E, max_descs, layer_slots_base, L.total,
+      L.off_w1, L.off_s1, L.off_w2, L.off_s2,
+      exp_off_d, exp_cur_d,
+      static_cast<k::GroupDesc*>(gdesc_w1_d), static_cast<k::GroupDesc*>(gdesc_w2_d));
+  mx_prefill_scatter_k<<<blocks, 256, 0, st>>>(
+      ids_d, w_d, total_pairs, K, E, exp_cur_d, gather_rows_d, scatter_w_d);
 }
 
 void ml5_moe_mxfp4_decode_grouped(const uint8_t* const* grp_rec_ptrs_d,

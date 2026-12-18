@@ -252,6 +252,7 @@ class Ml5Engine {
   DevBuf mixer_out_d_, ffn_out_d_, shared_out_d_, routed_out_d_;
   DevBuf gdp_qkv_gate_d_, gdp_decay_beta_d_, gdp_core_d_, gdp_normed_d_;
   DevBuf dsa_qkv_d_, dsa_attn_d_, idx_q_in_d_, idx_q_d_, idx_k_d_, idx_w_d_;
+  DevBuf idx_q_fp8_d_, idx_w_eff_d_;
   DevBuf idx_scores_d_, topk_idx_d_, topk_ws_d_, splitk_scratch_d_;
   DevBuf dense_mid_d_, moe_router_logits_d_, moe_ids_d_, moe_w_d_;
   DevBuf moe_latent_d_, moe_acc_f32_d_, moe_latent_out_d_, moe_latent_norm_d_;

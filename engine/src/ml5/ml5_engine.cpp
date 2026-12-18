@@ -83,8 +83,10 @@ Ml5Engine::Ml5Engine(Ml5Model& model, Ml5Experts& experts, int64_t max_ctx,
   idx_q_d_.alloc((size_t)Mmax * idx_hi * 128 * sizeof(bf16));
   idx_k_d_.alloc((size_t)Mmax * 128 * sizeof(bf16));
   idx_w_d_.alloc((size_t)Mmax * idx_hi * sizeof(bf16));
+  idx_q_fp8_d_.alloc((size_t)Mmax * idx_hi * 128);
+  idx_w_eff_d_.alloc((size_t)Mmax * idx_hi * sizeof(float));
   topk_idx_d_.alloc((size_t)Mmax * cfg_.dsa_topk * sizeof(int32_t));
-  topk_ws_d_.alloc(k::topk_select_ws_bytes(16));
+  topk_ws_d_.alloc(k::topk_select_ws_bytes(512));
   // FlashDecoding Split-K scratch for M <= 8: 8 * n_heads * kMl5DsaSplitK * 260 floats (16B aligned)
   splitk_scratch_d_.alloc((size_t)8 * cfg_.n_heads * kMl5DsaSplitK * 260 * sizeof(float));
 
@@ -472,11 +474,35 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
 
   // Shortcut MoE parallel overlap (Branch B depends ONLY on `shortcut`, independent of Mixer + Shared Experts):
   //   - Nano (100% resident GPU-Direct, M <= 32): fork moe_side_stream_ (CUDA-Graph capturable!).
+  //   - Nano prefill (M > 32, BF16 trunk + GPU-Direct prefill MoE): overlap Shortcut MoE with GDP/DSA mixer + shared FFN.
   //   - Flash (hybrid CPU+GPU, M <= 32): launch router + down_proj + CPU workers BEFORE Mixer starts!
-  const bool sc_moe = moe_overlap_on_ && b.spec.ffn == FfnKind::MoE && cfg_.shortcut_moe_pos1 && M <= 32;
-  const bool gpu_side_overlap = sc_moe && experts_.mx_direct_on();
-  const bool cpu_side_overlap = sc_moe && !experts_.all_resident() && !pos0_d;
+  static const bool prefill_moe_overlap = [] {
+    const char* v = getenv("HIVE_ML5_PREFILL_MOE_OVERLAP");
+    return !(v && *v && atoi(v) == 0);
+  }();
+  const bool need_sparse_blk = (b.spec.mixer == MixerKind::DSA) && (T_stride > cfg_.dsa_topk);
+  const int idx_tile_m = (M > 512 && T_stride >= 8192) ? 512 : M;
+  if (b.spec.mixer == MixerKind::DSA && b.dsa.has_indexer && need_sparse_blk && !pos0_d) {
+    ensure_scratch(idx_scores_d_, (size_t)idx_tile_m * (size_t)T_stride * sizeof(float));
+  }
+  const bool sc_moe_dec = moe_overlap_on_ && b.spec.ffn == FfnKind::MoE && cfg_.shortcut_moe_pos1 && M <= 32;
+  const bool sc_moe_pre = prefill_moe_overlap && moe_overlap_on_ && b.spec.ffn == FfnKind::MoE &&
+                          cfg_.shortcut_moe_pos1 && M > 32 && M <= 4096 && experts_.mx_direct_on() &&
+                          !b.moe.down_proj.is_mxfp8 && !b.moe.up_proj.is_mxfp8;
+  const bool gpu_side_overlap = (sc_moe_dec && experts_.mx_direct_on()) || sc_moe_pre;
+  const bool cpu_side_overlap = sc_moe_dec && !experts_.all_resident() && !pos0_d;
   Ml5Experts::ShortcutPending sc_pend{};
+
+  static const bool prof_prefill = [] {
+    const char* v = getenv("HIVE_ML5_PROF_PREFILL");
+    return v && *v && atoi(v) != 0;
+  }();
+  const bool do_prof = prof_prefill && M >= 1024 && !pos0_d;
+  double t_prof0 = 0.0, t_prof1 = 0.0, t_prof2 = 0.0;
+  if (do_prof) {
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    t_prof0 = hive::mono_ms();
+  }
 
   if (gpu_side_overlap) {
     CUDA_CHECK(cudaEventRecord(ev_moe_fork_, stream_));
@@ -561,12 +587,28 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
       ml5_dsa_idx_write_k(static_cast<const bf16*>(idx_k_d_.p), b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b,
                           cfg_.dsa_norm_eps, M, pos0, pos0_d, static_cast<uint8_t*>(seq.dsa_idx_k[di].p), stream_);
       if (need_sparse) {
-        if (!pos0_d) ensure_scratch(idx_scores_d_, (size_t)M * (size_t)T_stride * sizeof(float));
-        ml5_dsa_indexer_topk(static_cast<const bf16*>(idx_q_d_.p), static_cast<const bf16*>(idx_w_d_.p),
-                             static_cast<const uint8_t*>(seq.dsa_idx_k[di].p),
-                             M, cfg_.dsa_n_heads, pos0, pos0_d, T_stride, cfg_.dsa_topk,
-                             static_cast<float*>(idx_scores_d_.p), static_cast<int32_t*>(topk_idx_d_.p), stream_,
-                             topk_ws_d_.p, topk_ws_d_.n);
+        if (M > 512 && T_stride >= 8192 && !pos0_d) {
+          for (int m0 = 0; m0 < M; m0 += 512) {
+            const int cm = std::min(512, M - m0);
+            ml5_dsa_indexer_topk(
+                static_cast<const bf16*>(idx_q_d_.p) + (size_t)m0 * cfg_.dsa_n_heads * 128,
+                static_cast<const bf16*>(idx_w_d_.p) + (size_t)m0 * cfg_.dsa_n_heads,
+                static_cast<const uint8_t*>(seq.dsa_idx_k[di].p),
+                cm, cfg_.dsa_n_heads, pos0 + m0, nullptr, T_stride, cfg_.dsa_topk,
+                static_cast<float*>(idx_scores_d_.p),
+                static_cast<int32_t*>(topk_idx_d_.p) + (size_t)m0 * cfg_.dsa_topk, stream_,
+                topk_ws_d_.p, topk_ws_d_.n,
+                static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+          }
+        } else {
+          if (!pos0_d) ensure_scratch(idx_scores_d_, (size_t)M * (size_t)T_stride * sizeof(float));
+          ml5_dsa_indexer_topk(static_cast<const bf16*>(idx_q_d_.p), static_cast<const bf16*>(idx_w_d_.p),
+                               static_cast<const uint8_t*>(seq.dsa_idx_k[di].p),
+                               M, cfg_.dsa_n_heads, pos0, pos0_d, T_stride, cfg_.dsa_topk,
+                               static_cast<float*>(idx_scores_d_.p), static_cast<int32_t*>(topk_idx_d_.p), stream_,
+                               topk_ws_d_.p, topk_ws_d_.n,
+                               static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+        }
         topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
       }
     } else if (b.spec.use_sparse && need_sparse) {
@@ -579,6 +621,11 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
                        topk_ptr, cfg_.dsa_topk, M, cfg_.n_heads, pos0, pos0_d, scale,
                        attn_out, sk_buf, stream_);
     ml5_linear(b.dsa.wo, attn_out, M, mixer_out, nullptr, deq, linear_deq_elems_, stream_);
+  }
+
+  if (do_prof) {
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    t_prof1 = hive::mono_ms();
   }
 
   auto write_and_read_next = [&](const bf16* u1, const bf16* u2, const WideConnW& conn) {
@@ -665,6 +712,15 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
 
     write_and_read_next(static_cast<const bf16*>(routed_out_d_.p),
                         static_cast<const bf16*>(shared_out_d_.p), b.ffn_conn);
+    if (do_prof) {
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+      t_prof2 = hive::mono_ms();
+      if (b.spec.moe_idx == 0 || b.spec.mixer == MixerKind::DSA) {
+        fprintf(stderr, "[ml5-prof] M=%d T=%d blk=%s(moe=%d) mixer=%.2fms ffn+join=%.2fms overlap=%d\n",
+                M, T_stride, b.spec.mixer == MixerKind::DSA ? "DSA" : "GDP", b.spec.moe_idx,
+                t_prof1 - t_prof0, t_prof2 - t_prof1, gpu_side_overlap ? 1 : 0);
+      }
+    }
   }
 }
 
@@ -778,7 +834,8 @@ void Ml5Engine::run_block_batch(std::vector<Ml5Seq*>& seqs, const Ml5BlockW& b, 
                                    static_cast<const int64_t*>(batch_pos_d_.p),
                                    B, cfg_.dsa_n_heads, T_max, cfg_.dsa_topk,
                                    static_cast<float*>(idx_scores_d_.p), static_cast<int32_t*>(topk_idx_d_.p), stream_,
-                                   topk_ws_d_.p, topk_ws_d_.n);
+                                   topk_ws_d_.p, topk_ws_d_.n,
+                                   static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
         topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
       }
     } else if (b.spec.use_sparse && T_max > cfg_.dsa_topk) {
@@ -1023,7 +1080,8 @@ void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, 
                                m, cfg_.dsa_n_heads, pos0, nullptr, T_stride, cfg_.dsa_topk,
                                static_cast<float*>(idx_scores_d_.p),
                                static_cast<int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk, stream_,
-                               topk_ws_d_.p, topk_ws_d_.n);
+                               topk_ws_d_.p, topk_ws_d_.n,
+                               static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
           topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk;
         }
       } else if (b.spec.use_sparse && need_sparse) {
@@ -1858,7 +1916,8 @@ void Ml5Engine::run_mtp_step(Ml5Seq& seq, const bf16* tok_emb_d, const bf16* h_i
                            static_cast<const uint8_t*>(seq.mtp_idx_k.p),
                            1, cfg_.mtp_dsa_n_heads, pos, pos_d, T_stride, cfg_.mtp_dsa_topk,
                            static_cast<float*>(idx_scores_d_.p), static_cast<int32_t*>(topk_idx_d_.p), stream_,
-                           topk_ws_d_.p, topk_ws_d_.n);
+                           topk_ws_d_.p, topk_ws_d_.n,
+                           static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
       topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
     }
   }
@@ -1960,7 +2019,8 @@ void Ml5Engine::run_mtp_step_batch(std::vector<Ml5Seq*>& seqs, const bf16* tok_e
                                  idx_ptrs_d, pos_ptr,
                                  B, cfg_.mtp_dsa_n_heads, T_max, cfg_.mtp_dsa_topk,
                                  static_cast<float*>(idx_scores_d_.p), static_cast<int32_t*>(topk_idx_d_.p), stream_,
-                                 topk_ws_d_.p, topk_ws_d_.n);
+                                 topk_ws_d_.p, topk_ws_d_.n,
+                                 static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
       topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
     }
   }

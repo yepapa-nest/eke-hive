@@ -88,6 +88,35 @@ def test_tekken_and_chat():
         assert tok.decode(ids, skip_special_tokens=False) == s
         assert "hello \ud55c\uad6d\uc5b4!" in tok.decode(ids, skip_special_tokens=True)
 
+        # __call__ offset mapping parity & TokenCache cut-point compatibility
+        enc = tok(s, add_special_tokens=False, return_offsets_mapping=True)
+        assert enc["input_ids"] == ids
+        assert len(enc["offset_mapping"]) == len(ids)
+        prev_end = 0
+        for tid, (st, en) in zip(enc["input_ids"], enc["offset_mapping"]):
+            assert 0 <= st <= en <= len(s) and st >= prev_end - 1
+            if tid in tok.added_tokens_decoder:
+                assert s[st:en] == tok.added_tokens_decoder[tid].content
+            prev_end = max(prev_end, en)
+
+        import hive_server
+        old_tok, old_enc, old_fam = hive_server.TOK, hive_server.ENC, hive_server.FAMILY
+        try:
+            hive_server.TOK = tok
+            hive_server.ENC = ml5
+            hive_server.FAMILY = "mistral_large5"
+            tc = hive_server.TokenCache()
+            assert tc.usable(), "TokenCache must be enabled for TekkenTokenizer"
+            p1 = '<s>[MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS][INST]hello[/INST]world</s>'
+            p2 = p1 + "[INST]hello \ud55c\uad6d\uc5b4![/INST]"
+            ids1, _ = tc.tokenize("conv1", p1)
+            ids2, _ = tc.tokenize("conv1", p2)
+            assert ids1 == tok.encode(p1)
+            assert ids2 == tok.encode(p2)
+            assert tc.hits == 1, f"expected incremental TokenCache hit, got {tc.hits}"
+        finally:
+            hive_server.TOK, hive_server.ENC, hive_server.FAMILY = old_tok, old_enc, old_fam
+
         # Reasoning effort mapping
         assert ml5.effort_from_request({}) == ("thinking", "high")
         assert ml5.effort_from_request({"reasoning_effort": "max"}) == ("thinking", "max")
@@ -174,6 +203,31 @@ def test_tekken_and_chat():
             span = ids_mm[metas[0]["start"] : metas[0]["start"] + ml5.image_token_count(gh, gw)]
             assert span[-1] == 13  # [IMG_END]
             assert span.count(10) == (gh // 2) * (gw // 2)  # [IMG]
+            assert span == ml5.image_span_ids(gh, gw, tok)
+
+            # Verify 3x256 BF16 LUT is bit-exact against float32 reference across all 256 uint8 values x 3 channels
+            import numpy as np
+            vals = np.arange(256, dtype=np.float32) * np.float32(ml5._RESCALE_FACTOR)
+            lut = ml5._get_pixtral_bf16_lut()
+            for c in range(3):
+                ref = ml5._bf16_bytes((vals - np.float32(ml5._IMAGE_MEAN[c])) / np.float32(ml5._IMAGE_STD[c]))
+                assert lut[c].tobytes() == ref, f"BF16 LUT mismatch on channel {c}"
+
+            # Verify MediaTokens fast path matches ml5.prepare_inputs byte-for-byte
+            old_tok, old_enc, old_fam = hive_server.TOK, hive_server.ENC, hive_server.FAMILY
+            try:
+                hive_server.TOK = tok
+                hive_server.ENC = ml5
+                hive_server.FAMILY = "mistral_large5"
+                hive_server.TOKCACHE._bind(tok)
+                mt = hive_server.MediaTokens()
+                assert mt.usable(), "MediaTokens must be enabled for mistral_large5"
+                m_ids, _, m_metas, m_blob, _, _ = mt.prepare("mm_conv", prompt_mm, mm["images"])
+                assert m_ids == ids_mm
+                assert m_metas == metas
+                assert m_blob == blob
+            finally:
+                hive_server.TOK, hive_server.ENC, hive_server.FAMILY = old_tok, old_enc, old_fam
         except ImportError:
             pass
     print("[PASS] test_tekken_and_chat")

@@ -59,6 +59,21 @@ _DEFAULT_EFFORT: str = "high"
 
 
 # ---- Pure-Python Tekken v15 BPE Tokenizer ---------------------------------------------------------------------------------------------
+class _TekkenAddedToken:
+    """Minimal HuggingFace AddedToken-compatible descriptor for hive_server TokenCache cut-point discovery."""
+
+    __slots__ = ("content", "special", "lstrip", "rstrip")
+
+    def __init__(self, content: str, special: bool = True) -> None:
+        self.content = content
+        self.special = special
+        self.lstrip = False
+        self.rstrip = False
+
+    def __str__(self) -> str:
+        return self.content
+
+
 class TekkenTokenizer:
     """Minimal, exact Tekken v15 byte-level BPE tokenizer loaded from `tekken.json`."""
 
@@ -107,6 +122,9 @@ class TekkenTokenizer:
             reverse=True,
         )
         self._special_re = re.compile("|".join(re.escape(s) for s in named_specials)) if named_specials else None
+        self.added_tokens_decoder: dict[int, _TekkenAddedToken] = {
+            self.special_str_to_id[s]: _TekkenAddedToken(s, special=True) for s in named_specials
+        }
 
         self.bos_token_id: int = self.special_str_to_id.get("<s>", 1)
         self.eos_token_id: int = self.special_str_to_id.get("</s>", 2)
@@ -117,8 +135,12 @@ class TekkenTokenizer:
         self.unk_token: str = "<unk>"
         self.pad_token: str = "<pad>"
 
-        # Per-instance LRU cache for byte-piece BPE merges
-        self._bpe_piece_cached = lru_cache(maxsize=65536)(self._bpe_piece)
+        # Per-instance LRU cache for byte-piece BPE merges (262K covers full 200K+ prompts cleanly)
+        self._bpe_piece_cached = lru_cache(maxsize=262144)(self._bpe_piece)
+        self._str_piece_cached = lru_cache(maxsize=262144)(self._encode_str_piece)
+
+    def _encode_str_piece(self, piece: str) -> tuple[int, ...]:
+        return self._bpe_piece_cached(piece.encode("utf-8"))
 
     def _bpe_piece(self, piece: bytes) -> tuple[int, ...]:
         if not piece:
@@ -154,10 +176,78 @@ class TekkenTokenizer:
         if not text:
             return []
         out: list[int] = []
-        bpe = self._bpe_piece_cached
-        for m in self._pat.finditer(text):
-            out.extend(bpe(m.group(0).encode("utf-8")))
+        enc = self._str_piece_cached
+        for s in self._pat.findall(text):
+            out.extend(enc(s))
         return out
+
+    def _encode_ordinary_with_offsets(self, text: str, base: int, ids: list[int], offs: list[tuple[int, int]]) -> None:
+        if not text:
+            return
+        enc = self._str_piece_cached
+        shift = self.num_special
+        r2b = self._rank_to_bytes
+        for m in self._pat.finditer(text):
+            s = m.group(0)
+            st = base + m.start()
+            en = base + m.end()
+            tids = enc(s)
+            nt = len(tids)
+            if nt == 1:
+                ids.append(tids[0])
+                offs.append((st, en))
+                continue
+            ids.extend(tids)
+            if s.isascii():
+                cur = st
+                for tid in tids:
+                    r = tid - shift
+                    ln = len(r2b[r]) if 0 <= r < len(r2b) else 1
+                    nxt = min(en, cur + ln)
+                    offs.append((cur, nxt))
+                    cur = nxt
+            else:
+                # Map UTF-8 byte offsets of each sub-token back to exact Python character indices.
+                b2c: list[int] = []
+                for ci, ch in enumerate(s):
+                    b2c.extend((ci,) * len(ch.encode("utf-8")))
+                tot_b = len(b2c)
+                bpos = 0
+                for tid in tids:
+                    r = tid - shift
+                    blen = len(r2b[r]) if 0 <= r < len(r2b) else 1
+                    c0 = b2c[bpos] if bpos < tot_b else len(s)
+                    bnext = min(tot_b, bpos + blen)
+                    c1 = (b2c[bnext - 1] + 1) if bnext > bpos and bnext - 1 < tot_b else c0
+                    offs.append((st + c0, st + c1))
+                    bpos = bnext
+
+    def __call__(self, text: str, add_special_tokens: bool = False, return_offsets_mapping: bool = False) -> dict[str, Any]:
+        if not return_offsets_mapping:
+            return {"input_ids": self.encode(text, add_special_tokens=add_special_tokens)}
+        ids: list[int] = []
+        offs: list[tuple[int, int]] = []
+        if add_special_tokens:
+            ids.append(self.bos_token_id)
+            offs.append((0, 0))
+        if not text:
+            return {"input_ids": ids, "offset_mapping": offs}
+        if self._special_re is None:
+            self._encode_ordinary_with_offsets(text, 0, ids, offs)
+            return {"input_ids": ids, "offset_mapping": offs}
+        pos = 0
+        sp_map = self.special_str_to_id
+        for m in self._special_re.finditer(text):
+            ms = m.start()
+            me = m.end()
+            if ms > pos:
+                self._encode_ordinary_with_offsets(text[pos:ms], pos, ids, offs)
+            ids.append(sp_map[m.group(0)])
+            offs.append((ms, me))
+            pos = me
+        if pos < len(text):
+            self._encode_ordinary_with_offsets(text[pos:], pos, ids, offs)
+        return {"input_ids": ids, "offset_mapping": offs}
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         if not text:
@@ -622,6 +712,44 @@ def image_placeholder_text(gh: int, gw: int) -> str:
     return "".join(rows)
 
 
+def image_span_ids(gh: int, gw: int, tok) -> list[int]:
+    """Exact Pixtral token ID span for one image (used by hive_server MediaTokens fast path)."""
+    mh, mw = gh // _MERGE, gw // _MERGE
+    img_id = tok.convert_tokens_to_ids(IMAGE_PAD)
+    brk_id = tok.convert_tokens_to_ids(IMAGE_BREAK)
+    end_id = tok.convert_tokens_to_ids(IMAGE_END)
+    row = [img_id] * mw
+    out: list[int] = []
+    for r in range(mh):
+        out.extend(row)
+        out.append(end_id if r == mh - 1 else brk_id)
+    return out
+
+
+_PIXTRAL_BF16_LUT_KEY: tuple | None = None
+_PIXTRAL_BF16_LUT = None
+
+
+def _get_pixtral_bf16_lut():
+    """Precomputed [3, 256] uint16 BF16 LUT (round-to-nearest-even) for uint8 RGB -> normalized BF16."""
+    global _PIXTRAL_BF16_LUT_KEY, _PIXTRAL_BF16_LUT
+    key = (_RESCALE_FACTOR, _IMAGE_MEAN, _IMAGE_STD)
+    if _PIXTRAL_BF16_LUT is not None and _PIXTRAL_BF16_LUT_KEY == key:
+        return _PIXTRAL_BF16_LUT
+    import numpy as np
+
+    vals = np.arange(256, dtype=np.float32) * np.float32(_RESCALE_FACTOR)
+    lut = np.empty((3, 256), dtype=np.uint16)
+    for c in range(3):
+        f = (vals - np.float32(_IMAGE_MEAN[c])) / np.float32(_IMAGE_STD[c])
+        u = f.view(np.uint32)
+        lsb = (u >> np.uint32(16)) & np.uint32(1)
+        lut[c] = ((u + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
+    _PIXTRAL_BF16_LUT = lut
+    _PIXTRAL_BF16_LUT_KEY = key
+    return lut
+
+
 def _bf16_bytes(patches) -> bytes:
     import numpy as np
 
@@ -669,7 +797,7 @@ def image_cache_key() -> tuple:
 
 
 def image_part_patches(data: bytes) -> tuple[bytes, int, int]:
-    """Decode one image -> (bf16 patch bytes [gh*gw, 3*14*14], gh, gw)."""
+    """Decode one image -> (bf16 patch bytes [gh*gw, 3*14*14], gh, gw) via zero-float32 3x256 BF16 LUT."""
     import numpy as np
     from PIL import Image, UnidentifiedImageError
 
@@ -681,14 +809,18 @@ def image_part_patches(data: bytes) -> tuple[bytes, int, int]:
     th, tw = pixtral_resize_dims(h, w, patch=_PATCH, merge=_MERGE, max_size=_MAX_IMAGE_SIZE)
     if (tw, th) != (w, h):
         img = img.resize((tw, th), Image.BICUBIC)
-    x = np.asarray(img, dtype=np.float32).transpose(2, 0, 1) * np.float32(_RESCALE_FACTOR)
-    mean = np.asarray(_IMAGE_MEAN, dtype=np.float32)[:, None, None]
-    std = np.asarray(_IMAGE_STD, dtype=np.float32)[:, None, None]
-    x = (x - mean) / std
+    arr = np.asarray(img, dtype=np.uint8)
+    lut = _get_pixtral_bf16_lut()
     gh, gw = th // _PATCH, tw // _PATCH
-    # [C, gh, P, gw, P] -> [gh, gw, C, P, P] -> [gh*gw, 3*14*14]
-    patches = x.reshape(3, gh, _PATCH, gw, _PATCH).transpose(1, 3, 0, 2, 4).reshape(gh * gw, 3 * _PATCH * _PATCH)
-    return _bf16_bytes(patches), gh, gw
+    # Map uint8 [H, W, 3] -> uint16 BF16 [3, H, W] via 3x256 LUT, then reshape to [gh*gw, 3*P*P].
+    c0 = lut[0][arr[:, :, 0]]
+    c1 = lut[1][arr[:, :, 1]]
+    c2 = lut[2][arr[:, :, 2]]
+    x_bf16 = np.stack((c0, c1, c2), axis=0)
+    patches = np.ascontiguousarray(
+        x_bf16.reshape(3, gh, _PATCH, gw, _PATCH).transpose(1, 3, 0, 2, 4)
+    )
+    return patches.tobytes(), gh, gw
 
 
 def prepare_inputs(prompt: str, media: list[dict], tok):

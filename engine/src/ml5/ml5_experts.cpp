@@ -1255,6 +1255,62 @@ void Ml5Experts::run_layer(int moe_li, int M, const int32_t* ids_dev, const floa
     return;
   }
 
+  // Zero-Sync GPU-Direct 1-shot prefill MoE for 100%-resident models (eliminates 28 host syncs + CPU sorts/chunk).
+  static const bool mx_prefill_direct = [] {
+    const char* v = getenv("HIVE_ML5_MX_PREFILL_DIRECT");
+    return !(v && *v && atoi(v) == 0);
+  }();
+  if (mx_prefill_direct && mx_direct_ && all_resident_ && M > 32 && M <= 4096 && E_ <= 1024) {
+    const size_t tot_p = (size_t)M * (size_t)top_k_;
+    const int max_descs = E_ + (int)(tot_p / 128);
+    ensure_dev(pre_exp_cnt_d_, (size_t)E_ * sizeof(int32_t));
+    ensure_dev(pre_exp_off_d_, (size_t)E_ * sizeof(int32_t));
+    ensure_dev(pre_exp_cur_d_, (size_t)E_ * sizeof(int32_t));
+    ensure_dev(gather_rows_d_, tot_p * sizeof(int32_t));
+    ensure_dev(scatter_w_d_, tot_p * sizeof(float));
+    ensure_dev(gather_x_d_, tot_p * lay_.H * sizeof(bf16));
+    ensure_dev(x_act_q_, tot_p * lay_.H);
+    ensure_dev(x_act_s_, tot_p * (lay_.H / 32));
+    ensure_dev(pre_mid_bf16_, tot_p * lay_.I * sizeof(bf16));
+    ensure_dev(mid_q_, tot_p * lay_.I);
+    ensure_dev(mid_s_, tot_p * (lay_.I / 32));
+    ensure_dev(out_bf16_, tot_p * lay_.H * sizeof(bf16));
+    ensure_dev(gdesc_w1_d_, (size_t)max_descs * sizeof(k::GroupDesc));
+    ensure_dev(gdesc_w2_d_, (size_t)max_descs * sizeof(k::GroupDesc));
+
+    const uint8_t* layer_base = slots_dev_ + (size_t)moe_li * E_ * lay_.total;
+    ml5_mx_prefill_group(ids_dev, w_dev, layer_base, lay_, M, top_k_, E_, max_descs,
+                         static_cast<int32_t*>(pre_exp_cnt_d_.p),
+                         static_cast<int32_t*>(pre_exp_off_d_.p),
+                         static_cast<int32_t*>(pre_exp_cur_d_.p),
+                         static_cast<int32_t*>(gather_rows_d_.p),
+                         static_cast<float*>(scatter_w_d_.p),
+                         gdesc_w1_d_.p, gdesc_w2_d_.p, st);
+
+    const auto* g1 = static_cast<const k::GroupDesc*>(gdesc_w1_d_.p);
+    const auto* g2 = static_cast<const k::GroupDesc*>(gdesc_w2_d_.p);
+    const int32_t* r_ptr = static_cast<const int32_t*>(gather_rows_d_.p);
+    const float* w_ptr = static_cast<const float*>(scatter_w_d_.p);
+
+    ml5_gather_rows_bf16(x_dev, r_ptr, (int)tot_p, lay_.H, static_cast<bf16*>(gather_x_d_.p), st);
+    k::act_quant_fp8(static_cast<const bf16*>(gather_x_d_.p), (int)tot_p, lay_.H,
+                     static_cast<uint8_t*>(x_act_q_.p), static_cast<uint8_t*>(x_act_s_.p), st);
+    k::gemm_bs_mx_tiled_grouped(g1, max_descs, 1, nullptr, nullptr, nullptr,
+                                static_cast<const uint8_t*>(x_act_q_.p), static_cast<const uint8_t*>(x_act_s_.p),
+                                lay_.I, lay_.H, static_cast<bf16*>(pre_mid_bf16_.p), nullptr, st);
+    ml5_clamped_relu2_quant_fp8(static_cast<const bf16*>(pre_mid_bf16_.p),
+                                static_cast<uint8_t*>(mid_q_.p), static_cast<uint8_t*>(mid_s_.p),
+                                (int)tot_p, lay_.I, clamp_scale_, st);
+    k::gemm_bs_mx_tiled_grouped(g2, max_descs, 1, nullptr, nullptr, nullptr,
+                                static_cast<const uint8_t*>(mid_q_.p), static_cast<const uint8_t*>(mid_s_.p),
+                                lay_.H, lay_.I, static_cast<bf16*>(out_bf16_.p), nullptr, st);
+    ml5_scatter_add_weighted_bf16(static_cast<const bf16*>(out_bf16_.p),
+                                  r_ptr, w_ptr, (int)tot_p, lay_.H, out_f32_dev, st);
+    stats_.routed += (uint64_t)tot_p;
+    stats_.hit += (uint64_t)tot_p;
+    return;
+  }
+
   const double t0 = hive::mono_ms();
   if (M > pin_rows_cap_) {
     if (ids_pin_) cudaFreeHost(ids_pin_);

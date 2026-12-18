@@ -1909,7 +1909,7 @@ class MediaTokens:
             metas.append({"start": len(ids), "n_vit_h": e[1], "n_vit_w": e[2], "types": list(e[3]), "nbytes": len(e[0])})
             blobs.append(e[0])
             spans.append((len(ids), n))
-            ids += [pad] * n
+            ids += ENC.image_span_ids(e[1], e[2], TOK) if hasattr(ENC, "image_span_ids") else [pad] * n
             ends.extend([text_ends[i]] * n)
             used.append((k, e))
             prev = i + 1

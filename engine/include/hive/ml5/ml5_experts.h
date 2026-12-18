@@ -125,6 +125,16 @@ void ml5_mx_direct_group(const int32_t* ids_d, const float* w_d,
                          int32_t* pair_row_d, float* pair_w_d, int32_t* n_groups_d,
                          cudaStream_t st);
 
+// Zero-sync GPU-direct prefill grouping kernel for 100%-resident MoE layers (M > 32, E <= 1024).
+// Builds gather_rows_d, scatter_w_d, and GroupDesc arrays [max_descs] on device without host syncs.
+// Unused descriptors in [actual_descs..max_descs) have n == 0 and are skipped by gemm_bs_mx_tiled_grouped.
+void ml5_mx_prefill_group(const int32_t* ids_d, const float* w_d,
+                          const uint8_t* layer_slots_base, const Ml5ExpertLayout& L,
+                          int M, int K, int E, int max_descs,
+                          int32_t* exp_cnt_d, int32_t* exp_off_d, int32_t* exp_cur_d,
+                          int32_t* gather_rows_d, float* scatter_w_d,
+                          void* gdesc_w1_d, void* gdesc_w2_d, cudaStream_t st);
+
 class Ml5Experts {
  public:
   Ml5Experts(Ml5Model& model, size_t cache_bytes, int cpu_threads, int staging_slots = 16);
@@ -239,6 +249,7 @@ class Ml5Experts {
   DevBuf x_act_q_, x_act_s_, mid_bf16_, pre_mid_bf16_, mid_q_, mid_s_, out_bf16_;
   DevBuf grp_ptrs_d_, grp_off_d_, grp_cnt_d_, pair_row_d_, pair_w_d_, n_groups_d_;
   DevBuf gather_rows_d_, gather_x_d_, scatter_w_d_, cpu_out_d_, gdesc_w1_d_, gdesc_w2_d_;
+  DevBuf pre_exp_cnt_d_, pre_exp_off_d_, pre_exp_cur_d_;
   int32_t* ids_pin_ = nullptr;
   float* w_pin_ = nullptr;
   bf16* x_pin_ = nullptr;

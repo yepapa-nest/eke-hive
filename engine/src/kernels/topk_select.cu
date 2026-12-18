@@ -17,7 +17,7 @@ constexpr int TPK_THREADS = 1024;
 constexpr int kFastBins = 2048;       // 11-bit top digit (sign + full exponent + top 2 mantissa bits)
 constexpr int kFastCandCap = 16384;   // compacted candidate cap per row (11-bit bin typically holds ~100..2,000 items even at T=262K)
 constexpr int kFastMaxK = 2048;
-constexpr int kFastMaxM = 16;
+constexpr int kFastMaxM = 512;
 
 __device__ inline uint32_t f2ord(float f) {
   uint32_t u = __float_as_uint(f);
@@ -500,7 +500,7 @@ void topk_select_rows_t_ws(const float* keys, int M, const int32_t* T_rows, int 
   static const bool fast = [] { const char* v = getenv("HIVE_TOPK_FAST"); return !(v && *v && atoi(v) == 0); }();
   if (fast && ws && M >= 1 && M <= kFastMaxM && T >= 8192 && ws_bytes >= topk_select_ws_bytes(M)) {
     const TopkWsView v = topk_ws_view(ws, M);
-    const int P = std::max(4, std::min(32, (T + 1023) / 1024));
+    const int P = (M >= 64) ? 4 : std::max(4, std::min(32, (T + 1023) / 1024));
     CUDA_CHECK(cudaMemsetAsync(v.hist, 0, (size_t)M * kFastBins * sizeof(int32_t), st));
     topk_hist11_kernel<<<dim3(P, M), 256, 0, st>>>(keys, T_rows, T, k, row_stride, P, v.hist);
     topk_thresh11_kernel<<<M, 256, 0, st>>>(T_rows, T, k, v.hist, v.meta);
