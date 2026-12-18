@@ -40,20 +40,62 @@ struct Dist {
   int V = 0;
   float mx = 0.f, it = 1.f, min_p = 0.f;
   Cands cands;                  // the device candidates of a dense row — the fast path of draw()
+  double cands_mass = 0.0;      // cached Σ exp((val - mx)*it) over cands when dense && min_p <= 0
+  int cands_nvalid = 0;
+  bool cands_asc = false;       // true when cands.idx[0..cands_nvalid-1] is strictly ascending
   int32_t argmax = -1;
 
   const float* logits() const { return own.empty() ? row : own.data(); }
-  bool valid() const { return total > 0 && (dense ? logits() != nullptr && V > 0 : !kept.empty()); }
+  bool valid() const { return total > 0 && (dense ? V > 0 && (logits() != nullptr || (cands.valid && min_p <= 0.f)) : !kept.empty()); }
   void take_copy() { if (dense && own.empty() && row) { own.assign(row, row + V); row = nullptr; } }
   double e_dense(int32_t t) const {
     const float x = expf((logits()[t] - mx) * it);
     return (min_p > 0.f && x < min_p) ? 0.0 : (double)x;
   }
+  bool cand_prob(int32_t t, double& out_p) const {
+    if (!dense || !cands.valid || min_p > 0.f || t < 0 || t >= V) return false;
+    if (cands_asc) {
+      const auto b = cands.idx.begin();
+      const auto itr = std::lower_bound(b, b + cands_nvalid, t);
+      if (itr != b + cands_nvalid && *itr == t) {
+        const size_t idx = (size_t)(itr - b);
+        out_p = (double)expf((cands.val[idx] - mx) * it) / total;
+        return true;
+      }
+      return false;
+    }
+    const int n = (int)cands.idx.size();
+    for (int i = 0; i < n; ++i) {
+      if (cands.idx[i] == t) {
+        out_p = (double)expf((cands.val[i] - mx) * it) / total;
+        return true;
+      }
+    }
+    return false;
+  }
   double prob(int32_t t) const {
     if (!valid()) return 0.0;
-    if (dense) return (t < 0 || t >= V) ? 0.0 : e_dense(t) / total;
+    if (dense) {
+      if (t < 0 || t >= V) return 0.0;
+      double cp = 0.0;
+      if (cand_prob(t, cp)) return cp;
+      return logits() ? e_dense(t) / total : 0.0;
+    }
     const auto itr = std::lower_bound(kept.begin(), kept.end(), t, [](const std::pair<int32_t, float>& a, int32_t b) { return a.first < b; });
     return (itr != kept.end() && itr->first == t) ? itr->second / total : 0.0;
+  }
+  template <class EnsureRow>
+  double prob_lazy(int32_t t, EnsureRow&& ensure_row) {
+    if (!valid()) return 0.0;
+    if (!dense) return prob(t);
+    if (t < 0 || t >= V) return 0.0;
+    double cp = 0.0;
+    if (cand_prob(t, cp)) return cp;
+    if (!logits()) {
+      const float* r = ensure_row();
+      if (r) row = r;
+    }
+    return logits() ? e_dense(t) / total : 0.0;
   }
 };
 
@@ -79,7 +121,7 @@ inline int cut(const std::vector<std::pair<float, int>>& p, int keep, float top_
 inline Dist dist_full(const float* logits, int V, float temperature, float top_p, int top_k, float min_p) {
   Dist d;
   d.V = V; d.min_p = min_p;
-  if (!(temperature > 0.f) || V <= 0) return d;
+  if (!(temperature > 0.f) || V <= 0 || !logits) return d;
   d.it = 1.f / temperature;
   float mx = -INFINITY;
   for (int i = 0; i < V; ++i) mx = std::max(mx, logits[i]);
@@ -123,7 +165,22 @@ inline Dist dist_cands(const Cands& c, const float* logits, int V, float tempera
   if (top_k <= 0 && !(top_p > 0.f && top_p < 1.f)) {
     double ec = 0, emin = INFINITY;
     int nvalid = 0;
-    for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { const double e = expf((c.val[i] - c.mx) * it); ec += e; emin = std::min(emin, e); ++nvalid; }
+    bool asc = true;
+    int32_t prev = -1;
+    bool saw_neg = false;
+    for (int i = 0; i < NC; ++i) {
+      const int32_t id = c.idx[i];
+      if (id >= 0) {
+        const double e = expf((c.val[i] - c.mx) * it);
+        ec += e;
+        emin = std::min(emin, e);
+        if (saw_neg || id <= prev) asc = false;
+        prev = id;
+        ++nvalid;
+      } else {
+        saw_neg = true;
+      }
+    }
     const bool all_in = nvalid >= V;
     if (min_p > 0.f) {
       if (!(all_in || emin < (double)min_p)) return dist_full(logits, V, temperature, top_p, top_k, min_p);
@@ -140,7 +197,7 @@ inline Dist dist_cands(const Cands& c, const float* logits, int V, float tempera
     Dist d;
     d.dense = true; d.row = logits; d.V = V; d.it = it; d.mx = c.mx; d.min_p = 0.f;
     d.total = std::max((double)c.sum, ec);   // sample_cands: fp32 rounding can leave c.sum a hair below the candidates' own sum
-    d.cands = c; d.argmax = c.argmax;
+    d.cands = c; d.cands_mass = ec; d.cands_nvalid = nvalid; d.cands_asc = asc; d.argmax = c.argmax;
     return d;
   }
   std::vector<std::pair<float, int>> p;
@@ -334,6 +391,174 @@ inline int32_t block_residual_draw(const Dist& p, const Dist& q, double w, std::
   for (size_t i = 0; i < p.kept.size(); ++i) { cum += r[i]; if (r[i] > 0 && u <= cum) return p.kept[i].first; }
   for (size_t i = p.kept.size(); i-- > 0;) if (r[i] > 0) return p.kept[i].first;
   return draw(p, rng);
+}
+
+// ---- Zero-copy lazy dense-p + sparse-q speculative verification & O(1) rejection residual draw ----
+// For dense p (min_p <= 0, Σ_V p(t) = 1) and sparse q (|q.kept| <= 64, e.g. MTP / DFlash2 / suffix):
+//   Σ_V max(0, w·p(t) − q(t)) = w − Σ_{t ∈ supp(q)} min(w·p(t), q(t))  in O(|q.kept|) with zero vocab pass.
+// And exact rejection sampling from r(t) ∝ max(0, w·p(t) − q(t)) using proposal p (bounded trials + exact
+// dense fallback) reproduces norm(max(0, w·p − q)) with zero bias while avoiding full-vocab expf() and
+// unnecessary PCIe full-logit transfers.
+inline bool block_ok_pair(const Dist& p, const Dist& q) {
+  return p.valid() && q.valid() && !q.dense && (!p.dense || p.min_p <= 0.f);
+}
+
+template <class EnsureRow>
+inline int32_t draw_lazy(Dist& d, std::mt19937_64& rng, EnsureRow&& ensure_row) {
+  if (!d.valid()) return d.argmax;
+  if (!d.dense) return draw(d, rng);
+  if (d.cands.valid && d.min_p <= 0.f) {
+    const Cands& c = d.cands;
+    const int NC = (int)c.idx.size();
+    const double ec = d.cands_mass > 0.0 ? d.cands_mass : [&] {
+      double s = 0;
+      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) s += expf((c.val[i] - d.mx) * d.it);
+      return s;
+    }();
+    const int nvalid = d.cands_nvalid > 0 ? d.cands_nvalid : [&] {
+      int nv = 0;
+      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) ++nv;
+      return nv;
+    }();
+    std::uniform_real_distribution<double> U(0.0, d.total);
+    const double u = U(rng);
+    if (u < ec || nvalid >= d.V) {
+      double cum = 0;
+      int32_t last = d.argmax;
+      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { cum += expf((c.val[i] - d.mx) * d.it); last = c.idx[i]; if (u <= cum) return c.idx[i]; }
+      return last;
+    }
+    if (!d.logits()) {
+      const float* r = ensure_row();
+      if (r) d.row = r;
+    }
+    if (!d.logits()) return d.argmax;
+    const float* l = d.logits();
+    const int V = d.V;
+    static thread_local std::vector<float> e;
+    e.resize(V);
+    double rest = 0;
+    for (int i = 0, j = 0; i < V; ++i) {
+      while (j < NC && (c.idx[j] < 0 || c.idx[j] < i)) ++j;
+      const bool cand = j < NC && c.idx[j] == i;
+      e[i] = cand ? 0.f : expf((l[i] - d.mx) * d.it);
+      rest += e[i];
+    }
+    if (!(rest > 0)) return d.argmax;
+    std::uniform_real_distribution<double> U2(0.0, rest);
+    const double r = U2(rng);
+    double cum = 0;
+    int32_t last = -1;
+    for (int i = 0; i < V; ++i) if (e[i] > 0.f) { cum += e[i]; last = i; if (r <= cum) return i; }
+    return last >= 0 ? last : d.argmax;
+  }
+  if (!d.logits()) {
+    const float* r = ensure_row();
+    if (r) d.row = r;
+  }
+  return d.logits() ? draw(d, rng) : d.argmax;
+}
+
+template <class EnsureRow>
+inline double block_residual_mass_lazy(Dist& p, const Dist& q, double w, EnsureRow&& ensure_row) {
+  if (!p.dense) return block_residual_mass(p, q, w);
+  if (!q.dense && p.min_p <= 0.f) {
+    double overlap = 0.0;
+    for (const auto& kv : q.kept) {
+      const double pt = p.prob_lazy(kv.first, ensure_row);
+      const double qt = kv.second / q.total;
+      overlap += std::min(w * pt, qt);
+    }
+    return std::max(0.0, w - overlap);
+  }
+  return 0.0;
+}
+
+template <class EnsureRowAt>
+inline int block_accept_lazy(Dist* p, const Dist* q, const int32_t* x, int k, std::mt19937_64& rng, double& w_tau, EnsureRowAt&& ensure_row_at) {
+  std::uniform_real_distribution<double> U(0.0, 1.0);
+  int tau = 0;
+  double w = 1.0;
+  w_tau = 1.0;
+  for (int i = 1; i <= k; ++i) {
+    const double px = p[i - 1].prob_lazy(x[i - 1], [&] { return ensure_row_at(i - 1); });
+    const double qx = q[i - 1].prob(x[i - 1]);
+    w = (px > 0.0 && w > 0.0) ? (qx > 0.0 ? std::min<double>(1.0, w * px / qx) : 1.0) : 0.0;
+    const double eta = U(rng);
+    double h = w;
+    if (i < k) {
+      const double s = block_residual_mass_lazy(p[i], q[i], w, [&] { return ensure_row_at(i); });
+      const double denom = s + 1.0 - w;
+      h = denom > 0.0 ? (s / denom) : 0.0;
+    }
+    if (eta < h) { tau = i; w_tau = w; }
+  }
+  return tau;
+}
+
+template <class EnsureRow>
+inline int32_t block_residual_draw_lazy(Dist& p, const Dist& q, double w, std::mt19937_64& rng, EnsureRow&& ensure_row) {
+  if (!p.valid()) return p.argmax;
+  if (!p.dense) return block_residual_draw(p, q, w, rng);
+  if (!q.dense && p.min_p <= 0.f && w > 0.0) {
+    const double s = block_residual_mass_lazy(p, q, w, ensure_row);
+    if (!(s > 0.0)) return draw_lazy(p, rng, ensure_row);
+    if (s >= 0.02 * w) {
+      std::uniform_real_distribution<double> U(0.0, 1.0);
+      for (int attempt = 0; attempt < 64; ++attempt) {
+        const int32_t t = draw_lazy(p, rng, ensure_row);
+        const double qt = q.prob(t);
+        if (!(qt > 0.0)) return t;
+        const double wpt = w * p.prob_lazy(t, ensure_row);
+        if (wpt > qt && U(rng) * wpt < (wpt - qt)) return t;
+      }
+    }
+  }
+  if (!p.logits()) {
+    const float* r = ensure_row();
+    if (r) p.row = r;
+  }
+  if (!p.logits()) return draw_lazy(p, rng, ensure_row);
+  static thread_local std::vector<float> r;
+  const int V = p.V;
+  r.resize(V);
+  double sum = 0;
+  size_t j = 0;
+  for (int t = 0; t < V; ++t) {
+    double qt;
+    if (q.dense) qt = q.prob(t);
+    else { while (j < q.kept.size() && q.kept[j].first < t) ++j; qt = (j < q.kept.size() && q.kept[j].first == t) ? q.kept[j].second / q.total : 0.0; }
+    const double pt = p.e_dense(t) / p.total;
+    r[t] = (float)std::max(0.0, w * pt - qt);
+    sum += r[t];
+  }
+  if (!(sum > 0)) return draw(p, rng);
+  std::uniform_real_distribution<double> U(0.0, sum);
+  const double u = U(rng);
+  double cum = 0;
+  int32_t last = -1;
+  for (int t = 0; t < V; ++t) if (r[t] > 0.f) { cum += r[t]; last = t; if (u <= cum) return t; }
+  return last >= 0 ? last : draw(p, rng);
+}
+
+template <class EnsureRow>
+inline bool accept_lazy(Dist& p, const Dist& q, int32_t x, std::mt19937_64& rng, EnsureRow&& ensure_row) {
+  const double px = p.prob_lazy(x, ensure_row), qx = q.prob(x);
+  if (!(px > 0.0)) return false;
+  if (!(qx > 0.0) || px >= qx) return true;
+  const double ratio = px / qx;
+  return std::uniform_real_distribution<double>(0.0, 1.0)(rng) < ratio;
+}
+
+template <class EnsureRow>
+inline int32_t residual_draw_lazy(Dist& p, const Dist& q, std::mt19937_64& rng, EnsureRow&& ensure_row) {
+  if (!p.valid()) return p.argmax;
+  if (p.dense && !q.dense && p.min_p <= 0.f) return block_residual_draw_lazy(p, q, 1.0, rng, ensure_row);
+  if (p.dense && !p.logits()) {
+    const float* r = ensure_row();
+    if (r) p.row = r;
+  }
+  return residual_draw(p, q, rng);
 }
 
 }  // namespace spec

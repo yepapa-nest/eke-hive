@@ -107,6 +107,8 @@
 #include "hive/gemma/hived_family.h"
 #elif defined(HIVE_FAMILY_HY4)
 #include "hive/hy4/hived_family.h"
+#elif defined(HIVE_FAMILY_ML5)
+#include "hive/ml5/hived_family.h"
 #else
 #include "hive/bulk_load.h"
 #include "hive/expert_store.h"
@@ -135,6 +137,8 @@ using namespace hive::q27::cpufam;
 using namespace hive::gemma::fam;
 #elif defined(HIVE_FAMILY_HY4)
 using namespace hive::hy4::fam;
+#elif defined(HIVE_FAMILY_ML5)
+using namespace hive::ml5::fam;
 #endif
 // HIVE_VRAM_LIMIT_MB (hive/vram_limit.h): only the GPU families take part; the CPU-only families have no device memory to limit.
 #if defined(HIVE_FAMILY_QWEN_CPU) || defined(HIVE_FAMILY_GLM_CPU) || defined(HIVE_FAMILY_DS_CPU) || defined(HIVE_FAMILY_Q27_CPU) || defined(HIVE_CPU_ONLY)
@@ -146,7 +150,7 @@ constexpr bool kVramReserve = false;
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::Glm;
 #elif defined(HIVE_FAMILY_QWEN)
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::Qwen;
-#elif defined(HIVE_FAMILY_Q27) || defined(HIVE_FAMILY_GEMMA) || defined(HIVE_FAMILY_HY4)
+#elif defined(HIVE_FAMILY_Q27) || defined(HIVE_FAMILY_GEMMA) || defined(HIVE_FAMILY_HY4) || defined(HIVE_FAMILY_ML5)
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::None;  // no cost table yet: ballast only, no startup plan
 #else
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::DeepSeek;
@@ -772,6 +776,9 @@ int main(int argc, char** argv) {
 #elif defined(HIVE_FAMILY_HY4)
     const bool mtp_on = !(getenv("HIVE_HY4_MTP_K") && strcmp(getenv("HIVE_HY4_MTP_K"), "0") == 0);
     const char* mtp_knob = "HIVE_HY4_MTP_K=0";
+#elif defined(HIVE_FAMILY_ML5)
+    const bool mtp_on = !(getenv("HIVE_ML5_MTP_K") && strcmp(getenv("HIVE_ML5_MTP_K"), "0") == 0);
+    const char* mtp_knob = "HIVE_ML5_MTP_K=0";
 #else
     const bool mtp_on = n_mtp > 0;
     const char* mtp_knob = "--no-mtp";
@@ -783,7 +790,7 @@ int main(int argc, char** argv) {
 #elif defined(HIVE_FAMILY_GLM)
       // GLM places layers on the CPU itself (GlmModel, HIVE_GLM_GPU_LAYERS / the limit)
       const char* placement = " — set a lower HIVE_GLM_GPU_LAYERS (or unset it to let the family choose from the limit)";
-#elif !defined(HIVE_FAMILY_Q27) && !defined(HIVE_FAMILY_GEMMA) && !defined(HIVE_FAMILY_HY4)
+#elif !defined(HIVE_FAMILY_Q27) && !defined(HIVE_FAMILY_GEMMA) && !defined(HIVE_FAMILY_HY4) && !defined(HIVE_FAMILY_ML5)
       // DeepSeek places layers on the CPU itself (Model::plan_gpu_layers: HIVE_DS_GPU_LAYERS / the limit)
       const char* placement = " — set a lower HIVE_DS_GPU_LAYERS (or unset it to let the model choose from the limit; docs/vram-footprint.md §3.2)";
 #else
@@ -4023,6 +4030,7 @@ int main(int argc, char** argv) {
       Seq& seq = *A.S->seq;
       const int32_t tok = step_ids[0];
       const double td = now_ms();
+      const long cap_d = rt.graph_captures();  // HIVE_MTP_GATE3: filter cold drafter graph captures from draft EMA
       std::vector<int32_t> drafts; std::vector<float> conf;
       ForwardStats dst{};
       const bool dev_pen = rt_has_row_penalty(rt);
@@ -4099,7 +4107,7 @@ int main(int argc, char** argv) {
       const double tv = now_ms();
       sh_draft += tv - td;
       draft_routed += dst.n_routed; draft_hit += dst.n_hit; draft_cpu += dst.n_cpu; draft_dma_rows += dst.n_dma_rows; draft_ms += tv - td;
-      if (!suffix_hit) {
+      if (!suffix_hit && (!mtp_gate3 || rt.graph_captures() == cap_d)) {
         ema(ema_draft_ms, tv - td);
         if (mtp_gate2) gate2.observe_draft(tv - td);
       }
@@ -4153,7 +4161,7 @@ int main(int argc, char** argv) {
           //   sampled drafts compare whole distributions — those keep the copy. A tool-name row is read when its span comes (sample_row).
           //   (pres.pp, not pres.active(): a draft accepted in this very step makes the penalty active for the rows after it.)
           static const bool lazy_on = [] { const char* v = getenv("HIVE_VERIFY_LAZY_ROWS"); return !(v && strcmp(v, "0") == 0); }();   // default on; "0" = always copy as before
-          const bool cands_decide = A.temperature <= 0.f || (A.top_k > 0 && A.top_k <= rt.n_cands());
+          const bool cands_decide = A.temperature <= 0.f || A.top_k <= rt.n_cands();
           lazy_rows = lazy_on && cands_decide && (dev_pen || !A.pres.enabled());
           if (lazy_rows) rt_set_verify_mode(rt, false, A.temperature > 0.f);
         }
@@ -4176,10 +4184,17 @@ int main(int argc, char** argv) {
         int32_t nxt = -1;
         bool cont = true;
         Cands rc;
+        std::vector<float*> lazy_ptr((size_t)k + 1, nullptr);
+        auto ensure_row = [&](int i) -> float* {
+          if (!vrows.empty()) return vrows.data() + (size_t)i * V;
+          if (!lazy_rows || i < 0 || i > k) return nullptr;
+          if (!lazy_ptr[i]) lazy_ptr[i] = rt_verify_row(rt, i);
+          return lazy_ptr[i];
+        };
         auto sample_row = [&](int i) {
           // tool-name constraint: the accepted drafts before this row were emitted, so the state is the one this row predicts from
-          float* rp = vrows.empty() ? nullptr : vrows.data() + (size_t)i * V;
-          const int rv = vrows.empty() ? 0 : V;
+          float* rp = vrows.empty() ? lazy_ptr[i] : vrows.data() + (size_t)i * V;
+          const int rv = rp ? V : 0;
           if (A.tool.in_span()) {
             if (!rp && lazy_rows) rp = rt_verify_row(rt, i);   // rows on demand: this row only
             if (rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
@@ -4193,16 +4208,19 @@ int main(int argc, char** argv) {
             return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           }
           if (!rp && rc.valid && A.temperature <= 0.f) return rc.argmax;   // greedy without the full rows (see above)
+          if (!rp && lazy_rows && rc.valid && A.temperature > 0.f) {
+            hive::spec::Dist p = hive::spec::dist_cands(rc, nullptr, V, A.temperature, A.top_p, A.top_k, A.min_p);
+            if (p.valid()) return hive::spec::draw_lazy(p, A.rng, [&] { return ensure_row(i); });
+            rp = ensure_row(i);
+            return sample_cands(rc, rp, rp ? V : 0, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+          }
           return sample_cands(rc, rp, rv, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
         };
         // Sampled drafts (HIVE_MTP_SAMPLE_DRAFTS): draft i was drawn from qd[i]; row i's target distribution p (the same rule, from the device
-        //   candidates and the full row) accepts it with probability min(1, p/q), else the correction token comes from norm(max(0, p − q)).
+        //   candidates and lazy full row fallback) accepts it with probability min(1, p/q), else draws from norm(max(0, p − q)).
         const bool sd = want_sd && qd.size() >= (size_t)k && (!vrows.empty() || lazy_rows);
-        // Block verification (HIVE_MTP_BLOCK_VERIFY, default on; hive/spec_sample.h block_accept): the sampled chain is verified jointly and
-        //   the longest surviving prefix is kept, so a chain can go on past a draft the token-wise rule would have stopped at. The same
-        //   output distribution, never fewer tokens kept in expectation. Sparse distributions only (top_k or a nucleus); a request whose
-        //   rows can turn grammar-constrained (jmask) or a dense row keeps the token-wise loop below. n_cmp for the gate: the kept drafts
-        //   plus the one that ended the chain.
+        // Block verification (HIVE_MTP_BLOCK_VERIFY, default on; hive/spec_sample.h block_accept_lazy): verifies both sparse p and dense p
+        //   (with sparse q in O(|q.kept|) without full-vocab scans), keeping the longest surviving prefix with the exact target distribution.
         bool block_done = false;
         if (sd && k >= 2 && block_verify_on() && !A.jmask.on) {
           static thread_local std::vector<hive::spec::Dist> pd;
@@ -4210,17 +4228,25 @@ int main(int argc, char** argv) {
           bool ok = true;
           for (int i = 0; i < k && ok; ++i) {
             snapshot_cands(rt, i, rc);
-            const float* rowp = vrows.empty() ? nullptr : vrows.data() + (size_t)i * V;
-            if (!rowp && (!rc.valid || A.top_k <= 0 || A.top_k > (int)rc.idx.size())) rowp = rt_verify_row(rt, i);
-            pd.push_back(hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p));
-            ok = hive::spec::block_ok(pd.back()) && hive::spec::block_ok(qd[i]);
+            const float* rowp = vrows.empty() ? lazy_ptr[i] : vrows.data() + (size_t)i * V;
+            hive::spec::Dist p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+            if (!p.valid() && !rowp && lazy_rows) {
+              rowp = ensure_row(i);
+              p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+            }
+            pd.push_back(std::move(p));
+            ok = hive::spec::block_ok_pair(pd.back(), qd[i]);
           }
           if (ok) {
             double w = 1.0;
-            const int tau = hive::spec::block_accept(pd.data(), qd.data(), drafts.data(), k, A.rng, w);
+            const int tau = hive::spec::block_accept_lazy(pd.data(), qd.data(), drafts.data(), k, A.rng, w,
+                                                          [&](int idx) -> const float* { return ensure_row(idx); });
             for (int i = 0; i < tau && cont; ++i) { ++n_keep; cont = emit(A, drafts[i]); }
             n_cmp = cont ? std::min(k, tau + 1) : n_keep - 1;
-            if (cont && tau < k) nxt = hive::spec::block_residual_draw(pd[tau], qd[tau], w, A.rng);
+            if (cont && tau < k) {
+              nxt = hive::spec::block_residual_draw_lazy(pd[tau], qd[tau], w, A.rng,
+                                                         [&]() -> const float* { return ensure_row(tau); });
+            }
             block_done = true;
           }
         }
@@ -4229,10 +4255,17 @@ int main(int argc, char** argv) {
           ++n_cmp;
           if (sd && !A.jmask.active()) {
             snapshot_cands(rt, i, rc);
-            const float* rowp = vrows.empty() ? nullptr : vrows.data() + (size_t)i * V;
-            if (!rowp && (!rc.valid || A.top_k <= 0 || A.top_k > (int)rc.idx.size())) rowp = rt_verify_row(rt, i);
-            const hive::spec::Dist p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
-            if (!hive::spec::accept(p, qd[i], drafts[i], A.rng)) { nxt = hive::spec::residual_draw(p, qd[i], A.rng); break; }
+            const float* rowp = vrows.empty() ? lazy_ptr[i] : vrows.data() + (size_t)i * V;
+            hive::spec::Dist p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+            if (!p.valid() && !rowp && lazy_rows) {
+              rowp = ensure_row(i);
+              p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+            }
+            auto fetch_i = [&]() -> const float* { return ensure_row(i); };
+            if (!hive::spec::accept_lazy(p, qd[i], drafts[i], A.rng, fetch_i)) {
+              nxt = hive::spec::residual_draw_lazy(p, qd[i], A.rng, fetch_i);
+              break;
+            }
             t = drafts[i];
           } else {
             t = sample_row(i);
@@ -4449,7 +4482,7 @@ int main(int argc, char** argv) {
           const bool constrained = X->tool.on || X->jmask.on || (!dev_pen_vb && X->pres.enabled());
           const bool sampled = X->temperature > 0.f;
           any_sampled_v |= sampled || constrained;
-          if (constrained || (sampled && (X->top_k <= 0 || X->top_k > rt.n_cands()))) candidates_only = false;
+          if (constrained || (sampled && X->top_k > rt.n_cands())) candidates_only = false;
         }
         if (candidates_only) rt_set_verify_mode(rt, false, any_sampled_v);
         else rt_set_verify_logits(rt, any_sampled_v);
@@ -4478,12 +4511,19 @@ int main(int argc, char** argv) {
         std::vector<int32_t> bnxt(S, -1);
         std::vector<char> bcont(S, 1);
         std::vector<int> bcmp(S, 0);
+        std::vector<float*> blazy_ptr((size_t)row, nullptr);
+        auto ensure_brow = [&](int r) -> float* {
+          if (!brows.empty()) return brows.data() + (size_t)r * V;
+          if (!candidates_only || r < 0 || r >= row) return nullptr;
+          if (!blazy_ptr[r]) blazy_ptr[r] = rt_verify_row(rt, r);
+          return blazy_ptr[r];
+        };
         for (int s = 0; s < S; ++s) {
           Active& A = *stepping[s];
           Cands rc;
           auto sample_at = [&](int r) {
-            float* rp = brows.empty() ? nullptr : brows.data() + (size_t)r * V;
-            const int rv = brows.empty() ? 0 : V;
+            float* rp = brows.empty() ? blazy_ptr[r] : brows.data() + (size_t)r * V;
+            const int rv = rp ? V : 0;
             if (A.tool.in_span() && rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             if (A.jmask.active() && rp) return A.jmask.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             snapshot_cands(rt, r, rc);
@@ -4491,6 +4531,12 @@ int main(int argc, char** argv) {
               return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             }
             if (!rp && rc.valid && A.temperature <= 0.f) return rc.argmax;
+            if (!rp && candidates_only && rc.valid && A.temperature > 0.f) {
+              hive::spec::Dist p = hive::spec::dist_cands(rc, nullptr, V, A.temperature, A.top_p, A.top_k, A.min_p);
+              if (p.valid()) return hive::spec::draw_lazy(p, A.rng, [&] { return ensure_brow(r); });
+              rp = ensure_brow(r);
+              return sample_cands(rc, rp, rp ? V : 0, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+            }
             return sample_cands(rc, rp, rv, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           };
           const bool sd = A.temperature > 0.f && (dev_pen_vb || !A.pres.active()) && bqd[s].size() >= (size_t)ch.k[s] && (candidates_only || !brows.empty());   // bqd[s] is filled only when the drafts were sampled
@@ -4501,17 +4547,27 @@ int main(int argc, char** argv) {
             const int kb = ch.k[s];
             bool ok = true;
             for (int i = 0; i < kb && ok; ++i) {
-              snapshot_cands(rt, brow0[s] + i, rc);
-              const float* rowp = brows.empty() ? nullptr : brows.data() + (size_t)(brow0[s] + i) * V;
-              pd.push_back(hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p));
-              ok = hive::spec::block_ok(pd.back()) && hive::spec::block_ok(bqd[s][i]);
+              const int r = brow0[s] + i;
+              snapshot_cands(rt, r, rc);
+              const float* rowp = brows.empty() ? blazy_ptr[r] : brows.data() + (size_t)r * V;
+              hive::spec::Dist p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+              if (!p.valid() && !rowp && candidates_only) {
+                rowp = ensure_brow(r);
+                p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+              }
+              pd.push_back(std::move(p));
+              ok = hive::spec::block_ok_pair(pd.back(), bqd[s][i]);
             }
             if (ok) {
               double w = 1.0;
-              const int tau = hive::spec::block_accept(pd.data(), bqd[s].data(), bdr[s].data(), kb, A.rng, w);
+              const int tau = hive::spec::block_accept_lazy(pd.data(), bqd[s].data(), bdr[s].data(), kb, A.rng, w,
+                                                            [&](int idx) -> const float* { return ensure_brow(brow0[s] + idx); });
               for (int i = 0; i < tau && bcont[s]; ++i) { ++bkeep[s]; bcont[s] = emit(A, bdr[s][i]); }
               bcmp[s] = bcont[s] ? std::min(kb, tau + 1) : bkeep[s] - 1;
-              if (bcont[s] && tau < kb) bnxt[s] = hive::spec::block_residual_draw(pd[tau], bqd[s][tau], w, A.rng);
+              if (bcont[s] && tau < kb) {
+                bnxt[s] = hive::spec::block_residual_draw_lazy(pd[tau], bqd[s][tau], w, A.rng,
+                                                               [&]() -> const float* { return ensure_brow(brow0[s] + tau); });
+              }
               block_done = true;
             }
           }
@@ -4519,10 +4575,19 @@ int main(int argc, char** argv) {
             int32_t t;
             ++bcmp[s];
             if (sd && !A.jmask.active()) {
-              snapshot_cands(rt, brow0[s] + i, rc);
-              const float* rowp = brows.empty() ? nullptr : brows.data() + (size_t)(brow0[s] + i) * V;
-              const hive::spec::Dist p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
-              if (!hive::spec::accept(p, bqd[s][i], bdr[s][i], A.rng)) { bnxt[s] = hive::spec::residual_draw(p, bqd[s][i], A.rng); break; }
+              const int r = brow0[s] + i;
+              snapshot_cands(rt, r, rc);
+              const float* rowp = brows.empty() ? blazy_ptr[r] : brows.data() + (size_t)r * V;
+              hive::spec::Dist p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+              if (!p.valid() && !rowp && candidates_only) {
+                rowp = ensure_brow(r);
+                p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+              }
+              auto fetch_r = [&]() -> const float* { return ensure_brow(r); };
+              if (!hive::spec::accept_lazy(p, bqd[s][i], bdr[s][i], A.rng, fetch_r)) {
+                bnxt[s] = hive::spec::residual_draw_lazy(p, bqd[s][i], A.rng, fetch_r);
+                break;
+              }
               t = bdr[s][i];
             } else {
               t = sample_at(brow0[s] + i);

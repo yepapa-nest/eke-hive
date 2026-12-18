@@ -1415,7 +1415,7 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
   for (int p = 0; p < S; ++p) { seqs[p] = parts[p].seq; Ms[p] = parts[p].M; ids.insert(ids.end(), parts[p].ids, parts[p].ids + parts[p].M); }
   const int R = (int)ids.size();
   HIVE_CHECK(R >= 1 && R <= rows_cap_, "qwen batched verify rows");
-  verify_rows_ = 0;
+  verify_rows_ = R;
   fill_cache();
   const GlmCacheStats before = store_.stats();
   const QwenForwardStats e0 = eng_->stats();

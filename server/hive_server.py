@@ -155,7 +155,7 @@ class ClosingStreamingResponse(StreamingResponse):
 FAMILY = "deepseek_v4"   # model family of the checkpoint (config.json model_type); adapter families: ADAPTER_FAMILIES
 STOP_IDS: list = []      # stop token ids (DeepSeek: the tokenizer's eos; GLM: config eos_token_id list; Qwen: generation_config eos list)
 # model_type → adapter module in server/families (the checkpoint's chat template through transformers + the module's parsing / media)
-ADAPTER_FAMILIES = {"glm5_next": "glm", "qwen4_exp": "qwen", "qwen4_moe": "qwen4", "qwen3_5": "q27", "gemma4_unified": "gemma", "hy_v4_flash": "hy4"}
+ADAPTER_FAMILIES = {"glm5_next": "glm", "qwen4_exp": "qwen", "qwen4_moe": "qwen4", "qwen3_5": "q27", "gemma4_unified": "gemma", "hy_v4_flash": "hy4", "mistral_large5": "ml5"}
 
 
 def adapter_family() -> bool:
@@ -185,24 +185,37 @@ def _load_modules(ckpt: str):
             cfg = json.load(f)
     except (OSError, ValueError):
         cfg = {}
+    if not cfg.get("model_type"):
+        try:
+            with open(os.path.join(ckpt, "params.json")) as f:
+                pcfg = json.load(f)
+            if isinstance(pcfg, dict) and pcfg.get("hybrid_layer_pattern") and pcfg.get("gdp"):
+                cfg = dict(pcfg)
+                cfg["model_type"] = "mistral_large5"
+        except (OSError, ValueError):
+            pass
     if cfg.get("model_type") in ADAPTER_FAMILIES:
         import importlib
-
-        from transformers import AutoTokenizer
 
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         fam = importlib.import_module("families." + ADAPTER_FAMILIES[cfg["model_type"]])
 
-        if cfg.get("model_type") == "qwen4_moe":
+        if hasattr(fam, "load_tokenizer"):
+            TOK = fam.load_tokenizer(ckpt)
+        elif cfg.get("model_type") == "qwen4_moe":
+            from transformers import AutoTokenizer
+
             try:
                 TOK = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
             except Exception as e:
                 print(f"[server] Qwen4Tokenizer (tiktoken) load failed ({type(e).__name__}: {e}); falling back to tokenizer-compat")
                 TOK = AutoTokenizer.from_pretrained(ckpt, subfolder="tokenizer-compat")
         else:
+            from transformers import AutoTokenizer
+
             TOK = AutoTokenizer.from_pretrained(ckpt)
-        if fam.FAMILY in ("qwen4_exp", "qwen4_moe", "qwen3_5", "gemma4_unified", "hy_v4_flash"):
-            fam.init(TOK, cfg, ckpt)  # stop ids from generation_config.json
+        if fam.FAMILY in ("qwen4_exp", "qwen4_moe", "qwen3_5", "gemma4_unified", "hy_v4_flash", "mistral_large5"):
+            fam.init(TOK, cfg, ckpt)  # stop ids from generation_config.json / tekken.json
         else:
             fam.init(TOK, cfg)
         ENC, FAMILY, STOP_IDS, EOS_TEXTS, DSML_START = fam, fam.FAMILY, list(fam.STOP_IDS), list(fam.EOS_TEXTS), fam.TOOL_START
@@ -4977,8 +4990,10 @@ async def chat(request: Request):
         # Streaming: text inside <think> goes out as reasoning_content, outside as content. DSML tool calls stream as tool_call deltas
         #   while they are generated (DsmlToolStream; HIVE_TOOL_STREAM=0 = parse at the end and send them in one piece).
         buf = ""
-        in_think = thinking_mode == "thinking"
+        ts = getattr(ENC, "THINK_START", "") if adapter_family() else ""
         te = think_end()
+        wait_think = bool(ts and adapter_family() and getattr(ENC, "THINK_OPENED_BY_MODEL", False))
+        in_think = (thinking_mode == "thinking") and not wait_think
         tool_buf = ""
         in_tool = False
         tstream = None
@@ -5021,6 +5036,26 @@ async def chat(request: Request):
                     gen_text += val
                     buf += val
                     while buf:
+                        if wait_think:
+                            if buf.startswith(ts):
+                                buf = buf[len(ts):]
+                                wait_think = False
+                                in_think = True
+                                continue
+                            if ts.startswith(buf):
+                                break
+                            stripped = buf.lstrip()
+                            if not stripped:
+                                break
+                            if stripped.startswith(ts):
+                                buf = stripped[len(ts):]
+                                wait_think = False
+                                in_think = True
+                                continue
+                            if ts.startswith(stripped):
+                                break
+                            wait_think = False
+                            body_at = len(gen_text) - len(buf)
                         if in_think:
                             j = buf.find(te)
                             if j < 0:
@@ -5319,7 +5354,10 @@ def main():
     a = parser.parse_args()
     if not a.ckpt:
         parser.error("--ckpt DIR (or HIVE_CKPT) is required")
-    CFG = json.load(open(os.path.join(a.ckpt, "config.json")))
+    cfg_path = os.path.join(a.ckpt, "config.json")
+    if not os.path.isfile(cfg_path) and os.path.isfile(os.path.join(a.ckpt, "params.json")):
+        cfg_path = os.path.join(a.ckpt, "params.json")
+    CFG = json.load(open(cfg_path))
     ARGS = VisionArgs(CFG)
     load_modules(a.ckpt)
     DAEMON = Daemon(a.sock)

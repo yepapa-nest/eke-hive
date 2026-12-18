@@ -75,6 +75,7 @@ void SafetensorsFile::drop_cache() const {
 
 Checkpoint::Checkpoint(const std::string& dir) : dir_(dir) {
   std::ifstream f(dir + "/model.safetensors.index.json");
+  if (!f) f.open(dir + "/consolidated.safetensors.index.json");
   if (!f) throw std::runtime_error("no index in " + dir);
   json idx = json::parse(f);
   for (auto& [k, v] : idx["weight_map"].items()) weight_map_[k] = v.get<std::string>();

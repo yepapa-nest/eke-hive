@@ -193,7 +193,14 @@ inline bool new_region(State& s, size_t size, bool chunk, uintptr_t* va) {
 }
 inline void drop_region(State& s, uintptr_t va) {
   Region& r = s.regions.at(va);
-  if (r.mapped) { s.be->unmap(va, r.size); s.be->release(r.h); s.mapped_bytes -= r.size; }
+  if (r.mapped) {
+#ifndef HIVE_FAKE_CUDA
+    // Plain cudaFree synchronizes the device before reclaiming a VA; VMM cuMemUnmap does not.
+    // Ensure in-flight GPU kernels referencing this region finish before unmapping its page tables.
+    (void)cudaDeviceSynchronize();
+#endif
+    s.be->unmap(va, r.size); s.be->release(r.h); s.mapped_bytes -= r.size;
+  }
   s.be->unreserve(va, r.size);
   if (r.shadow) { if (r.shadow_pinned) cudaFreeHost(r.shadow); else ::free(r.shadow); }
   if (s.open == va) s.open = 0;

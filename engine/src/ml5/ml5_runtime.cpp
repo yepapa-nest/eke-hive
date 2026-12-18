@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 The Eke Hive Authors
+// hived daemon runtime wrapper for Mistral Large 5 (`hive::ml5::fam`).
+#include "hive/ml5/hived_family.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
+
+#include "hive/clock.h"
+#include "hive/model_kernels.h"
+
+namespace hive::ml5::fam {
+
+namespace {
+
+template <class T>
+T* pinned(size_t n) {
+  void* p = nullptr;
+  CUDA_CHECK(cudaMallocHost(&p, std::max<size_t>(n, 1) * sizeof(T)));
+  return static_cast<T*>(p);
+}
+
+template <class T>
+T* pinned_mapped(size_t n, T** dev) {
+  void* p = nullptr;
+  CUDA_CHECK(cudaHostAlloc(&p, std::max<size_t>(n, 1) * sizeof(T), cudaHostAllocMapped));
+  CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(dev), p, 0));
+  return static_cast<T*>(p);
+}
+
+}  // namespace
+
+// ---- Model / ExpertStore ----
+Model::Model(const std::string& ckpt, int max_layer, int64_t /*max_ctx*/) {
+  m_ = std::make_unique<Ml5Model>(ckpt, max_layer);
+  const bool load_mtp_env = !(getenv("HIVE_ML5_MTP_K") && strcmp(getenv("HIVE_ML5_MTP_K"), "0") == 0);
+  if (load_mtp_env) m_->load_mtp();
+  const Ml5Config& c = m_->cfg();
+  cfg_.vocab = c.vocab_size;
+  cfg_.n_layers = (int)m_->blocks().size();
+  // Max Pixtral merged tokens for 1540x1540: (110/2)*(110/2 + 1) = 3080
+  cfg_.vision_max_tokens = 3200;
+  cfg_.vision_downsample = c.vis_spatial_merge_size;
+  cfg_.window = c.dsa_topk;
+  cfg_.ml5 = m_.get();
+  ckpt_ref_ = CkptRef(m_.get());
+}
+
+ExpertStore::ExpertStore(const Config& c, int, size_t cache_bytes, int cpu_threads, int, bool defer_slots)
+    : model_(c.ml5), threads_(std::max(1, cpu_threads)) {
+  HIVE_CHECK(c.ml5, "ML5 store without a model");
+  x_ = std::make_unique<Ml5Experts>(*c.ml5, 0, threads_, 16);
+  lay_.total = x_->layout().total;
+  if (!defer_slots && cache_bytes > 0) x_->alloc_cache(cache_bytes);
+}
+
+void ExpertStore::ensure_loaded() {
+  if (loaded_) return;
+  x_->load_all(std::max(16, threads_));
+  loaded_ = true;
+}
+
+ExpertStore::CacheStats ExpertStore::cache_stats() const {
+  CacheStats s;
+  s.resident = s.unique = x_->n_resident();
+  const Ml5CacheStats& g = x_->stats();
+  s.promotions = g.promoted;
+  s.commits = g.promoted;
+  s.evictions = g.evicted;
+  s.h2d_records = g.promoted + g.streamed;
+  return s;
+}
+
+// ---- Runtime ----
+Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOptions& opt)
+    : model_(model), store_(store), opt_(opt) {
+  opt_.max_batch = std::max(1, std::min(opt_.max_batch, 8));
+  store_.ensure_loaded();
+  const bool mtp_env = !(getenv("HIVE_ML5_MTP_K") && strcmp(getenv("HIVE_ML5_MTP_K"), "0") == 0);
+  eng_ = std::make_unique<Ml5Engine>(model_.ml5(), store_.experts(),
+                                     std::max<int64_t>(opt_.max_ctx, 4096),
+                                     opt_.max_batch, std::max(opt_.max_chunk, 256),
+                                     opt_.mtp && mtp_env);
+  rows_cap_ = std::max(opt_.max_batch, eng_->mtp_on() ? 32 : 1);
+  draft_limit_ = eng_->mtp_k();
+  batch_draft_k_ = std::min(3, eng_->mtp_k());
+  const char* bk = getenv("HIVE_ML5_MTP_BATCH_K");
+  if (bk && *bk) {
+    batch_draft_k_ = std::max(1, std::min(atoi(bk), eng_->mtp_k()));
+  }
+
+  const int NC = std::max(1, opt_.sampler_cands);
+  cand_it_h_ = pinned_mapped<float>(rows_cap_, &cand_it_d_);
+  for (int i = 0; i < rows_cap_; ++i) cand_it_h_[i] = 1.f;
+  const size_t words = (size_t)rows_cap_ * (3 + 2 * (size_t)NC) + 1;
+  next_h_ = pinned<int32_t>(words);
+  cand_results_.alloc(words * sizeof(int32_t));
+  cand_ws_.alloc(k::sample_cands_ws_bytes(rows_cap_));
+  logits_pin_ = pinned<float>((size_t)rows_cap_ * model_.ml5().cfg().vocab_size);
+
+  fprintf(stderr, "[ml5] runtime: family %s | dim %d | blocks %d (%d GDP, %d DSA, %d MoE) | ctx %lld | mtp %s (k=%d, batch_k=%d, batch_rows=%d)\n",
+          kFamily, model_.ml5().cfg().dim, (int)model_.ml5().blocks().size(),
+          model_.ml5().cfg().n_gdp, model_.ml5().cfg().n_dsa, model_.ml5().cfg().n_moe,
+          (long long)opt_.max_ctx, eng_->mtp_on() ? "on" : "off", draft_limit_, batch_draft_k_, mtp_batch_rows());
+}
+
+Runtime::~Runtime() {
+  if (eng_) cudaStreamSynchronize(eng_->stream());
+  for (void* p : {(void*)cand_it_h_, (void*)next_h_, (void*)logits_pin_, (void*)mask_flags_h_}) {
+    if (p) cudaFreeHost(p);
+  }
+}
+
+std::unique_ptr<Seq> Runtime::new_seq() const {
+  auto base = eng_->new_seq();
+  auto s = std::make_unique<Seq>();
+  static_cast<Ml5Seq&>(*s) = std::move(*base);
+  return s;
+}
+
+void Runtime::reset_seq(Seq& s) const {
+  eng_->reset_seq(s);
+  s.generation = Seq::next_uid();
+  s.tokens.clear();
+  s.engram_history.clear();
+  s.mtp_hidden_valid = false;
+  s.broken = false;
+  s.verify_ids.clear();
+}
+
+void Runtime::quiesce_after_host_error() {
+  row_mask_.clear();
+  argmax_only_ = false;
+  CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
+}
+
+void Runtime::ensure_vision() {
+  if (!vision_ && has_vision()) {
+    const double t0 = hive::mono_ms();
+    vision_ = std::make_unique<Ml5Vision>(model_.ml5());
+    fprintf(stderr, "[ml5] vision encoder loaded in %.0f ms\n", hive::mono_ms() - t0);
+  }
+}
+
+void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* /*base*/) const {
+  SeqImage out;
+  out.generation = s.generation;
+  out.tokens = s.tokens;
+  out.engram_history = s.engram_history;
+  out.mtp_hidden_valid = s.mtp_hidden_valid;
+  eng_->save_image(s, out.bufs, out.pos, out.h_last_valid, out.mtp_written);
+  img = std::move(out);
+}
+
+void Runtime::load_image(Seq& s, const SeqImage& img) const {
+  static const bool inplace_on = !(getenv("HIVE_ML5_LOAD_INPLACE") && strcmp(getenv("HIVE_ML5_LOAD_INPLACE"), "0") == 0);
+  int64_t keep_kv = 0;
+  int64_t keep_mtp = 0;
+  if (inplace_on && !s.broken && s.generation != 0 && s.generation == img.generation) {
+    const size_t n_cmp = std::min(s.tokens.size(), img.tokens.size());
+    size_t lcp = 0;
+    while (lcp < n_cmp && s.tokens[lcp] == img.tokens[lcp]) ++lcp;
+    keep_kv = std::min<int64_t>({(int64_t)lcp, s.pos, img.pos});
+    keep_mtp = std::min<int64_t>({std::max<int64_t>(0, (int64_t)lcp - 1), s.mtp_pos, img.mtp_written});
+  }
+  eng_->load_image(s, img.bufs, img.pos, img.h_last_valid, img.mtp_written, keep_kv, keep_mtp);
+  s.generation = img.generation;
+  s.tokens = img.tokens;
+  s.engram_history = img.engram_history;
+  s.mtp_hidden_valid = img.mtp_hidden_valid;
+  s.broken = false;
+}
+
+void Runtime::cands_dev(int M, bool argmax_only) {
+  HIVE_CHECK(M > 0 && M <= rows_cap_, "ML5 candidate row count out of range");
+  argmax_only_ = argmax_only;
+  const int NC = opt_.sampler_cands;
+  const int V = model_.ml5().cfg().vocab_size;
+  cudaStream_t st = eng_->stream();
+  const float* lg = eng_->logits_dev();
+  row_mask_.clear();
+  static const bool fast = !(getenv("HIVE_CANDS_FAST") && strcmp(getenv("HIVE_CANDS_FAST"), "0") == 0);
+
+  const size_t count = (size_t)M * std::max(1, NC);
+  const bool full = NC > 0 && !argmax_only_;
+  int32_t* next = cand_results_.as<int32_t>();
+  float* mx = reinterpret_cast<float*>(next + M);
+  float* sum = mx + M;
+  int32_t* idx = next + 3 * M;
+  float* val = reinterpret_cast<float*>(idx + count);
+  int32_t* fallback = idx + 2 * count;
+  cand_max_h_ = reinterpret_cast<float*>(next_h_ + M);
+  cand_sum_h_ = cand_max_h_ + M;
+  cand_idx_h_ = next_h_ + 3 * M;
+  cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + count);
+  const size_t words = 3 * (size_t)M + 2 * count;
+  const bool fused = fast && V >= 4096 && NC <= 2048;
+
+  auto select = [&] {
+    k::topk_select_rows(lg, M, V, NC, V, idx, NC, st);
+    k::gather_vals(lg, idx, M, NC, V, val, st);
+  };
+  if (fused) {
+    k::sample_cands_fast(lg, M, V, NC, cand_it_d_, argmax_only_, cand_ws_.p, cand_ws_.n,
+                         next, mx, sum, idx, val, fallback, st);
+  } else {
+    k::argmax_rows(lg, M, V, next, st);
+    if (full) {
+      k::row_max_sumexp(lg, M, V, cand_it_d_, mx, sum, st);
+      select();
+    }
+  }
+  const size_t copy_words = full ? words + (size_t)fused : (size_t)M;
+  CUDA_CHECK(cudaMemcpyAsync(next_h_, next, copy_words * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  if (fused && full && next_h_[words] != 0) {
+    select();
+    CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, idx, 2 * count * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+  }
+}
+
+void Runtime::stats_delta(ForwardStats* st, const Ml5CacheStats& before) const {
+  if (!st) return;
+  const Ml5CacheStats& now = store_.experts().stats();
+  st->n_routed += (int)(now.routed - before.routed);
+  st->n_hit += (int)(now.hit - before.hit);
+  st->n_cpu += (int)(now.cpu - before.cpu);
+  st->n_streamed += (int)(now.streamed - before.streamed);
+  st->n_promoted += (int)(now.promoted - before.promoted);
+  st->ms_cpu_span += now.ms_cpu - before.ms_cpu;
+}
+
+void Runtime::layer_yield_point() {
+  // Single-stream progress hook (preemption safe point)
+  progress_point();
+}
+
+int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images,
+                         std::vector<float>* logits_out, ForwardStats* stats, bool upper_needed) {
+  verify_rows_ = 0;
+  const double t0 = hive::mono_ms();
+  const Ml5CacheStats before = store_.experts().stats();
+
+  std::vector<Ml5ImagePatch> patches;
+  if (images && !images->empty()) {
+    ensure_vision();
+    size_t total_merged = 0;
+    for (const auto& im : *images) {
+      total_merged += (size_t)(im.n_vit_h / model_.ml5().cfg().vis_spatial_merge_size) *
+                      (size_t)(im.n_vit_w / model_.ml5().cfg().vis_spatial_merge_size);
+    }
+    const size_t need = total_merged * (size_t)model_.ml5().cfg().dim * sizeof(bf16);
+    if (vis_emb_d_.n < need) vis_emb_d_.alloc(need);
+    size_t off = 0;
+    for (const auto& im : *images) {
+      const size_t nm = (size_t)(im.n_vit_h / model_.ml5().cfg().vis_spatial_merge_size) *
+                        (size_t)(im.n_vit_w / model_.ml5().cfg().vis_spatial_merge_size);
+      bf16* dst = vis_emb_d_.as<bf16>() + off * (size_t)model_.ml5().cfg().dim;
+      vision_->encode(im.patches_dev, im.n_vit_h, im.n_vit_w, dst, eng_->stream());
+      patches.push_back({im.start, im.n_vit_h, im.n_vit_w, dst});
+      off += nm;
+    }
+  }
+
+  const int chunk = std::max(opt_.max_chunk, 256);
+  for (int pos = 0; pos < M; pos += chunk) {
+    const int m = std::min(chunk, M - pos);
+    const bool last_chunk = (pos + m == M);
+    std::vector<Ml5ImagePatch> sub_patches;
+    for (const auto& p : patches) {
+      if (p.start >= pos && p.start < pos + m) {
+        sub_patches.push_back({p.start - pos, p.n_vit_h, p.n_vit_w, p.emb_dev});
+      }
+    }
+    eng_->forward(seq, ids + pos, m, sub_patches.empty() ? nullptr : &sub_patches,
+                  last_chunk && upper_needed, false, [this] { layer_yield_point(); });
+  }
+  seq.tokens.insert(seq.tokens.end(), ids, ids + M);
+  seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
+
+  int32_t next_id = 0;
+  if (upper_needed) {
+    cands_dev(1);
+    next_id = next_h_[0];
+    if (logits_out) {
+      const int V = model_.ml5().cfg().vocab_size;
+      logits_out->resize(V);
+      CUDA_CHECK(cudaMemcpy(logits_out->data(), eng_->logits_dev(), (size_t)V * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+  } else {
+    CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
+  }
+
+  stats_delta(stats, before);
+  if (stats) stats->ms_total = hive::mono_ms() - t0;
+  return next_id;
+}
+
+void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::vector<int32_t>& next,
+                            std::vector<std::vector<float>>* logits_out, ForwardStats* stats) {
+  verify_rows_ = 0;
+  const double t0 = hive::mono_ms();
+  const Ml5CacheStats before = store_.experts().stats();
+  const int B = (int)seqs.size();
+  std::vector<Ml5Seq*> raw(B);
+  for (int i = 0; i < B; ++i) raw[i] = seqs[i];
+
+  eng_->forward_batch(raw, ids);
+  for (int i = 0; i < B; ++i) {
+    seqs[i]->tokens.push_back(ids[i]);
+    seqs[i]->mtp_hidden_valid = seqs[i]->h_last_valid && eng_->mtp_on();
+  }
+  cands_dev(B, logits_out == nullptr);
+
+  next.resize(B);
+  for (int i = 0; i < B; ++i) next[i] = next_h_[i];
+  if (logits_out) {
+    const int V = model_.ml5().cfg().vocab_size;
+    logits_out->resize(B);
+    for (int i = 0; i < B; ++i) {
+      (*logits_out)[i].resize(V);
+      CUDA_CHECK(cudaMemcpy((*logits_out)[i].data(),
+                            eng_->logits_dev() + (size_t)i * V,
+                            (size_t)V * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+  }
+  stats_delta(stats, before);
+  if (stats) {
+    stats->ms_total = hive::mono_ms() - t0;
+    stats->row_hit.assign(B, B > 0 ? stats->n_hit / B : 0);
+    stats->row_cpu.assign(B, B > 0 ? stats->n_cpu / B : 0);
+    stats->row_dma.assign(B, 0);
+    if (B > 0) {
+      stats->row_hit[0] += stats->n_hit % B;
+      stats->row_cpu[0] += stats->n_cpu % B;
+    }
+  }
+}
+
+void Runtime::forward_multi(std::vector<PrefillPart>& parts, ForwardStats* stats) {
+  for (auto& p : parts) {
+    p.next = forward(*p.seq, p.ids, p.M, nullptr, p.logits_out, stats, p.upper_needed);
+  }
+}
+
+namespace {
+
+void fill_sparse_dist(int V, const int32_t* q_ids, const float* q_probs, int n_slots,
+                      int32_t fallback_tok, hive::spec::Dist& d) {
+  d.dense = false;
+  d.V = V;
+  d.kept.clear();
+  d.kept.reserve(n_slots);
+  d.total = 0.0;
+  float best_p = -1.f;
+  int32_t arg = -1;
+  for (int j = 0; j < n_slots; ++j) {
+    const int32_t id = q_ids[j];
+    const float pr = q_probs[j];
+    if (id >= 0 && pr > 0.f) {
+      d.kept.push_back({id, pr});
+      d.total += pr;
+      if (pr > best_p) { best_p = pr; arg = id; }
+    }
+  }
+  if (d.kept.empty() && fallback_tok >= 0) {
+    d.kept.push_back({fallback_tok, 1.f});
+    d.total = 1.0;
+    arg = fallback_tok;
+  }
+  d.argmax = arg;
+  std::sort(d.kept.begin(), d.kept.end(),
+            [](const std::pair<int32_t, float>& a, const std::pair<int32_t, float>& b) { return a.first < b.first; });
+}
+
+}  // namespace
+
+void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts,
+                        std::vector<float>& conf, ForwardStats* stats,
+                        const DraftSampling* sd, std::vector<hive::spec::Dist>* qd) {
+  mtp_draft_stage(seq, tok, 0, draft_limit_, drafts, conf, stats, sd, qd);
+}
+
+int Runtime::mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts,
+                             std::vector<float>& conf, ForwardStats* stats,
+                             const DraftSampling* sd, std::vector<hive::spec::Dist>* qd) {
+  verify_rows_ = 0;
+  const double t0 = hive::mono_ms();
+  const Ml5CacheStats before = store_.experts().stats();
+  k1 = std::min(k1, draft_limit_);
+  const bool do_sd = (sd != nullptr && qd != nullptr && sd->temperature > 0.f && sd->rng != nullptr);
+  if (k0 <= 0 && qd) qd->clear();
+
+  const int Kq = eng_->sd_topk();
+  Ml5SampleSpec spec{};
+  int32_t q_ids[8 * kMl5DraftSdMaxK] = {};
+  float q_probs[8 * kMl5DraftSdMaxK] = {};
+  if (do_sd) {
+    spec.temperature = sd->temperature;
+    spec.top_p = sd->top_p;
+    spec.top_k = sd->top_k;
+    spec.min_p = sd->min_p;
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    for (int i = 0; i < 8; ++i) spec.u[i] = U(*sd->rng);
+  }
+  const int n = eng_->mtp_draft_stage(seq, tok, k0, k1, drafts, conf,
+                                      do_sd ? &spec : nullptr,
+                                      do_sd ? q_ids : nullptr,
+                                      do_sd ? q_probs : nullptr);
+  if (do_sd) {
+    const int V = model_.ml5().cfg().vocab_size;
+    for (int i = std::max(0, k0); i < n; ++i) {
+      hive::spec::Dist d;
+      fill_sparse_dist(V, q_ids + (size_t)i * Kq, q_probs + (size_t)i * Kq, Kq, drafts[i], d);
+      qd->push_back(std::move(d));
+    }
+  }
+  stats_delta(stats, before);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+  return n;
+}
+
+void Runtime::mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
+                              std::vector<std::vector<int32_t>>& drafts,
+                              std::vector<std::vector<float>>& conf, ForwardStats* stats) {
+  verify_rows_ = 0;
+  const double t0 = hive::mono_ms();
+  const Ml5CacheStats before = store_.experts().stats();
+  const int S = (int)seqs.size();
+  std::vector<Ml5Seq*> raw(S);
+  for (int i = 0; i < S; ++i) raw[i] = seqs[i];
+  const int k = std::min(draft_limit_, batch_draft_k_);
+  eng_->mtp_draft_batch(raw, toks, k, drafts, conf);
+  stats_delta(stats, before);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+}
+
+void Runtime::mtp_draft_batch_sampled(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
+                                      const std::vector<DraftSampling>& sd,
+                                      std::vector<std::vector<int32_t>>& drafts,
+                                      std::vector<std::vector<float>>& conf,
+                                      std::vector<std::vector<hive::spec::Dist>>& qd,
+                                      ForwardStats* stats) {
+  verify_rows_ = 0;
+  const double t0 = hive::mono_ms();
+  const Ml5CacheStats before = store_.experts().stats();
+  const int S = (int)seqs.size();
+  const int k = std::min(draft_limit_, batch_draft_k_);
+  std::vector<Ml5Seq*> raw(S);
+  std::vector<Ml5SampleSpec> specs(S);
+  std::uniform_real_distribution<float> U(0.f, 1.f);
+  for (int i = 0; i < S; ++i) {
+    raw[i] = seqs[i];
+    specs[i].temperature = sd[i].temperature;
+    specs[i].top_p = sd[i].top_p;
+    specs[i].top_k = sd[i].top_k;
+    specs[i].min_p = sd[i].min_p;
+    for (int j = 0; j < 8; ++j) specs[i].u[j] = sd[i].rng ? U(*sd[i].rng) : 0.5f;
+  }
+  std::vector<int32_t> q_ids;
+  std::vector<float> q_probs;
+  eng_->mtp_draft_batch(raw, toks, k, drafts, conf, &specs, &q_ids, &q_probs);
+
+  const int V = model_.ml5().cfg().vocab_size;
+  const int Kq = eng_->sd_topk();
+  qd.assign(S, {});
+  for (int i = 0; i < S; ++i) {
+    if (sd[i].temperature > 0.f) {
+      const int ni = (int)drafts[i].size();
+      qd[i].resize(ni);
+      for (int step = 0; step < ni; ++step) {
+        const size_t off = ((size_t)i * k + step) * Kq;
+        fill_sparse_dist(V, q_ids.data() + off, q_probs.data() + off, Kq, drafts[i][step], qd[i][step]);
+      }
+    }
+  }
+  stats_delta(stats, before);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+}
+
+void Runtime::copy_verify_logits(int rows, std::vector<float>& out) {
+  const int V = model_.ml5().cfg().vocab_size;
+  out.resize((size_t)rows * V);
+  CUDA_CHECK(cudaMemcpy(out.data(), eng_->logits_dev(), (size_t)rows * V * sizeof(float), cudaMemcpyDeviceToHost));
+}
+
+float* Runtime::verify_row(int row) {
+  HIVE_CHECK(row >= 0 && row < verify_rows_, "ML5 verify_row out of range");
+  const int V = model_.ml5().cfg().vocab_size;
+  float* dst = logits_pin_ + (size_t)row * V;
+  cudaStream_t st = eng_->stream();
+  CUDA_CHECK(cudaMemcpyAsync(dst, eng_->logits_dev() + (size_t)row * V, (size_t)V * sizeof(float),
+                             cudaMemcpyDeviceToHost, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  return dst;
+}
+
+std::span<float> Runtime::forward_verify_view(Seq& seq, const int32_t* ids, int M, ForwardStats* stats) {
+  struct ViewScope {
+    bool& flag;
+    explicit ViewScope(bool& f) : flag(f) { flag = true; }
+    ~ViewScope() { flag = false; }
+  } scope(verify_view_);
+  std::vector<float> unused;
+  const bool copied = verify_logits_;
+  forward_verify(seq, ids, M, unused, stats);
+  return {logits_pin_, copied ? (size_t)M * model_.ml5().cfg().vocab_size : 0};
+}
+
+void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows,
+                             ForwardStats* stats) {
+  const double t0 = hive::mono_ms();
+  const Ml5CacheStats before = store_.experts().stats();
+  verify_rows_ = M;
+  eng_->save_gdp_snapshot(seq);
+  seq.verify_ids.assign(ids, ids + M);
+  eng_->forward(seq, ids, M, nullptr, true, true);
+  seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
+  if (verify_logits_) {
+    const int V = model_.ml5().cfg().vocab_size;
+    if (verify_view_) {
+      CUDA_CHECK(cudaMemcpyAsync(logits_pin_, eng_->logits_dev(), (size_t)M * V * sizeof(float),
+                                 cudaMemcpyDeviceToHost, eng_->stream()));
+      logits_rows.clear();
+    } else {
+      copy_verify_logits(M, logits_rows);
+    }
+  } else {
+    logits_rows.clear();
+  }
+  cands_dev(M, !verify_full_cands_);
+  stats_delta(stats, before);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+}
+
+void Runtime::rollback(Seq& seq, int n_keep) {
+  const int total_verified = (int)seq.verify_ids.size();
+  const int keep = std::max(0, std::min(n_keep, total_verified));
+  const int drop = total_verified - keep;
+  if (drop > 0) {
+    seq.pos -= total_verified;
+    eng_->rollback_gdp(seq, keep, seq.verify_ids.data());
+  } else {
+    seq.gdp_snap_valid = false;
+  }
+  seq.tokens.insert(seq.tokens.end(), seq.verify_ids.begin(), seq.verify_ids.begin() + keep);
+  eng_->sync_mtp_after_verify(seq, keep, seq.verify_ids.data());
+  seq.verify_ids.clear();
+  seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
+}
+
+void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<float>& logits_rows,
+                                   ForwardStats* stats) {
+  const double t0 = hive::mono_ms();
+  const Ml5CacheStats before = store_.experts().stats();
+  last_vb_seqs_.clear();
+  const int V = model_.ml5().cfg().vocab_size;
+  int total_rows = 0;
+  std::vector<Ml5VerifyPart> mp;
+  mp.reserve(parts.size());
+  for (auto& p : parts) {
+    last_vb_seqs_.push_back(p.seq);
+    p.seq->verify_ids.assign(p.ids, p.ids + p.M);
+    mp.push_back(Ml5VerifyPart{p.seq, p.ids, p.M});
+    total_rows += p.M;
+  }
+  HIVE_CHECK(total_rows > 0 && total_rows <= rows_cap_, "ML5 batched verify row count out of range");
+  verify_rows_ = total_rows;
+
+  eng_->forward_verify_multi(mp);
+  for (auto& p : parts) {
+    p.seq->mtp_hidden_valid = p.seq->h_last_valid && eng_->mtp_on();
+  }
+  verify_view_size_ = 0;
+  if (verify_logits_) {
+    if (verify_view_) {
+      CUDA_CHECK(cudaMemcpyAsync(logits_pin_, eng_->logits_dev(), (size_t)total_rows * V * sizeof(float),
+                                 cudaMemcpyDeviceToHost, eng_->stream()));
+      verify_view_size_ = (size_t)total_rows * V;
+      logits_rows.clear();
+    } else {
+      copy_verify_logits(total_rows, logits_rows);
+    }
+  } else {
+    logits_rows.clear();
+  }
+  cands_dev(total_rows, !verify_full_cands_);
+  stats_delta(stats, before);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+}
+
+std::span<float> Runtime::forward_verify_batch_view(std::vector<VerifyPart>& parts, ForwardStats* stats) {
+  struct ViewScope {
+    bool& flag;
+    explicit ViewScope(bool& f) : flag(f) { flag = true; }
+    ~ViewScope() { flag = false; }
+  } scope(verify_view_);
+  verify_view_size_ = 0;
+  std::vector<float> unused;
+  forward_verify_batch(parts, unused, stats);
+  return {logits_pin_, verify_view_size_};
+}
+
+void Runtime::rollback_batch(const std::vector<int>& n_keep) {
+  for (size_t i = 0; i < last_vb_seqs_.size() && i < n_keep.size(); ++i) {
+    rollback(*last_vb_seqs_[i], n_keep[i]);
+  }
+  last_vb_seqs_.clear();
+}
+
+}  // namespace hive::ml5::fam

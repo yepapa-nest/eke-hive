@@ -37,7 +37,7 @@ hive_mem_gb() {  # $1 = MemTotal | MemAvailable, in GiB (HIVE_TEST_MEMTOTAL_GB /
 
 hive_apply_profile() {
   [ -n "${HIVE_MODEL:-}" ] || return 0
-  case "$HIVE_MODEL" in ds|glm|fn|qwen4|27b|gemma|hy4|asr|tts) ;; *) echo "HIVE_MODEL must be ds, glm, fn, qwen4, 27b, gemma, hy4, asr or tts (got '$HIVE_MODEL')" >&2; exit 1 ;; esac
+  case "$HIVE_MODEL" in ds|glm|fn|qwen4|27b|gemma|hy4|ml5-nano|ml5-flash|asr|tts) ;; *) echo "HIVE_MODEL must be ds, glm, fn, qwen4, 27b, gemma, hy4, ml5-nano, ml5-flash, asr or tts (got '$HIVE_MODEL')" >&2; exit 1 ;; esac
   : "${HIVE_VRAM_GB:=96}"
   case "$HIVE_VRAM_GB" in 96|72|48|32|24|16|12|8|0) ;; *) echo "HIVE_VRAM_GB must be one of 96 72 48 32 24 16 12 8 0 (got '$HIVE_VRAM_GB')" >&2; exit 1 ;; esac
   export HIVE_MODEL HIVE_VRAM_GB
@@ -54,7 +54,7 @@ hive_apply_profile() {
     IFS=:
     for d in ${HIVE_MODELS_DIR:-/models}; do
       IFS=$IFS_save
-      for n in $HIVE_PROFILE_CKPT_NAMES; do [ -f "$d/$n/config.json" ] && { HIVE_CKPT=$d/$n; break 2; }; done
+      for n in $HIVE_PROFILE_CKPT_NAMES; do { [ -f "$d/$n/config.json" ] || [ -f "$d/$n/params.json" ]; } && { HIVE_CKPT=$d/$n; break 2; }; done
       IFS=:
     done
     IFS=$IFS_save
@@ -155,6 +155,10 @@ hive_load_config() {
     elif [ "${HIVE_MODEL_FAMILY:-}" = hy4 ] || { [ -z "${HIVE_MODEL_FAMILY:-}" ] && [ -n "${HIVE_CKPT:-}" ] &&
         grep -q '"model_type"[[:space:]]*:[[:space:]]*"hy_v4_flash"' "$HIVE_CKPT/config.json" 2>/dev/null; }; then
       cfg=$HIVE_ROOT/config/hy4.env
+    elif [ "${HIVE_MODEL_FAMILY:-}" = ml5 ] || { [ -z "${HIVE_MODEL_FAMILY:-}" ] && [ -n "${HIVE_CKPT:-}" ] &&
+        [ -f "$HIVE_CKPT/params.json" ] && grep -q '"hybrid_layer_pattern"' "$HIVE_CKPT/params.json" 2>/dev/null &&
+        grep -q '"gdp"' "$HIVE_CKPT/params.json" 2>/dev/null; }; then
+      cfg=$HIVE_ROOT/config/ml5.env
     elif [ "${HIVE_MODEL_FAMILY:-}" = qasr ] || { [ -z "${HIVE_MODEL_FAMILY:-}" ] && [ -n "${HIVE_CKPT:-}" ] &&
         grep -q '"model_type"[[:space:]]*:[[:space:]]*"qwen3_asr"' "$HIVE_CKPT/config.json" 2>/dev/null; }; then
       cfg=$HIVE_ROOT/config/qasr.env
@@ -195,8 +199,8 @@ hive_load_config() {
 }
 
 hive_need_ckpt() {
-  [ -n "${HIVE_CKPT:-}" ] && [ -f "$HIVE_CKPT/config.json" ] && return 0
-  echo "HIVE_CKPT must point at a supported checkpoint directory (DeepSeek-V4.1-Flash, GLM-5.3-Flash NVFP4 or Qwen3.8-Flash-Next NVFP4; got '${HIVE_CKPT:-}')" >&2
+  [ -n "${HIVE_CKPT:-}" ] && { [ -f "$HIVE_CKPT/config.json" ] || [ -f "$HIVE_CKPT/params.json" ]; } && return 0
+  echo "HIVE_CKPT must point at a supported checkpoint directory (got '${HIVE_CKPT:-}')" >&2
   exit 1
 }
 
@@ -210,6 +214,8 @@ hive_detect_family() {
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"qwen3_5"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=q27
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"gemma4_unified"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=gemma
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"hy_v4_flash"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=hy4
+    elif [ -f "$HIVE_CKPT/params.json" ] && grep -q '"hybrid_layer_pattern"' "$HIVE_CKPT/params.json" 2>/dev/null &&
+        grep -q '"gdp"' "$HIVE_CKPT/params.json" 2>/dev/null; then HIVE_MODEL_FAMILY=ml5
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"qwen3_asr"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=qasr
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"qwen3_tts"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=qtts
     elif [ -f "$HIVE_CKPT/decision_config.json" ]; then HIVE_MODEL_FAMILY=decision
@@ -221,11 +227,12 @@ hive_detect_family() {
     q27) HIVE_DAEMON_BIN=hived_q27 ;;
     gemma) HIVE_DAEMON_BIN=hived_gemma ;;
     hy4) HIVE_DAEMON_BIN=hived_hy4 ;;
+    ml5) HIVE_DAEMON_BIN=hived_ml5 ;;
     qasr) HIVE_DAEMON_BIN=libhive_qasr.so ;;  # speech recognition: a library behind server/speech/asr_server.py (scripts/qasr-start.sh)
     qtts) HIVE_DAEMON_BIN=libhive_qtts.so ;;  # text-to-speech: a library behind server/speech/tts_server.py (scripts/qtts-start.sh)
     decision) HIVE_DAEMON_BIN=libhive_decision.so ;;  # System One decision engine behind server/decision/decision_server.py (scripts/decision-start.sh)
     deepseek) HIVE_DAEMON_BIN=hived ;;
-    *) echo "HIVE_MODEL_FAMILY must be deepseek, glm, qwen, qwen4, q27, gemma, hy4, qasr, qtts or decision (got '$HIVE_MODEL_FAMILY')" >&2; exit 1 ;;
+    *) echo "HIVE_MODEL_FAMILY must be deepseek, glm, qwen, qwen4, q27, gemma, hy4, ml5, qasr, qtts or decision (got '$HIVE_MODEL_FAMILY')" >&2; exit 1 ;;
   esac
   export HIVE_MODEL_FAMILY HIVE_DAEMON_BIN
 }

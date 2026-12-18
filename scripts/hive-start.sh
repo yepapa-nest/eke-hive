@@ -64,7 +64,7 @@ case "${HIVE_DRY_RUN:-}" in ""|0) ;; *) dry_run=1 ;; esac
 if [ "$dry_run" = 1 ]; then  # resolved settings and the command line only (HIVE_DRY_RUN — tools/test_profiles_cpu.sh)
   bin=$HIVE_DAEMON_BIN
   [ "${HIVE_GPU:-0}" = none ] && bin=$(hive_cpu_daemon "$HIVE_DAEMON_BIN")
-  case "$HIVE_MODEL_FAMILY" in glm|hy4) : "${HIVE_CACHE_FIT:=1}"; export HIVE_CACHE_FIT ;; esac
+  case "$HIVE_MODEL_FAMILY" in glm|hy4|ml5) : "${HIVE_CACHE_FIT:=1}"; export HIVE_CACHE_FIT ;; esac
   echo "[dry-run] resolved environment:"
   compgen -e | grep '^HIVE_' | sort | while read -r v; do echo "  $v=${!v}"; done
   echo "[dry-run] daemon: engine/$BUILD/${bin:-?}$([ -x "$HIVE_ROOT/engine/$BUILD/$bin" ] || echo " (not built)") · gpu ${HIVE_GPU:-0}"
@@ -87,7 +87,7 @@ if [ "$HIVE_MODEL_FAMILY" = glm ]; then
     FAMILY_MOUNTS+=(-v "$HIVE_GLM_DFLASH2_DIR":"$HIVE_GLM_DFLASH2_DIR":ro)
   fi
 fi
-if [ "$HIVE_MODEL_FAMILY" = hy4 ]; then
+if [ "$HIVE_MODEL_FAMILY" = hy4 ] || [ "$HIVE_MODEL_FAMILY" = ml5 ]; then
   : "${HIVE_CACHE_FIT:=1}"; export HIVE_CACHE_FIT
 fi
 if [ "${HIVE_MODEL_FAMILY:-}" = q27 ] && [ -n "${HIVE_Q27_DFLASH:-}" ] && [ "$HIVE_Q27_DFLASH" != 0 ]; then   # DFlash2 drafter, read-only at the same path
@@ -149,7 +149,7 @@ for i in $(seq 1 120); do
   # CPU only: another family's GPU daemon may keep running beside this one — wait only for a previous CPU daemon and for the RAM.
   if [ "${HIVE_GPU:-0}" = none ]; then
     if ! pgrep -x hived_qwen_cpu >/dev/null && ! pgrep -x hived_q27_cpu >/dev/null && ! pgrep -x hived_glm_cpu >/dev/null && ! pgrep -x hived_ds_cpu >/dev/null && [ "$avail_kb" -ge "$need_kb" ]; then break; fi
-  elif { [ "${HIVE_START_WAIT_OTHERS:-1}" = 0 ] || { ! pgrep -x hived >/dev/null && ! pgrep -x hived_glm >/dev/null && ! pgrep -x hived_qwen >/dev/null && ! pgrep -x hived_qwen_cpu >/dev/null && ! pgrep -x hived_q27 >/dev/null && ! pgrep -x hived_q27_cpu >/dev/null && ! pgrep -x hived_hy4 >/dev/null; }; } && [ "$avail_kb" -ge "$need_kb" ]; then break; fi
+  elif { [ "${HIVE_START_WAIT_OTHERS:-1}" = 0 ] || { ! pgrep -x hived >/dev/null && ! pgrep -x hived_glm >/dev/null && ! pgrep -x hived_qwen >/dev/null && ! pgrep -x hived_qwen_cpu >/dev/null && ! pgrep -x hived_q27 >/dev/null && ! pgrep -x hived_q27_cpu >/dev/null && ! pgrep -x hived_hy4 >/dev/null && ! pgrep -x hived_ml5 >/dev/null; }; } && [ "$avail_kb" -ge "$need_kb" ]; then break; fi
   [ "$i" -eq 1 ] && echo "waiting for the previous hived to exit and free RAM (MemAvailable $((avail_kb / 1024 / 1024)) GiB)..."
   sleep 5
 done

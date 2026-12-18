@@ -555,6 +555,101 @@ static void test_spec_block_exact(bool quick) {
   printf("  block verify fixed tables (V 3, k 2): TV(emitted pair, target) %.5f (tolerance %.5f) · kept/step %.3f\n", tv, tol, (double)kept / N);
 }
 
+// (8b) Dense p (top_p=1, top_k=0, lazy row=nullptr via Cands) + sparse q (top-k or point-mass):
+//   verifies O(|q.kept|) block_residual_mass_lazy exactness, zero-bias O(1) rejection block_residual_draw_lazy,
+//   and exact target joint distribution while skipping unnecessary full-row fetches.
+static void test_spec_block_dense_lazy(bool quick) {
+  constexpr int V = 8, NC = 4;
+  const std::vector<float> lp0 = {2.1f, 1.8f, 1.2f, 0.7f, 0.1f, -0.3f, -0.8f, -1.5f};
+  const std::vector<float> lq0 = {2.5f, 1.4f, 1.5f, 0.4f, -0.2f, -0.6f, -1.0f, -2.0f};
+  auto exact_probs = [](const std::vector<float>& lg, float T) {
+    float mx = *std::max_element(lg.begin(), lg.end());
+    std::vector<double> p(lg.size());
+    double s = 0;
+    for (size_t i = 0; i < lg.size(); ++i) { p[i] = std::exp((lg[i] - mx) / T); s += p[i]; }
+    for (double& x : p) x /= s;
+    return p;
+  };
+  const float T = 1.0f;
+  const auto ep0 = exact_probs(lp0, T);
+  const Cands c0 = make_cands(lp0, NC, T);
+  auto q0_sparse = hive::spec::dist_full(lq0.data(), V, T, 1.0f, 3, 0.f);
+  // 1) Exact O(|q|) residual mass parity vs brute-force O(V) for several weights w
+  for (double w : {0.25, 0.5, 0.75, 1.0}) {
+    long fetches = 0;
+    auto p_lazy = hive::spec::dist_cands(c0, nullptr, V, T, 1.0f, 0, 0.f);
+    EXPECT(p_lazy.valid() && p_lazy.dense && p_lazy.row == nullptr, "lazy dense p must be valid without row");
+    EXPECT(hive::spec::block_ok_pair(p_lazy, q0_sparse), "block_ok_pair must accept dense p + sparse q");
+    const double got = hive::spec::block_residual_mass_lazy(p_lazy, q0_sparse, w, [&]() -> const float* { ++fetches; return lp0.data(); });
+    double ref = 0.0;
+    for (int t = 0; t < V; ++t) ref += std::max(0.0, w * ep0[t] - q0_sparse.prob(t));
+    EXPECT(std::fabs(got - ref) < 1e-5, "dense block_residual_mass_lazy mismatch w=%.2f: got %.6f ref %.6f", w, got, ref);
+    EXPECT(fetches == 0, "top-3 q subset of NC=4 cands should require 0 lazy row fetches (got %ld)", fetches);
+  }
+  // 2) Monte Carlo verification of block_accept_lazy + block_residual_draw_lazy with dense p (lazy) + sparse q (top-3)
+  const int L = 4;
+  const long N = quick ? 80000 : 240000;
+  std::mt19937_64 r1(9001), r2(9002), r3(9003);
+  std::map<std::vector<int>, long> blk, ar, ar2;
+  long lazy_fetches = 0, total_rows = 0, kept = 0, steps = 0;
+  auto ar_gen = [&](std::mt19937_64& g) {
+    std::vector<int> out;
+    while ((int)out.size() < L) { auto l = target_logits(out); out.push_back(sample(l, T, 1.0f, 0, 0.f, g)); }
+    return out;
+  };
+  for (long n = 0; n < N; ++n) {
+    std::vector<int> out;
+    int pending = -1;
+    { auto l = target_logits(out); out.push_back(sample(l, T, 1.0f, 0, 0.f, r1)); }
+    while ((int)out.size() < L) {
+      if (pending >= 0) { out.push_back(pending); pending = -1; if ((int)out.size() >= L) break; }
+      constexpr int k = 3;
+      std::vector<int> ctx = out;
+      std::vector<int32_t> drafts;
+      std::vector<hive::spec::Dist> q, p;
+      std::vector<std::vector<float>> plog(k);
+      for (int i = 0; i < k; ++i) {
+        const auto dl = draft_logits(ctx);
+        q.push_back(hive::spec::dist_full(dl.data(), (int)dl.size(), T, 1.0f, 3, 0.f));
+        const int d = hive::spec::draw(q.back(), r1);
+        drafts.push_back(d); ctx.push_back(d);
+      }
+      std::vector<int> pre = out;
+      for (int i = 0; i < k; ++i) {
+        plog[i] = target_logits(pre);
+        const Cands ci = make_cands(plog[i], 4, T);
+        p.push_back(hive::spec::dist_cands(ci, nullptr, (int)plog[i].size(), T, 1.0f, 0, 0.f));
+        pre.push_back(drafts[i]);
+        ++total_rows;
+      }
+      double w = 1.0;
+      auto fetch_i = [&](int idx) -> const float* { ++lazy_fetches; return plog[idx].data(); };
+      const int tau = hive::spec::block_accept_lazy(p.data(), q.data(), drafts.data(), k, r1, w, fetch_i);
+      kept += tau; ++steps;
+      bool cont = true;
+      for (int i = 0; i < tau && cont; ++i) { out.push_back(drafts[i]); cont = (int)out.size() < L; }
+      if (cont) {
+        if (tau == k) {
+          auto bl = target_logits(out);
+          const Cands bc = make_cands(bl, 4, T);
+          auto bp = hive::spec::dist_cands(bc, nullptr, (int)bl.size(), T, 1.0f, 0, 0.f);
+          pending = hive::spec::draw_lazy(bp, r1, [&]() -> const float* { ++lazy_fetches; return bl.data(); });
+        } else {
+          pending = hive::spec::block_residual_draw_lazy(p[tau], q[tau], w, r1, [&]() -> const float* { return fetch_i(tau); });
+        }
+      }
+    }
+    out.resize(L);
+    ++blk[out];
+    ++ar[ar_gen(r2)];
+    ++ar2[ar_gen(r3)];
+  }
+  const double noise = seq_tv(ar, ar2, N), d = seq_tv(blk, ar, N);
+  EXPECT(d < 1.5 * noise + 0.004, "dense lazy block verification: TV(block, AR) %.4f vs noise %.4f", d, noise);
+  printf("  dense lazy block verify (T 1.0 top_p 1.0 top_k 0 · q top-3): TV %.4f · noise %.4f · kept/step %.3f · lazy_fetch %.1f%%\n",
+         d, noise, (double)kept / std::max(1L, steps), 100.0 * (double)lazy_fetches / std::max(1L, total_rows));
+}
+
 // Candidate ordering affects which token a fixed uniform draw selects. Exercise
 // ties inside the prefix and across its boundary, including both fast-path limits.
 static void test_candidate_prefix() {
@@ -610,6 +705,7 @@ int main(int argc, char** argv) {
     test_spec_sampled(true);
     test_spec_block(true);
     test_spec_block_exact(true);
+    test_spec_block_dense_lazy(true);
     if (fails) { fprintf(stderr, "sampler CPU (spec): %d failures\n", fails); return 1; }
     printf("sampler CPU (spec): ok\n");
     return 0;
@@ -618,7 +714,7 @@ int main(int argc, char** argv) {
   test_candidates_without_logits();
   test_sample_paths();
   if (!quick) test_speculative();
-  if (!quick) { test_spec_dist(false); test_spec_sampled(false); test_spec_block(false); test_spec_block_exact(false); }
+  if (!quick) { test_spec_dist(false); test_spec_sampled(false); test_spec_block(false); test_spec_block_exact(false); test_spec_block_dense_lazy(false); }
   test_peaked_truncation();
   test_seed();
   if (fails) { fprintf(stderr, "sampler CPU: %d failures\n", fails); return 1; }
