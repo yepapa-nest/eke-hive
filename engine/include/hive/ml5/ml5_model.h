@@ -228,11 +228,16 @@ class Ml5Model {
   const uint8_t* lm_head_q() const { return lm_head_q_; }
   const float* lm_head_s() const { return lm_head_s_; }
 
-  // Optional lossless draft-only INT8 (gs=128) head over a compact hybrid vocabulary (top-K + all Hangul)
-  // or full vocabulary. Verification always uses the untouched full BF16 lm_head().
+  // Optional lossless draft-only INT8 (gs=128) or 4-bit E2M1 (gs=32) head over a compact hybrid
+  // vocabulary (top-K + all Hangul) or full vocabulary. Verification always uses main lm_head.
   bool has_draft_head() const { return draft_head_q_ != nullptr && draft_vocab_n_ > 0; }
   const uint8_t* draft_head_q() const { return draft_head_q_; }
   const float* draft_head_s() const { return draft_head_s_; }
+  bool has_draft_head_q4() const {
+    return draft_head_q4_ != nullptr && draft_head_s4_ != nullptr && draft_vocab_n_ > 0;
+  }
+  const uint8_t* draft_head_q4() const { return draft_head_q4_; }
+  const bf16* draft_head_s4() const { return draft_head_s4_; }
   const int32_t* draft_vocab_ids() const { return draft_vocab_ids_d_; }  // nullptr if full vocab [0..V)
   int draft_vocab_size() const { return draft_vocab_n_; }
 
@@ -246,8 +251,8 @@ class Ml5Model {
   void* alloc_dev(size_t bytes);
   bf16* upload_bf16_tensor(const std::string& name);
   float* upload_f32_tensor(const std::string& name);
-  LinearW upload_linear(const std::string& prefix);
-  LinearW upload_stacked_linear(const std::vector<std::string>& prefixes);
+  LinearW upload_linear(const std::string& prefix, bool allow_mxfp8 = true);
+  LinearW upload_stacked_linear(const std::vector<std::string>& prefixes, bool allow_mxfp8 = true);
   void load_dsa(const std::string& pfx, bool has_indexer, DsaLayerW& out);
   void load_moe_dense(const std::string& pfx, bool has_wide_shortcut, bool has_shortcut_norm, MoeDenseW& out);
   void build_draft_head();
@@ -268,6 +273,8 @@ class Ml5Model {
   float* lm_head_s_ = nullptr;
   uint8_t* draft_head_q_ = nullptr;
   float* draft_head_s_ = nullptr;
+  uint8_t* draft_head_q4_ = nullptr;
+  bf16* draft_head_s4_ = nullptr;
   int32_t* draft_vocab_ids_d_ = nullptr;
   int draft_vocab_n_ = 0;
 

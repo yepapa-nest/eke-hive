@@ -1217,6 +1217,13 @@ void Ml5Engine::compute_lm_head(const bf16* h_normed, int rows) {
 }
 
 int Ml5Engine::compute_draft_head(const bf16* h_normed, int rows, float* out_f32) {
+  if (model_.has_draft_head_q4() && rows <= 64 &&
+      ((reinterpret_cast<uintptr_t>(h_normed) & 15u) == 0)) {
+    const int Vd = model_.draft_vocab_size();
+    ml5_gemv_fp4_head(model_.draft_head_q4(), model_.draft_head_s4(),
+                      Vd, cfg_.dim, h_normed, rows, out_f32, stream_);
+    return Vd;
+  }
   if (model_.has_draft_head() && rows <= 64 &&
       ((reinterpret_cast<uintptr_t>(h_normed) & 15u) == 0)) {
     const int Vd = model_.draft_vocab_size();

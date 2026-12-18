@@ -146,13 +146,18 @@ void quantize_bf16_dynamic_mxfp8(const uint16_t* bf16_w, int N, int K,
   }
 }
 
-bool trunk_mxfp8_enabled() {
+int trunk_mxfp8_mode() {
   const char* v = getenv("HIVE_ML5_TRUNK_MXFP8");
-  return v && *v && atoi(v) != 0;
+  return (v && *v) ? atoi(v) : 0;
 }
 
 bool lm_head_int8_enabled() {
   const char* v = getenv("HIVE_ML5_LM_HEAD_INT8");
+  return v && *v && atoi(v) != 0;
+}
+
+bool draft_head_q4_enabled() {
+  const char* v = getenv("HIVE_ML5_DRAFT_HEAD_Q4");
   return v && *v && atoi(v) != 0;
 }
 
@@ -373,7 +378,7 @@ float* Ml5Model::upload_f32_tensor(const std::string& name) {
   return d;
 }
 
-LinearW Ml5Model::upload_linear(const std::string& prefix) {
+LinearW Ml5Model::upload_linear(const std::string& prefix, bool allow_mxfp8) {
   const std::string wname = prefix + ".weight";
   const std::string qname = prefix + ".qscale_weight";
   const std::string sname = prefix + ".weight_scale";
@@ -385,8 +390,8 @@ LinearW Ml5Model::upload_linear(const std::string& prefix) {
 
   const bool has_qs = ckpt_.has(qname);
   const bool has_ws = ckpt_.has(sname);
-  const bool force_mxfp8 = trunk_mxfp8_enabled() && (L.K % 32 == 0) && (L.N >= 256);
-  if (((has_qs || has_ws) && (L.K % 32 == 0)) || force_mxfp8) {
+  const bool force_mxfp8 = allow_mxfp8 && (trunk_mxfp8_mode() != 0) && (L.K % 32 == 0) && (L.N >= 256);
+  if ((allow_mxfp8 && (has_qs || has_ws) && (L.K % 32 == 0)) || force_mxfp8) {
     L.is_mxfp8 = true;
     const size_t q_bytes = (size_t)L.N * L.K;
     const size_t s_bytes = (size_t)L.N * (L.K / 32);
@@ -427,11 +432,11 @@ LinearW Ml5Model::upload_linear(const std::string& prefix) {
   return L;
 }
 
-LinearW Ml5Model::upload_stacked_linear(const std::vector<std::string>& prefixes) {
+LinearW Ml5Model::upload_stacked_linear(const std::vector<std::string>& prefixes, bool allow_mxfp8) {
   HIVE_CHECK(!prefixes.empty(), "upload_stacked_linear: empty prefixes");
   int total_N = 0;
   int K = -1;
-  bool all_mxfp8 = true;
+  bool all_mxfp8 = allow_mxfp8;
   for (const auto& p : prefixes) {
     const TensorInfo& wt = ckpt_.get(p + ".weight");
     HIVE_CHECK(wt.shape.size() == 2, "Expected 2D weight for " + p);
@@ -442,7 +447,7 @@ LinearW Ml5Model::upload_stacked_linear(const std::vector<std::string>& prefixes
       all_mxfp8 = false;
     }
   }
-  const bool force_mxfp8 = trunk_mxfp8_enabled() && (K % 32 == 0) && (total_N >= 256);
+  const bool force_mxfp8 = allow_mxfp8 && (trunk_mxfp8_mode() != 0) && (K % 32 == 0) && (total_N >= 256);
   LinearW L;
   L.N = total_N;
   L.K = K;
@@ -503,8 +508,9 @@ LinearW Ml5Model::upload_stacked_linear(const std::vector<std::string>& prefixes
 }
 
 void Ml5Model::load_dsa(const std::string& pfx, bool has_indexer, DsaLayerW& out) {
+  const bool keep_sensitive = trunk_mxfp8_mode() >= 2;
   out.qkv = upload_stacked_linear({pfx + ".attention.wq", pfx + ".attention.wk", pfx + ".attention.wv"});
-  out.wo = upload_linear(pfx + ".attention.wo");
+  out.wo = upload_linear(pfx + ".attention.wo", !keep_sensitive);
   out.has_indexer = has_indexer;
   if (has_indexer) {
     const std::string ip = pfx + ".attention.indexer";
@@ -534,11 +540,14 @@ void Ml5Model::load_moe_dense(const std::string& pfx, bool has_wide_shortcut, bo
   if (ckpt_.has(pfx + ".router_biases")) {
     out.router_biases = upload_f32_tensor(pfx + ".router_biases");
   }
-  out.down_proj = upload_linear(pfx + ".routed_expert_down_proj");
+  const int mx_mode = trunk_mxfp8_mode();
+  const bool keep_latent = mx_mode >= 2;
+  const bool keep_shared = mx_mode >= 3;
+  out.down_proj = upload_linear(pfx + ".routed_expert_down_proj", !keep_latent);
   out.latent_norm = upload_bf16_tensor(pfx + ".routed_expert_norm.weight");
-  out.up_proj = upload_linear(pfx + ".routed_expert_up_proj");
-  out.shared_w1 = upload_linear(pfx + ".shared_experts.w1");
-  out.shared_w2 = upload_linear(pfx + ".shared_experts.w2");
+  out.up_proj = upload_linear(pfx + ".routed_expert_up_proj", !keep_latent);
+  out.shared_w1 = upload_linear(pfx + ".shared_experts.w1", !keep_shared);
+  out.shared_w2 = upload_linear(pfx + ".shared_experts.w2", !keep_shared);
 }
 
 Ml5Model::Ml5Model(const std::string& ckpt_dir, int max_blocks)
@@ -603,7 +612,7 @@ Ml5Model::Ml5Model(const std::string& ckpt_dir, int max_blocks)
           apfx + ".attention.w_decay",
           apfx + ".attention.w_beta",
       });
-      bw.gdp.wo = upload_linear(apfx + ".attention.wo");
+      bw.gdp.wo = upload_linear(apfx + ".attention.wo", trunk_mxfp8_mode() < 2);
       // Stack q_conv1d, k_conv1d, v_conv1d -> [conv_dim, conv_kernel]
       std::vector<bf16> qc, kc, vc;
       tensor_to_bf16_host(ckpt_.get(apfx + ".attention.q_conv1d.weight"), qc);
@@ -647,8 +656,9 @@ Ml5Model::Ml5Model(const std::string& ckpt_dir, int max_blocks)
       load_moe_dense(mpfx, true, true, bw.moe);
     }
   }
-  fprintf(stderr, "[ml5] loaded %d blocks (%d GDP, %d DSA, %d MoE), dense VRAM %.2f GiB\n",
-          nb, cfg_.n_gdp, cfg_.n_dsa, cfg_.n_moe, (double)vram_bytes_ / (1024.0 * 1024.0 * 1024.0));
+  fprintf(stderr, "[ml5] loaded %d blocks (%d GDP, %d DSA, %d MoE), trunk_mxfp8=%d, dense VRAM %.2f GiB\n",
+          nb, cfg_.n_gdp, cfg_.n_dsa, cfg_.n_moe, trunk_mxfp8_mode(),
+          (double)vram_bytes_ / (1024.0 * 1024.0 * 1024.0));
 }
 
 Ml5Model::~Ml5Model() = default;
@@ -679,11 +689,12 @@ void Ml5Model::load_mtp() {
 }
 
 void Ml5Model::build_draft_head() {
-  if (draft_head_q_ || (!lm_head_ && !lm_head_q_)) return;
+  if (draft_head_q_ || draft_head_q4_ || (!lm_head_ && !lm_head_q_)) return;
   if (getenv("HIVE_ML5_DRAFT_HEAD") && strcmp(getenv("HIVE_ML5_DRAFT_HEAD"), "0") == 0) return;
   const int V = cfg_.vocab_size;
   const int D = cfg_.dim;
-  if (!hive::qwen::fn_gemv8_ok(V, D, 128, 1)) return;
+  const bool use_q4 = draft_head_q4_enabled() && (D % 32 == 0);
+  if (!use_q4 && !hive::qwen::fn_gemv8_ok(V, D, 128, 1)) return;
 
   int req_vocab = 65536;
   const char* dv = getenv("HIVE_ML5_DRAFT_VOCAB");
@@ -753,6 +764,49 @@ void Ml5Model::build_draft_head() {
   const bool compact = !ids.empty() && (int)ids.size() < V;
   const int Vd = compact ? (int)ids.size() : V;
   const int ng = (D + 127) / 128;
+
+  if (use_q4) {
+    const int ng32 = D / 32;
+    const size_t q4_bytes = (size_t)Vd * (size_t)(D / 2);
+    const size_t s4_bytes = (size_t)Vd * (size_t)ng32 * sizeof(bf16);
+    draft_head_q4_ = static_cast<uint8_t*>(alloc_dev(q4_bytes));
+    draft_head_s4_ = static_cast<bf16*>(alloc_dev(s4_bytes));
+    draft_vocab_n_ = Vd;
+    DevBuf tmp_bf;
+    const bf16* src_bf = nullptr;
+    if (compact) {
+      draft_vocab_ids_d_ = static_cast<int32_t*>(alloc_dev((size_t)Vd * sizeof(int32_t)));
+      CUDA_CHECK(cudaMemcpy(draft_vocab_ids_d_, ids.data(), (size_t)Vd * sizeof(int32_t), cudaMemcpyHostToDevice));
+      tmp_bf.alloc((size_t)Vd * D * sizeof(bf16));
+      if (lm_head_q_) {
+        DevBuf tmp_q, tmp_s;
+        tmp_q.alloc((size_t)Vd * D);
+        tmp_s.alloc((size_t)Vd * ng * sizeof(float));
+        ml5_gather_rows_u8(lm_head_q_, draft_vocab_ids_d_, Vd, D, tmp_q.as<uint8_t>(), nullptr);
+        ml5_gather_rows_f32(lm_head_s_, draft_vocab_ids_d_, Vd, ng, tmp_s.as<float>(), nullptr);
+        hive::qwen::fn_dequant8(tmp_q.as<uint8_t>(), tmp_s.as<float>(), 2, 128, Vd, D, tmp_bf.as<bf16>(), nullptr);
+      } else {
+        ml5_gather_rows_bf16(lm_head_, draft_vocab_ids_d_, Vd, D, tmp_bf.as<bf16>(), nullptr);
+      }
+      src_bf = tmp_bf.as<bf16>();
+    } else {
+      draft_vocab_ids_d_ = nullptr;
+      if (lm_head_q_) {
+        tmp_bf.alloc((size_t)Vd * D * sizeof(bf16));
+        hive::qwen::fn_dequant8(lm_head_q_, lm_head_s_, 2, 128, Vd, D, tmp_bf.as<bf16>(), nullptr);
+        src_bf = tmp_bf.as<bf16>();
+      } else {
+        src_bf = lm_head_;
+      }
+    }
+    ml5_quant_fp4_head(src_bf, Vd, D, draft_head_q4_, draft_head_s4_, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    fprintf(stderr, "[ml5] built 4-bit E2M1 draft head (gs=32): %d / %d tokens (%.1f MiB, verify head: %s)\n",
+            Vd, V, (double)(q4_bytes + s4_bytes) / (1024.0 * 1024.0),
+            lm_head_q_ ? "INT8 gs=128" : "full BF16");
+    return;
+  }
+
   const size_t q_bytes = (size_t)Vd * D;
   const size_t s_bytes = (size_t)Vd * ng * sizeof(float);
 

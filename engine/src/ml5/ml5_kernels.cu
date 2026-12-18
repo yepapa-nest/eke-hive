@@ -1816,4 +1816,188 @@ void ml5_moe_mxfp4_decode_grouped(const uint8_t* const* grp_rec_ptrs_d,
   }
 }
 
+namespace {
+
+__device__ __forceinline__ uint8_t f32_to_e2m1_dev(float v) {
+  const uint8_t sign = (v < 0.0f) ? 8u : 0u;
+  const float a = fabsf(v);
+  uint8_t mag = 0u;
+  if (a >= 5.0f) mag = 7u;
+  else if (a >= 3.5f) mag = 6u;
+  else if (a >= 2.5f) mag = 5u;
+  else if (a >= 1.75f) mag = 4u;
+  else if (a >= 1.25f) mag = 3u;
+  else if (a >= 0.75f) mag = 2u;
+  else if (a >= 0.25f) mag = 1u;
+  return static_cast<uint8_t>(sign | mag);
+}
+
+// Quantize BF16 [N, K] into packed E2M1 [N, K/2] + continuous BF16 scale [N, K/32] (gs=32).
+__global__ void quant_fp4_head_k(const bf16* __restrict__ w, int N, int K,
+                                 uint8_t* __restrict__ q_out, bf16* __restrict__ s_out) {
+  const int ng = K >> 5;
+  const int64_t gidx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t total_g = (int64_t)N * ng;
+  if (gidx >= total_g) return;
+  const int row = (int)(gidx / ng);
+  const int g = (int)(gidx - (int64_t)row * ng);
+  const bf16* src = w + (int64_t)row * K + (g << 5);
+
+  float vals[32];
+  float amax = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    vals[i] = bf2f(src[i]);
+    amax = fmaxf(amax, fabsf(vals[i]));
+  }
+  const bf16 sc_bf = f2bf(amax * (1.0f / 6.0f));
+  s_out[gidx] = sc_bf;
+  const float sc = bf2f(sc_bf);
+  const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+  uint8_t* dst = q_out + (int64_t)row * (K >> 1) + (g << 4);
+  #pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const uint8_t lo = f32_to_e2m1_dev(vals[i * 2] * inv);
+    const uint8_t hi = f32_to_e2m1_dev(vals[i * 2 + 1] * inv);
+    dst[i] = static_cast<uint8_t>(lo | (hi << 4));
+  }
+}
+
+// SM120 4-bit E2M1 + BF16 scale (gs=32) draft-head GEMV: out[m, n] = dot(x[m, :], W[n, :]).
+// 4 warps/CTA (128 threads), 2 output rows per warp (8 rows/CTA). Shared memory stages x[M_CNT, K].
+template <int M_TILE>
+__global__ void __launch_bounds__(128)
+gemv_fp4_head_k(const uint8_t* __restrict__ W, const bf16* __restrict__ S,
+                int N, int K, const bf16* __restrict__ x, int m_cnt, float* __restrict__ out) {
+  extern __shared__ __align__(16) uint4 sX4[];
+  const int K8 = K >> 3;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  for (int m = 0; m < m_cnt; ++m) {
+    const uint4* xsrc = reinterpret_cast<const uint4*>(x + (int64_t)m * K);
+    uint4* xdst = sX4 + (int64_t)m * K8;
+    for (int i = tid; i < K8; i += 128) xdst[i] = __ldg(xsrc + i);
+  }
+  __syncthreads();
+
+  const int row0 = (blockIdx.x * 4 + warp) * 2;
+  if (row0 >= N) return;
+  const bool has_row1 = (row0 + 1 < N);
+
+  const int K2 = K >> 1;
+  const int ng = K >> 5;
+  const uint8_t* w0 = W + (int64_t)row0 * K2;
+  const uint8_t* w1 = has_row1 ? (W + (int64_t)(row0 + 1) * K2) : w0;
+  const bf16* s0 = S + (int64_t)row0 * ng;
+  const bf16* s1 = has_row1 ? (S + (int64_t)(row0 + 1) * ng) : s0;
+
+  float acc0[M_TILE];
+  float acc1[M_TILE];
+  #pragma unroll
+  for (int m = 0; m < M_TILE; ++m) {
+    acc0[m] = 0.0f;
+    acc1[m] = 0.0f;
+  }
+
+  const int grp_sub = lane >> 2;  // 0..7 (8 groups of 32 elements per 256-elem step)
+  for (int k0 = 0; k0 < K; k0 += 256) {
+    const int k8 = (k0 >> 3) + lane;
+    const uint32_t wp0 = ld_stream_u32(w0 + (k0 >> 1) + lane * 4);
+    const float sc0 = bf2f(__ldg(s0 + (k0 >> 5) + grp_sub));
+    float wf0[8];
+    e2m1x8_to_f32(wp0, wf0);
+
+    float wf1[8];
+    float sc1 = 0.0f;
+    if (has_row1) {
+      const uint32_t wp1 = ld_stream_u32(w1 + (k0 >> 1) + lane * 4);
+      sc1 = bf2f(__ldg(s1 + (k0 >> 5) + grp_sub));
+      e2m1x8_to_f32(wp1, wf1);
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_TILE; ++m) {
+      if (m < m_cnt) {
+        float xv[8];
+        bf16x8_to_f32(sX4[(int64_t)m * K8 + k8], xv);
+        float d0 = wf0[0] * xv[0];
+        d0 = fmaf(wf0[1], xv[1], d0);
+        d0 = fmaf(wf0[2], xv[2], d0);
+        d0 = fmaf(wf0[3], xv[3], d0);
+        d0 = fmaf(wf0[4], xv[4], d0);
+        d0 = fmaf(wf0[5], xv[5], d0);
+        d0 = fmaf(wf0[6], xv[6], d0);
+        d0 = fmaf(wf0[7], xv[7], d0);
+        acc0[m] = fmaf(d0, sc0, acc0[m]);
+        if (has_row1) {
+          float d1 = wf1[0] * xv[0];
+          d1 = fmaf(wf1[1], xv[1], d1);
+          d1 = fmaf(wf1[2], xv[2], d1);
+          d1 = fmaf(wf1[3], xv[3], d1);
+          d1 = fmaf(wf1[4], xv[4], d1);
+          d1 = fmaf(wf1[5], xv[5], d1);
+          d1 = fmaf(wf1[6], xv[6], d1);
+          d1 = fmaf(wf1[7], xv[7], d1);
+          acc1[m] = fmaf(d1, sc1, acc1[m]);
+        }
+      }
+    }
+  }
+
+  #pragma unroll
+  for (int m = 0; m < M_TILE; ++m) {
+    if (m < m_cnt) {
+      float v0 = acc0[m];
+      float v1 = acc1[m];
+      #pragma unroll
+      for (int d = 16; d > 0; d >>= 1) {
+        v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, d);
+        if (has_row1) v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, d);
+      }
+      if (lane == 0) {
+        out[(int64_t)m * N + row0] = v0;
+        if (has_row1) out[(int64_t)m * N + row0 + 1] = v1;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void ml5_quant_fp4_head(const bf16* w, int N, int K, uint8_t* q, bf16* s, cudaStream_t st) {
+  HIVE_CHECK(N > 0 && K > 0 && (K % 256) == 0, "ml5_quant_fp4_head requires K divisible by 256");
+  const int64_t total_g = (int64_t)N * (K >> 5);
+  const int blocks = (int)((total_g + 255) / 256);
+  quant_fp4_head_k<<<blocks, 256, 0, st>>>(w, N, K, q, s);
+}
+
+void ml5_gemv_fp4_head(const uint8_t* q, const bf16* s, int N, int K,
+                       const bf16* x, int M, float* out_f32, cudaStream_t st) {
+  if (M <= 0 || N <= 0) return;
+  HIVE_CHECK((K % 256) == 0, "ml5_gemv_fp4_head requires K divisible by 256");
+  const int grid = (N + 7) / 8;
+  for (int m0 = 0; m0 < M; ) {
+    const int rem = M - m0;
+    const bf16* xm = x + (int64_t)m0 * K;
+    float* om = out_f32 + (int64_t)m0 * N;
+    if (rem == 1) {
+      const size_t smem = (size_t)K * sizeof(bf16);
+      gemv_fp4_head_k<1><<<grid, 128, smem, st>>>(q, s, N, K, xm, 1, om);
+      m0 += 1;
+    } else if (rem == 2) {
+      const size_t smem = (size_t)2 * K * sizeof(bf16);
+      gemv_fp4_head_k<2><<<grid, 128, smem, st>>>(q, s, N, K, xm, 2, om);
+      m0 += 2;
+    } else {
+      const int mc = std::min(4, rem);
+      const size_t smem = (size_t)mc * K * sizeof(bf16);
+      gemv_fp4_head_k<4><<<grid, 128, smem, st>>>(q, s, N, K, xm, mc, om);
+      m0 += mc;
+    }
+  }
+}
+
 }  // namespace hive::ml5

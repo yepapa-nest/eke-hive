@@ -77,6 +77,10 @@ void ml5_concat_bf16(const bf16* a, const bf16* b, bf16* out, int M, int D, cuda
 void ml5_gather_rows_bf16(const bf16* x, const int32_t* rows, int n, int H, bf16* out, cudaStream_t st);
 void ml5_gather_rows_u8(const uint8_t* x, const int32_t* rows, int n, int H, uint8_t* out, cudaStream_t st);
 void ml5_gather_rows_f32(const float* x, const int32_t* rows, int n, int H, float* out, cudaStream_t st);
+// 4-bit E2M1 + continuous BF16 scale (gs=32) draft-only lm_head quantization and SM120 GEMV (output FP32 [M, N]).
+void ml5_quant_fp4_head(const bf16* w, int N, int K, uint8_t* q, bf16* s, cudaStream_t st);
+void ml5_gemv_fp4_head(const uint8_t* q, const bf16* s, int N, int K,
+                       const bf16* x, int M, float* out_f32, cudaStream_t st);
 void ml5_scatter_rows_bf16(const bf16* src, bf16* const* dst_ptrs, int B, int D, cudaStream_t st);
 void ml5_gather_ptrs_bf16(const bf16* const* src_ptrs, bf16* dst, int B, int D, cudaStream_t st);
 void ml5_gdp_restore_snaps(bf16* const* conv_dst, const bf16* const* conv_src, size_t conv_elems,

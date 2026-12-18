@@ -28,10 +28,10 @@
 ### 1. Decode Path
 - **Zero-Sync GPU-Direct MXFP4 (`HIVE_ML5_MX_DIRECT=1`) + CUDA Graphs (`HIVE_ML5_DECODE_GRAPH=1`, `B=1..8`)**: Dispatches routed MXFP4 expert GEMVs directly on GPU without host routing syncs, overlapped with Shortcut MoE execution (`HIVE_ML5_MOE_OVERLAP=1`) and 8× Split-V GDP decode.
 - **Native MTP + Zero-Copy Block Verification**: 69K INT8 draft head (`HIVE_ML5_DRAFT_HEAD=1`), Top-64 GPU draft sampler (`HIVE_ML5_SD_TOPK=64`), single/batched multi-step MTP CUDA graphs, and lossless `O(|q|)` block verification (`spec_sample.h`).
-- **Optional MXFP8 Trunk (`HIVE_ML5_TRUNK_MXFP8=1`) + INT8 Main `lm_head` (`HIVE_ML5_LM_HEAD_INT8=1`)**:
-  - Per-32 MXFP8 dynamic quantization on dense trunk projections cuts dense VRAM from `13.5 GiB` to **`5.58 GiB`** and preserves Prefill Shortcut MoE overlap via a dedicated side-stream dequantization scratch (`side_linear_deq_d_`).
-  - Per-128 INT8 (`fn_quant8`) on the 262K main `lm_head` frees BF16 storage (`792 MiB`, **`-744 MiB` VRAM**) and gathers draft-head rows directly from INT8 tensors.
-  - Combined, they boost Nano decode throughput by **+24–27%**, cut cold start `63.4 s → 48.3 s`, free **`~9 GiB` VRAM** (`40.7 GiB` headroom on 96 GB), and maintain **100% identical `quality_eval` pass/fail parity (`175/177 = 98.9%`)** with full BF16.
+- **Optional MXFP8 Trunk (`HIVE_ML5_TRUNK_MXFP8=1|2|3`) + INT8 Main `lm_head` (`HIVE_ML5_LM_HEAD_INT8=1`) + 4-bit E2M1 Draft Head (`HIVE_ML5_DRAFT_HEAD_Q4=1`)**:
+  - `HIVE_ML5_TRUNK_MXFP8=1` quantizes all dense trunk projections to per-32 MXFP8 (`5.58 GiB` dense VRAM); **`HIVE_ML5_TRUNK_MXFP8=2`** (recommended) keeps precision-sensitive `o_proj` and MoE latent `down_proj`/`up_proj` in native BF16 (`5.93 GiB` dense VRAM, only `+0.35 GiB`) while quantizing GDP/DSA QKV, indexer, dense MLP, and shared experts (`=3` also keeps shared experts in BF16). Dedicated side-stream scratch (`side_linear_deq_d_`) preserves Prefill Shortcut MoE overlap.
+  - Per-128 INT8 (`fn_quant8`) on the 262K main `lm_head` frees BF16 storage (`792 MiB`, **`-744 MiB` VRAM**).
+  - **`HIVE_ML5_DRAFT_HEAD_Q4=1`** quantizes the 69K draft-only head to 4-bit E2M1 + continuous BF16 group-32 scales (`113.9 MiB`, `-100 MiB` vs INT8) with an SM120 `cvt.rn.f16x2.e2m1x2` GEMV (**`35.6 µs` vs `135.2 µs` at `M=1` = `3.79×`**, `2.82×` at `M=2`, `STACK:0 LOCAL:0`) — **100% mathematically lossless** because main target verification preserves the exact output distribution.
 
 ### 2. Lossless SM120 Prefill, Vision & Server Prep
 All kernels below were verified with `cuobjdump -res-usage` at **0-byte register spill (`STACK:0 LOCAL:0`)** and can be individually reverted with `=0` env flags:
@@ -41,7 +41,7 @@ All kernels below were verified with `cuobjdump -res-usage` at **0-byte register
 | DSA Lightning Indexer (`HIVE_ML5_DSA_FP8_TC`) | Pre-quantized Q (E4M3) + SM120 FP8 TC (`m16n8k32`) + `M_tile=512` tiling | **9.34×** (`20.67 → 2.21 ms` @ 262K) | Top-K **100.0000%** exact · **−14.0 GiB** long-ctx VRAM |
 | GDP Conv1d + SiLU (`HIVE_ML5_GDP_CONV2D`) | 2D token × channel tile (`kConvTileM=64`) + pre-saved halo | **7.30×** (`48.9 → 6.7 ms` / 32L) | Bit-exact (`diff_cnt = 0`) |
 | DSA Sparse MQA (`HIVE_ML5_DSA_MQA_TC`) | 1 CTA = 16 heads (2× fewer KV HBM reads) + SM120 BF16 TC (`m16n8k16`) | **5.08×** (`97.8 → 19.3 ms` / 8L) | `cos = 0.99999739` |
-| GDP Chunkwise WY (`HIVE_ML5_GDP_WY`) | `BT=16` Householder WY + TF32 TC (`m16n8k8`) + warp-safe `sTmp` staging | **3.60×** (`390.2 → 108.4 ms` / 32L) | `state_cos = 0.99999993` |
+| GDP Chunkwise WY v2 (`HIVE_ML5_GDP_WY_V2`) | `BT=16` 3×`16×16` block triangular inversion (`94 → 3` CTA syncs) + SM120 BF16 TC (`m16n8k16`) + coalesced BF16 I/O + FP32 state | **11.54×** (`389.3 → 33.7 ms` / 32L; **3.20×** vs v1 `108.0 ms`) | `state_cos = 0.999992`, `out_cos = 0.999916` (`STACK:0 LOCAL:0`) |
 | Multi-block Radix Top-K (`HIVE_TOPK_FAST`) | 11-bit `float4` radix Top-K extended to `M <= 512` | **2.21×** (`112.9 → 50.9 ms` @ 262K) | **100.0000%** exact |
 | Zero-Sync Prefill MoE (`HIVE_ML5_MX_PREFILL_DIRECT`) | GPU-direct 1-shot count/scan/scatter + Shortcut MoE overlap | **28 → 0** host syncs / chunk | Latency hidden behind mixer |
 | Pixtral ViT Attention (`HIVE_ML5_VISION_FA`) | 30-layer `HD=128` SM120 BF16 TC FlashAttention (`ldmatrix` + `cp.async`) | **5.08×** (`5,591 → 1,101 ms` for 4× PNG) | ~80 ms ViT / image |
@@ -65,8 +65,9 @@ All numbers below were measured on one **RTX PRO 6000 Blackwell (96 GB)**, Threa
 
 | Mode / Power Cap | VRAM (Free) | Greedy c1 (TTFT · Code) | Greedy c2 / c4 / c8 | Think `high` (T=1.0) c1 / c2 / c4 / c8 | Long Prompt TTFT (Prefill tok/s · Post-decode) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **MXFP8 + INT8 `lm_head` (450 W)** | **55.3 GiB** (40.7 GiB) | **257.3** (0.04 s · **310.4**) | **387.8 / 525.6 / 776.8** | **234.6** (code 279.9) / **343.1 / 486.7 / 676.3** | 4K **0.37 s** (10.1K/s) · 16K **1.54 s** (10.4K/s) · 32K **3.44 s** (9.6K/s) · 64K **3.60 s** *(32K prefix hit, 18.4K/s · dec 259.4)* |
-| **MXFP8 + INT8 `lm_head` (350 W, recommended)** | **55.3–55.9 GiB** (~40 GiB) | **255.6** (0.04 s · **300.5**) | **355.5 / 491.4 / 671.9** | **230.0** (code 273.4) / **332.9 / 455.6 / 640.5** | Sustained load **323 W · 59°C peak** (idle `16.8 W · 33°C`, GDDR7 `13,365 MHz` intact) |
+| **R4 Mixed MXFP8 (`=2`) + INT8 `lm_head` + Q4 Draft + GDP v2 (350 W, recommended)** | **55.8 GiB** (~40 GiB) | **254.6** (0.04 s · **315.2**) | **373.4 / 483.9 / 672.6** | **226.7** (code 266.1) / **326.2 / 448.0 / 619.2** | 16K **1.54 s** (10.4K/s · dec **290.5**) · 32K **3.34 s** (9.9K/s) · 64K **6.09 s** (10.3K/s; prefix hit **3.66 s**) · **100K 9.72 s (10.0K/s)** |
+| **MXFP8 (`=1`) + INT8 `lm_head` (450 W)** | **55.3 GiB** (40.7 GiB) | **257.3** (0.04 s · **310.4**) | **387.8 / 525.6 / 776.8** | **234.6** (code 279.9) / **343.1 / 486.7 / 676.3** | 4K **0.37 s** (10.1K/s) · 16K **1.54 s** (10.4K/s) · 32K **3.44 s** (9.6K/s) · 64K **3.60 s** *(32K prefix hit, 18.4K/s · dec 259.4)* |
+| **MXFP8 (`=1`) + INT8 `lm_head` (350 W)** | **55.3–55.9 GiB** (~40 GiB) | **255.6** (0.04 s · **300.5**) | **355.5 / 491.4 / 671.9** | **230.0** (code 273.4) / **332.9 / 455.6 / 640.5** | Sustained load **323 W · 59°C peak** (idle `16.8 W · 33°C`, GDDR7 `13,365 MHz` intact) |
 | **Lossless BF16 Trunk (450 W)** | 64.4 GiB (31.6 GiB) | 206.2–208.4 (0.06 s · 263.1) | 301.7 / 427.0 / 603.2 | 181.6–189.6 / 285.6 / 420.3 / 580.8 | 7K **0.673 s** (10.5K/s) · 28K **2.539 s** (11.1K/s) · 64K **5.68–6.14 s** (10.2–11.0K/s) · 112K **11.351 s** (9.9K/s) · 280K **33.211 s** (8.5K/s) · 398K **54.212 s** (7.3K/s · dec 224.9) |
 
 - **Long-context multi-turn incremental (Nano, async delta)**:
@@ -95,7 +96,8 @@ All numbers below were measured on one **RTX PRO 6000 Blackwell (96 GB)**, Threa
 | Model / Configuration | Total | RULER (4K–100K) | QA | Code | Tool | Ops | Korean Han/Kana Mixing |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Mistral 5 Nano** (Lossless BF16, 450 W) | **177 / 179 (98.9%)** | **35 / 35 (100%)** | 79 / 80 | **20 / 20** | 21 / 22 | **22 / 22** | **0.00%** (native, no filter) |
-| **Mistral 5 Nano** (`TRUNK_MXFP8=1` + `LM_HEAD_INT8=1`, **350 W**) | **175 / 177 (98.9%)*** | **35 / 35 (100%)** | 79 / 80 | **20 / 20** | 21 / 22 | **20 / 20*** | **0 / 4,526 chars (0.00%)** |
+| **Mistral 5 Nano** (R4 `TRUNK_MXFP8=2` + `LM_HEAD_INT8=1` + `DRAFT_HEAD_Q4=1` + `GDP_WY_V2=1`, **350 W**) | **174 / 177 (98.3%)*** | **35 / 35 (100%)** | 78 / 80 | **20 / 20** | 21 / 22 | **20 / 20*** | **0.00%** (native, no filter) |
+| **Mistral 5 Nano** (R3 `TRUNK_MXFP8=1` + `LM_HEAD_INT8=1`, **350 W**) | **175 / 177 (98.9%)*** | **35 / 35 (100%)** | 79 / 80 | **20 / 20** | 21 / 22 | **20 / 20*** | **0 / 4,526 chars (0.00%)** |
 | **Mistral 5 Flash** (Lossless BF16, 450 W) | **171 / 172 (99.4%)** *(171/179 overall)* | 28 / 28 (4K–64K; 100K OOM on 96 GB w/ ViT) | **80 / 80** | **20 / 20** | 21 / 22 | **22 / 22** | 0.012% (1 kana in 8,112 chars) |
 
 \* 2 image-ops items skipped when run without `--image`; exact same 2 misses (`qa.ko.string.0`, `tool.search_ko10`) as full BF16. Nano also passed 398K (`EMERALD-9482`) and 258K (`SAPPHIRE-7391`) long-context needle retrieval tests.
@@ -116,10 +118,10 @@ HIVE_MODEL=ml5-nano HIVE_VRAM_GB=96 \
   HIVE_CKPT=/models/NemoChonk-Nano-95B-A7B-Preview \
   scripts/hive-start.sh
 
-# 2b. Recommended high-efficiency mode: MXFP8 trunk + INT8 lm_head (~55.3 GiB VRAM, +24% decode)
-#     Works cleanly at 350 W cap (nvidia-smi -i 0 -pl 350) with identical quality_eval parity
+# 2b. Recommended R4 high-efficiency mode: Mixed MXFP8 (=2, sensitive o_proj/latent in BF16)
+#     + INT8 lm_head + 4-bit E2M1 draft head + GDP WY v2 (~55.8 GiB VRAM, 100K cold in 9.7 s @ 350 W)
 HIVE_MODEL=ml5-nano HIVE_VRAM_GB=96 \
-  HIVE_ML5_TRUNK_MXFP8=1 HIVE_ML5_LM_HEAD_INT8=1 \
+  HIVE_ML5_TRUNK_MXFP8=2 HIVE_ML5_LM_HEAD_INT8=1 HIVE_ML5_DRAFT_HEAD_Q4=1 \
   HIVE_CKPT=/models/NemoChonk-Nano-95B-A7B-Preview \
   scripts/hive-start.sh
 
@@ -135,7 +137,7 @@ HIVE_MODEL=ml5-flash HIVE_VRAM_GB=96 \
 
 ## Key Environment Switches
 
-- **Quantization & Memory**: `HIVE_ML5_TRUNK_MXFP8` (`0` default; `1` enables per-32 MXFP8 dense trunk, `-7.9 GiB` VRAM), `HIVE_ML5_LM_HEAD_INT8` (`0` default; `1` enables per-128 INT8 262K `lm_head`, `-744 MiB` VRAM), `HIVE_ML5_DRAFT_HEAD` (`1` default, 69K INT8 draft head).
+- **Quantization & Memory**: `HIVE_ML5_TRUNK_MXFP8` (`0` default BF16; `1` all-trunk MXFP8; `2` sensitive `o_proj`+`latent_proj` kept in BF16; `3` also keeps `shared_experts` in BF16), `HIVE_ML5_LM_HEAD_INT8` (`0` default; `1` enables per-128 INT8 262K `lm_head`, `-744 MiB` VRAM), `HIVE_ML5_DRAFT_HEAD` (`1` default, 69K INT8 draft head), `HIVE_ML5_DRAFT_HEAD_Q4` (`0` default; `1` enables 4-bit E2M1 + BF16 scale draft head, `113.9 MiB`, `3.79×` faster at `M=1`, 100% lossless).
 - **Decode & Speculation**: `HIVE_ML5_MX_DIRECT` (`1`), `HIVE_ML5_DECODE_GRAPH` (`1`), `HIVE_ML5_MOE_OVERLAP` (`1`), `HIVE_ML5_MTP_K` (`7` Nano / `5` Flash), `HIVE_ML5_MTP_BATCH_K` (`3`), `HIVE_ML5_SD_TOPK` (`64`).
-- **Prefill & Vision (all default `1`, set `0` for reference fallback)**: `HIVE_ML5_DSA_FP8_TC`, `HIVE_ML5_DSA_MQA_TC`, `HIVE_ML5_GDP_WY`, `HIVE_ML5_GDP_CONV2D`, `HIVE_ML5_MX_PREFILL_DIRECT`, `HIVE_ML5_PREFILL_MOE_OVERLAP`, `HIVE_ML5_VISION_FA`, `HIVE_TOPK_FAST`.
+- **Prefill & Vision (all default `1`, set `0` for reference fallback)**: `HIVE_ML5_DSA_FP8_TC`, `HIVE_ML5_DSA_MQA_TC`, `HIVE_ML5_GDP_WY`, `HIVE_ML5_GDP_WY_V2`, `HIVE_ML5_GDP_CONV2D`, `HIVE_ML5_MX_PREFILL_DIRECT`, `HIVE_ML5_PREFILL_MOE_OVERLAP`, `HIVE_ML5_VISION_FA`, `HIVE_TOPK_FAST`.
 - **Checkpointing (all default `1`)**: `HIVE_CKPT_DELTA`, `HIVE_ML5_CKPT_ASYNC`, `HIVE_ML5_CKPT_CHAIN`, `HIVE_ML5_CKPT_SNAP_MB` (`192` default), `HIVE_ML5_LOAD_INPLACE`.
