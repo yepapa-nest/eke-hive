@@ -405,9 +405,9 @@ def think_token_ids():
     return _THINK_IDS[2], _THINK_IDS[3]
 
 
-# Answer-span Han / kana filter for Qwen3.8-Flash-Next and Hy4 Flash (engine/include/hive/token_mask.h): with
+# Answer-span Han / kana / language-mixing filter for Qwen, Hy4 Flash and Mistral Large 5 (engine/include/hive/token_mask.h): with
 #   "hanja_filter": true in the body (also inside chat_template_kwargs) or the header x-hanja-filter: 1 the daemon lowers the logits of its
-#   token list (multi-ideograph and kana tokens, tools/build_cjk_mask.py → HIVE_QWEN_TOKEN_MASK or HIVE_HY4_TOKEN_MASK) in the answer span by "hanja_penalty"
+#   token list (multi-ideograph and kana tokens, tools/build_cjk_mask.py -> HIVE_{QWEN,HY4,ML5}_TOKEN_MASK) in the answer span by "hanja_penalty"
 #   (a positive number; explicit filter enable without a penalty retains the hard mask).
 #   HIVE_HANJA_FILTER_DEFAULT enables a server default with a finite penalty;
 #   explicit request flags take precedence. Invalid flags count as absent.
@@ -441,7 +441,7 @@ HANJA_PENALTY_DEFAULT = _penalty(os.environ.get("HIVE_HANJA_PENALTY_DEFAULT"), 5
 
 def hanja_filter_mode(body: dict, headers) -> tuple:
     """Return the request override, then the configured family filter default."""
-    if FAMILY not in ("qwen4_exp", "qwen4_moe", "hy_v4_flash"):
+    if FAMILY not in ("qwen4_exp", "qwen4_moe", "hy_v4_flash", "mistral_large5"):
         return ("off", "family")
     kw = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
     for v in (body.get("hanja_filter"), kw.get("hanja_filter"), headers.get("x-hanja-filter") if headers is not None else None):

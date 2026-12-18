@@ -16,10 +16,15 @@ pieces, English words, and one class byte per token for the state the engine fol
     HIVE_QWEN_TOKEN_MASK=config/fn-cjk-mask.bin  HIVE_QWEN_TOKEN_CTX=config/qwen-mix.ctx.bin
     HIVE_QWEN_TOKEN_MASK_KOR=config/qwen-mix.kor.bin  HIVE_QWEN_TOKEN_MASK_GLUE=config/qwen-mix.glue.bin  HIVE_QWEN_TOKEN_MASK_ENG=config/qwen-mix.eng.bin
 
+    python3 tools/build_cjk_mask.py /models/NemoChonk-Nano-95B-A7B-Preview config/ml5-cjk-mask.bin --family ml5 --context config/ml5-mix
+    HIVE_ML5_TOKEN_MASK=config/ml5-cjk-mask.bin  HIVE_ML5_TOKEN_CTX=config/ml5-mix.ctx.bin
+    HIVE_ML5_TOKEN_MASK_KOR=config/ml5-mix.kor.bin  HIVE_ML5_TOKEN_MASK_GLUE=config/ml5-mix.glue.bin  HIVE_ML5_TOKEN_MASK_ENG=config/ml5-mix.eng.bin
+
 Qwen3.8-Flash-Next and Qwen4-35B-A3B share one vocabulary (the shipped config/fn-cjk-mask.bin and config/qwen-mix.* serve both). Never
 share lists between different tokenizers. Output is ascending little-endian int32 IDs.
 """
 import argparse
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -278,7 +283,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--family", choices=("hy4", "qwen", "qwen4"), help="reject a checkpoint from another model family")
+    parser.add_argument("--family", choices=("hy4", "qwen", "qwen4", "ml5"), help="reject a checkpoint from another model family")
     parser.add_argument("--context", type=Path, metavar="PREFIX",
                         help="also write the context lists of hive/token_mask.h: PREFIX.kor.bin (single ideographs, ideograph lead bytes "
                              "and other scripts — penalized in Korean context), PREFIX.glue.bin (Latin word pieces without a leading space "
@@ -288,22 +293,49 @@ def main():
                         help="also list every other token that holds an ideograph (single ideographs included): intended Chinese / Japanese "
                              "answers then have to beat the penalty at every character — measure tools/hanja_intent.py before serving it")
     args = parser.parse_args()
-    config = json.loads((args.checkpoint / "config.json").read_text())
-    family = config.get("model_type", "unknown")
-    expected = {"hy4": "hy_v4_flash", "qwen": "qwen4_exp", "qwen4": "qwen4_moe"}
-    if args.family and family != expected[args.family]:
-        parser.error(f"--family {args.family} requires model_type {expected[args.family]}, got {family}")
-    from transformers import AutoTokenizer
-    try:
-        tok = AutoTokenizer.from_pretrained(str(args.checkpoint), trust_remote_code=(family == "qwen4_moe"))
-    except Exception:
-        tok = AutoTokenizer.from_pretrained(str(args.checkpoint), subfolder="tokenizer-compat")
-    n = len(tok)
+    tekken_path = args.checkpoint / "tekken.json"
+    is_ml5 = args.family == "ml5" or (args.family is None and tekken_path.is_file() and not (args.checkpoint / "config.json").is_file())
+    if is_ml5:
+        if not tekken_path.is_file():
+            parser.error(f"--family ml5 requires tekken.json under {args.checkpoint}")
+        family = "ml5"
+        td = json.loads(tekken_path.read_text())
+        cfg = td.get("config", {})
+        n_spec = int(cfg.get("default_num_special_tokens", 1000))
+        n = int(cfg.get("default_vocab_size", n_spec + len(td.get("vocab", []))))
+        tok = None
+        tekken_raw = {}
+        for item in td.get("vocab", []):
+            tid = int(item["rank"]) + n_spec
+            if 0 <= tid < n:
+                tekken_raw[tid] = base64.b64decode(item["token_bytes"])
+        tokenizer_file = tekken_path
+    else:
+        config = json.loads((args.checkpoint / "config.json").read_text())
+        family = config.get("model_type", "unknown")
+        expected = {"hy4": "hy_v4_flash", "qwen": "qwen4_exp", "qwen4": "qwen4_moe"}
+        if args.family and family != expected[args.family]:
+            parser.error(f"--family {args.family} requires model_type {expected[args.family]}, got {family}")
+        from transformers import AutoTokenizer
+        try:
+            tok = AutoTokenizer.from_pretrained(str(args.checkpoint), trust_remote_code=(family == "qwen4_moe"))
+        except Exception:
+            tok = AutoTokenizer.from_pretrained(str(args.checkpoint), subfolder="tokenizer-compat")
+        n = len(tok)
+        tekken_raw = None
+        tokenizer_file = next((f for f in (args.checkpoint / "tokenizer.json", args.checkpoint / "tokenizer-compat" / "tokenizer.json") if f.is_file()), args.checkpoint / "tokenizer.json")
     ids, cnt = [], {"han": 0, "kana": 0, "han1": 0}
     kor, glue, eng, ctx, leads = [], [], [], bytearray(n), 0
-    table = byte_table() if args.context else None
+    table = byte_table() if (args.context and not is_ml5) else None
     for i in range(n):
-        t0 = tok.decode([i], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        if is_ml5:
+            raw = tekken_raw.get(i)
+            if raw is None:
+                continue
+            t0 = raw.decode("utf-8", "replace")
+        else:
+            raw = None
+            t0 = tok.decode([i], skip_special_tokens=False, clean_up_tokenization_spaces=False)
         t = unicodedata.normalize("NFC", t0)
         k = classify(t, args.single)
         if k:
@@ -311,22 +343,24 @@ def main():
             cnt[k] += 1
         if args.context:
             lead = -1
-            raw = None
             if "\ufffd" in t0:   # an incomplete UTF-8 piece: ideograph lead or split Hangul byte fragment
-                try:
-                    raw = bytes(table[ch] for ch in tok.convert_ids_to_tokens(i))
-                    if raw.decode("utf-8", "replace") == t0:
-                        lead = han_lead_at(raw)
-                    else:
+                if is_ml5:
+                    lead = han_lead_at(raw)
+                else:
+                    try:
+                        raw = bytes(table[ch] for ch in tok.convert_ids_to_tokens(i))
+                        if raw.decode("utf-8", "replace") == t0:
+                            lead = han_lead_at(raw)
+                        else:
+                            raw = None
+                    except (KeyError, TypeError):
                         raw = None
-                except (KeyError, TypeError):
-                    raw = None
             if lead >= 0:
                 ctx[i] = context_class(unicodedata.normalize("NFC", raw[:lead].decode("utf-8", "ignore")), han_lead=True)
                 kor.append(i)
                 leads += 1
                 continue
-            if raw is not None:
+            if raw is not None and "\ufffd" in t0:
                 fc = kor_u8_frag_class(raw)
                 if fc:
                     ctx[i] = fc
@@ -346,18 +380,16 @@ def main():
             Path(f"{args.context}.{name}.bin").write_bytes(files[name])
         files["ctx"] = bytes(ctx)
         Path(f"{args.context}.ctx.bin").write_bytes(files["ctx"])
-        tj = next((f for f in (args.checkpoint / "tokenizer.json", args.checkpoint / "tokenizer-compat" / "tokenizer.json") if f.is_file()), args.checkpoint / "tokenizer.json")
         Path(f"{args.context}.json").write_text(json.dumps({
             "model_type": family, "vocab_size": n, "tokens": {"kor": len(kor), "kor_lead_bytes": leads, "glue": len(glue), "eng": len(eng)},
             "sha256": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()},
-            "tokenizer_sha256": hashlib.sha256(tj.read_bytes()).hexdigest() if tj.is_file() else None}, indent=2) + "\n")
+            "tokenizer_sha256": hashlib.sha256(tokenizer_file.read_bytes()).hexdigest() if tokenizer_file.is_file() else None}, indent=2) + "\n")
         print(f"context lists: {len(kor)} tokens in Korean context ({leads} ideograph lead bytes), {len(glue)} Latin pieces right after "
               f"Hangul, {len(eng)} English words after Korean text · class table: {sum(1 for b in ctx if b & 3 == 1)} leave Korean context, "
               f"{sum(1 for b in ctx if b & 3 == 2)} end it, {sum(1 for b in ctx if b & 3 == 3)} begin a foreign passage, "
               f"{sum(1 for b in ctx if b & 8)} ideograph tokens, {sum(1 for b in ctx if b & 4)} end in Hangul → {args.context}.*.bin")
     data = struct.pack(f"<{len(ids)}i", *ids)
     args.output.write_bytes(data)
-    tokenizer_file = next((f for f in (args.checkpoint / "tokenizer.json", args.checkpoint / "tokenizer-compat" / "tokenizer.json") if f.is_file()), args.checkpoint / "tokenizer.json")
     manifest = {"model_type": family, "vocab_size": n, "rules": cnt,
                 "mask_sha256": hashlib.sha256(data).hexdigest(),
                 "tokenizer_sha256": hashlib.sha256(tokenizer_file.read_bytes()).hexdigest() if tokenizer_file.is_file() else None}

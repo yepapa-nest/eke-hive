@@ -2702,4 +2702,27 @@ void ml5_gemv_fp4_head(const uint8_t* q, const bf16* s, int N, int K,
   }
 }
 
+namespace {
+
+__global__ void ml5_mask_logits_kernel(float* __restrict__ lg, int V,
+                                       const float* __restrict__ pen,
+                                       const int32_t* __restrict__ ids, int n) {
+  const int r = blockIdx.y;
+  const float p = pen[r];
+  if (p == 0.f) return;
+  const int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j < n) {
+    float* x = lg + (size_t)r * V + ids[j];
+    *x = isinf(p) ? -INFINITY : *x - p;
+  }
+}
+
+}  // namespace
+
+void ml5_mask_logits(float* logits, int rows, int V, const float* pen, const int32_t* ids, int n, cudaStream_t st) {
+  if (rows <= 0 || n <= 0) return;
+  ml5_mask_logits_kernel<<<dim3((unsigned)((n + 255) / 256), (unsigned)rows), 256, 0, st>>>(logits, V, pen, ids, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace hive::ml5

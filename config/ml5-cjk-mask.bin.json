@@ -1,0 +1,11 @@
+{
+  "model_type": "ml5",
+  "vocab_size": 262144,
+  "rules": {
+    "han": 7360,
+    "kana": 3981,
+    "han1": 0
+  },
+  "mask_sha256": "d3c60f406126f29fb5bb2ce57d1cbec8d78dc3da0cf0ce64481dbda49d33cec1",
+  "tokenizer_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+}

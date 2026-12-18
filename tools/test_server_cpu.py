@@ -3616,6 +3616,9 @@ class HanjaDefaultTests(unittest.TestCase):
             self.assertEqual(s.hanja_filter_mode(body, headers), ('off', 'request'))
         self.assertEqual(s.hanja_filter_mode({'hanja_filter': False}, {'x-hanja-filter': '1'}), ('off', 'request'))
         self.assertEqual(s.hanja_filter_mode({'hanja_filter': True}, {}), ('on', float('inf')))
+        s.FAMILY = 'mistral_large5'
+        self.assertEqual(s.hanja_filter_mode({}, None), ('on', 5.0))
+        self.assertEqual(s.hanja_filter_mode({'hanja_filter': False}, {}), ('off', 'request'))
         s.FAMILY = 'deepseek_v4'
         self.assertEqual(s.hanja_filter_mode({}, {}), ('off', 'family'))
 

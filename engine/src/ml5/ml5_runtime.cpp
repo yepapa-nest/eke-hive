@@ -10,6 +10,7 @@
 
 #include "hive/clock.h"
 #include "hive/image_reaper.h"
+#include "hive/ml5/ml5_kernels.h"
 #include "hive/model_kernels.h"
 
 namespace hive::ml5::fam {
@@ -101,6 +102,84 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   cand_ws_.alloc(k::sample_cands_ws_bytes(rows_cap_));
   logits_pin_ = pinned<float>((size_t)rows_cap_ * model_.ml5().cfg().vocab_size);
 
+  // Answer-span language-mixing filter (hive/token_mask.h; tools/build_cjk_mask.py --family ml5).
+  const int V = model_.ml5().cfg().vocab_size;
+  const size_t flag_cap = (size_t)std::max(rows_cap_, 64);
+  if (const char* tm = getenv("HIVE_ML5_TOKEN_MASK"); tm && *tm && strcmp(tm, "0") != 0) {
+    if (FILE* f = fopen(tm, "rb")) {
+      int32_t v;
+      while (fread(&v, 4, 1, f) == 1) {
+        if (v >= 0 && v < V) mask_ids_h_.push_back(v);
+      }
+      fclose(f);
+    }
+    std::sort(mask_ids_h_.begin(), mask_ids_h_.end());
+    mask_ids_h_.erase(std::unique(mask_ids_h_.begin(), mask_ids_h_.end()), mask_ids_h_.end());
+    if (!mask_ids_h_.empty()) {
+      mask_ids_d_.alloc(mask_ids_h_.size() * sizeof(int32_t));
+      CUDA_CHECK(cudaMemcpy(mask_ids_d_.p, mask_ids_h_.data(), mask_ids_d_.n, cudaMemcpyHostToDevice));
+      mask_flags_h_ = pinned_mapped<float>(flag_cap, &mask_flags_d_);
+      std::memset(mask_flags_h_, 0, flag_cap * sizeof(float));
+    }
+    fprintf(stderr, "[ml5] answer-span token filter: %zu tokens listed (%s)%s\n", mask_ids_h_.size(), tm,
+            mask_ids_h_.empty() ? " -- none usable, requests asking for it are served unfiltered" : "");
+    const char* cx = getenv("HIVE_ML5_TOKEN_CTX");
+    if (mask_flags_h_ && cx && *cx && strcmp(cx, "0") != 0) {
+      if (FILE* f = fopen(cx, "rb")) {
+        ctx_host_.assign((size_t)V, 0);
+        const size_t got = fread(ctx_host_.data(), 1, ctx_host_.size(), f);
+        fclose(f);
+        if (got == 0) ctx_host_.clear();
+      }
+      static const char* const envs[3] = {"HIVE_ML5_TOKEN_MASK_KOR", "HIVE_ML5_TOKEN_MASK_GLUE", "HIVE_ML5_TOKEN_MASK_ENG"};
+      if (const char* e = getenv("HIVE_ML5_TOKEN_ENG_SHIFT"); e && *e) {
+        const float v = (float)atof(e);
+        eng_cap_ = v > 0.f && std::isfinite(v) ? v : 0.f;
+      }
+      if (const char* e = getenv("HIVE_ML5_TOKEN_PARA_SHIFT"); e && *e) {
+        const float v = (float)atof(e);
+        para_cap_ = v > 0.f && std::isfinite(v) ? v : 0.f;
+      }
+      for (int k = 0; k < 3 && !ctx_host_.empty(); ++k) {
+        const char* fn = getenv(envs[k]);
+        if (!(fn && *fn && strcmp(fn, "0") != 0)) continue;
+        std::vector<int32_t> raw;
+        if (FILE* f = fopen(fn, "rb")) {
+          int32_t x;
+          while (fread(&x, 4, 1, f) == 1) {
+            if (x >= 0 && x < V) raw.push_back(x);
+          }
+          fclose(f);
+        }
+        std::sort(raw.begin(), raw.end());
+        raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+        if (k == 0) {
+          for (int32_t x : raw) {
+            const uint8_t cb = ctx_host_[x];
+            if ((cb & 3) == hive::tmask::kCtxForeign && !(cb & hive::tmask::kCtxOpen)) cond_host_[3].push_back(x);
+            else cond_host_[0].push_back(x);
+          }
+        } else {
+          cond_host_[k] = std::move(raw);
+        }
+      }
+      for (int k = 0; k < hive::tmask::kCtxLists && !ctx_host_.empty(); ++k) {
+        const auto& v = cond_host_[k];
+        if (v.empty()) continue;
+        cond_ids_d_[k].alloc(v.size() * sizeof(int32_t));
+        CUDA_CHECK(cudaMemcpy(cond_ids_d_[k].p, v.data(), cond_ids_d_[k].n, cudaMemcpyHostToDevice));
+        cond_flags_h_[k] = pinned_mapped<float>(flag_cap, &cond_flags_d_[k]);
+        std::memset(cond_flags_h_[k], 0, flag_cap * sizeof(float));
+      }
+      bool any_cond = false;
+      for (int k = 0; k < hive::tmask::kCtxLists; ++k) any_cond = any_cond || !cond_host_[k].empty();
+      if (!any_cond) ctx_host_.clear();
+      fprintf(stderr, "[ml5] answer-span token filter, context lists: %zu ideographs in Korean context | %zu other-script | %zu right after Hangul | %zu Latin words after Korean text (shift cap %g) (class table %s%s)\n",
+              cond_host_[0].size(), cond_host_[3].size(), cond_host_[1].size(), cond_host_[2].size(), (double)token_eng_cap(), cx,
+              ctx_host_.empty() ? " -- not usable" : "");
+    }
+  }
+
   fprintf(stderr, "[ml5] runtime: family %s | dim %d | blocks %d (%d GDP, %d DSA, %d MoE) | ctx %lld | mtp %s (k=%d, batch_k=%d, batch_rows=%d)\n",
           kFamily, model_.ml5().cfg().dim, (int)model_.ml5().blocks().size(),
           model_.ml5().cfg().n_gdp, model_.ml5().cfg().n_dsa, model_.ml5().cfg().n_moe,
@@ -125,6 +204,9 @@ Runtime::~Runtime() {
   if (eng_) cudaStreamSynchronize(eng_->stream());
   for (void* p : {(void*)cand_it_h_, (void*)next_h_, (void*)logits_pin_, (void*)mask_flags_h_}) {
     if (p) cudaFreeHost(p);
+  }
+  for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+    if (cond_flags_h_[k]) cudaFreeHost(cond_flags_h_[k]);
   }
 }
 
@@ -263,7 +345,7 @@ void Runtime::reset_seq(Seq& s) const {
 }
 
 void Runtime::quiesce_after_host_error() {
-  row_mask_.clear();
+  clear_row_mask();
   argmax_only_ = false;
   CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
 }
@@ -444,6 +526,42 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   s.broken = false;
 }
 
+void Runtime::clear_row_mask() {
+  row_mask_.clear();
+  for (int k = 0; k < hive::tmask::kCtxLists; ++k) row_ctx_[k].clear();
+}
+
+void Runtime::apply_token_mask_dev(int rows) {
+  if (mask_ids_h_.empty() || !mask_flags_h_ || rows <= 0) {
+    clear_row_mask();
+    return;
+  }
+  HIVE_CHECK(rows <= std::max(rows_cap_, 64), "ML5 token mask row count out of range");
+  const int V = model_.ml5().cfg().vocab_size;
+  cudaStream_t st = eng_->stream();
+  float* lg = eng_->logits_dev();
+
+  auto launch_list = [&](const std::vector<float>& src, float* flags_h, const float* flags_d,
+                         const DevBuf& ids_d, size_t n_ids) {
+    if (n_ids == 0 || !flags_h || src.empty()) return;
+    const int n = std::min(rows, (int)src.size());
+    bool any = false;
+    for (int r = 0; r < n; ++r) {
+      if (src[r] != 0.f) { any = true; break; }
+    }
+    if (!any) return;
+    std::memset(flags_h, 0, (size_t)rows * sizeof(float));
+    std::memcpy(flags_h, src.data(), (size_t)n * sizeof(float));
+    ml5_mask_logits(lg, rows, V, flags_d, ids_d.as<int32_t>(), (int)n_ids, st);
+  };
+
+  launch_list(row_mask_, mask_flags_h_, mask_flags_d_, mask_ids_d_, mask_ids_h_.size());
+  for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+    launch_list(row_ctx_[k], cond_flags_h_[k], cond_flags_d_[k], cond_ids_d_[k], cond_host_[k].size());
+  }
+  clear_row_mask();
+}
+
 void Runtime::cands_dev(int M, bool argmax_only) {
   HIVE_CHECK(M > 0 && M <= rows_cap_, "ML5 candidate row count out of range");
   argmax_only_ = argmax_only;
@@ -451,7 +569,6 @@ void Runtime::cands_dev(int M, bool argmax_only) {
   const int V = model_.ml5().cfg().vocab_size;
   cudaStream_t st = eng_->stream();
   const float* lg = eng_->logits_dev();
-  row_mask_.clear();
   static const bool fast = !(getenv("HIVE_CANDS_FAST") && strcmp(getenv("HIVE_CANDS_FAST"), "0") == 0);
 
   const size_t count = (size_t)M * std::max(1, NC);
@@ -554,6 +671,7 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
   seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
 
   int32_t next_id = 0;
+  clear_row_mask();
   if (upper_needed) {
     cands_dev(1);
     next_id = next_h_[0];
@@ -588,6 +706,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
     seqs[i]->tokens.push_back(ids[i]);
     seqs[i]->mtp_hidden_valid = seqs[i]->h_last_valid && eng_->mtp_on();
   }
+  apply_token_mask_dev(B);
   cands_dev(B, logits_out == nullptr);
 
   next.resize(B);
@@ -800,6 +919,7 @@ void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<fl
   seq.verify_ids.assign(ids, ids + M);
   eng_->forward(seq, ids, M, nullptr, true, true);
   seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
+  apply_token_mask_dev(M);
   if (verify_logits_) {
     const int V = model_.ml5().cfg().vocab_size;
     if (verify_view_) {
@@ -857,6 +977,7 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
   for (auto& p : parts) {
     p.seq->mtp_hidden_valid = p.seq->h_last_valid && eng_->mtp_on();
   }
+  apply_token_mask_dev(total_rows);
   verify_view_size_ = 0;
   if (verify_logits_) {
     if (verify_view_) {

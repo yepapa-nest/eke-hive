@@ -98,6 +98,9 @@ void ml5_gather_rows_u8(const uint8_t* x, const int32_t* rows, int n, int H, uin
 void ml5_gather_rows_f32(const float* x, const int32_t* rows, int n, int H, float* out, cudaStream_t st);
 // 4-bit E2M1 + continuous BF16 scale (gs=32) draft-only lm_head quantization and SM120 GEMV (output FP32 [M, N]).
 void ml5_quant_fp4_head(const bf16* w, int N, int K, uint8_t* q, bf16* s, cudaStream_t st);
+
+// Answer-span token penalty (hive/token_mask.h): logits[r, ids[j]] -= pen[r] for every row r with pen[r] != 0 (inf -> -inf).
+void ml5_mask_logits(float* logits, int rows, int V, const float* pen, const int32_t* ids, int n, cudaStream_t st);
 void ml5_gemv_fp4_head(const uint8_t* q, const bf16* s, int N, int K,
                        const bf16* x, int M, float* out_f32, cudaStream_t st);
 void ml5_scatter_rows_bf16(const bf16* src, bf16* const* dst_ptrs, int B, int D, cudaStream_t st);

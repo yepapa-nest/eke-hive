@@ -1,0 +1,17 @@
+{
+  "model_type": "ml5",
+  "vocab_size": 262144,
+  "tokens": {
+    "kor": 97769,
+    "kor_lead_bytes": 667,
+    "glue": 41001,
+    "eng": 57582
+  },
+  "sha256": {
+    "kor": "b9ded973be103eab2cbab60d5dbae2353c75cbbd6bd3407e8bbb4be0c2776acb",
+    "glue": "d670865b526b292eb457688dd5e378fcb9cd308b1fe68530213f9163191c594e",
+    "eng": "de36261161dc738b699846f9c38cc014c30f24bec4b0d7e2e848aa6d3ca31d7e",
+    "ctx": "21a2d11c9560250663ba80eedfb92fa656d2f6dd6d4b25ec92251019d0cf61c1"
+  },
+  "tokenizer_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+}

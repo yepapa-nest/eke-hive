@@ -195,6 +195,51 @@ expect(walk(["가족", ".me", "ins", " 목록"], kor_prompt=True) == ".G..", "wa
 expect(walk(["링크", " t", ".me", "/abc"], kor_prompt=True) == "....", "walk: ASCII domain t.me stays unshifted")
 expect(walk(["При", "вет", "!", "\n", "Как"], foreign0=True, kor_prompt=False) == ".....", "walk: Russian prompt starts in foreign passage (unshifted)")
 expect(walk(["한국어", " ", "(", "При", "вет", ")", "입니다"], kor_prompt=True) == ".......", "walk: parenthesized Russian gloss stays unshifted")
+# ML5 European Latin & glued leaks + Tekken builder (--family ml5) & shipped artifacts
+expect(walk(["개학은", " vergröß", "되지", " 않습니다"], kor_prompt=True) == ".E..", "walk: German vergröß after Korean shifted")
+expect(walk(["해당 모델의", " portée", "는"], kor_prompt=True) == ".E.", "walk: French portée after Korean shifted")
+expect(walk(["정리했습니다.", " técnico", "로는"], kor_prompt=True) == ".E.", "walk: Spanish técnico after Korean shifted")
+expect(walk(["12일(화)입니다", ".photos", "\n\n", "다만"], kor_prompt=True) == ".G..", "walk: .photos glued to Hangul shifted")
+expect(walk(["같은", " jev", " 계열", " предел", "에서도"], kor_prompt=True) == ".E.K.", "walk: Cyrillic предел after Korean shifted")
+
+import base64, hashlib, json, struct, subprocess, tempfile
+from pathlib import Path
+_ROOT = Path(__file__).resolve().parent.parent
+with tempfile.TemporaryDirectory() as td:
+    tdp = Path(td)
+    vocab_pieces = [
+        ("報告", 0), (" vergröß", 1), (".photos", 2), (" предел", 3), ("한글", 4), ("壳", 5),
+    ]
+    tek = {
+        "config": {"default_num_special_tokens": 10, "default_vocab_size": 16},
+        "special_tokens": [{"rank": i, "token_str": f"<S{i}>", "is_control": True} for i in range(10)],
+        "vocab": [{"rank": r, "token_bytes": base64.b64encode(s.encode("utf-8")).decode("ascii")} for s, r in vocab_pieces],
+    }
+    (tdp / "tekken.json").write_text(json.dumps(tek))
+    out_bin = tdp / "m.bin"
+    ctx_pfx = tdp / "m-mix"
+    subprocess.run([sys.executable, str(_ROOT / "tools" / "build_cjk_mask.py"), str(tdp), str(out_bin), "--family", "ml5", "--context", str(ctx_pfx)], check=True, capture_output=True)
+    def read_ids(p):
+        b = p.read_bytes()
+        return set(struct.unpack(f"<{len(b)//4}i", b))
+    expect(read_ids(out_bin) == {10}, "ml5 builder: unconditional multi-ideograph")
+    expect(read_ids(Path(f"{ctx_pfx}.eng.bin")) == {11}, "ml5 builder: German vergröß in eng")
+    expect(read_ids(Path(f"{ctx_pfx}.glue.bin")) == {12}, "ml5 builder: .photos in glue")
+    expect(read_ids(Path(f"{ctx_pfx}.kor.bin")) == {13, 15}, "ml5 builder: Cyrillic + single Han in kor")
+    ctx_b = Path(f"{ctx_pfx}.ctx.bin").read_bytes()
+    expect(len(ctx_b) == 16 and (ctx_b[14] & 3) == 1 and (ctx_b[13] & 3) == 3, "ml5 builder: ctx class bytes")
+
+ml5_man = _ROOT / "config" / "ml5-mix.json"
+ml5_mask_man = _ROOT / "config" / "ml5-cjk-mask.bin.json"
+if ml5_man.is_file() and ml5_mask_man.is_file():
+    mm = json.loads(ml5_man.read_text())
+    expect(mm["model_type"] == "ml5" and mm["vocab_size"] == 262144, "shipped ml5-mix.json metadata")
+    for k, h in mm["sha256"].items():
+        got_h = hashlib.sha256((_ROOT / "config" / f"ml5-mix.{k}.bin").read_bytes()).hexdigest()
+        expect(got_h == h, f"shipped ml5-mix.{k}.bin sha256")
+    bm = json.loads(ml5_mask_man.read_text())
+    got_mh = hashlib.sha256((_ROOT / "config" / "ml5-cjk-mask.bin").read_bytes()).hexdigest()
+    expect(got_mh == bm["mask_sha256"], "shipped ml5-cjk-mask.bin sha256")
 if fails:
     print(f"test_cjk_mask_cpu: {fails} failure(s)")
     sys.exit(1)

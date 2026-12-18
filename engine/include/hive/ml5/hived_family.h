@@ -30,6 +30,7 @@
 #include "hive/ml5/ml5_model.h"
 #include "hive/ml5/ml5_vision.h"
 #include "hive/spec_sample.h"
+#include "hive/token_mask.h"
 
 namespace hive::ml5::fam {
 
@@ -300,6 +301,15 @@ class Runtime {
   const RuntimeOptions& opt() const { return opt_; }
   const std::vector<int32_t>* token_mask() const { return mask_ids_h_.empty() ? nullptr : &mask_ids_h_; }
   void set_row_mask(const std::vector<float>& flags) { row_mask_ = flags; }
+  const std::vector<uint8_t>* token_ctx() const { return ctx_host_.empty() ? nullptr : &ctx_host_; }
+  float token_eng_cap() const { return cond_host_[2].empty() ? 0.f : eng_cap_; }
+  float token_para_cap() const { return para_cap_; }
+  void set_row_mask_ctx(const std::vector<float>* rows) {
+    for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+      if (rows) row_ctx_[k] = rows[k];
+      else row_ctx_[k].clear();
+    }
+  }
   bool cands_argmax_only() const { return argmax_only_; }
   int n_cands() const { return opt_.sampler_cands; }
   float* row_inv_temp() { return cand_it_h_; }
@@ -361,6 +371,8 @@ class Runtime {
   void ckpt_worker() const;
   void ckpt_drain_all() const;
   void wait_kv_grow(const Seq& s, int extra) const;
+  void apply_token_mask_dev(int rows);
+  void clear_row_mask();
   void cands_dev(int M, bool argmax_only = false);
   void copy_verify_logits(int rows, std::vector<float>& out);
   void stats_delta(ForwardStats* st, const Ml5CacheStats& before) const;
@@ -393,6 +405,14 @@ class Runtime {
   DevBuf mask_ids_d_;
   float* mask_flags_h_ = nullptr;
   float* mask_flags_d_ = nullptr;
+  std::vector<uint8_t> ctx_host_;
+  std::vector<int32_t> cond_host_[hive::tmask::kCtxLists];
+  std::vector<float> row_ctx_[hive::tmask::kCtxLists];
+  DevBuf cond_ids_d_[hive::tmask::kCtxLists];
+  float* cond_flags_h_[hive::tmask::kCtxLists] = {};
+  float* cond_flags_d_[hive::tmask::kCtxLists] = {};
+  float eng_cap_ = hive::tmask::kCtxMaxShift;
+  float para_cap_ = hive::tmask::kCtxParaShift;
   bool argmax_only_ = false;
   float* cand_it_h_ = nullptr;
   float* cand_it_d_ = nullptr;
