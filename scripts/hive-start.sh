@@ -100,6 +100,16 @@ if [ "${HIVE_MODEL_FAMILY:-}" = qwen ] || [ "${HIVE_MODEL_FAMILY:-}" = qwen4 ]; 
     FAMILY_MOUNTS+=(-v "$HIVE_QWEN_DFLASH2_DIR":"$HIVE_QWEN_DFLASH2_DIR":ro)
   fi
 fi
+if [ "${HIVE_MODEL_FAMILY:-}" = glimmer ]; then
+  if [ -z "${HIVE_GLIMMER_DFLASH2_DIR:-}" ] && [ -f "${HIVE_CKPT}-assistant/config.json" ]; then
+    HIVE_GLIMMER_DFLASH2_DIR="${HIVE_CKPT}-assistant"
+  fi
+  if [ -n "${HIVE_GLIMMER_DFLASH2_DIR:-}" ] && [ "$HIVE_GLIMMER_DFLASH2_DIR" != 0 ]; then
+    [ -f "$HIVE_GLIMMER_DFLASH2_DIR/config.json" ] || { echo "HIVE_GLIMMER_DFLASH2_DIR=$HIVE_GLIMMER_DFLASH2_DIR has no config.json" >&2; exit 1; }
+    export HIVE_GLIMMER_DFLASH2_DIR
+    FAMILY_MOUNTS+=(-v "$HIVE_GLIMMER_DFLASH2_DIR":"$HIVE_GLIMMER_DFLASH2_DIR":ro)
+  fi
+fi
 
 # HIVE_SESSION_STORE: the persistent session store (docs/configuration.md) — a host directory, mounted read-write at the same path
 #   (the daemon keeps one subdirectory per model and build in it; several families may share the directory)

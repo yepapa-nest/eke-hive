@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 The Eke Hive Authors
+// Family-agnostic lossless tree speculative decoding (Sequoia / DDTree exact without-replacement verification)
+// and hybrid neural + suffix draft tree builder for Eke Hive.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <queue>
+#include <random>
+#include <vector>
+
+#include "hive/spec_sample.h"
+
+namespace hive::tree {
+
+constexpr int kMaxTreeNodes = 64;
+
+// Rooted draft tree in topological order (node 0 = anchor token at depth 0, parent -1).
+// For every node i: parent[i] < i, depth[i] = depth[parent[i]] + 1,
+// anc_mask[i] has bit j set iff node j is an ancestor of node i (including i itself).
+struct DraftTree {
+  std::vector<int32_t> tok;
+  std::vector<int16_t> parent;
+  std::vector<int16_t> depth;
+  std::vector<uint64_t> anc_mask;
+  std::vector<std::vector<int16_t>> children;
+  // Optional proposal distribution q0 for children[i][0] when sampled (temperature > 0):
+  // enables exact hybrid SpecInfer (min(1, p/q0) on ch[0]) + Residual Sequoia on ch[1..m-1].
+  std::vector<hive::spec::Dist> node_q;
+
+  void reset(int32_t anchor) {
+    tok.clear();
+    parent.clear();
+    depth.clear();
+    anc_mask.clear();
+    children.clear();
+    node_q.clear();
+    tok.push_back(anchor);
+    parent.push_back(-1);
+    depth.push_back(0);
+    anc_mask.push_back(1ULL);
+    children.emplace_back();
+    node_q.emplace_back();
+  }
+
+  int size() const { return (int)tok.size(); }
+
+  int max_depth() const {
+    int md = 0;
+    for (int16_t d : depth) md = std::max(md, (int)d);
+    return md;
+  }
+
+  // Find an existing child of `par` with token `t`, or return -1.
+  int find_child(int par, int32_t t) const {
+    if (par < 0 || par >= size()) return -1;
+    for (int16_t c : children[par]) {
+      if (tok[c] == t) return c;
+    }
+    return -1;
+  }
+
+  // Add a child node under `par` (deduplicating identical sibling token). Returns node index or -1 if full.
+  int add_child(int par, int32_t t, int budget = kMaxTreeNodes) {
+    const int existing = find_child(par, t);
+    if (existing >= 0) return existing;
+    const int cap = std::min(budget, kMaxTreeNodes);
+    if (par < 0 || par >= size() || size() >= cap) return -1;
+    const int idx = size();
+    tok.push_back(t);
+    parent.push_back((int16_t)par);
+    depth.push_back((int16_t)(depth[par] + 1));
+    anc_mask.push_back(anc_mask[par] | (1ULL << idx));
+    children.emplace_back();
+    node_q.emplace_back();
+    children[par].push_back((int16_t)idx);
+    return idx;
+  }
+};
+
+// Merge a linear suffix / prompt-lookup continuation chain into an existing DraftTree starting at root 0.
+// Shared prefix tokens reuse existing tree nodes; at the first divergence a sibling branch is attached.
+inline int merge_suffix_branch(DraftTree& tree, const std::vector<int32_t>& sfx, int budget = kMaxTreeNodes) {
+  int cur = 0;
+  int added = 0;
+  for (int32_t t : sfx) {
+    const int ex = tree.find_child(cur, t);
+    if (ex >= 0) {
+      cur = ex;
+    } else {
+      const int nxt = tree.add_child(cur, t, budget);
+      if (nxt < 0) break;
+      cur = nxt;
+      ++added;
+    }
+  }
+  return added;
+}
+
+// Build an optimal DDTree / Sequoia-style draft tree directly from DFlash-2 candidate matrix:
+//   cands:  [k, K] candidate token IDs per draft step (K = 16 for Muse Glimmer 1.5 DFlash-2)
+//   scores: [k, K, K] bigram transition scores scores[step][prev_cand_idx][cur_cand_idx]
+//           (for step == 0, prev_cand_idx == 0 corresponds to the anchor token).
+// Expands nodes in descending cumulative path probability order up to `budget` total nodes (including root 0).
+inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const float* scores,
+                                    int k, int K, int budget, float temperature = 1.f,
+                                    int max_branch = 4, float min_prob = 0.015f,
+                                    float sample_temp = 0.f, std::mt19937_64* sample_rng = nullptr) {
+  DraftTree tree;
+  tree.reset(anchor);
+  const int cap = std::clamp(budget, 2, kMaxTreeNodes);
+  if (k <= 0 || K <= 0 || !cands || !scores) return tree;
+  const float inv_t = (temperature > 0.f) ? (1.f / temperature) : 1.f;
+  const bool do_sample = (sample_temp > 0.f && sample_rng != nullptr);
+  const float inv_st = do_sample ? (1.f / sample_temp) : 1.f;
+
+  // Compute softmax transition distribution for (step, prev_c) at given inverse temperature.
+  auto row_probs_t = [&](int step, int prev_c, float it, float* out_p, int* order) {
+    const float* sc = scores + ((size_t)step * K + prev_c) * K;
+    float mx = sc[0];
+    for (int c = 1; c < K; ++c) mx = std::max(mx, sc[c]);
+    float sum = 0.f;
+    for (int c = 0; c < K; ++c) {
+      out_p[c] = std::exp((sc[c] - mx) * it);
+      sum += out_p[c];
+      order[c] = c;
+    }
+    const float inv_s = (sum > 0.f) ? (1.f / sum) : 0.f;
+    for (int c = 0; c < K; ++c) out_p[c] *= inv_s;
+    std::sort(order, order + K, [&](int a, int b) { return out_p[a] > out_p[b]; });
+  };
+  auto row_probs = [&](int step, int prev_c, float* out_p, int* order) {
+    row_probs_t(step, prev_c, inv_t, out_p, order);
+  };
+
+  struct Frontier {
+    float path_prob;
+    int par_node;
+    int step;      // 0..k-1
+    int cand_idx;  // 0..K-1
+    int32_t token;
+    bool operator<(const Frontier& o) const { return path_prob < o.path_prob; }
+  };
+
+  std::priority_queue<Frontier> pq;
+  auto push_children = [&](int par_node, float par_prob, int step, int prev_c, int skip_cand) {
+    if (step >= k) return;
+    float probs[32];
+    int order[32];
+    const int k_clamped = std::min(K, 32);
+    row_probs(step, prev_c, probs, order);
+    const int lim = std::min(k_clamped, (step == 0) ? std::max(max_branch, 4) : max_branch);
+    int pushed = 0;
+    for (int r = 0; r < k_clamped && pushed < lim; ++r) {
+      const int c = order[r];
+      if (c == skip_cand) continue;
+      const float cp = par_prob * probs[c];
+      if (pushed > 0 && cp < min_prob) break;
+      pq.push({cp, par_node, step, c, cands[(size_t)step * K + c]});
+      ++pushed;
+    }
+  };
+
+  // Phase 1: Always seed the full k-step primary spine first (depth = k, 1 + k nodes) so long 10..15-token
+  // runs are NEVER truncated. When do_sample=true, draw primary child from q0(sample_temp) and record node_q[cur]
+  // so verify_tree_sampled gets exact min(1, p/q0) on ch[0] + Residual Sequoia on side forks!
+  {
+    int cur_node = 0;
+    int prev_c = 0;
+    float cur_prob = 1.0f;
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    for (int step = 0; step < k && tree.size() < cap; ++step) {
+      float probs[32];
+      int order[32];
+      row_probs_t(step, prev_c, do_sample ? inv_st : inv_t, probs, order);
+      int chosen_c = order[0];
+      if (do_sample) {
+        const double u = uni(*sample_rng);
+        double cdf = 0.0;
+        chosen_c = K - 1;
+        for (int c = 0; c < K; ++c) {
+          cdf += probs[c];
+          if (u < cdf) { chosen_c = c; break; }
+        }
+        auto& qd = tree.node_q[cur_node];
+        qd.dense = false;
+        qd.kept.clear();
+        qd.kept.reserve(K);
+        for (int c = 0; c < K; ++c) qd.kept.push_back({cands[(size_t)step * K + c], probs[c]});
+        std::sort(qd.kept.begin(), qd.kept.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        qd.total = 1.0;
+      }
+      const int32_t chosen_tok = cands[(size_t)step * K + chosen_c];
+      push_children(cur_node, cur_prob, step, prev_c, chosen_c);
+      const int nxt = tree.add_child(cur_node, chosen_tok, cap);
+      if (nxt < 0) break;
+      cur_prob *= probs[chosen_c];
+      cur_node = nxt;
+      prev_c = chosen_c;
+    }
+  }
+
+  // Phase 2: Spend remaining budget on highest-probability side forks & their continuations.
+  while (!pq.empty() && tree.size() < cap) {
+    const Frontier f = pq.top();
+    pq.pop();
+    if (tree.find_child(f.par_node, f.token) >= 0) continue;
+    const int nid = tree.add_child(f.par_node, f.token, cap);
+    if (nid < 0) break;
+    if (f.step + 1 < k) {
+      push_children(nid, f.path_prob, f.step + 1, f.cand_idx, -1);
+    }
+  }
+  return tree;
+}
+
+// Build a root-forked multi-branch tree (ideal for recurrent/linear-attention models like GDP/GDN):
+//   - Primary chain: anchor -> drafts[0] -> drafts[1] -> ... -> drafts[k-1]
+//   - Root-level alternative siblings: alt_root_toks (e.g. top-2, top-3 from MTP step-0 logits at zero extra draft cost)
+//   - Optional suffix branch merged from root 0.
+inline DraftTree build_root_fork_tree(int32_t anchor, const std::vector<int32_t>& drafts,
+                                      const std::vector<int32_t>& alt_root_toks,
+                                      const std::vector<int32_t>* suffix = nullptr,
+                                      int budget = 16) {
+  DraftTree tree;
+  tree.reset(anchor);
+  const int cap = std::clamp(budget, 2, kMaxTreeNodes);
+  int cur = 0;
+  for (int32_t t : drafts) {
+    cur = tree.add_child(cur, t, cap);
+    if (cur < 0) break;
+  }
+  for (int32_t alt : alt_root_toks) {
+    if (tree.size() >= cap) break;
+    tree.add_child(0, alt, cap);
+  }
+  if (suffix && !suffix->empty()) {
+    merge_suffix_branch(tree, *suffix, cap);
+  }
+  return tree;
+}
+
+struct VerifyResult {
+  std::vector<int16_t> accepted_nodes;  // node indices along the accepted path, always starting with 0 (anchor)
+  std::vector<int32_t> emitted_tokens;  // accepted draft tokens (excluding anchor 0), followed by optional bonus_tok
+  int32_t bonus_tok = -1;               // final token predicted from accepted_nodes.back()
+  int n_accepted_drafts = 0;            // == accepted_nodes.size() - 1
+};
+
+// 100% bit-exact greedy tree verification.
+// `argmax_row(node_idx)` returns argmax token of target distribution at `node_idx`.
+inline VerifyResult verify_tree_greedy(const DraftTree& tree, const std::function<int32_t(int)>& argmax_row) {
+  VerifyResult res;
+  res.accepted_nodes.push_back(0);
+  int cur = 0;
+  while (true) {
+    const int32_t best = argmax_row(cur);
+    const int child = tree.find_child(cur, best);
+    if (child >= 0) {
+      res.accepted_nodes.push_back((int16_t)child);
+      res.emitted_tokens.push_back(best);
+      ++res.n_accepted_drafts;
+      cur = child;
+    } else {
+      res.bonus_tok = best;
+      res.emitted_tokens.push_back(best);
+      break;
+    }
+  }
+  return res;
+}
+
+// 100% mathematically lossless sampled tree verification (Sequoia Theorem 1 / Exact Without-Replacement Rejection).
+// For any node `cur` with distinct sibling children x_1, ..., x_m and exact target distribution P_cur:
+//   - Sibling x_j is accepted with probability P_cur(x_j) / (1 - sum_{i < j} P_cur(x_i)).
+//   - If all m siblings are rejected, the bonus token is drawn from P_cur restricted to V \ {x_1, ..., x_m}.
+// Exactness proof:
+//   - Prob(accept x_j) = prod_{i < j}(1 - P(x_i) / (1 - S_{i-1})) * (P(x_j) / (1 - S_{j-1}))
+//                      = (1 - S_{j-1}) * (P(x_j) / (1 - S_{j-1})) = P(x_j)  EXACTLY!
+//   - Prob(all rejected & draw y not in children) = (1 - S_m) * (P(y) / (1 - S_m)) = P(y)  EXACTLY!
+// This holds regardless of how children x_1..x_m were proposed (DFlash-2, MTP, Suffix, or any hybrid mix!).
+// `dist_row(node_idx)` returns the target Dist at `node_idx` (and `lazy_logits(node_idx)` returns full row if dense).
+inline VerifyResult verify_tree_sampled(const DraftTree& tree,
+                                        const std::function<hive::spec::Dist(int)>& dist_row,
+                                        const std::function<const float*(int)>& lazy_logits,
+                                        std::mt19937_64& rng) {
+  VerifyResult res;
+  res.accepted_nodes.push_back(0);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  int cur = 0;
+
+  while (true) {
+    hive::spec::Dist p = dist_row(cur);
+    if (p.dense && !p.logits() && !p.cands.valid) p.row = lazy_logits(cur);
+    const auto& ch = tree.children[cur];
+    if (ch.empty()) {
+      res.bonus_tok = hive::spec::draw_lazy(p, rng, [&] { return lazy_logits(cur); });
+      res.emitted_tokens.push_back(res.bonus_tok);
+      break;
+    }
+
+    // Hybrid Exact Verification:
+    //   If node `cur` has a valid proposal distribution q0 for primary child ch[0]:
+    //     1) Accept ch[0] with probability min(1, p(ch[0]) / q0(ch[0])) (standard SpecInfer / Leviathan rule!).
+    //     2) If ch[0] is rejected, form exact residual target distribution r(x) = max(0, p(x) - q0(x)) / Z1,
+    //        and run Sequoia Theorem 1 exact without-replacement rejection over remaining siblings ch[1..m-1] on r(x)!
+    //   Exactness: min(p(x), q0(x)) + Z1 * r(x) = min(p(x), q0(x)) + max(0, p(x) - q0(x)) = p(x) identically!
+    const bool has_q0 = (cur < (int)tree.node_q.size() && tree.node_q[cur].valid());
+    if (has_q0) {
+      const hive::spec::Dist& q0 = tree.node_q[cur];
+      const int16_t c0 = ch[0];
+      const int32_t tok0 = tree.tok[c0];
+      const double p0 = p.prob_lazy(tok0, [&] { return lazy_logits(cur); });
+      const double q0_p = q0.prob(tok0);
+      const double a0 = (q0_p > 0.0) ? std::min(1.0, p0 / q0_p) : 0.0;
+      if (a0 >= 1.0 || (a0 > 0.0 && uni(rng) < a0)) {
+        res.accepted_nodes.push_back(c0);
+        res.emitted_tokens.push_back(tok0);
+        ++res.n_accepted_drafts;
+        cur = c0;
+        continue;
+      }
+      if (ch.size() == 1) {
+        res.bonus_tok = hive::spec::residual_draw_lazy(p, q0, rng, [&] { return lazy_logits(cur); });
+        res.emitted_tokens.push_back(res.bonus_tok);
+        break;
+      }
+      // Compute exact residual normalization Z1 = 1 - sum_x min(p(x), q0(x)) in O(|q0.kept|)!
+      double overlap = 0.0;
+      if (!q0.dense) {
+        for (const auto& kv : q0.kept) {
+          const double qv = kv.second / q0.total;
+          const double pv = p.prob_lazy(kv.first, [&] { return lazy_logits(cur); });
+          overlap += std::min(pv, qv);
+        }
+      }
+      const double Z1 = std::max(0.0, 1.0 - overlap);
+      if (Z1 <= 1e-12) {
+        res.bonus_tok = hive::spec::residual_draw_lazy(p, q0, rng, [&] { return lazy_logits(cur); });
+        res.emitted_tokens.push_back(res.bonus_tok);
+        break;
+      }
+      double rem_mass = Z1;
+      int chosen_child = -1;
+      std::vector<int32_t> rejected;
+      rejected.reserve(ch.size());
+      for (size_t idx = 1; idx < ch.size(); ++idx) {
+        const int16_t c = ch[idx];
+        const int32_t tok_c = tree.tok[c];
+        const double pc = p.prob_lazy(tok_c, [&] { return lazy_logits(cur); });
+        const double qc = q0.prob(tok_c);
+        const double rc = std::max(0.0, pc - qc);
+        const double accept_p = (rem_mass > 1e-12) ? std::min(1.0, rc / rem_mass) : 0.0;
+        if (accept_p > 0.0 && uni(rng) < accept_p) {
+          chosen_child = c;
+          break;
+        }
+        rejected.push_back(tok_c);
+        rem_mass = std::max(0.0, rem_mass - rc);
+      }
+      if (chosen_child >= 0) {
+        res.accepted_nodes.push_back((int16_t)chosen_child);
+        res.emitted_tokens.push_back(tree.tok[chosen_child]);
+        ++res.n_accepted_drafts;
+        cur = chosen_child;
+        continue;
+      }
+      // All siblings rejected -> draw bonus token from r(x) = max(0, p(x) - q0(x)) restricted to x not in `rejected`.
+      if (!p.dense) {
+        double sum_keep = 0.0;
+        for (const auto& kv : p.kept) {
+          if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+          const double r_w = std::max(0.0, (double)kv.second / p.total - q0.prob(kv.first));
+          sum_keep += r_w;
+        }
+        if (sum_keep > 1e-12) {
+          double u = uni(rng) * sum_keep;
+          int32_t picked = p.kept.back().first;
+          for (const auto& kv : p.kept) {
+            if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+            const double r_w = std::max(0.0, (double)kv.second / p.total - q0.prob(kv.first));
+            if (r_w <= 0.0) continue;
+            picked = kv.first;
+            u -= r_w;
+            if (u <= 0.0) break;
+          }
+          res.bonus_tok = picked;
+        } else {
+          res.bonus_tok = hive::spec::residual_draw_lazy(p, q0, rng, [&] { return lazy_logits(cur); });
+        }
+      } else {
+        const float* lg = p.logits() ? p.logits() : lazy_logits(cur);
+        if (lg && p.V > 0) {
+          if (!p.logits()) p.row = lg;
+          double sum_keep = 0.0;
+          std::vector<double> w(p.V, 0.0);
+          for (int i = 0; i < p.V; ++i) {
+            if (std::find(rejected.begin(), rejected.end(), i) != rejected.end()) continue;
+            const double r_w = std::max(0.0, p.e_dense(i) / p.total - q0.prob(i));
+            w[i] = r_w;
+            sum_keep += r_w;
+          }
+          if (sum_keep > 1e-12) {
+            double u = uni(rng) * sum_keep;
+            int32_t picked = 0;
+            for (int i = 0; i < p.V; ++i) {
+              if (w[i] <= 0.0) continue;
+              picked = i;
+              u -= w[i];
+              if (u <= 0.0) break;
+            }
+            res.bonus_tok = picked;
+          } else {
+            res.bonus_tok = hive::spec::residual_draw_lazy(p, q0, rng, [&] { return lg; });
+          }
+        } else {
+          res.bonus_tok = hive::spec::residual_draw_lazy(p, q0, rng, [&] { return lg; });
+        }
+      }
+      res.emitted_tokens.push_back(res.bonus_tok);
+      break;
+    }
+
+    // Pure Sequoia Theorem 1 (when no proposal distribution q0 is supplied):
+    // Evaluate each distinct child sequentially against the remaining unrejected probability mass.
+    double rem_mass = 1.0;
+    int chosen_child = -1;
+    std::vector<int32_t> rejected;
+    rejected.reserve(ch.size());
+
+    for (int16_t c : ch) {
+      const int32_t tok_c = tree.tok[c];
+      const double pc = p.prob_lazy(tok_c, [&] { return lazy_logits(cur); });
+      const double accept_p = (rem_mass > 1e-12) ? std::min(1.0, pc / rem_mass) : 0.0;
+      if (accept_p > 0.0 && uni(rng) < accept_p) {
+        chosen_child = c;
+        break;
+      }
+      rejected.push_back(tok_c);
+      rem_mass = std::max(0.0, rem_mass - pc);
+    }
+
+    if (chosen_child >= 0) {
+      res.accepted_nodes.push_back((int16_t)chosen_child);
+      res.emitted_tokens.push_back(tree.tok[chosen_child]);
+      ++res.n_accepted_drafts;
+      cur = chosen_child;
+    } else {
+      // Draw bonus token from P_cur restricted to tokens NOT in `rejected`.
+      if (!p.dense) {
+        double sum_keep = 0.0;
+        for (const auto& kv : p.kept) {
+          if (std::find(rejected.begin(), rejected.end(), kv.first) == rejected.end()) sum_keep += kv.second;
+        }
+        if (sum_keep > 1e-12) {
+          double u = uni(rng) * sum_keep;
+          int32_t picked = p.kept.back().first;
+          for (const auto& kv : p.kept) {
+            if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+            picked = kv.first;
+            u -= kv.second;
+            if (u <= 0.0) break;
+          }
+          res.bonus_tok = picked;
+        } else {
+          res.bonus_tok = hive::spec::draw_lazy(p, rng, [&] { return lazy_logits(cur); });
+        }
+      } else {
+        // Dense target distribution: zero out rejected entries via full logits row.
+        const float* lg = p.logits() ? p.logits() : lazy_logits(cur);
+        if (lg && p.V > 0) {
+          if (!p.logits()) p.row = lg;
+          double sum_keep = 0.0;
+          std::vector<double> w(p.V, 0.0);
+          for (int i = 0; i < p.V; ++i) {
+            if (std::find(rejected.begin(), rejected.end(), i) != rejected.end()) continue;
+            const double v = p.e_dense(i);
+            w[i] = v;
+            sum_keep += v;
+          }
+          if (sum_keep > 1e-12) {
+            double u = uni(rng) * sum_keep;
+            int32_t picked = 0;
+            for (int i = 0; i < p.V; ++i) {
+              if (w[i] <= 0.0) continue;
+              picked = i;
+              u -= w[i];
+              if (u <= 0.0) break;
+            }
+            res.bonus_tok = picked;
+          } else {
+            res.bonus_tok = hive::spec::draw_lazy(p, rng, [&] { return lg; });
+          }
+        } else {
+          res.bonus_tok = hive::spec::draw_lazy(p, rng, [&] { return lg; });
+        }
+      }
+      res.emitted_tokens.push_back(res.bonus_tok);
+      break;
+    }
+  }
+  return res;
+}
+
+}  // namespace hive::tree

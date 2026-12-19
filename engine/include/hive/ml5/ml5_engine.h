@@ -162,7 +162,8 @@ class Ml5Engine {
                        bool pre_read_done, const Ml5BlockW* next_blk, bool is_last_block);
   void run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, const std::vector<int>& row_off,
                               const Ml5BlockW& b, int R, bool pre_read_done,
-                              const Ml5BlockW* next_blk, bool is_last_block);
+                              const Ml5BlockW* next_blk, bool is_last_block,
+                              bool use_batched_dsa = false, int T_arg = 0);
   void run_mtp_step(Ml5Seq& seq, const bf16* tok_emb_d, const bf16* h_in_d, bf16* h_out_d,
                     int64_t pos, const int64_t* pos_d = nullptr, int T_stride = 0);
   void run_mtp_step_batch(std::vector<Ml5Seq*>& seqs, const bf16* tok_embs_d, const bf16* h_in_d,
@@ -235,6 +236,14 @@ class Ml5Engine {
     cudaGraphExec_t exec = nullptr;
   };
   std::vector<BatchGraphEntry> batch_graphs_;
+  struct VerifyMultiGraphEntry {
+    int np = 0;
+    int R = 0;
+    int T_bucket = 0;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+  };
+  std::vector<VerifyMultiGraphEntry> verify_multi_graphs_;
   long graph_captures_ = 0;
   long graph_replays_ = 0;
   int rollback_slot_ = 0;
@@ -281,6 +290,8 @@ class Ml5Engine {
   uint8_t** batch_kv_pin_ = nullptr;
   uint8_t** batch_idx_pin_ = nullptr;
   bf16** batch_h_last_pin_ = nullptr;
+  bf16** batch_h_snap_pin_ = nullptr;
+  int32_t* batch_h_last_row_pin_ = nullptr;
   uint8_t** batch_mtp_kv_pin_ = nullptr;
   uint8_t** batch_mtp_idx_pin_ = nullptr;
   int64_t* batch_mtp_pos_pin_ = nullptr;
@@ -288,7 +299,7 @@ class Ml5Engine {
   int32_t* batch_row_off_pin_ = nullptr;
   int32_t* batch_row_m_pin_ = nullptr;
   DevBuf batch_conv_d_, batch_conv_snap_d_, batch_ssm_d_, batch_ssm_snap_d_;
-  DevBuf batch_kv_d_, batch_idx_d_, batch_h_last_d_;
+  DevBuf batch_kv_d_, batch_idx_d_, batch_h_last_d_, batch_h_snap_d_, batch_h_last_row_d_;
   DevBuf batch_mtp_kv_d_, batch_mtp_idx_d_, batch_mtp_pos_d_;
   DevBuf batch_row_off_d_, batch_row_m_d_;
 

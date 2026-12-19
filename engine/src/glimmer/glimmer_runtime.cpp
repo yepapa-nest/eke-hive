@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 The Eke Hive Authors
+// hived daemon runtime adapter for the Muse Glimmer 1.5 family.
+#include "hive/glimmer/hived_family.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "hive/clock.h"
+#include "hive/model_kernels.h"
+
+namespace hive::glimmer::fam {
+namespace {
+
+int env_int_or(const char* name, int def) {
+  const char* v = getenv(name);
+  return (v && *v) ? std::atoi(v) : def;
+}
+
+bool env_on_or(const char* name, bool def) {
+  const char* v = getenv(name);
+  if (!v || !*v) return def;
+  return std::atoi(v) != 0;
+}
+
+}  // namespace
+
+Model::Model(const std::string& ckpt, int, int64_t max_ctx) {
+  const char* a = dflash2_dir();
+  const int mb = std::max(1, env_int_or("HIVE_MAX_BATCH", 8));
+  const int mc = std::max(64, env_int_or("HIVE_MAX_CHUNK", 1024));
+  e_ = std::make_unique<GlimmerEngine>(ckpt, a ? a : "", max_ctx, mb, mc);
+  const GlimmerConfig& q = e_->cfg();
+  cfg_.vocab = q.vocab;
+  cfg_.n_layers = q.n_layers;
+  cfg_.eng = e_.get();
+  cfg_.window = q.window;
+  cfg_.vision_max_tokens = e_->vision_max_tokens();
+  cfg_.vision_downsample = q.v_merge_size;
+}
+
+Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOptions& opt)
+    : model_(model), store_(store), opt_(opt) {
+  opt_.max_batch = std::clamp(opt_.max_batch, 1, 8);
+  opt_.sampler_cands = std::max(1, env_int_or("HIVE_GLIMMER_CANDS", std::min(opt_.sampler_cands, 256)));
+  mtp_batch_ = env_on_or("HIVE_MTP_BATCH", true) && model_.eng().mtp_on() && opt_.max_batch >= 2;
+  tree_spec_on_ = env_on_or("HIVE_GLIMMER_TREE_SPEC", true) && model_.eng().mtp_on();
+  tree_budget_ = std::clamp(env_int_or("HIVE_GLIMMER_TREE_BUDGET", 32), 2, hive::tree::kMaxTreeNodes);
+  ckpt_async_ = env_on_or("HIVE_GLIMMER_CKPT_ASYNC", true);
+  draft_limit_ = model_.eng().mtp_k();
+
+  rows_cap_ = std::max(128, opt_.max_batch * 16);
+  const int NC = opt_.sampler_cands;
+  inv_temp_.assign(rows_cap_, 1.f);
+  cand_val_.resize((size_t)rows_cap_ * NC);
+  cand_idx_.resize((size_t)rows_cap_ * NC);
+  rmax_.resize(rows_cap_);
+  rsum_.resize(rows_cap_);
+  next_.resize(rows_cap_);
+
+  c_it_.alloc((size_t)rows_cap_ * sizeof(float));
+  c_idx_.alloc((size_t)rows_cap_ * NC * sizeof(int32_t));
+  c_val_.alloc((size_t)rows_cap_ * NC * sizeof(float));
+  c_max_.alloc((size_t)rows_cap_ * sizeof(float));
+  c_sum_.alloc((size_t)rows_cap_ * sizeof(float));
+  c_next_.alloc((size_t)rows_cap_ * sizeof(int32_t));
+
+  for (int i = 0; i < 2; ++i) {
+    CUDA_CHECK(cudaHostAlloc(&pin_buf_[i], kPinChunk, cudaHostAllocDefault));
+    CUDA_CHECK(cudaEventCreateWithFlags(&pin_ev_[i], cudaEventDisableTiming));
+  }
+  if (ckpt_async_) {
+    CUDA_CHECK(cudaHostAlloc(&async_bounce_, kAsyncBounceBytes, cudaHostAllocDefault));
+    CUDA_CHECK(cudaEventCreateWithFlags(&async_ev_, cudaEventDisableTiming));
+    async_th_ = std::thread([this] {
+      for (;;) {
+        AsyncJob job;
+        {
+          std::unique_lock<std::mutex> lk(async_mu_);
+          async_cv_.wait(lk, [this] { return async_stop_ || async_busy_; });
+          if (async_stop_ && !async_busy_) break;
+          job = std::move(async_job_);
+        }
+        if (job.ev) cudaEventSynchronize(job.ev);
+        for (const auto& c : job.copies) memcpy(c.dst, async_bounce_ + c.off, c.n);
+        if (job.fence) job.fence->signal();
+        {
+          std::lock_guard<std::mutex> lk(async_mu_);
+          async_busy_ = false;
+        }
+        async_cv_.notify_all();
+      }
+    });
+  }
+
+  fprintf(stderr,
+          "[glimmer] runtime: family %s · DFlash-2 %s (k %d · tree %s B=%d) · ckpt_async %s · max batch %d · chunk %d · context %lld · weights %.0f MiB\n",
+          kFamily, model_.eng().mtp_on() ? "on" : "off", model_.eng().mtp_k(),
+          tree_spec_on_ ? "on" : "off", tree_budget_, ckpt_async_ ? "on" : "off",
+          opt_.max_batch, std::max(opt_.max_chunk, 64), (long long)opt_.max_ctx,
+          model_.eng().weight_bytes() / 1048576.0);
+}
+
+void Runtime::flush_async_ckpt() const {
+  if (!ckpt_async_) return;
+  std::unique_lock<std::mutex> lk(async_mu_);
+  async_cv_.wait(lk, [this] { return !async_busy_; });
+}
+
+Runtime::~Runtime() {
+  if (ckpt_async_) {
+    {
+      std::lock_guard<std::mutex> lk(async_mu_);
+      async_stop_ = true;
+    }
+    async_cv_.notify_all();
+    if (async_th_.joinable()) async_th_.join();
+    if (async_ev_) cudaEventDestroy(async_ev_);
+    if (async_bounce_) cudaFreeHost(async_bounce_);
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (pin_ev_[i]) cudaEventDestroy(pin_ev_[i]);
+    if (pin_buf_[i]) cudaFreeHost(pin_buf_[i]);
+  }
+}
+
+std::unique_ptr<Seq> Runtime::new_seq() const {
+  auto s = std::make_unique<Seq>();
+  model_.eng().init_seq(*s, opt_.max_ctx);
+  return s;
+}
+
+void Runtime::reset_seq(Seq& s) const {
+  model_.eng().reset_seq(s);
+  s.generation = Seq::next_uid();
+  s.engram_history.clear();
+  s.mtp_hidden_valid = false;
+}
+
+void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) const {
+  flush_async_ckpt();
+  if (base) base->wait_ready();
+  img.wait_ready();
+  std::vector<GlimmerSeq::Piece> plan;
+  std::vector<std::vector<uint8_t>> hold;
+  s.save_plan(plan, hold);
+
+  img.pos = s.pos;
+  img.generation = s.generation;
+  img.tokens = s.tokens;
+  img.engram_history = s.engram_history;
+  img.mtp_hidden_valid = s.mtp_hidden_valid;
+  img.bufs.resize(plan.size());
+
+  cudaStream_t st = model_.eng().stream();
+  const bool same_lineage = (base != nullptr && base != &img && base->generation == s.generation &&
+                             base->pos <= s.pos && base->tokens.size() <= s.tokens.size() &&
+                             std::equal(base->tokens.begin(), base->tokens.end(), s.tokens.begin()));
+  const size_t base_n_f = same_lineage ? (size_t)((base->pos + k::kPage - 1) / k::kPage) : 0;
+  auto alloc = [](size_t n) {
+    return std::shared_ptr<uint8_t>(new uint8_t[n], std::default_delete<uint8_t[]>());
+  };
+
+  // Pre-extend buffers and compute total GPU->host delta bytes to decide async bounce vs streaming double-buffer.
+  size_t gpu_delta_total = 0;
+  std::vector<size_t> keeps(plan.size(), 0);
+  for (size_t i = 0; i < plan.size(); ++i) {
+    const auto& p = plan[i];
+    const HostImageBuffer* bbuf = (same_lineage && p.append && i < base_n_f && i < base->bufs.size()) ? &base->bufs[i] : nullptr;
+    keeps[i] = img.bufs[i].extend(bbuf, p.n, alloc);
+    if (p.n > keeps[i] && p.dev) gpu_delta_total += (p.n - keeps[i]);
+  }
+
+  // Fast async off-thread path: when GPU delta fits in the 96 MiB pinned bounce buffer (99% of incremental saves),
+  // enqueue GPU->pinned DMA on main stream, record async_ev_, and finish pinned->host memcpy on background worker!
+  if (ckpt_async_ && gpu_delta_total > 0 && gpu_delta_total <= kAsyncBounceBytes) {
+    auto fence = std::make_shared<SeqImage::ReadyFence>();
+    fence->done = false;
+    img.fence = fence;
+    std::vector<AsyncCopy> copies;
+    size_t off = 0;
+    for (size_t i = 0; i < plan.size(); ++i) {
+      const auto& p = plan[i];
+      if (p.n <= keeps[i]) continue;
+      uint8_t* dst = img.bufs[i].segments.back().data.get();
+      const size_t delta = p.n - keeps[i];
+      if (p.dev) {
+        const uint8_t* dsrc = static_cast<const uint8_t*>(p.dev) + keeps[i];
+        CUDA_CHECK(cudaMemcpyAsync(async_bounce_ + off, dsrc, delta, cudaMemcpyDeviceToHost, st));
+        copies.push_back({dst, off, delta});
+        off += delta;
+      } else {
+        memcpy(dst, static_cast<const uint8_t*>(p.host) + keeps[i], delta);
+      }
+    }
+    CUDA_CHECK(cudaEventRecord(async_ev_, st));
+    {
+      std::lock_guard<std::mutex> lk(async_mu_);
+      async_job_ = {async_ev_, std::move(copies), fence};
+      async_busy_ = true;
+    }
+    async_cv_.notify_one();
+    return;
+  }
+
+  img.fence.reset();
+  // Double-buffered pinned D2H staging for huge (>96 MiB) cold snapshots: overlaps GPU->pinned PCIe5 DMA with memcpy.
+  struct PendingCopy {
+    uint8_t* dst = nullptr;
+    size_t off = 0;
+    size_t n = 0;
+  };
+  std::vector<PendingCopy> pend[2];
+  size_t used[2] = {0, 0};
+  int cur = 0;
+  auto flush_slot = [&](int sl) {
+    if (pend[sl].empty()) return;
+    CUDA_CHECK(cudaEventSynchronize(pin_ev_[sl]));
+    for (const auto& pc : pend[sl]) memcpy(pc.dst, pin_buf_[sl] + pc.off, pc.n);
+    pend[sl].clear();
+    used[sl] = 0;
+  };
+  auto commit_and_flip = [&]() {
+    if (pend[cur].empty()) return;
+    CUDA_CHECK(cudaEventRecord(pin_ev_[cur], st));
+    const int prev = cur ^ 1;
+    flush_slot(prev);
+    cur = prev;
+  };
+
+  for (size_t i = 0; i < plan.size(); ++i) {
+    const auto& p = plan[i];
+    const size_t keep = keeps[i];
+    if (p.n > keep) {
+      uint8_t* dst = img.bufs[i].segments.back().data.get();
+      const size_t delta = p.n - keep;
+      if (p.dev) {
+        const uint8_t* dsrc = static_cast<const uint8_t*>(p.dev) + keep;
+        size_t done = 0;
+        while (done < delta) {
+          const size_t c = std::min(delta - done, kPinChunk);
+          if (used[cur] + c > kPinChunk) commit_and_flip();
+          CUDA_CHECK(cudaMemcpyAsync(pin_buf_[cur] + used[cur], dsrc + done, c, cudaMemcpyDeviceToHost, st));
+          pend[cur].push_back({dst + done, used[cur], c});
+          used[cur] += c;
+          done += c;
+        }
+      } else {
+        memcpy(dst, static_cast<const uint8_t*>(p.host) + keep, delta);
+      }
+    }
+  }
+  if (!pend[cur].empty()) CUDA_CHECK(cudaEventRecord(pin_ev_[cur], st));
+  flush_slot(cur ^ 1);
+  flush_slot(cur);
+}
+
+void Runtime::load_image(Seq& s, const SeqImage& img) const {
+  img.wait_ready();
+  flush_async_ckpt();
+  cudaStream_t st = model_.eng().stream();
+  const int df2_pieces = model_.eng().mtp_on() ? (GlimmerDFlash2State::kLayers * 2) : 0;
+  const bool has_df2 = (df2_pieces > 0 && img.bufs.size() > (size_t)df2_pieces &&
+                        img.bufs[img.bufs.size() - 1 - df2_pieces].size() == 24);
+  const int meta_idx = (int)img.bufs.size() - 1 - (has_df2 ? df2_pieces : 0);
+  HIVE_CHECK(meta_idx >= 0 && img.bufs[meta_idx].size() == 24, "glimmer: corrupt session image metadata");
+
+  int64_t meta[3] = {};
+  {
+    uint8_t* m = reinterpret_cast<uint8_t*>(meta);
+    size_t off = 0;
+    for (const auto& seg : img.bufs[meta_idx].segments) {
+      memcpy(m + off, seg.data.get(), seg.n);
+      off += seg.n;
+    }
+  }
+  const int64_t pos = meta[0], swa_lo = meta[1], df2_len = meta[2];
+
+  // Fast path: when restoring an ancestor checkpoint of the same live sequence, all full-attention KV pages
+  // [0..n_f-1] are already intact on GPU -> skip H2D of gigabytes of global KV and reload only sliding + DFlash-2.
+  const bool same_lineage_inplace =
+      env_on_or("HIVE_GLIMMER_LOAD_INPLACE", true) &&
+      s.generation == img.generation && s.pos >= pos &&
+      img.tokens.size() == (size_t)pos && s.tokens.size() >= img.tokens.size() &&
+      std::equal(img.tokens.begin(), img.tokens.end(), s.tokens.begin());
+
+  // Double-buffered pinned H2D staging directly from HostImageBuffer segments (zero full-image CPU copy).
+  int slot = 0;
+  size_t used = 0;
+  bool armed[2] = {false, false};
+  auto copy_piece = [&](int pi, void* dev_dst) {
+    const auto& buf = img.bufs[pi];
+    uint8_t* dst = static_cast<uint8_t*>(dev_dst);
+    size_t dst_off = 0;
+    for (const auto& seg : buf.segments) {
+      size_t seg_off = 0;
+      while (seg_off < seg.n) {
+        const size_t c = std::min(seg.n - seg_off, kPinChunk);
+        if (used + c > kPinChunk) {
+          CUDA_CHECK(cudaEventRecord(pin_ev_[slot], st));
+          armed[slot] = true;
+          slot ^= 1;
+          used = 0;
+          if (armed[slot]) {
+            CUDA_CHECK(cudaEventSynchronize(pin_ev_[slot]));
+            armed[slot] = false;
+          }
+        }
+        memcpy(pin_buf_[slot] + used, seg.data.get() + seg_off, c);
+        CUDA_CHECK(cudaMemcpyAsync(dst + dst_off, pin_buf_[slot] + used, c, cudaMemcpyHostToDevice, st));
+        used += c;
+        dst_off += c;
+        seg_off += c;
+      }
+    }
+  };
+
+  model_.eng().load_image_pieces(s, pos, swa_lo, df2_len, has_df2, same_lineage_inplace, copy_piece);
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  s.generation = img.generation;
+  s.tokens = img.tokens;
+  s.engram_history = img.engram_history;
+  s.mtp_hidden_valid = img.mtp_hidden_valid;
+}
+
+void Runtime::apply_penalties_dev(int) {
+  if (row_pen_.empty()) return;
+  const int V = model_.eng().cfg().vocab;
+  cudaStream_t st = model_.eng().stream();
+  if (!row_pen_.base_ids.empty()) {
+    const size_t ib = row_pen_.base_ids.size() * sizeof(int32_t);
+    const size_t db = row_pen_.base_deltas.size() * sizeof(float);
+    if (pen_ids_d_.n < ib) pen_ids_d_.alloc(ib);
+    if (pen_p_d_.n < db) pen_p_d_.alloc(db);
+    CUDA_CHECK(cudaMemcpyAsync(pen_ids_d_.p, row_pen_.base_ids.data(), ib, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(pen_p_d_.p, row_pen_.base_deltas.data(), db, cudaMemcpyHostToDevice, st));
+    for (const auto& sq : row_pen_.seqs) {
+      k::apply_seq_penalties_f32(model_.eng().logits_dev_mut(), V, sq.row_begin, sq.row_end,
+                                 pen_ids_d_.as<int32_t>() + sq.off, pen_p_d_.as<float>() + sq.off, sq.count, st);
+    }
+  }
+  if (!row_pen_.extra_rows.empty()) {
+    const int n = (int)row_pen_.extra_rows.size();
+    const size_t ib = (size_t)n * sizeof(int32_t);
+    const size_t db = (size_t)n * sizeof(float);
+    if (pen_offs_d_.n < ib) pen_offs_d_.alloc(ib);
+    if (pen_cnts_d_.n < ib) pen_cnts_d_.alloc(ib);
+    if (pen_f_d_.n < db) pen_f_d_.alloc(db);
+    CUDA_CHECK(cudaMemcpyAsync(pen_offs_d_.p, row_pen_.extra_rows.data(), ib, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(pen_cnts_d_.p, row_pen_.extra_toks.data(), ib, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(pen_f_d_.p, row_pen_.extra_deltas.data(), db, cudaMemcpyHostToDevice, st));
+    k::apply_extra_penalties_f32(model_.eng().logits_dev_mut(), V,
+                                 pen_offs_d_.as<int32_t>(), pen_cnts_d_.as<int32_t>(),
+                                 pen_f_d_.as<float>(), n, st);
+  }
+  row_pen_.clear();
+}
+
+void Runtime::cands(int M, bool argmax_only) {
+  const int V = model_.eng().cfg().vocab;
+  const int NC = argmax_only ? 0 : opt_.sampler_cands;
+  cudaStream_t st = model_.eng().stream();
+  const float* dl = model_.eng().logits_dev();
+
+  hive::k::argmax_rows(dl, M, V, c_next_.as<int32_t>(), st);
+  if (!argmax_only) {
+    CUDA_CHECK(cudaMemcpyAsync(c_it_.p, inv_temp_.data(), (size_t)M * sizeof(float), cudaMemcpyHostToDevice, st));
+    hive::k::row_max_sumexp(dl, M, V, c_it_.as<float>(), c_max_.as<float>(), c_sum_.as<float>(), st);
+    if (NC > 0) {
+      hive::k::topk_select_rows(dl, M, V, NC, V, c_idx_.as<int32_t>(), NC, st);
+      hive::k::gather_vals(dl, c_idx_.as<int32_t>(), M, NC, V, c_val_.as<float>(), st);
+      CUDA_CHECK(cudaMemcpyAsync(cand_idx_.data(), c_idx_.p, (size_t)M * NC * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaMemcpyAsync(cand_val_.data(), c_val_.p, (size_t)M * NC * sizeof(float), cudaMemcpyDeviceToHost, st));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(rmax_.data(), c_max_.p, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(rsum_.data(), c_sum_.p, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost, st));
+  }
+  CUDA_CHECK(cudaMemcpyAsync(next_.data(), c_next_.p, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+}
+
+int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images,
+                         std::vector<float>* logits_out, ForwardStats* stats, bool) {
+  const double t0 = hive::mono_ms();
+  const int V = model_.eng().cfg().vocab;
+  std::vector<GlimmerImage> g_imgs;
+  if (images && !images->empty()) {
+    g_imgs.reserve(images->size());
+    for (const auto& im : *images) {
+      g_imgs.push_back({im.start, im.n_vit_h, im.n_vit_w, im.patches_dev});
+    }
+  }
+  model_.eng().set_host_logits(false);
+  model_.eng().prefill(seq, ids, M, nullptr, g_imgs.empty() ? nullptr : &g_imgs);
+  seq.tokens.insert(seq.tokens.end(), ids, ids + M);
+  seq.mtp_hidden_valid = model_.eng().mtp_on();
+  apply_penalties_dev(1);
+  if (logits_out) {
+    logits_out->resize(V);
+    CUDA_CHECK(cudaMemcpyAsync(logits_out->data(), model_.eng().logits_dev(), (size_t)V * sizeof(float),
+                               cudaMemcpyDeviceToHost, model_.eng().stream()));
+  }
+  cands(1, false);
+  if (stats) {
+    stats->row_hit.assign(1, 0);
+    stats->row_cpu.assign(1, 0);
+    stats->row_dma.assign(1, 0);
+    stats->ms_total += hive::mono_ms() - t0;
+  }
+  return next_[0];
+}
+
+void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::vector<int32_t>& next,
+                            std::vector<std::vector<float>>* logits_out, ForwardStats* stats) {
+  const double t0 = hive::mono_ms();
+  const int M = (int)seqs.size();
+  const int V = model_.eng().cfg().vocab;
+  std::vector<GlimmerSeq*> raw(M);
+  for (int i = 0; i < M; ++i) raw[i] = seqs[i];
+  model_.eng().set_host_logits(false);
+  model_.eng().decode(raw.data(), ids, M, nullptr);
+  const bool mtp = model_.eng().mtp_on();
+  for (int i = 0; i < M; ++i) {
+    seqs[i]->tokens.push_back(ids[i]);
+    seqs[i]->mtp_hidden_valid = mtp;
+  }
+  apply_penalties_dev(M);
+  if (logits_out) {
+    logits_out->resize(M);
+    cudaStream_t st = model_.eng().stream();
+    for (int i = 0; i < M; ++i) {
+      (*logits_out)[i].resize(V);
+      CUDA_CHECK(cudaMemcpyAsync((*logits_out)[i].data(), model_.eng().logits_dev() + (size_t)i * V,
+                                 (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, st));
+    }
+  }
+  cands(M, false);
+  next.assign(next_.begin(), next_.begin() + M);
+  if (stats) {
+    stats->row_hit.assign(M, 0);
+    stats->row_cpu.assign(M, 0);
+    stats->row_dma.assign(M, 0);
+    stats->ms_total += hive::mono_ms() - t0;
+  }
+}
+
+void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf,
+                        ForwardStats* stats, const DraftSampling* sd, std::vector<hive::spec::Dist>* qd) {
+  const double t0 = hive::mono_ms();
+  Df2SampleSpec sp;
+  if (sd) {
+    sp.temperature = sd->temperature;
+    sp.top_p = sd->top_p;
+    sp.top_k = sd->top_k;
+    sp.min_p = sd->min_p;
+    sp.rng = sd->rng;
+  }
+  model_.eng().mtp_draft(seq, tok, mtp_block(), drafts, conf, sd ? &sp : nullptr, qd);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+}
+
+void Runtime::mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
+                              std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf,
+                              ForwardStats* stats) {
+  const double t0 = hive::mono_ms();
+  const int S = (int)seqs.size();
+  std::vector<GlimmerSeq*> raw(S);
+  for (int i = 0; i < S; ++i) raw[i] = seqs[i];
+  model_.eng().mtp_draft_batch(raw.data(), toks.data(), S, mtp_block(), drafts, conf, nullptr, nullptr);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+}
+
+void Runtime::mtp_draft_batch_sampled(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
+                                      const std::vector<DraftSampling>& sd,
+                                      std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf,
+                                      std::vector<std::vector<hive::spec::Dist>>& qd, ForwardStats* stats) {
+  const double t0 = hive::mono_ms();
+  const int S = (int)seqs.size();
+  std::vector<GlimmerSeq*> raw(S);
+  std::vector<Df2SampleSpec> sp(S);
+  for (int i = 0; i < S; ++i) {
+    raw[i] = seqs[i];
+    if (i < (int)sd.size()) {
+      sp[i] = {sd[i].temperature, sd[i].top_p, sd[i].top_k, sd[i].min_p, sd[i].rng};
+    }
+  }
+  model_.eng().mtp_draft_batch(raw.data(), toks.data(), S, mtp_block(), drafts, conf, &sp, &qd);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+}
+
+float* Runtime::verify_row(int row) {
+  const int V = model_.eng().cfg().vocab;
+  float* dst = model_.eng().logits_host_buf() + (size_t)row * V;
+  CUDA_CHECK(cudaMemcpyAsync(dst, model_.eng().logits_dev() + (size_t)row * V,
+                             (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, model_.eng().stream()));
+  CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
+  return dst;
+}
+
+void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows, ForwardStats* stats) {
+  std::vector<VerifyPart> parts{{&seq, ids, M}};
+  forward_verify_batch(parts, logits_rows, stats);
+}
+
+std::span<float> Runtime::forward_verify_view(Seq& seq, const int32_t* ids, int M, ForwardStats* stats) {
+  std::vector<VerifyPart> parts{{&seq, ids, M}};
+  return forward_verify_batch_view(parts, stats);
+}
+
+void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<float>& logits_rows, ForwardStats* stats) {
+  auto sp = forward_verify_batch_view(parts, stats);
+  if (!sp.empty()) {
+    logits_rows.assign(sp.begin(), sp.end());
+  } else {
+    logits_rows.clear();
+  }
+}
+
+std::span<float> Runtime::forward_verify_batch_view(std::vector<VerifyPart>& parts, ForwardStats* stats) {
+  const double t0 = hive::mono_ms();
+  const int S = (int)parts.size();
+  const int V = model_.eng().cfg().vocab;
+  std::vector<GlimmerSeq*> raw(S);
+  std::vector<int> M_arr(S);
+  int tot = 0;
+  for (int i = 0; i < S; ++i) {
+    raw[i] = parts[i].seq;
+    M_arr[i] = parts[i].M;
+    tot += parts[i].M;
+  }
+  std::vector<int32_t> flat_ids;
+  flat_ids.reserve(tot);
+  for (int i = 0; i < S; ++i) flat_ids.insert(flat_ids.end(), parts[i].ids, parts[i].ids + parts[i].M);
+
+  model_.eng().set_host_logits(false);
+  model_.eng().verify_batch(raw.data(), M_arr.data(), S, flat_ids.data(), nullptr);
+  const bool mtp = model_.eng().mtp_on();
+  for (int i = 0; i < S; ++i) {
+    parts[i].seq->tokens.insert(parts[i].seq->tokens.end(), parts[i].ids, parts[i].ids + parts[i].M);
+    parts[i].seq->mtp_hidden_valid = mtp;
+  }
+  apply_penalties_dev(tot);
+  cands(tot, !verify_full_cands_);
+
+  std::span<float> out;
+  if (verify_logits_) {
+    float* h = model_.eng().logits_host_buf();
+    CUDA_CHECK(cudaMemcpyAsync(h, model_.eng().logits_dev(), (size_t)tot * V * sizeof(float),
+                               cudaMemcpyDeviceToHost, model_.eng().stream()));
+    CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
+    out = std::span<float>(h, (size_t)tot * V);
+  }
+  if (stats) {
+    stats->row_hit.assign(tot, 0);
+    stats->row_cpu.assign(tot, 0);
+    stats->row_dma.assign(tot, 0);
+    stats->ms_total += hive::mono_ms() - t0;
+  }
+  return out;
+}
+
+void Runtime::rollback(Seq&, int n_keep) {
+  const int k[1] = {n_keep};
+  model_.eng().rollback_batch(k, 1);
+}
+
+void Runtime::rollback_batch(const std::vector<int>& n_keep) {
+  model_.eng().rollback_batch(n_keep.data(), (int)n_keep.size());
+}
+
+bool Runtime::mtp_draft_tree(Seq& seq, int32_t tok, const std::vector<int32_t>* sfx, int budget, int max_depth,
+                             float temp, std::mt19937_64* rng, hive::tree::DraftTree& tree, ForwardStats* stats) {
+  const double t0 = hive::mono_ms();
+  const int k = std::min(max_depth, mtp_block());
+  const bool ok = model_.eng().mtp_draft_tree(seq, tok, k, budget, temp, rng, sfx, tree);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+  return ok;
+}
+
+void Runtime::forward_verify_tree(Seq& seq, const hive::tree::DraftTree& tree,
+                                  std::vector<float>& logits_rows, ForwardStats* stats) {
+  const double t0 = hive::mono_ms();
+  const int B = tree.size();
+  const int V = model_.eng().cfg().vocab;
+  model_.eng().set_host_logits(false);
+  model_.eng().verify_tree(seq, tree, nullptr);
+  seq.mtp_hidden_valid = model_.eng().mtp_on();
+  apply_penalties_dev(B);
+  cands(B, !verify_full_cands_);
+  if (verify_logits_) {
+    logits_rows.resize((size_t)B * V);
+    CUDA_CHECK(cudaMemcpyAsync(logits_rows.data(), model_.eng().logits_dev(), (size_t)B * V * sizeof(float),
+                               cudaMemcpyDeviceToHost, model_.eng().stream()));
+    CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
+  } else {
+    logits_rows.clear();
+  }
+  if (stats) {
+    stats->row_hit.assign(B, 0);
+    stats->row_cpu.assign(B, 0);
+    stats->row_dma.assign(B, 0);
+    stats->ms_total += hive::mono_ms() - t0;
+  }
+}
+
+void Runtime::commit_tree(Seq& seq, const hive::tree::DraftTree& tree, const std::vector<int16_t>& acc_nodes) {
+  model_.eng().commit_tree(seq, tree, acc_nodes);
+  for (int16_t ni : acc_nodes) seq.tokens.push_back(tree.tok[ni]);
+}
+
+}  // namespace hive::glimmer::fam

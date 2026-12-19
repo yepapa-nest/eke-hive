@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 The Eke Hive Authors
+// Standalone numerical & throughput sanity test for GlimmerEngine (prefill, decode, DFlash-2 draft/verify).
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "hive/cublas_ops.h"
+#include "hive/devbuf.h"
+#include "hive/glimmer/glimmer_engine.h"
+#include "hive/glimmer/glimmer_kernels.h"
+#include "hive/q27/q27_lowp.h"
+
+static int run_kernel_unit() {
+  cudaStream_t st;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  hive::Blas blas(st);
+  const int N = 4096, K = 6656, M = 16;
+  std::vector<uint8_t> hw((size_t)N * (K / 2)), hs((size_t)N * (K / 16));
+  std::vector<__nv_bfloat16> hx((size_t)M * K);
+  for (size_t i = 0; i < hw.size(); ++i) hw[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+  for (size_t i = 0; i < hs.size(); ++i) hs[i] = (uint8_t)(0x38 + (i % 16));  // ~1.0..2.0 in E4M3
+  for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2bfloat16_rn(((int)(i % 19) - 9) * 0.05f);
+  hive::DevBuf dw(hw.size()), ds(hs.size()), dx(hx.size() * 2), ddeq((size_t)N * K * 2);
+  hive::DevBuf y_ref((size_t)M * N * 2), y_mma((size_t)M * N * 2), y_g1((size_t)N * 2), y_f16((size_t)M * N * 2);
+  hive::DevBuf dxf16((size_t)M * K * 2);
+  CUDA_CHECK(cudaMemcpy(dw.p, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(ds.p, hs.data(), hs.size(), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+
+  hive::glimmer::k::Nvfp4Mat mat{dw.as<uint8_t>(), ds.as<uint8_t>(), nullptr, N, K, 0.01f, 0.f, 1};
+  hive::glimmer::k::nvfp4_w4a16_dequant(mat, ddeq.as<__nv_bfloat16>(), st);
+  blas.gemm_bf16(dx.as<__nv_bfloat16>(), ddeq.as<__nv_bfloat16>(), y_ref.as<__nv_bfloat16>(), M, N, K);
+  hive::glimmer::k::nvfp4_w4a16_gemv(mat, dx.as<__nv_bfloat16>(), K, M, y_mma.as<__nv_bfloat16>(), nullptr, N, st);
+  hive::glimmer::k::nvfp4_w4a16_gemv(mat, dx.as<__nv_bfloat16>(), K, M, y_f16.as<__nv_bfloat16>(), nullptr, N, st, 1.f, 0.f, dxf16.p);
+  hive::glimmer::k::nvfp4_w4a16_gemv(mat, dx.as<__nv_bfloat16>(), K, 1, y_g1.as<__nv_bfloat16>(), nullptr, N, st, 1.f, 0.f, dxf16.p);
+  CUDA_CHECK(cudaStreamSynchronize(st));
+
+  std::vector<__nv_bfloat16> href((size_t)M * N), hmma((size_t)M * N), hf16((size_t)M * N), hg1(N);
+  CUDA_CHECK(cudaMemcpy(href.data(), y_ref.p, href.size() * 2, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(hmma.data(), y_mma.p, hmma.size() * 2, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(hf16.data(), y_f16.p, hf16.size() * 2, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(hg1.data(), y_g1.p, hg1.size() * 2, cudaMemcpyDeviceToHost));
+
+  float diff_g1 = 0.f, diff_mma = 0.f, diff_f16 = 0.f, max_ref = 0.f;
+  for (int n = 0; n < N; ++n) {
+    float r = __bfloat162float(href[n]);
+    max_ref = std::max(max_ref, fabsf(r));
+    diff_g1 = std::max(diff_g1, fabsf(r - __bfloat162float(hg1[n])));
+  }
+  for (size_t i = 0; i < href.size(); ++i) {
+    diff_mma = std::max(diff_mma, fabsf(__bfloat162float(href[i]) - __bfloat162float(hmma[i])));
+    diff_f16 = std::max(diff_f16, fabsf(__bfloat162float(href[i]) - __bfloat162float(hf16[i])));
+  }
+  printf("UNIT max_ref=%.4f diff(ref,f16_m1)=%.5f diff(ref,bf16_m16)=%.5f diff(ref,f16_m16)=%.5f\n",
+         max_ref, diff_g1, diff_mma, diff_f16);
+
+  // Verify W4A4 custom kernel vs q27::lowp::nvfp4_gemm_rows exact parity
+  {
+    hive::DevBuf dxq_u((size_t)M * (K / 2)), dxs_u((size_t)M * (K / 16));
+    hive::DevBuf y_q27((size_t)M * N * 2), y_gl4((size_t)M * N * 2);
+    hive::q27::lowp::quant_nvfp4_rm(dx.as<__nv_bfloat16>(), K, M, K, 10.f, dxq_u.as<uint8_t>(), dxs_u.as<uint8_t>(), st);
+    hive::q27::lowp::nvfp4_gemm_rows(dxq_u.as<uint8_t>(), dxs_u.as<uint8_t>(), M, dw.as<uint8_t>(), ds.as<uint8_t>(), N, K, 0.01f, y_q27.as<__nv_bfloat16>(), nullptr, N, st);
+    hive::glimmer::k::nvfp4_w4a4_mma16(dxq_u.as<uint8_t>(), dxs_u.as<uint8_t>(), M, dw.as<uint8_t>(), ds.as<uint8_t>(), N, K, 0.01f, y_gl4.as<__nv_bfloat16>(), nullptr, N, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    std::vector<__nv_bfloat16> hq27((size_t)M * N), hgl4((size_t)M * N);
+    CUDA_CHECK(cudaMemcpy(hq27.data(), y_q27.p, hq27.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hgl4.data(), y_gl4.p, hgl4.size() * 2, cudaMemcpyDeviceToHost));
+    float d4 = 0.f;
+    for (size_t i = 0; i < hq27.size(); ++i) d4 = std::max(d4, fabsf(__bfloat162float(hq27[i]) - __bfloat162float(hgl4[i])));
+    printf("UNIT w4a4 parity: max_diff(q27, gl_w4a4_mma16)=%.6f\n", d4);
+  }
+
+  // Microbenchmark realistic shapes
+  auto bench = [&](const char* name, size_t bytes, auto fn) {
+    for (int i = 0; i < 5; ++i) fn();
+    cudaEvent_t a, b;
+    CUDA_CHECK(cudaEventCreate(&a)); CUDA_CHECK(cudaEventCreate(&b));
+    CUDA_CHECK(cudaEventRecord(a, st));
+    const int iters = 30;
+    for (int i = 0; i < iters; ++i) fn();
+    CUDA_CHECK(cudaEventRecord(b, st));
+    CUDA_CHECK(cudaEventSynchronize(b));
+    float ms = 0.f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+    ms /= iters;
+    printf("  BENCH %-30s: %.3f ms (%.1f GB/s)\n", name, ms, (bytes / 1e9) / (ms / 1e3));
+    cudaEventDestroy(a); cudaEventDestroy(b);
+  };
+
+  // Large matrix N=202048, K=6656 (lm_head) & N=39936, K=6656 (merged MLP gate+up)
+  const int NL = 202048, NGU = 39936;
+  hive::DevBuf dlw((size_t)NL * (K / 2)), dls((size_t)NL * (K / 16)), dly((size_t)M * NL * 4);
+  hive::DevBuf dlswz(hive::q27::lowp::swz_bytes(NGU, K));
+  hive::DevBuf dxq((size_t)M * (K / 2)), dxs((size_t)M * (K / 16)), dxswz(hive::q27::lowp::swz_bytes(M, K)), dmy((size_t)M * NGU * 2);
+  hive::q27::lowp::Lt lt(st);
+  hive::glimmer::k::Nvfp4Mat lm{dlw.as<uint8_t>(), dls.as<uint8_t>(), nullptr, NL, K, 0.01f, 0.f, 1};
+  bench("lm_head BF16-TC M=16", (size_t)NL * K * 9 / 16, [&]() {
+    hive::glimmer::k::nvfp4_w4a16_gemv(lm, dx.as<__nv_bfloat16>(), K, 16, nullptr, dly.as<float>(), NL, st, 0.196f, 20.f, nullptr);
+  });
+  bench("lm_head FP16-TC M=16", (size_t)NL * K * 9 / 16, [&]() {
+    hive::glimmer::k::nvfp4_w4a16_gemv(lm, dx.as<__nv_bfloat16>(), K, 16, nullptr, dly.as<float>(), NL, st, 0.196f, 20.f, dxf16.p);
+  });
+  bench("lm_head FP16-TC M=1", (size_t)NL * K * 9 / 16, [&]() {
+    hive::glimmer::k::nvfp4_w4a16_gemv(lm, dx.as<__nv_bfloat16>(), K, 1, nullptr, dly.as<float>(), NL, st, 0.196f, 20.f, dxf16.p);
+  });
+  bench("w4a4 q27 HBM(202048) M=16", (size_t)NL * K * 9 / 16, [&]() {
+    hive::q27::lowp::nvfp4_gemm_rows(dxq.as<uint8_t>(), dxs.as<uint8_t>(), 16, dlw.as<uint8_t>(), dls.as<uint8_t>(), NL, K, 0.01f, nullptr, dly.as<float>(), NL, st);
+  });
+  bench("w4a4 gl128 HBM(202048) M=16", (size_t)NL * K * 9 / 16, [&]() {
+    hive::glimmer::k::nvfp4_w4a4_mma16(dxq.as<uint8_t>(), dxs.as<uint8_t>(), 16, dlw.as<uint8_t>(), dls.as<uint8_t>(), NL, K, 0.01f, nullptr, dly.as<float>(), NL, st);
+  });
+  bench("mlp_gu(39936) q27 M=16", (size_t)NGU * K * 9 / 16, [&]() {
+    hive::q27::lowp::nvfp4_gemm_rows(dxq.as<uint8_t>(), dxs.as<uint8_t>(), 16, dlw.as<uint8_t>(), dls.as<uint8_t>(), NGU, K, 0.01f, dmy.as<__nv_bfloat16>(), nullptr, NGU, st);
+  });
+  bench("mlp_gu(39936) gl128 M=16", (size_t)NGU * K * 9 / 16, [&]() {
+    hive::glimmer::k::nvfp4_w4a4_mma16(dxq.as<uint8_t>(), dxs.as<uint8_t>(), 16, dlw.as<uint8_t>(), dls.as<uint8_t>(), NGU, K, 0.01f, dmy.as<__nv_bfloat16>(), nullptr, NGU, st);
+  });
+  bench("mlp_gu(39936) cuBLASLt M=16", (size_t)NGU * K * 9 / 16, [&]() {
+    lt.nvfp4_bf16(dxq.as<uint8_t>(), dxswz.as<uint8_t>(), dlw.as<uint8_t>(), dlswz.as<uint8_t>(), 16, NGU, K, 0.01f, dmy.as<__nv_bfloat16>(), NGU);
+  });
+
+  // Verify attn_verify_tc_splitk_k vs attn_decode_gqa16_splitk_k parity + 100K verify latency
+  {
+    using namespace hive::glimmer::k;
+    const KvLayout lay{1, 2, 128};
+    const int n_tok = 4096;  // test 4K parity first
+    const int n_pg = (n_tok + kPage - 1) / kPage;
+    std::vector<hive::DevBuf> pgs(n_pg);
+    std::vector<const bf16*> h_ptrs(n_pg);
+    std::vector<bf16> kv_h(lay.page_bytes() / 2);
+    for (int p = 0; p < n_pg; ++p) {
+      for (size_t i = 0; i < kv_h.size(); ++i) kv_h[i] = __float2bfloat16_rn(((int)((p * 131 + i * 17) % 23) - 11) * 0.08f);
+      pgs[p].alloc(lay.page_bytes());
+      CUDA_CHECK(cudaMemcpy(pgs[p].p, kv_h.data(), lay.page_bytes(), cudaMemcpyHostToDevice));
+      h_ptrs[p] = pgs[p].as<bf16>();
+    }
+    hive::DevBuf tab_d(n_pg * sizeof(bf16*));
+    CUDA_CHECK(cudaMemcpy(tab_d.p, h_ptrs.data(), n_pg * sizeof(bf16*), cudaMemcpyHostToDevice));
+    const int QN = 16;
+    std::vector<bf16> q_h(QN * 32 * 128);
+    for (size_t i = 0; i < q_h.size(); ++i) q_h[i] = __float2bfloat16_rn(((int)((i * 29 + 7) % 19) - 9) * 0.08f);
+    hive::DevBuf q_d(q_h.size() * 2), o_tc(q_h.size() * 2), o_ref(q_h.size() * 2);
+    hive::DevBuf sp_d(attn_split_bytes(QN, 32, 128, 32));
+    CUDA_CHECK(cudaMemcpy(q_d.p, q_h.data(), q_h.size() * 2, cudaMemcpyHostToDevice));
+    AttnSeq sq_all{tab_d.as<const bf16*>(), 0, QN, n_tok - QN};
+    hive::DevBuf sq_d(sizeof(AttnSeq));
+    CUDA_CHECK(cudaMemcpy(sq_d.p, &sq_all, sizeof(AttnSeq), cudaMemcpyHostToDevice));
+    const float sc = 3.87f / sqrtf(128.f);
+
+    // Reference: 16 separate M=1 calls using attn_decode_gqa16_splitk_k (each writing its own row qi!)
+    for (int qi = 0; qi < QN; ++qi) {
+      AttnSeq sq1{tab_d.as<const bf16*>(), 0, 1, n_tok - QN + qi};
+      CUDA_CHECK(cudaMemcpy(sq_d.p, &sq1, sizeof(AttnSeq), cudaMemcpyHostToDevice));
+      attn_paged_bf16(q_d.as<bf16>() + (size_t)qi * 32 * 128, o_ref.as<bf16>() + (size_t)qi * 32 * 128,
+                      1, 32, lay, 0, sq_d.as<AttnSeq>(), 1, 1, n_tok, sc, 0, sp_d.as<float>(), st, 4);
+    }
+    CUDA_CHECK(cudaMemcpy(sq_d.p, &sq_all, sizeof(AttnSeq), cudaMemcpyHostToDevice));
+    for (int nsp : {1, 4, 16}) {
+      attn_paged_bf16(q_d.as<bf16>(), o_tc.as<bf16>(), QN, 32, lay, 0, sq_d.as<AttnSeq>(), 1, QN, n_tok, sc, 0, sp_d.as<float>(), st, nsp);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      std::vector<bf16> h_ref(q_h.size()), h_tc(q_h.size());
+      CUDA_CHECK(cudaMemcpy(h_ref.data(), o_ref.p, q_h.size() * 2, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(h_tc.data(), o_tc.p, q_h.size() * 2, cudaMemcpyDeviceToHost));
+      float mx = 0.f;
+      int bad_q = -1;
+      for (size_t i = 0; i < h_ref.size(); ++i) {
+        float d = fabsf(__bfloat162float(h_ref[i]) - __bfloat162float(h_tc[i]));
+        if (d > mx) { mx = d; bad_q = (int)(i / (32 * 128)); }
+      }
+      printf("UNIT attn_verify_tc(4K, nsp=%2d): max_diff=%.5f (at q=%d)\n", nsp, mx, bad_q);
+    }
+
+    // 100K latency test (reuse pages modulo n_pg)
+    const int K100 = 100000;
+    const int n_pg100 = (K100 + kPage - 1) / kPage;
+    std::vector<const bf16*> h_p100(n_pg100);
+    for (int p = 0; p < n_pg100; ++p) h_p100[p] = h_ptrs[p % n_pg];
+    hive::DevBuf tab100(n_pg100 * sizeof(bf16*));
+    CUDA_CHECK(cudaMemcpy(tab100.p, h_p100.data(), n_pg100 * sizeof(bf16*), cudaMemcpyHostToDevice));
+    AttnSeq sq100{tab100.as<const bf16*>(), 0, QN, K100 - QN};
+    CUDA_CHECK(cudaMemcpy(sq_d.p, &sq100, sizeof(AttnSeq), cudaMemcpyHostToDevice));
+    bench("attn_verify_tc 100K 1L (nsp=32)", (size_t)K100 * 2 * 2 * 128 * 2, [&]() {
+      attn_paged_bf16(q_d.as<bf16>(), o_tc.as<bf16>(), QN, 32, lay, 0, sq_d.as<AttnSeq>(), 1, QN, K100, sc, 0, sp_d.as<float>(), st, 32);
+    });
+  }
+  cudaStreamDestroy(st);
+  return 0;
+}
+
+static double sec_since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+int main(int argc, char** argv) {
+  if (argc > 1 && std::strcmp(argv[1], "--unit") == 0) return run_kernel_unit();
+  if (argc <= 1) {
+    fprintf(stderr, "usage: glimmer_check --unit | <ckpt_dir> [assistant_dir] [n_gen]\n");
+    return 2;
+  }
+  std::string ckpt = argv[1];
+  std::string asst = argc > 2 ? argv[2] : "";
+  int n_gen = argc > 3 ? std::atoi(argv[3]) : 32;
+
+  auto t0 = std::chrono::steady_clock::now();
+  hive::glimmer::GlimmerEngine eng(ckpt, asst, 8192, 4, 1024);
+  printf("loaded in %.2fs (weights %.1f MiB, dflash2=%s k=%d)\n",
+         sec_since(t0), eng.weight_bytes() / 1048576.0,
+         eng.mtp_on() ? "on" : "off", eng.mtp_k());
+
+  hive::glimmer::GlimmerSeq seq;
+  eng.init_seq(seq, 8192);
+  const int V = eng.cfg().vocab;
+  std::vector<float> logits(V);
+
+  // BOS + <|start|>user<|message|>2+2=?<|eot|><|start|>assistant
+  // Simple smoke token IDs (real prompt test passes exact tokenizer IDs via env or args)
+  std::vector<int32_t> prompt = {200000, 200022, 882, 200023, 17, 10, 17, 28, 30, 200008, 200022, 78191};
+  if (const char* pids = getenv("GLIMMER_CHECK_IDS"); pids && *pids) {
+    prompt.clear();
+    const char* p = pids;
+    while (*p) {
+      char* end = nullptr;
+      long v = std::strtol(p, &end, 10);
+      if (end == p) break;
+      prompt.push_back((int32_t)v);
+      p = end;
+      while (*p == ',' || *p == ' ') ++p;
+    }
+  }
+
+  auto tp0 = std::chrono::steady_clock::now();
+  eng.set_host_logits(true);
+  eng.prefill(seq, prompt.data(), (int)prompt.size(), logits.data());
+  double pf_ms = sec_since(tp0) * 1000.0;
+
+  // Warm 2nd prefill timing (same shape, after cuBLASLt algo cache warm-up)
+  eng.reset_seq(seq);
+  auto tp1 = std::chrono::steady_clock::now();
+  eng.prefill(seq, prompt.data(), (int)prompt.size(), logits.data());
+  double pf_warm_ms = sec_since(tp1) * 1000.0;
+
+  auto top5 = [&](const float* lg, const char* tag) {
+    std::vector<std::pair<float, int>> top;
+    top.reserve(V);
+    for (int i = 0; i < V; ++i) top.push_back({lg[i], i});
+    std::partial_sort(top.begin(), top.begin() + 5, top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    printf("%s top5:", tag);
+    for (int i = 0; i < 5; ++i) printf(" %d(%.4f)", top[i].second, top[i].first);
+    printf("\n");
+    return top[0].second;
+  };
+
+  int32_t tok = top5(logits.data(), "prefill");
+  printf("prefill %zu tok: cold=%.2f ms, warm=%.2f ms (%.0f tok/s)\n",
+         prompt.size(), pf_ms, pf_warm_ms, (double)prompt.size() * 1000.0 / pf_warm_ms);
+
+  // Baseline greedy decode
+  std::vector<int32_t> base_out = {tok};
+  auto td0 = std::chrono::steady_clock::now();
+  hive::glimmer::GlimmerSeq* sp[1] = {&seq};
+  for (int i = 1; i < n_gen; ++i) {
+    eng.decode(sp, &tok, 1, logits.data());
+    int best = 0;
+    for (int j = 1; j < V; ++j) if (logits[j] > logits[best]) best = j;
+    tok = best;
+    base_out.push_back(tok);
+  }
+  double dec_s = sec_since(td0);
+  printf("greedy decode %d tok in %.3fs (%.1f tok/s):", n_gen - 1, dec_s, (n_gen - 1) / dec_s);
+  for (int32_t id : base_out) printf(" %d", id);
+  printf("\n");
+
+  // If DFlash-2 enabled, verify greedy parity + acceptance rate!
+  if (eng.mtp_on()) {
+    eng.reset_seq(seq);
+    eng.prefill(seq, prompt.data(), (int)prompt.size(), logits.data());
+    int32_t cur = 0;
+    for (int j = 1; j < V; ++j) if (logits[j] > logits[cur]) cur = j;
+    std::vector<int32_t> sd_out = {cur};
+    int tot_drafted = 0, tot_acc = 0, steps = 0;
+    const int k = std::min(15, eng.mtp_k());
+    std::vector<float> vlogits((size_t)(k + 1) * V);
+    auto ts0 = std::chrono::steady_clock::now();
+    double t_draft = 0.0, t_verify = 0.0, t_cpu = 0.0;
+    while ((int)sd_out.size() < n_gen) {
+      std::vector<int32_t> drafts;
+      std::vector<float> conf;
+      auto td_a = std::chrono::steady_clock::now();
+      eng.mtp_draft(seq, cur, k, drafts, conf);
+      t_draft += sec_since(td_a);
+      std::vector<int32_t> vids;
+      vids.push_back(cur);
+      for (int32_t d : drafts) vids.push_back(d);
+      const int M = (int)vids.size();
+      auto tv_a = std::chrono::steady_clock::now();
+      eng.verify_batch(sp, &M, 1, vids.data(), vlogits.data());
+      t_verify += sec_since(tv_a);
+      auto tc_a = std::chrono::steady_clock::now();
+      int acc = 0;
+      int32_t next_tok = 0;
+      for (int r = 0; r < M; ++r) {
+        const float* lg = vlogits.data() + (size_t)r * V;
+        int best = 0;
+        for (int j = 1; j < V; ++j) if (lg[j] > lg[best]) best = j;
+        if (r < (int)drafts.size() && best == drafts[r]) {
+          ++acc;
+          if ((int)sd_out.size() < n_gen) sd_out.push_back(best);
+        } else {
+          next_tok = best;
+          if ((int)sd_out.size() < n_gen) sd_out.push_back(best);
+          break;
+        }
+        if (r == (int)drafts.size()) {
+          next_tok = best;
+          if ((int)sd_out.size() < n_gen) sd_out.push_back(best);
+        }
+      }
+      const int keep = acc + 1;
+      eng.rollback_batch(&keep, 1);
+      t_cpu += sec_since(tc_a);
+      cur = next_tok;
+      tot_drafted += (int)drafts.size();
+      tot_acc += acc;
+      ++steps;
+    }
+    double sd_s = sec_since(ts0);
+    bool exact = (sd_out == base_out);
+    printf("DFlash-2 decode %d tok in %.3fs (%.1f tok/s, steps=%d, avg_acc=%.2f/%d, exact_match=%s) "
+           "[draft=%.1fms/st verify=%.1fms/st cpu=%.1fms/st]\n",
+           (int)sd_out.size() - 1, sd_s, ((int)sd_out.size() - 1) / sd_s, steps,
+           steps > 0 ? (double)tot_acc / steps : 0.0, k, exact ? "PASS" : "DIFF",
+           steps > 0 ? t_draft * 1000.0 / steps : 0.0,
+           steps > 0 ? t_verify * 1000.0 / steps : 0.0,
+           steps > 0 ? t_cpu * 1000.0 / steps : 0.0);
+    if (!exact) {
+      printf("DFlash-2 out:");
+      for (int32_t id : sd_out) printf(" %d", id);
+      printf("\n");
+      return 2;
+    }
+  }
+  return 0;
+}

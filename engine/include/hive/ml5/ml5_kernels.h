@@ -104,6 +104,8 @@ void ml5_mask_logits(float* logits, int rows, int V, const float* pen, const int
 void ml5_gemv_fp4_head(const uint8_t* q, const bf16* s, int N, int K,
                        const bf16* x, int M, float* out_f32, cudaStream_t st);
 void ml5_scatter_rows_bf16(const bf16* src, bf16* const* dst_ptrs, int B, int D, cudaStream_t st);
+void ml5_scatter_indexed_rows_bf16(const bf16* src, const int32_t* src_rows, bf16* const* dst_ptrs,
+                                   int B, int D, cudaStream_t st);
 void ml5_gather_ptrs_bf16(const bf16* const* src_ptrs, bf16* dst, int B, int D, cudaStream_t st);
 void ml5_gdp_restore_snaps(bf16* const* conv_dst, const bf16* const* conv_src, size_t conv_elems,
                            float* const* ssm_dst, const float* const* ssm_src, size_t ssm_elems,

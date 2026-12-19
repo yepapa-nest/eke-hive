@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 The Eke Hive Authors
+// CUDA kernels for the Muse Glimmer 1.5 dense multimodal family (SM120 NVFP4 W4A4/W4A16, paged BF16 KV attention).
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include "hive/common.h"
+
+namespace hive::glimmer::k {
+
+using bf16 = __nv_bfloat16;
+
+// ModelOpt NVFP4 matrix: W_real[n, k] = e2m1(packed[n, k/2]) * e4m3(scales[n, k/16]) * scale2.
+// scales_swz is optional (only allocated for W4A4 cuBLASLt prefill layers).
+// input_scale is calibrated amax/2688 (used when W4A4 is active: ga = 1 / input_scale, alpha = input_scale * scale2).
+struct Nvfp4Mat {
+  const uint8_t* packed = nullptr;      // U8 [N, K/2]
+  const uint8_t* scales = nullptr;      // F8_E4M3 [N, K/16] row-major
+  const uint8_t* scales_swz = nullptr;  // F8_E4M3 cuBLASLt VEC16_UE4M3 swizzled (for W4A4 prefill)
+  int N = 0;
+  int K = 0;
+  float scale2 = 1.f;                   // weight_scale_2 (amax / 2688.0) when n_segs == 1
+  float input_scale = 0.f;              // calibrated input_scale (amax / 2688.0); 0 for W4A16
+  int n_segs = 1;                       // >1 for concatenated matrices with distinct weight_scale_2
+  int seg_end[4] = {0, 0, 0, 0};        // exclusive output row boundaries
+  float seg_s2[4] = {1.f, 1.f, 1.f, 1.f};
+};
+
+// Gather-dequantize NVFP4 token embeddings (optional weightless RMSNorm when normalize=true).
+void embed_nvfp4(const Nvfp4Mat& E, const int32_t* ids, int M, bool normalize, float eps, bf16* out, int ldo, cudaStream_t st);
+
+// Vectorized SM120 NVFP4 W4A16 GEMV/GEMM for 1 <= M <= 32 (batch-invariant per-row fp32 accumulation).
+// Writes either bf16 to yb or fp32 to yf. When yf != nullptr and mult != 1 or softcap > 0, fuses output_multiplier + softcap.
+// When x_f16_scratch != nullptr (at least min(M, 16) * K half elements) and K % 512 == 0, uses FP16 TensorCore fast path.
+void nvfp4_w4a16_gemv(const Nvfp4Mat& W, const bf16* x, int ldx, int M, bf16* yb, float* yf, int ldy,
+                      cudaStream_t st, float mult = 1.f, float softcap = 0.f, void* x_f16_scratch = nullptr);
+
+// SM120 W4A4 NVFP4 GEMM for 1 <= M <= 16 with low register pressure (high occupancy) and optional segmented scale.
+void nvfp4_w4a4_mma16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w, const uint8_t* ws,
+                      int N, int K, float alpha, bf16* yb, float* yf, int ldy, cudaStream_t st);
+
+// Dequantize NVFP4 matrix [N, K] into BF16 [N, K] (for prefill cuBLAS BF16 GEMM on W4A16 attention layers).
+void nvfp4_w4a16_dequant(const Nvfp4Mat& W, bf16* out, cudaStream_t st);
+
+// Row-wise RMSNorm: out = bf16(x * rsqrt(mean(x^2) + eps) * (w ? w : 1)).
+void rmsnorm(const bf16* x, int ldx, const bf16* w, int M, int K, float eps, bf16* out, int ldo, cudaStream_t st);
+
+// Fused residual + post-norm + optional next pre-norm:
+//   h = bf16(h + bf16(rmsnorm(y, post_w, post_eps)))
+//   if (next_out): next_out = bf16(rmsnorm(h, next_w, next_eps))
+void add_postnorm(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int K, float post_eps, cudaStream_t st,
+                  const bf16* next_w = nullptr, float next_eps = 1e-5f, bf16* next_out = nullptr, int ldo = 0);
+
+// SwiGLU activation: out[m, i] = bf16(silu(gate[m, i]) * up[m, i]).
+void silu_mul(const bf16* gate, int ldg, const bf16* up, int ldu, int M, int I, bf16* out, int ldo, cudaStream_t st);
+
+// Fused SwiGLU + NVFP4 row-major quantization (for M <= 16 W4A4 down_proj).
+void silu_mul_quant_nvfp4_rm(const bf16* gate, const bf16* up, int M, int I, float ga, uint8_t* q, uint8_t* s, cudaStream_t st);
+
+// Fused SwiGLU + NVFP4 swizzled quantization (for M > 16 W4A4 cuBLASLt down_proj).
+void silu_mul_quant_nvfp4_swz(const bf16* gate, const bf16* up, int M, int I, float ga, uint8_t* q, uint8_t* s_swz, cudaStream_t st);
+
+// Strided variants for merged gate+up output [M, 2*I] (gate at col 0..I-1, up at col I..2*I-1).
+void silu_mul_gu(const bf16* gu, int M, int I, bf16* out, cudaStream_t st);
+void silu_mul_gu_quant_nvfp4_rm(const bf16* gu, int M, int I, float ga, uint8_t* q, uint8_t* s, cudaStream_t st);
+void silu_mul_gu_quant_nvfp4_swz(const bf16* gu, int M, int I, float ga, uint8_t* q, uint8_t* s_swz, cudaStream_t st, int M_pad = 0);
+
+// Vectorized NVFP4 activation quantization into cuBLASLt swizzled scale buffer without full-buffer memset.
+// Zeroes only unused rows [M, M_pad) when M < M_pad (caller pre-zeroed rows >= M_pad once).
+void quant_nvfp4_swz_fast(const bf16* x, int ldx, int M, int M_pad, int K, float ga, uint8_t* q, uint8_t* s_swz, cudaStream_t st);
+
+// In-place gated attention output: attn_out[m, c] = bf16(attn_out[m, c] * sigmoid(gate[m * ldg + c])).
+void mul_sigmoid_gate(bf16* attn_out, const bf16* gate, size_t n, cudaStream_t st);
+void mul_sigmoid_gate_strided(bf16* attn_out, const bf16* gate, int rows, int cols, int ldg, cudaStream_t st);
+
+// In-place logits scaling and softcapping: l = cap * tanh((l * mult) / cap).
+void scale_softcap_f32(float* logits, size_t n, float mult, float cap, cudaStream_t st);
+
+// Per-row argmax + max + sumexp over [M, V] fp32 logits.
+inline size_t argmax_sumexp_part_floats(int M) { return (size_t)M * 64 * 3; }
+void argmax_sumexp(const float* logits, int M, int V, float* part, int32_t* arg, float* rmax, float* rsum, cudaStream_t st);
+
+// Apply GPU-side presence/frequency penalties (hive::presence::GpuBatch) in place on fp32 logits [M, V].
+void apply_seq_penalties_f32(float* logits, int V, int row_begin, int row_end,
+                             const int32_t* ids, const float* deltas, int count, cudaStream_t st);
+void apply_extra_penalties_f32(float* logits, int V, const int32_t* rows, const int32_t* toks,
+                               const float* deltas, int count, cudaStream_t st);
+
+// ---- Paged BF16 KV cache and Attention (H=32, Hkv=2, D=128, SWA-2048 / Global) -----------------------------------------
+// Page holds kPage=64 tokens for every layer of one type (39 sliding or 13 global), token-major:
+//   [slot: kPage][layer: n_layers][K|V: 2][kv_head: Hkv][D: 128] in BF16.
+// Global (13L, 2 KVH, 128D): 13 * 2 * 2 * 128 * 2 = 13,312 B/token (832 KiB/page).
+// Sliding (39L, 2 KVH, 128D): 39 * 2 * 2 * 128 * 2 = 39,936 B/token (2.44 MiB/page; pages behind window released).
+constexpr int kPage = 64;
+
+struct KvLayout {
+  int n_layers = 0;
+  int Hkv = 2;
+  int D = 128;
+  __host__ __device__ size_t token_bytes() const { return (size_t)n_layers * 2 * Hkv * D * sizeof(bf16); }
+  __host__ __device__ size_t page_bytes() const { return token_bytes() * kPage; }
+  __host__ __device__ size_t k_off_elems(int slot, int layer) const {
+    return ((size_t)slot * n_layers + layer) * 2 * Hkv * D;
+  }
+  __host__ __device__ size_t v_off_elems(int slot, int layer) const {
+    return k_off_elems(slot, layer) + (size_t)Hkv * D;
+  }
+};
+
+struct AttnSeq {
+  const bf16* const* pages = nullptr;  // device array of page base pointers
+  int q_row0 = 0;
+  int n_q = 0;
+  int q_pos0 = 0;
+};
+
+// Fused Q/K weightless RMSNorm + optional NeoX split-half RoPE + BF16 paged KV write.
+// Reads Q/K/V with row strides (ldq_in, ldk_in, ldv_in), writes contiguous normed+rotated Q to q_out [rows, H*D]
+// and normed+rotated K + raw V directly into paged KV cache. q_in may alias q_out when ldq_in == H*D.
+// When kv_pos != nullptr, RoPE uses pos[r] while KV cache write slot uses kv_pos[r] (for speculative trees).
+void qk_norm_rope_kv_write(const bf16* q_in, int ldq_in, bf16* q_out,
+                           const bf16* k_in, int ldk_in, const bf16* v_in, int ldv_in,
+                           int rows, int H, int Hkv, int D,
+                           float eps, bool use_rope, const float* inv_freq,
+                           const int32_t* seq_of, const int32_t* pos, const AttnSeq* seqs,
+                           const KvLayout& L, int type_layer, cudaStream_t st,
+                           const int32_t* kv_pos = nullptr);
+
+// Paged BF16 Attention for prefill (SM120 BF16 TC FlashAttention) and decode/verify (Split-K GQA-16x).
+// window > 0 enforces sliding window [q_pos - (window - 1), q_pos]; window == 0 is full causal [0, q_pos].
+// split_buf is temporary fp32 scratch for decode Split-K (size from attn_split_bytes()).
+size_t attn_split_bytes(int max_rows, int H, int D, int max_splits = 96);
+int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf);
+void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& L, int type_layer,
+                     const AttnSeq* seqs, int n_seqs, int max_q_per_seq, int max_k_len,
+                     float scale, int window, float* split_buf, cudaStream_t st, int force_splits = 0);
+
+// Single-sequence SM120 BF16 TensorCore paged tree verification attention (B <= 64 tree nodes).
+// Query i attends to prefix KV slots [max(0, pos0 + depth[i] - (window-1)), pos0) and tree slots pos0 + k
+// where ((anc_mask[i] >> k) & 1ULL) != 0.
+void attn_verify_tree_paged_bf16(const bf16* q, bf16* out, int B, int H, const KvLayout& L, int type_layer,
+                                 const AttnSeq* seq_d, int max_k_len, const uint64_t* anc_mask_d,
+                                 const int16_t* depth_d, float scale, int window, float* split_buf,
+                                 cudaStream_t st, int force_splits = 0);
+
+// In-place sequential KV cache compaction after tree verification: copies slot (pos0 + acc_nodes[j]) -> (pos0 + j)
+// for j = 1..n_keep-1 across all layers of KvLayout L (strictly increasing acc_nodes[j] >= j guarantees no hazards).
+void compact_tree_kv(const bf16* const* pages_d, const KvLayout& L, int pos0,
+                     const int16_t* acc_nodes_d, int n_keep, cudaStream_t st);
+
+}  // namespace hive::glimmer::k

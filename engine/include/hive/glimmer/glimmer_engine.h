@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 The Eke Hive Authors
+// Native Muse Glimmer 1.5 engine (30B dense NVFP4 W4A4/W4A16, paged BF16 SWA+Global KV, ViT-G/14 vision, DFlash-2).
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include "hive/devbuf.h"
+#include "hive/glimmer/glimmer_config.h"
+#include "hive/glimmer/glimmer_dflash2.h"
+#include "hive/glimmer/glimmer_kernels.h"
+#include "hive/spec_sample.h"
+
+namespace hive::glimmer {
+
+struct GlimmerSeq {
+  int64_t pos = 0;
+  std::vector<int32_t> tokens;
+  int64_t swa_lo = 0;               // first position whose sliding page is still held (kPage-aligned)
+  std::vector<bf16*> pages_s;       // sliding-layer page pointers (index = pos / kPage; released = nullptr)
+  std::vector<bf16*> pages_f;       // full-layer page pointers
+  DevBuf tab_s, tab_f;              // device copies of page pointer tables
+  int64_t max_ctx = 0;
+  size_t tb_s = 0, tb_f = 0;
+  GlimmerDFlash2State df2;          // DFlash-2 ring KV state (allocated when DFlash-2 active)
+  bool broken = false;
+
+  struct Piece {
+    const void* host;
+    const void* dev;
+    size_t n;
+    bool append;
+  };
+  void save_plan(std::vector<Piece>& out, std::vector<std::vector<uint8_t>>& hold) const;
+};
+
+struct GlimmerImage {
+  int row = 0;
+  int gh = 0;  // patch grid height (multiple of 2)
+  int gw = 0;  // patch grid width (multiple of 2)
+  const bf16* patches = nullptr;  // device bf16 [gh * gw, 1176]
+};
+
+class GlimmerEngine {
+ public:
+  GlimmerEngine(const std::string& ckpt_dir, const std::string& assistant_dir, int64_t max_ctx, int max_batch, int max_chunk = 1024);
+  ~GlimmerEngine();
+
+  const GlimmerConfig& cfg() const;
+  void init_seq(GlimmerSeq& s, int64_t cap);
+  void reset_seq(GlimmerSeq& s);
+  void release_kv(GlimmerSeq& s);
+  bool rewind(GlimmerSeq& s, int64_t n);
+  void load_views(GlimmerSeq& s, const std::vector<std::pair<const uint8_t*, size_t>>& views,
+                  const std::function<void(void*, const uint8_t*, size_t)>& h2d);
+  void load_image_pieces(GlimmerSeq& s, int64_t pos, int64_t swa_lo, int64_t df2_len,
+                         bool has_df2, bool reuse_full_pages,
+                         const std::function<void(int piece_idx, void* dev_dst)>& copy_piece);
+
+  std::function<bool()> kv_reclaim;
+  std::function<void(int layer)> layer_boundary;
+  std::function<bool()> layer_boundary_due;
+
+  void prefill(GlimmerSeq& s, const int32_t* ids, int T, float* logits_host,
+               const std::vector<GlimmerImage>* images = nullptr);
+  void decode(GlimmerSeq* const* seqs, const int32_t* ids, int M, float* logits_host);
+  void verify_batch(GlimmerSeq* const* seqs, const int* M_arr, int S, const int32_t* ids, float* logits_host);
+  void rollback_batch(const int* n_keep, int S);
+
+  // Single-sequence speculative tree verification + in-place KV/DFlash-2 compaction (B <= 64, CUDA-Graphed).
+  bool mtp_draft_tree(GlimmerSeq& s, int32_t tok, int k, int budget, float temperature,
+                      std::mt19937_64* rng, const std::vector<int32_t>* suffix, hive::tree::DraftTree& out_tree);
+  void verify_tree(GlimmerSeq& s, const hive::tree::DraftTree& tree, float* logits_host);
+  void commit_tree(GlimmerSeq& s, const hive::tree::DraftTree& tree, const std::vector<int16_t>& acc_nodes);
+
+  bool has_vision() const;
+  bool vision_loaded() const;
+  void ensure_vision();
+  int vision_max_tokens() const;
+
+  bool mtp_on() const;
+  int mtp_k() const;
+  int mtp_draft(GlimmerSeq& s, int32_t tok, int k, std::vector<int32_t>& drafts, std::vector<float>& conf,
+                const Df2SampleSpec* spec = nullptr, std::vector<hive::spec::Dist>* q_dists = nullptr);
+  void mtp_draft_batch(GlimmerSeq* const* seqs, const int32_t* toks, int S, int k,
+                       std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf,
+                       const std::vector<Df2SampleSpec>* specs = nullptr,
+                       std::vector<std::vector<hive::spec::Dist>>* q_dists = nullptr);
+
+  const float* logits_dev() const;
+  float* logits_dev_mut();
+  float* logits_host_buf();
+  void set_host_logits(bool on);
+  cudaStream_t stream() const;
+  size_t weight_bytes() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> p_;
+};
+
+}  // namespace hive::glimmer

@@ -155,7 +155,7 @@ class ClosingStreamingResponse(StreamingResponse):
 FAMILY = "deepseek_v4"   # model family of the checkpoint (config.json model_type); adapter families: ADAPTER_FAMILIES
 STOP_IDS: list = []      # stop token ids (DeepSeek: the tokenizer's eos; GLM: config eos_token_id list; Qwen: generation_config eos list)
 # model_type → adapter module in server/families (the checkpoint's chat template through transformers + the module's parsing / media)
-ADAPTER_FAMILIES = {"glm5_next": "glm", "qwen4_exp": "qwen", "qwen4_moe": "qwen4", "qwen3_5": "q27", "gemma4_unified": "gemma", "hy_v4_flash": "hy4", "mistral_large5": "ml5"}
+ADAPTER_FAMILIES = {"glm5_next": "glm", "qwen4_exp": "qwen", "qwen4_moe": "qwen4", "qwen3_5": "q27", "gemma4_unified": "gemma", "hy_v4_flash": "hy4", "mistral_large5": "ml5", "muse_glimmer": "glimmer"}
 
 
 def adapter_family() -> bool:
@@ -214,7 +214,7 @@ def _load_modules(ckpt: str):
             from transformers import AutoTokenizer
 
             TOK = AutoTokenizer.from_pretrained(ckpt)
-        if fam.FAMILY in ("qwen4_exp", "qwen4_moe", "qwen3_5", "gemma4_unified", "hy_v4_flash", "mistral_large5"):
+        if fam.FAMILY in ("qwen4_exp", "qwen4_moe", "qwen3_5", "gemma4_unified", "hy_v4_flash", "mistral_large5", "muse_glimmer"):
             fam.init(TOK, cfg, ckpt)  # stop ids from generation_config.json / tekken.json
         else:
             fam.init(TOK, cfg)
@@ -254,6 +254,40 @@ def family_default(key: str, fallback, thinking_mode: str | None = None):
 def think_end() -> str:
     """The text that closes the reasoning of a thinking response (adapter families: their THINK_END)."""
     return getattr(ENC, "THINK_END", "</think>") if adapter_family() else "</think>"
+
+
+def _find_think_end(text: str) -> tuple[int, int]:
+    """Return (start, end) of the closing reasoning marker in `text`, or (-1, -1)."""
+    s, e, _ = _find_think_end_recip(text)
+    return (s, e)
+
+
+def _find_think_end_recip(text: str) -> tuple[int, int, str]:
+    """Return (start, end, recipient) of the closing reasoning/channel marker in `text`, or (-1, -1, '')."""
+    if adapter_family():
+        rx = getattr(ENC, "THINK_END_FULL_RE", None)
+        if rx is not None:
+            m = rx.search(text)
+            if not m:
+                return (-1, -1, "")
+            recip = m.group(1) if m.lastindex else ""
+            return (m.start(), m.end(), recip)
+    te = think_end()
+    j = text.find(te)
+    return (j, j + len(te), "") if j >= 0 else (-1, -1, "")
+
+
+def _think_end_hold(buf: str) -> int:
+    """Trailing characters of `buf` that may be an incomplete closing reasoning marker."""
+    if adapter_family():
+        rx = getattr(ENC, "THINK_END_FULL_RE", None)
+        if rx is not None:
+            pfx = getattr(ENC, "THINK_END_PREFIX", "<|eom|>")
+            i = buf.rfind(pfx)
+            if i >= 0 and len(buf) - i < 160:
+                return len(buf) - i
+            return _tag_hold(buf, pfx)
+    return _tag_hold(buf, think_end())
 
 
 def tool_starts() -> tuple[str, ...]:
@@ -906,11 +940,10 @@ CUT_LEAKS = CutLeaks()
 def content_before_tools(text: str, thinking_mode: str) -> str:
     """The content part of a generated text: after </think> (thinking mode) and before the first DSML tool block."""
     if thinking_mode == "thinking":
-        te = think_end()
-        j = text.find(te)
+        j, end = _find_think_end(text)
         if j < 0:
             return ""
-        text = text[j + len(te):]
+        text = text[end:]
     k, _ = _find_tool_start(text)
     return text if k < 0 else text[:k]
 
@@ -3603,13 +3636,12 @@ class VisibleStop:
         out = ""
         while self.pend:
             if self.mode == "think":
-                te = think_end()
-                j = self.pend.find(te)
+                j, end = _find_think_end(self.pend)
                 if j < 0:
-                    h = _tag_hold(self.pend, te)
+                    h = _think_end_hold(self.pend)
                     out += self.pend[: len(self.pend) - h]; self.pend = self.pend[len(self.pend) - h:]
                     break
-                out += self.pend[: j + len(te)]; self.pend = self.pend[j + len(te):]
+                out += self.pend[:end]; self.pend = self.pend[end:]
                 self.mode = "content"
                 continue
             if self.mode == "tool":
@@ -4030,11 +4062,10 @@ class StageText:
         before = (self.stage, self.tool)
         self.buf = (self.buf + text)[-8192:]
         if self.stage == "thinking":
-            te = think_end()
-            j = self.buf.find(te)
+            j, end = _find_think_end(self.buf)
             if j < 0:
                 return False
-            self.stage, self.buf = "answer", self.buf[j + len(te):]
+            self.stage, self.buf = "answer", self.buf[end:]
         if self.stage == "answer":
             j, tag = _find_tool_start(self.buf)
             if j >= 0:
@@ -4580,8 +4611,8 @@ async def chat(request: Request):
         "top_k": int(_num(body.get("top_k"), family_default("top_k", 0, thinking_mode))),
         "min_p": _num(body.get("min_p"), 0.0),
         # presence_penalty & frequency_penalty (OpenAI: −2..2, applied at every sampled row including verify rows)
-        **({"presence_penalty": max(-2.0, min(2.0, float(pp)))} if FAMILY in ("qwen4_exp", "qwen4_moe") and (pp := _num(body.get("presence_penalty"), family_default("presence_penalty", 0.0, thinking_mode))) else {}),
-        **({"frequency_penalty": max(-2.0, min(2.0, float(fp)))} if FAMILY in ("qwen4_exp", "qwen4_moe") and (fp := _num(body.get("frequency_penalty"), 0.0)) else {}),
+        **({"presence_penalty": max(-2.0, min(2.0, float(pp)))} if FAMILY in ("qwen4_exp", "qwen4_moe", "muse_glimmer") and (pp := _num(body.get("presence_penalty"), family_default("presence_penalty", 0.0, thinking_mode))) else {}),
+        **({"frequency_penalty": max(-2.0, min(2.0, float(fp)))} if FAMILY in ("qwen4_exp", "qwen4_moe", "muse_glimmer") and (fp := _num(body.get("frequency_penalty"), 0.0)) else {}),
         "seed": int(_num(body.get("seed"), 0)) if abs(_num(body.get("seed"), 0)) < 2 ** 62 else 0,
         # ignore_eos (benchmark harnesses measure throughput at a fixed output length): no stop token, run to max_tokens
         "stop_ids": [] if body.get("ignore_eos") else stop_ids(),
@@ -4930,9 +4961,8 @@ async def chat(request: Request):
         except Exception:
             # If the reference parser rejects the text (e.g. cut at max_tokens): thinking mode without </think> = all thinking; with it, split before/after
             if thinking_mode == "thinking":
-                te = think_end()
-                j = text.find(te)
-                parsed = {"reasoning_content": text, "content": ""} if j < 0 else {"reasoning_content": text[:j], "content": text[j + len(te):]}
+                j, end = _find_think_end(text)
+                parsed = {"reasoning_content": text, "content": ""} if j < 0 else {"reasoning_content": text[:j], "content": text[end:]}
             else:
                 parsed = {"content": text}
             # 2026-11-11: content that writes DSML itself and then a real tool block — the reference parser rejects the whole text
@@ -5037,37 +5067,56 @@ async def chat(request: Request):
                     buf += val
                     while buf:
                         if wait_think:
-                            if buf.startswith(ts):
-                                buf = buf[len(ts):]
+                            open_rx = getattr(ENC, "OPEN_HEADER_RE", None) if adapter_family() else None
+                            if open_rx is not None:
+                                om = open_rx.match(buf)
+                                if om:
+                                    recip = om.group(1) if om.lastindex else ""
+                                    buf = buf[om.end():]
+                                    wait_think = False
+                                    in_think = (recip == "self")
+                                    if not in_think:
+                                        body_at = len(gen_text) - len(buf)
+                                    continue
+                                if getattr(ENC, "may_be_open_header", None) and ENC.may_be_open_header(buf):
+                                    break
                                 wait_think = False
-                                in_think = True
-                                continue
-                            if ts.startswith(buf):
-                                break
-                            stripped = buf.lstrip()
-                            if not stripped:
-                                break
-                            if stripped.startswith(ts):
-                                buf = stripped[len(ts):]
+                                body_at = len(gen_text) - len(buf)
+                            else:
+                                if buf.startswith(ts):
+                                    buf = buf[len(ts):]
+                                    wait_think = False
+                                    in_think = True
+                                    continue
+                                if ts.startswith(buf):
+                                    break
+                                stripped = buf.lstrip()
+                                if not stripped:
+                                    break
+                                if stripped.startswith(ts):
+                                    buf = stripped[len(ts):]
+                                    wait_think = False
+                                    in_think = True
+                                    continue
+                                if ts.startswith(stripped):
+                                    break
                                 wait_think = False
-                                in_think = True
-                                continue
-                            if ts.startswith(stripped):
-                                break
-                            wait_think = False
-                            body_at = len(gen_text) - len(buf)
+                                body_at = len(gen_text) - len(buf)
                         if in_think:
-                            j = buf.find(te)
+                            j, end, recip = _find_think_end_recip(buf)
                             if j < 0:
                                 # protect a partial tag
-                                safe = buf if not any(buf.endswith(te[:k]) for k in range(1, len(te))) else buf[: len(buf) - max(k for k in range(1, len(te)) if buf.endswith(te[:k]))]
+                                h = _think_end_hold(buf)
+                                safe = buf[:-h] if h else buf
                                 if safe:
                                     yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'reasoning_content': safe}, 'finish_reason': None}]})}\n\n"
                                     buf = buf[len(safe):]
                                 break
                             if j > 0:
                                 yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'reasoning_content': buf[:j]}, 'finish_reason': None}]})}\n\n"
-                            buf = buf[j + len(te):]
+                            buf = buf[end:]
+                            if recip == "self":
+                                continue
                             in_think = False
                             body_at = len(gen_text) - len(buf)
                             continue
@@ -5095,6 +5144,18 @@ async def chat(request: Request):
                                 j = buf.find(DSML_START, j + 1)  # DSML that does not start a block: content
                         else:
                             j, _ = _find_tool_start(buf)
+                        has_chan_rx = bool(adapter_family() and getattr(ENC, "THINK_END_FULL_RE", None) is not None)
+                        if has_chan_rx:
+                            cj, cend, crecip = _find_think_end_recip(buf)
+                            if cj >= 0 and (j < 0 or cj < j):
+                                if cj > 0:
+                                    yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'content': buf[:cj]}, 'finish_reason': None}]})}\n\n"
+                                buf = buf[cend:]
+                                if crecip == "self":
+                                    in_think = True
+                                else:
+                                    body_at = len(gen_text) - len(buf)
+                                continue
                         if j >= 0:
                             # the reference format puts "\n\n" before the tool block ("{content}\n\n<｜DSML｜ calls>...") — those newlines are not content
                             pre = buf[:j].rstrip("\n")
@@ -5103,6 +5164,8 @@ async def chat(request: Request):
                             held_nl, buf, in_tool = buf[len(pre):j], buf[j:], True
                             continue  # the block's text goes through the in_tool branch above (tool_call deltas, the block-end check)
                         h = _tag_hold(buf, DSML_START) if narrow else _tool_tag_hold(buf)
+                        if has_chan_rx:
+                            h = max(h, _think_end_hold(buf))
                         safe = buf if not h else buf[:-h]
                         safe = safe[: len(safe.rstrip("\n"))]  # hold trailing newlines — they may start a "\n\n<｜DSML｜" tool block (emitted with the next piece or the final flush)
                         if safe:
@@ -5122,6 +5185,9 @@ async def chat(request: Request):
             if 'source' in locals(): await source.aclose()
             release_session()
         finish = "stop" if done.get("finish") == "stop" else "length"
+        if buf:
+            if adapter_family() and hasattr(ENC, "strip_stream_tail"):
+                buf = ENC.strip_stream_tail(buf)
         if buf:
             key = "reasoning_content" if in_think else "content"
             yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {key: buf}, 'finish_reason': None}]})}\n\n"

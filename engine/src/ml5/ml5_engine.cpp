@@ -168,8 +168,9 @@ Ml5Engine::Ml5Engine(Ml5Model& model, Ml5Experts& experts, int64_t max_ctx,
 
   // Persistent pinned + device batch pointer tables (1 upload per step in forward_batch / verify / rollback)
   const size_t mb_slots = (size_t)std::max(max_batch_, 8);
+  const size_t dsa_slots = (size_t)std::max(max_batch_ * 8, 32);
   const size_t n_gdp_ptrs = std::max<size_t>(1, (size_t)std::max(cfg_.n_gdp, 1) * mb_slots);
-  const size_t n_dsa_ptrs = std::max<size_t>(1, (size_t)std::max(cfg_.n_dsa, 1) * mb_slots);
+  const size_t n_dsa_ptrs = std::max<size_t>(1, (size_t)std::max(cfg_.n_dsa, 1) * dsa_slots);
   CUDA_CHECK(cudaMallocHost(&batch_conv_pin_, n_gdp_ptrs * sizeof(bf16*)));
   CUDA_CHECK(cudaMallocHost(&batch_conv_snap_pin_, n_gdp_ptrs * sizeof(bf16*)));
   CUDA_CHECK(cudaMallocHost(&batch_ssm_pin_, n_gdp_ptrs * sizeof(float*)));
@@ -177,6 +178,8 @@ Ml5Engine::Ml5Engine(Ml5Model& model, Ml5Experts& experts, int64_t max_ctx,
   CUDA_CHECK(cudaMallocHost(&batch_kv_pin_, n_dsa_ptrs * sizeof(uint8_t*)));
   CUDA_CHECK(cudaMallocHost(&batch_idx_pin_, n_dsa_ptrs * sizeof(uint8_t*)));
   CUDA_CHECK(cudaMallocHost(&batch_h_last_pin_, mb_slots * sizeof(bf16*)));
+  CUDA_CHECK(cudaMallocHost(&batch_h_snap_pin_, dsa_slots * sizeof(bf16*)));
+  CUDA_CHECK(cudaMallocHost(&batch_h_last_row_pin_, mb_slots * sizeof(int32_t)));
   CUDA_CHECK(cudaMallocHost(&batch_mtp_kv_pin_, mb_slots * sizeof(uint8_t*)));
   CUDA_CHECK(cudaMallocHost(&batch_mtp_idx_pin_, mb_slots * sizeof(uint8_t*)));
   CUDA_CHECK(cudaMallocHost(&batch_mtp_pos_pin_, mb_slots * sizeof(int64_t)));
@@ -190,6 +193,8 @@ Ml5Engine::Ml5Engine(Ml5Model& model, Ml5Experts& experts, int64_t max_ctx,
   batch_kv_d_.alloc(n_dsa_ptrs * sizeof(uint8_t*));
   batch_idx_d_.alloc(n_dsa_ptrs * sizeof(uint8_t*));
   batch_h_last_d_.alloc(mb_slots * sizeof(bf16*));
+  batch_h_snap_d_.alloc(dsa_slots * sizeof(bf16*));
+  batch_h_last_row_d_.alloc(mb_slots * sizeof(int32_t));
   batch_mtp_kv_d_.alloc(mb_slots * sizeof(uint8_t*));
   batch_mtp_idx_d_.alloc(mb_slots * sizeof(uint8_t*));
   batch_mtp_pos_d_.alloc(mb_slots * sizeof(int64_t));
@@ -217,7 +222,8 @@ Ml5Engine::Ml5Engine(Ml5Model& model, Ml5Experts& experts, int64_t max_ctx,
 void Ml5Engine::ensure_scratch(DevBuf& b, size_t need) {
   if (b.n < need) {
     if (!decode_graphs_.empty() || !mtp_graphs_.empty() ||
-        !mtp_batch_graphs_.empty() || !batch_graphs_.empty()) {
+        !mtp_batch_graphs_.empty() || !batch_graphs_.empty() ||
+        !verify_multi_graphs_.empty()) {
       CUDA_CHECK(cudaStreamSynchronize(stream_));
       clear_decode_graphs();
     }
@@ -246,6 +252,11 @@ void Ml5Engine::clear_decode_graphs() {
     if (g.graph) cudaGraphDestroy(g.graph);
   }
   batch_graphs_.clear();
+  for (auto& g : verify_multi_graphs_) {
+    if (g.exec) cudaGraphExecDestroy(g.exec);
+    if (g.graph) cudaGraphDestroy(g.graph);
+  }
+  verify_multi_graphs_.clear();
 }
 
 Ml5Engine::~Ml5Engine() {
@@ -258,7 +269,8 @@ Ml5Engine::~Ml5Engine() {
                   (void*)batch_conv_pin_, (void*)batch_conv_snap_pin_,
                   (void*)batch_ssm_pin_, (void*)batch_ssm_snap_pin_,
                   (void*)batch_kv_pin_, (void*)batch_idx_pin_,
-                  (void*)batch_h_last_pin_, (void*)batch_mtp_kv_pin_, (void*)batch_mtp_idx_pin_,
+                  (void*)batch_h_last_pin_, (void*)batch_h_snap_pin_, (void*)batch_h_last_row_pin_,
+                  (void*)batch_mtp_kv_pin_, (void*)batch_mtp_idx_pin_,
                   (void*)batch_mtp_pos_pin_, (void*)batch_pos_pin_,
                   (void*)batch_row_off_pin_, (void*)batch_row_m_pin_}) {
     if (p) cudaFreeHost(p);
@@ -978,7 +990,8 @@ void Ml5Engine::run_block_batch(std::vector<Ml5Seq*>& seqs, const Ml5BlockW& b, 
 
 void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, const std::vector<int>& row_off,
                                        const Ml5BlockW& b, int R, bool pre_read_done,
-                                       const Ml5BlockW* next_blk, bool is_last_block) {
+                                       const Ml5BlockW* next_blk, bool is_last_block,
+                                       bool use_batched_dsa, int T_arg) {
   const int D = cfg_.dim;
   const int S = cfg_.num_residuals;
   const int np = (int)parts.size();
@@ -1110,40 +1123,70 @@ void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, 
     }
 
     const float scale = 1.0f / sqrtf((float)cfg_.head_dim);
-    for (int s = 0; s < np; ++s) {
-      Ml5Seq& seq = *parts[s].seq;
-      const int m = parts[s].M;
-      const int r0 = row_off[s];
-      const int64_t pos0 = seq.pos;
-      const int T_stride = (int)(pos0 + m);
-      ml5_dsa_write_kv_fp8(qkv + (size_t)r0 * qkv_stride, q_dim, m, pos0, nullptr,
-                           static_cast<uint8_t*>(seq.dsa_kv[di].p), stream_);
+    if (use_batched_dsa) {
+      uint8_t* const* kv_ptrs_d = static_cast<uint8_t* const*>(batch_kv_d_.p) + (size_t)di * R;
+      uint8_t* const* idx_ptrs_d = static_cast<uint8_t* const*>(batch_idx_d_.p) + (size_t)di * R;
+      const int64_t* pos_d = static_cast<const int64_t*>(batch_pos_d_.p);
+      ml5_dsa_write_kv_fp8_batch(qkv, q_dim, R, pos_d, kv_ptrs_d, stream_);
       const int32_t* topk_ptr = nullptr;
-      const bool need_sparse = (T_stride > cfg_.dsa_topk);
+      const bool need_sparse = (T_arg > cfg_.dsa_topk);
       if (b.dsa.has_indexer) {
-        ml5_dsa_idx_write_k(static_cast<const bf16*>(idx_k_d_.p) + (size_t)r0 * 128,
-                            b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b, cfg_.dsa_norm_eps,
-                            m, pos0, nullptr, static_cast<uint8_t*>(seq.dsa_idx_k[di].p), stream_);
+        ml5_dsa_idx_write_k_batch(static_cast<const bf16*>(idx_k_d_.p),
+                                  b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b, cfg_.dsa_norm_eps,
+                                  R, pos_d, idx_ptrs_d, stream_);
         if (need_sparse) {
-          ensure_scratch(idx_scores_d_, (size_t)m * (size_t)T_stride * sizeof(float));
-          ml5_dsa_indexer_topk(static_cast<const bf16*>(idx_q_d_.p) + (size_t)r0 * cfg_.dsa_n_heads * 128,
-                               static_cast<const bf16*>(idx_w_d_.p) + (size_t)r0 * cfg_.dsa_n_heads,
-                               static_cast<const uint8_t*>(seq.dsa_idx_k[di].p),
-                               m, cfg_.dsa_n_heads, pos0, nullptr, T_stride, cfg_.dsa_topk,
-                               static_cast<float*>(idx_scores_d_.p),
-                               static_cast<int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk, stream_,
-                               topk_ws_d_.p, topk_ws_d_.n,
-                               static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
-          topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk;
+          ml5_dsa_indexer_topk_batch(static_cast<const bf16*>(idx_q_d_.p),
+                                     static_cast<const bf16*>(idx_w_d_.p),
+                                     idx_ptrs_d, pos_d,
+                                     R, cfg_.dsa_n_heads, T_arg, cfg_.dsa_topk,
+                                     static_cast<float*>(idx_scores_d_.p),
+                                     static_cast<int32_t*>(topk_idx_d_.p), stream_,
+                                     topk_ws_d_.p, topk_ws_d_.n,
+                                     static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+          topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
         }
       } else if (b.spec.use_sparse && need_sparse) {
-        topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk;
+        topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
       }
-      float* sk_buf = (m <= 8) ? static_cast<float*>(splitk_scratch_d_.p) : nullptr;
-      ml5_dsa_sparse_mqa(qkv + (size_t)r0 * qkv_stride, qkv_stride,
-                         static_cast<const uint8_t*>(seq.dsa_kv[di].p),
-                         topk_ptr, cfg_.dsa_topk, m, cfg_.n_heads, pos0, nullptr, scale,
-                         attn_out + (size_t)r0 * q_dim, sk_buf, stream_);
+      float* sk_buf = (R <= 32) ? static_cast<float*>(splitk_scratch_d_.p) : nullptr;
+      ml5_dsa_sparse_mqa_batch(qkv, qkv_stride, kv_ptrs_d, pos_d, topk_ptr, cfg_.dsa_topk,
+                               R, cfg_.n_heads, scale, attn_out, stream_, sk_buf, T_arg);
+    } else {
+      for (int s = 0; s < np; ++s) {
+        Ml5Seq& seq = *parts[s].seq;
+        const int m = parts[s].M;
+        const int r0 = row_off[s];
+        const int64_t pos0 = seq.pos;
+        const int T_stride = (int)(pos0 + m);
+        ml5_dsa_write_kv_fp8(qkv + (size_t)r0 * qkv_stride, q_dim, m, pos0, nullptr,
+                             static_cast<uint8_t*>(seq.dsa_kv[di].p), stream_);
+        const int32_t* topk_ptr = nullptr;
+        const bool need_sparse = (T_stride > cfg_.dsa_topk);
+        if (b.dsa.has_indexer) {
+          ml5_dsa_idx_write_k(static_cast<const bf16*>(idx_k_d_.p) + (size_t)r0 * 128,
+                              b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b, cfg_.dsa_norm_eps,
+                              m, pos0, nullptr, static_cast<uint8_t*>(seq.dsa_idx_k[di].p), stream_);
+          if (need_sparse) {
+            ensure_scratch(idx_scores_d_, (size_t)m * (size_t)T_stride * sizeof(float));
+            ml5_dsa_indexer_topk(static_cast<const bf16*>(idx_q_d_.p) + (size_t)r0 * cfg_.dsa_n_heads * 128,
+                                 static_cast<const bf16*>(idx_w_d_.p) + (size_t)r0 * cfg_.dsa_n_heads,
+                                 static_cast<const uint8_t*>(seq.dsa_idx_k[di].p),
+                                 m, cfg_.dsa_n_heads, pos0, nullptr, T_stride, cfg_.dsa_topk,
+                                 static_cast<float*>(idx_scores_d_.p),
+                                 static_cast<int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk, stream_,
+                                 topk_ws_d_.p, topk_ws_d_.n,
+                                 static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+            topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk;
+          }
+        } else if (b.spec.use_sparse && need_sparse) {
+          topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk;
+        }
+        float* sk_buf = (m <= 8) ? static_cast<float*>(splitk_scratch_d_.p) : nullptr;
+        ml5_dsa_sparse_mqa(qkv + (size_t)r0 * qkv_stride, qkv_stride,
+                           static_cast<const uint8_t*>(seq.dsa_kv[di].p),
+                           topk_ptr, cfg_.dsa_topk, m, cfg_.n_heads, pos0, nullptr, scale,
+                           attn_out + (size_t)r0 * q_dim, sk_buf, stream_);
+      }
     }
     ml5_linear(b.dsa.wo, attn_out, R, mixer_out, nullptr, deq, linear_deq_elems_, stream_);
   }
@@ -1678,6 +1721,7 @@ void Ml5Engine::forward_verify_multi(const std::vector<Ml5VerifyPart>& parts) {
   std::vector<int> row_off(np);
   std::vector<int32_t> all_ids;
   int R = 0;
+  int64_t T_max = 0;
   for (int s = 0; s < np; ++s) {
     HIVE_CHECK(parts[s].seq && parts[s].M > 0 && parts[s].M <= Ml5Seq::kMaxVerifySteps,
                "Ml5Engine::forward_verify_multi invalid part");
@@ -1685,6 +1729,7 @@ void Ml5Engine::forward_verify_multi(const std::vector<Ml5VerifyPart>& parts) {
     ensure_kv_cap(*parts[s].seq, parts[s].seq->pos + parts[s].M);
     row_off[s] = R;
     R += parts[s].M;
+    T_max = std::max(T_max, parts[s].seq->pos + parts[s].M);
     all_ids.insert(all_ids.end(), parts[s].ids, parts[s].ids + parts[s].M);
   }
   HIVE_CHECK(R <= max_chunk_, "Ml5Engine::forward_verify_multi R exceeds max_chunk");
@@ -1717,12 +1762,120 @@ void Ml5Engine::forward_verify_multi(const std::vector<Ml5VerifyPart>& parts) {
     CUDA_CHECK(cudaMemcpyAsync(batch_ssm_snap_d_.p, batch_ssm_snap_pin_, (size_t)cfg_.n_gdp * np * sizeof(float*), cudaMemcpyHostToDevice, stream_));
   }
 
+  static const bool verify_multi_graph_on = [] {
+    const char* v = getenv("HIVE_ML5_VERIFY_MULTI_GRAPH");
+    return !(v && *v && atoi(v) == 0);
+  }();
+  const auto& blks = model_.blocks();
+  const int nb = (int)blks.size();
+  const bool can_graph = verify_multi_graph_on && decode_graph_on_ && experts_.mx_direct_on() &&
+                         model_.tok_emb_on_gpu() && nb > 0 && np <= max_batch_ && R <= 32 &&
+                         cfg_.gdp_conv_kernel == 4;
+  if (can_graph) {
+    const int T_bucket = (T_max < 256)
+                             ? -1
+                             : ((T_max <= cfg_.dsa_topk)
+                                    ? 0
+                                    : (int)(((T_max + 2047) / 2048) * 2048));
+    const int T_arg = (T_bucket > 0) ? T_bucket : ((T_bucket == 0) ? cfg_.dsa_topk : 0);
+    if (T_bucket > 0) {
+      ensure_scratch(idx_scores_d_, (size_t)R * (size_t)T_bucket * sizeof(float));
+    }
+    ensure_scratch(logits_dev_, (size_t)R * cfg_.vocab_size * sizeof(float));
+
+    std::memcpy(ids_pin_, all_ids.data(), (size_t)R * sizeof(int32_t));
+    for (int s = 0; s < np; ++s) {
+      Ml5Seq& seq = *parts[s].seq;
+      const int m = parts[s].M;
+      const int r0 = row_off[s];
+      batch_h_last_pin_[s] = static_cast<bf16*>(seq.h_last.p);
+      batch_h_last_row_pin_[s] = r0 + m - 1;
+      for (int j = 0; j < m; ++j) {
+        const int r = r0 + j;
+        batch_pos_pin_[r] = seq.pos + j;
+        batch_h_snap_pin_[r] = seq.h_verify_snap.p
+                                   ? (static_cast<bf16*>(seq.h_verify_snap.p) + (size_t)j * cfg_.dim)
+                                   : nullptr;
+      }
+    }
+    for (int di = 0; di < cfg_.n_dsa; ++di) {
+      for (int s = 0; s < np; ++s) {
+        Ml5Seq& seq = *parts[s].seq;
+        const int m = parts[s].M;
+        const int r0 = row_off[s];
+        uint8_t* kv_p = static_cast<uint8_t*>(seq.dsa_kv[di].p);
+        uint8_t* ik_p = static_cast<uint8_t*>(seq.dsa_idx_k[di].p);
+        for (int j = 0; j < m; ++j) {
+          batch_kv_pin_[(size_t)di * R + (r0 + j)] = kv_p;
+          batch_idx_pin_[(size_t)di * R + (r0 + j)] = ik_p;
+        }
+      }
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(ids_dev_.p, ids_pin_, (size_t)R * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(batch_pos_d_.p, batch_pos_pin_, (size_t)R * sizeof(int64_t), cudaMemcpyHostToDevice, stream_));
+    if (cfg_.n_dsa > 0) {
+      CUDA_CHECK(cudaMemcpyAsync(batch_kv_d_.p, batch_kv_pin_, (size_t)cfg_.n_dsa * R * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(batch_idx_d_.p, batch_idx_pin_, (size_t)cfg_.n_dsa * R * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream_));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(batch_h_snap_d_.p, batch_h_snap_pin_, (size_t)R * sizeof(bf16*), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(batch_h_last_d_.p, batch_h_last_pin_, (size_t)np * sizeof(bf16*), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(batch_h_last_row_d_.p, batch_h_last_row_pin_, (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+
+    VerifyMultiGraphEntry* hit = nullptr;
+    for (auto& g : verify_multi_graphs_) {
+      if (g.np == np && g.R == R && g.T_bucket == T_bucket) {
+        hit = &g;
+        break;
+      }
+    }
+    if (!hit) {
+      if (verify_multi_graphs_.size() >= 48) {
+        auto& old = verify_multi_graphs_.front();
+        if (old.exec) cudaGraphExecDestroy(old.exec);
+        if (old.graph) cudaGraphDestroy(old.graph);
+        verify_multi_graphs_.erase(verify_multi_graphs_.begin());
+      }
+      CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+      bf16* emb = static_cast<bf16*>(emb_d_.p);
+      ml5_embed_gather(model_.tok_embeddings(), static_cast<const int32_t*>(ids_dev_.p), R, cfg_.dim, emb, stream_);
+      ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), R, cfg_.dim, cfg_.num_residuals, stream_);
+      for (int i = 0; i < nb; ++i) {
+        const Ml5BlockW* nxt = (i + 1 < nb) ? &blks[i + 1] : nullptr;
+        run_block_verify_multi(parts, row_off, blks[i], R, i > 0, nxt, i + 1 == nb, true, T_arg);
+      }
+      bf16* h_final = static_cast<bf16*>(normed_d_.p);
+      ml5_scatter_rows_bf16(h_final, static_cast<bf16* const*>(batch_h_snap_d_.p), R, cfg_.dim, stream_);
+      ml5_scatter_indexed_rows_bf16(h_final, static_cast<const int32_t*>(batch_h_last_row_d_.p),
+                                    static_cast<bf16* const*>(batch_h_last_d_.p), np, cfg_.dim, stream_);
+      compute_lm_head(h_final, R);
+
+      VerifyMultiGraphEntry entry;
+      entry.np = np;
+      entry.R = R;
+      entry.T_bucket = T_bucket;
+      CUDA_CHECK(cudaStreamEndCapture(stream_, &entry.graph));
+      CUDA_CHECK(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0));
+      verify_multi_graphs_.push_back(entry);
+      hit = &verify_multi_graphs_.back();
+      ++graph_captures_;
+    } else {
+      ++graph_replays_;
+    }
+    CUDA_CHECK(cudaGraphLaunch(hit->exec, stream_));
+    for (int s = 0; s < np; ++s) {
+      Ml5Seq& seq = *parts[s].seq;
+      seq.pos += parts[s].M;
+      seq.verify_steps_recorded = parts[s].M;
+      seq.h_last_valid = true;
+    }
+    return;
+  }
+
   bf16* emb = static_cast<bf16*>(emb_d_.p);
   embed_tokens(all_ids.data(), R, emb);
   ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), R, cfg_.dim, cfg_.num_residuals, stream_);
 
-  const auto& blks = model_.blocks();
-  const int nb = (int)blks.size();
   for (int i = 0; i < nb; ++i) {
     const Ml5BlockW* nxt = (i + 1 < nb) ? &blks[i + 1] : nullptr;
     run_block_verify_multi(parts, row_off, blks[i], R, i > 0, nxt, i + 1 == nb);

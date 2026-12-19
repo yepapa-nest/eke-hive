@@ -159,6 +159,9 @@ hive_load_config() {
         [ -f "$HIVE_CKPT/params.json" ] && grep -q '"hybrid_layer_pattern"' "$HIVE_CKPT/params.json" 2>/dev/null &&
         grep -q '"gdp"' "$HIVE_CKPT/params.json" 2>/dev/null; }; then
       cfg=$HIVE_ROOT/config/ml5.env
+    elif [ "${HIVE_MODEL_FAMILY:-}" = glimmer ] || { [ -z "${HIVE_MODEL_FAMILY:-}" ] && [ -n "${HIVE_CKPT:-}" ] &&
+        grep -q '"model_type"[[:space:]]*:[[:space:]]*"muse_glimmer"' "$HIVE_CKPT/config.json" 2>/dev/null; }; then
+      cfg=$HIVE_ROOT/config/glimmer.env
     elif [ "${HIVE_MODEL_FAMILY:-}" = qasr ] || { [ -z "${HIVE_MODEL_FAMILY:-}" ] && [ -n "${HIVE_CKPT:-}" ] &&
         grep -q '"model_type"[[:space:]]*:[[:space:]]*"qwen3_asr"' "$HIVE_CKPT/config.json" 2>/dev/null; }; then
       cfg=$HIVE_ROOT/config/qasr.env
@@ -216,6 +219,7 @@ hive_detect_family() {
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"hy_v4_flash"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=hy4
     elif [ -f "$HIVE_CKPT/params.json" ] && grep -q '"hybrid_layer_pattern"' "$HIVE_CKPT/params.json" 2>/dev/null &&
         grep -q '"gdp"' "$HIVE_CKPT/params.json" 2>/dev/null; then HIVE_MODEL_FAMILY=ml5
+    elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"muse_glimmer"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=glimmer
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"qwen3_asr"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=qasr
     elif grep -q '"model_type"[[:space:]]*:[[:space:]]*"qwen3_tts"' "$HIVE_CKPT/config.json" 2>/dev/null; then HIVE_MODEL_FAMILY=qtts
     elif [ -f "$HIVE_CKPT/decision_config.json" ]; then HIVE_MODEL_FAMILY=decision
@@ -228,11 +232,12 @@ hive_detect_family() {
     gemma) HIVE_DAEMON_BIN=hived_gemma ;;
     hy4) HIVE_DAEMON_BIN=hived_hy4 ;;
     ml5) HIVE_DAEMON_BIN=hived_ml5 ;;
+    glimmer) HIVE_DAEMON_BIN=hived_glimmer ;;
     qasr) HIVE_DAEMON_BIN=libhive_qasr.so ;;  # speech recognition: a library behind server/speech/asr_server.py (scripts/qasr-start.sh)
     qtts) HIVE_DAEMON_BIN=libhive_qtts.so ;;  # text-to-speech: a library behind server/speech/tts_server.py (scripts/qtts-start.sh)
     decision) HIVE_DAEMON_BIN=libhive_decision.so ;;  # System One decision engine behind server/decision/decision_server.py (scripts/decision-start.sh)
     deepseek) HIVE_DAEMON_BIN=hived ;;
-    *) echo "HIVE_MODEL_FAMILY must be deepseek, glm, qwen, qwen4, q27, gemma, hy4, ml5, qasr, qtts or decision (got '$HIVE_MODEL_FAMILY')" >&2; exit 1 ;;
+    *) echo "HIVE_MODEL_FAMILY must be deepseek, glm, qwen, qwen4, q27, gemma, hy4, ml5, glimmer, qasr, qtts or decision (got '$HIVE_MODEL_FAMILY')" >&2; exit 1 ;;
   esac
   export HIVE_MODEL_FAMILY HIVE_DAEMON_BIN
 }

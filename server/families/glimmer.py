@@ -1,0 +1,533 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 The Eke Hive Authors
+"""Muse Glimmer 1.5 (30B dense multimodal + DFlash-2) family adapter for hive_server.py.
+
+Implements:
+- Standard HuggingFace BPE tokenizer (202,048 vocab) with native Muse Glimmer 1.5 chat template.
+- Reasoning effort mapping (low / medium / high / xhigh; default xhigh).
+- Multi-channel assistant output parsing (`to=self`, `to=commentary`, `to=user`, and `<atem:function_calls>`).
+- ViT-G/14 image preprocessing (aspect-preserving patch*merge=28 resize, max 4096 tokens, 0.5/0.5 BF16 LUT,
+  temporal_patch_size=2 duplication -> [gh*gw, 1176] bf16).
+"""
+from __future__ import annotations
+
+import base64
+import io
+import itertools
+import json
+import math
+import os
+import re
+import urllib.request
+from typing import Any
+
+TOK = None
+FAMILY = "muse_glimmer"
+REWINDS = False
+
+THINK_START = " to=self<|message|>"
+THINK_END = "<|eom|><|start|>assistant to=user<|message|>"
+THINK_END_PREFIX = "<|eom|>"
+THINK_END_RE = re.compile(r"<\|eom\|>\s*(?:<\|start\|>assistant\s+)?(?:to=[^\s<]+<\|message\|>)?")
+THINK_END_FULL_RE = re.compile(r"<\|eom\|>\s*(?:<\|start\|>assistant\s+)?to=([^\s<]+)<\|message\|>")
+OPEN_HEADER_RE = re.compile(r"^\s*(?:<\|start\|>assistant\s+)?to=([^\s<]+)<\|message\|>")
+THINK_OPENED_BY_MODEL = True
+TOOL_START = "<atem:function_calls>"
+TOOL_CALL_START = "<atem:function_calls>"
+
+
+def may_be_open_header(buf: str) -> bool:
+    """Return True if `buf` may still grow into an opening `to=<recipient><|message|>` channel header."""
+    s = buf.lstrip()
+    if not s:
+        return True
+    if len(s) >= 128:
+        return False
+    if "<|start|>assistant".startswith(s):
+        return True
+    if s.startswith("<|start|>assistant"):
+        rem = s[len("<|start|>assistant"):]
+        if not rem:
+            return True
+        if not rem[0].isspace():
+            return False
+        s = rem.lstrip()
+        if not s:
+            return True
+    if "to=".startswith(s):
+        return True
+    if s.startswith("to="):
+        after = s[3:]
+        if "<" not in after:
+            return not any(c.isspace() for c in after)
+        lt = after.index("<")
+        if any(c.isspace() for c in after[:lt]):
+            return False
+        return "<|message|>".startswith(after[lt:])
+    return False
+
+
+def strip_stream_tail(buf: str) -> str:
+    """Strip any incomplete or trailing Muse Glimmer channel markers before final SSE flush."""
+    out = THINK_END_FULL_RE.sub("", buf)
+    out = OPEN_HEADER_RE.sub("", out)
+    idx = out.rfind("<|eom|>")
+    if idx >= 0 and not out[idx + len("<|eom|>"):].strip():
+        out = out[:idx]
+    elif idx >= 0:
+        tail = out[idx + len("<|eom|>"):].lstrip()
+        if may_be_open_header(tail):
+            out = out[:idx]
+    return out
+
+MEDIA_TYPES = ("image", "image_url", "video", "video_url")
+IMAGE_PAD = "<|patch|>"
+
+STOP_IDS: list[int] = [200001, 200008]
+EOS_TEXTS: list[str] = ["<|end_of_text|>", "<|eot|>"]
+
+_PATCH: int = 14
+_MERGE: int = 2
+_TEMPORAL: int = 2
+_MAX_IMAGE_TOKENS: int = 4096
+_RESCALE_FACTOR: float = 1.0 / 255.0
+_IMAGE_MEAN: tuple[float, float, float] = (0.5, 0.5, 0.5)
+_IMAGE_STD: tuple[float, float, float] = (0.5, 0.5, 0.5)
+_VALID_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+_DEFAULT_EFFORT: str = "xhigh"
+
+_MSG_SEG_RE = re.compile(
+    r"(?:<\|start\|>assistant)?\s*to=([^\s<]+)<\|message\|>(.*?)(?=<\|eom\|>|<\|eot\|>|<\|end_of_text\|>|$)",
+    re.DOTALL,
+)
+_ATEM_INVOKE_RE = re.compile(
+    r'<atem:invoke\s+name="([^"]+)">\s*(.*?)</atem:invoke>',
+    re.DOTALL,
+)
+_ATEM_PARAM_RE = re.compile(
+    r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>',
+    re.DOTALL,
+)
+
+
+def _xml_unescape(s: str) -> str:
+    return (
+        s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", '"')
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+    )
+
+
+def init(tok, cfg: dict, ckpt: str | None = None) -> None:
+    global TOK, STOP_IDS, EOS_TEXTS, _PATCH, _MERGE, _TEMPORAL, _MAX_IMAGE_TOKENS
+    global _RESCALE_FACTOR, _IMAGE_MEAN, _IMAGE_STD
+    TOK = tok
+    vc = cfg.get("vision_config") or {}
+    if vc:
+        _PATCH = int(vc.get("patch_size", _PATCH))
+        _MERGE = int(vc.get("merge_size", _MERGE))
+        _TEMPORAL = int(vc.get("patch_temporal", _TEMPORAL))
+
+    stop_ids: list[int] = []
+    tc = cfg.get("text_config") or cfg
+    for key in ("eos_token_id",):
+        v = tc.get(key)
+        if isinstance(v, list):
+            stop_ids.extend(int(x) for x in v)
+        elif isinstance(v, int):
+            stop_ids.append(int(v))
+
+    if ckpt:
+        gen_path = os.path.join(ckpt, "generation_config.json")
+        if os.path.isfile(gen_path):
+            try:
+                with open(gen_path, encoding="utf-8") as f:
+                    g = json.load(f)
+                gv = g.get("eos_token_id")
+                if isinstance(gv, list):
+                    stop_ids = [int(x) for x in gv]
+                elif isinstance(gv, int):
+                    stop_ids = [int(gv)]
+            except Exception:
+                pass
+        proc_path = os.path.join(ckpt, "processor_config.json")
+        if os.path.isfile(proc_path):
+            try:
+                with open(proc_path, encoding="utf-8") as f:
+                    pc = json.load(f)
+                ip = pc.get("image_processor") or {}
+                _PATCH = int(ip.get("patch_size", _PATCH))
+                _MERGE = int(ip.get("merge_size", _MERGE))
+                _TEMPORAL = int(ip.get("temporal_patch_size", _TEMPORAL))
+                _MAX_IMAGE_TOKENS = int(ip.get("max_image_tokens", _MAX_IMAGE_TOKENS))
+                _RESCALE_FACTOR = float(ip.get("rescale_factor", _RESCALE_FACTOR))
+                if ip.get("image_mean"):
+                    _IMAGE_MEAN = tuple(float(x) for x in ip["image_mean"][:3])
+                if ip.get("image_std"):
+                    _IMAGE_STD = tuple(float(x) for x in ip["image_std"][:3])
+            except Exception:
+                pass
+
+    if tok is not None:
+        for t in ("<|end_of_text|>", "<|eot|>"):
+            tid = tok.convert_tokens_to_ids(t)
+            if isinstance(tid, int) and tid >= 0 and tid not in stop_ids:
+                stop_ids.append(tid)
+    if stop_ids:
+        STOP_IDS = list(dict.fromkeys(stop_ids))
+    EOS_TEXTS = ["<|end_of_text|>", "<|eot|>"]
+
+
+def defaults() -> dict:
+    return {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
+
+
+def nothink_mode() -> str:
+    return "low"
+
+
+def effort_from_request(body: dict) -> tuple[str, str]:
+    raw = body.get("reasoning_effort")
+    if raw is None:
+        r = body.get("reasoning")
+        if isinstance(r, dict):
+            raw = r.get("effort")
+    if raw is None:
+        th = body.get("thinking")
+        if isinstance(th, dict):
+            if th.get("type") == "disabled":
+                raw = "low"
+            else:
+                raw = th.get("effort") or _DEFAULT_EFFORT
+        elif th is False:
+            raw = "low"
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("none", "off", "disabled", "minimal", "low"):
+            return "thinking", "low"
+        if s in ("med", "medium"):
+            return "thinking", "medium"
+        if s in ("high",):
+            return "thinking", "high"
+        if s in ("xhigh", "max", "maximum"):
+            return "thinking", "xhigh"
+    return "thinking", _DEFAULT_EFFORT
+
+
+def _normalize_messages(messages: list[dict]) -> tuple[list[dict], list[dict]]:
+    norm: list[dict] = []
+    media: list[dict] = []
+    for m in messages:
+        nm = dict(m)
+        content = nm.get("content")
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if not isinstance(p, dict):
+                    parts.append({"type": "text", "text": str(p)})
+                    continue
+                pt = p.get("type", "")
+                if pt in ("image", "input_image", "image_url"):
+                    media.append(p)
+                    parts.append({"type": "image"})
+                elif pt in ("video", "input_video", "video_url"):
+                    media.append(p)
+                    parts.append({"type": "video"})
+                else:
+                    parts.append(p)
+            nm["content"] = parts
+        if nm.get("tool_calls"):
+            fixed_tcs = []
+            for tc in nm["tool_calls"]:
+                tcc = dict(tc)
+                fn = dict(tcc.get("function") or {})
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        parsed = json.loads(args) if args.strip() else {}
+                        fn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+                    except Exception:
+                        fn["arguments"] = {"raw": args}
+                elif not isinstance(args, dict):
+                    fn["arguments"] = {}
+                tcc["function"] = fn
+                fixed_tcs.append(tcc)
+            nm["tool_calls"] = fixed_tcs
+        norm.append(nm)
+    return norm, media
+
+
+def encode_messages(
+    messages: list[dict],
+    thinking_mode: str = "thinking",
+    reasoning_effort: str | None = None,
+    tools: list[dict] | None = None,
+    return_multi_modal_data: bool = False,
+    **kwargs,
+):
+    del thinking_mode
+    effort = reasoning_effort if reasoning_effort in _VALID_EFFORTS else _DEFAULT_EFFORT
+    eff_tools = list(tools) if tools else []
+    cleaned_msgs: list[dict] = []
+    for m in messages:
+        nm = dict(m)
+        m_tools = nm.pop("tools", None)
+        if m_tools:
+            eff_tools.extend(m_tools)
+            # Drop synthetic empty system message injected solely to carry tools by hive_server.py
+            if nm.get("role") == "system" and not (nm.get("content") or ""):
+                continue
+        cleaned_msgs.append(nm)
+    norm_msgs, media = _normalize_messages(cleaned_msgs)
+    tpl_kwargs: dict[str, Any] = {
+        "tokenize": False,
+        "add_generation_prompt": True,
+        "reasoning_effort": effort,
+    }
+    if eff_tools:
+        tpl_kwargs["tools"] = eff_tools
+    if kwargs.get("response_format") is not None:
+        tpl_kwargs["response_format"] = kwargs["response_format"]
+    prompt = TOK.apply_chat_template(norm_msgs, **tpl_kwargs)
+    if return_multi_modal_data:
+        return prompt, {"images": media}
+    return prompt
+
+
+def _coerce_param(val: str, schema: dict | None) -> Any:
+    if schema:
+        t = schema.get("type")
+        if t == "string":
+            return val
+        if t in ("integer", "number", "boolean", "array", "object", "null"):
+            try:
+                return json.loads(val)
+            except Exception:
+                pass
+    s = val.strip()
+    if s in ("true", "false", "null") or (s and s[0] in "[{"):
+        try:
+            return json.loads(s)
+        except Exception:
+            pass
+    return val
+
+
+def _tool_param_schemas(tools: list[dict] | None) -> dict[str, dict[str, dict]]:
+    out: dict[str, dict[str, dict]] = {}
+    if not tools:
+        return out
+    for t in tools:
+        fn = t.get("function") if isinstance(t, dict) and "function" in t else t
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        if name and isinstance(props, dict):
+            out[str(name)] = props
+    return out
+
+
+def parse_tool_calls(text: str, tools=None) -> list[dict]:
+    schemas = _tool_param_schemas(tools)
+    calls: list[dict] = []
+    for m in _ATEM_INVOKE_RE.finditer(text):
+        name = _xml_unescape(m.group(1)).strip()
+        body = m.group(2)
+        props = schemas.get(name, {})
+        args: dict[str, Any] = {}
+        for pm in _ATEM_PARAM_RE.finditer(body):
+            pname = _xml_unescape(pm.group(1))
+            pval = pm.group(2)
+            args[pname] = _coerce_param(pval, props.get(pname))
+        calls.append({
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+        })
+    return calls
+
+
+def parse_message_from_completion_text(text: str, thinking_mode: str = "thinking", tools=None) -> dict:
+    del thinking_mode
+    cleaned = text
+    for e in EOS_TEXTS:
+        cleaned = cleaned.replace(e, "")
+
+    reasoning_parts: list[str] = []
+    content_parts: list[str] = []
+    tool_calls: list[dict] = []
+
+    matches = list(_MSG_SEG_RE.finditer(cleaned))
+    if not matches:
+        # Fallback if model omitted recipient header
+        tc = parse_tool_calls(cleaned, tools) if TOOL_START in cleaned else []
+        out: dict[str, Any] = {"content": cleaned.strip() if not tc else ""}
+        if tc:
+            out["tool_calls"] = tc
+        return out
+
+    for m in matches:
+        recip = m.group(1).strip()
+        body = m.group(2)
+        if recip == "self":
+            if body.strip():
+                reasoning_parts.append(body.strip())
+        elif TOOL_START in body:
+            before, _, after = body.partition(TOOL_START)
+            if recip in ("user", "commentary") and before.strip():
+                content_parts.append(before.strip())
+            tool_calls.extend(parse_tool_calls(TOOL_START + after, tools))
+        elif recip in ("user", "commentary"):
+            if body.strip():
+                content_parts.append(body.strip())
+        else:
+            # Tool recipient without full atem wrapper fallback
+            tc = parse_tool_calls(body, tools)
+            if tc:
+                tool_calls.extend(tc)
+            elif body.strip():
+                content_parts.append(body.strip())
+
+    out = {"content": "\n".join(content_parts).strip()}
+    if reasoning_parts:
+        out["reasoning_content"] = "\n".join(reasoning_parts).strip()
+    if tool_calls:
+        out["tool_calls"] = tool_calls
+    return out
+
+
+# ---- ViT-G/14 Multimodal Image Preprocessing --------------------------------------------------------------------------
+def get_aspect_ratio_preserving_size(height: int, width: int, patch_size: int = 28, max_tokens: int = 4096) -> tuple[int, int]:
+    if height <= 0 or width <= 0:
+        raise ValueError("Image dimensions must be positive")
+    ih = height / patch_size
+    iw = width / patch_size
+    ratio = iw / ih if ih > 0 else 1.0
+    if ih * iw > max_tokens:
+        ih = (max_tokens / ratio) ** 0.5
+        iw = ih * ratio
+    candidates = list(set(itertools.product([math.floor(ih), math.ceil(ih)], [math.floor(iw), math.ceil(iw)])))
+    candidates = [(ph, pw) for ph, pw in candidates if ph >= 1 and pw >= 1 and ph * pw <= max_tokens]
+    if not candidates:
+        candidates = [(max(1, round(ih)), max(1, round(iw)))]
+    ph, pw = min(candidates, key=lambda g: abs(g[0] / g[1] - height / width))
+    return ph * patch_size, pw * patch_size
+
+
+def image_token_count(gh: int, gw: int) -> int:
+    return (gh // _MERGE) * (gw // _MERGE)
+
+
+def image_span_ids(gh: int, gw: int, tok) -> list[int]:
+    img_id = tok.convert_tokens_to_ids(IMAGE_PAD)
+    return [int(img_id)] * image_token_count(gh, gw)
+
+
+_GLIMMER_BF16_LUT_KEY: tuple | None = None
+_GLIMMER_BF16_LUT = None
+
+
+def _get_bf16_lut():
+    global _GLIMMER_BF16_LUT_KEY, _GLIMMER_BF16_LUT
+    key = (_RESCALE_FACTOR, _IMAGE_MEAN, _IMAGE_STD)
+    if _GLIMMER_BF16_LUT is not None and _GLIMMER_BF16_LUT_KEY == key:
+        return _GLIMMER_BF16_LUT
+    import numpy as np
+
+    vals = np.arange(256, dtype=np.float32) * np.float32(_RESCALE_FACTOR)
+    lut = np.empty((3, 256), dtype=np.uint16)
+    for c in range(3):
+        f = (vals - np.float32(_IMAGE_MEAN[c])) / np.float32(_IMAGE_STD[c])
+        u = f.view(np.uint32)
+        lsb = (u >> np.uint32(16)) & np.uint32(1)
+        lut[c] = ((u + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
+    _GLIMMER_BF16_LUT = lut
+    _GLIMMER_BF16_LUT_KEY = key
+    return lut
+
+
+def _part_url(p: dict) -> str:
+    t = p.get("type")
+    v = p.get("image_url") if t == "image_url" else p.get(t)
+    if isinstance(v, dict):
+        v = v.get("url")
+    if v is None and isinstance(p.get("source"), dict):
+        src = p["source"]
+        if src.get("data") is not None:
+            return f"data:{src.get('media_type', 'application/octet-stream')};base64,{src['data']}"
+        v = src.get("url")
+    if not isinstance(v, str) or not v:
+        raise ValueError(f"{t} part without a URL")
+    return v
+
+
+def _fetch(url: str) -> bytes:
+    if url.startswith("data:"):
+        head, _, data = url.partition(",")
+        return base64.b64decode(data) if head.endswith(";base64") else data.encode()
+    if url.startswith(("http://", "https://")) and os.environ.get("HIVE_IMAGE_FETCH", "1") not in ("", "0"):
+        with urllib.request.urlopen(url, timeout=60) as r:
+            return r.read()
+    raise ValueError("media URL must be a data: or http(s) URL")
+
+
+def image_part_bytes(part: dict) -> bytes:
+    return _fetch(_part_url(part))
+
+
+def image_cache_key() -> tuple:
+    return ("glimmer", _PATCH, _MERGE, _TEMPORAL, _MAX_IMAGE_TOKENS, _RESCALE_FACTOR, _IMAGE_MEAN, _IMAGE_STD)
+
+
+def image_part_patches(data: bytes) -> tuple[bytes, int, int]:
+    """Decode one image -> (bf16 patch bytes [gh*gw, 2*3*14*14=1176], gh, gw)."""
+    import numpy as np
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+    except (UnidentifiedImageError, OSError) as e:
+        raise ValueError(f"cannot identify image ({len(data)} bytes)") from e
+    w, h = img.size
+    th, tw = get_aspect_ratio_preserving_size(h, w, patch_size=_PATCH * _MERGE, max_tokens=_MAX_IMAGE_TOKENS)
+    if (tw, th) != (w, h):
+        img = img.resize((tw, th), Image.Resampling.LANCZOS)
+    arr = np.asarray(img, dtype=np.uint8)
+    lut = _get_bf16_lut()
+    gh, gw = th // _PATCH, tw // _PATCH
+    c0 = lut[0][arr[:, :, 0]]
+    c1 = lut[1][arr[:, :, 1]]
+    c2 = lut[2][arr[:, :, 2]]
+    x_bf16 = np.stack((c0, c1, c2), axis=0)  # [3, H, W]
+    frame = x_bf16.reshape(3, gh, _PATCH, gw, _PATCH).transpose(1, 3, 0, 2, 4)  # [gh, gw, 3, P, P]
+    # Duplicate along temporal axis (temporal_patch_size=2): [gh, gw, 2, 3, P, P]
+    patches = np.ascontiguousarray(np.repeat(frame[:, :, None, :, :, :], _TEMPORAL, axis=2))
+    return patches.tobytes(), gh, gw
+
+
+def prepare_inputs(prompt: str, media: list[dict], tok):
+    if not media:
+        return tok.encode(prompt, add_special_tokens=False), [], b""
+    pieces = [image_part_patches(image_part_bytes(p)) for p in media]
+    parts = prompt.split(IMAGE_PAD)
+    if len(parts) != len(pieces) + 1:
+        raise ValueError("image parts and <|patch|> placeholders do not match")
+    expanded = parts[0] + "".join(
+        (IMAGE_PAD * image_token_count(gh, gw)) + after for (_, gh, gw), after in zip(pieces, parts[1:])
+    )
+    ids = tok.encode(expanded, add_special_tokens=False)
+    img_id = int(tok.convert_tokens_to_ids(IMAGE_PAD))
+
+    metas, blobs, i = [], [], 0
+    for raw, gh, gw in pieces:
+        n = image_token_count(gh, gw)
+        while i < len(ids) and ids[i] != img_id:
+            i += 1
+        if i + n > len(ids) or any(ids[j] != img_id for j in range(i, i + n)):
+            raise ValueError("image token span not found in encoded prompt")
+        metas.append({"start": i, "n_vit_h": gh, "n_vit_w": gw, "types": [1] * n, "nbytes": len(raw)})
+        blobs.append(raw)
+        i += n
+    return ids, metas, b"".join(blobs)

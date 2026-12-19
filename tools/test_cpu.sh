@@ -31,6 +31,7 @@ python3 tools/test_qwen_engine_contracts_cpu.py  # Qwen engine text contracts (t
 python3 tools/test_glm_experts_step_cpu.py  # GlmExperts (GLM / Qwen expert cache) step bookkeeping sliced from glm_experts.cpp: after_step == its eager definition (random worlds), warm start with promotions in flight, 2 negative controls, text contracts
 python3 tools/test_gemma_family_cpu.py  # Gemma 4 family: thinking mapping, template (tool-response branch), tool-call / thought-channel parsing, stop ids, defaults
 python3 tools/test_ml5_cpu.py  # Mistral Large 5 family: Tekken v15 tokenizer, chat template, thinking/tool parsing, Pixtral image patchify
+python3 tools/test_glimmer_cpu.py  # Muse Glimmer 1.5 family: effort mapping, chat template, atem tool-call parsing, stop ids, ViT-G/14 image grid/patchify, launcher dry-run
 python3 tools/test_qasr_frontend_cpu.py  # Qwen3-ASR front end: audio token count, WAV decoding, log-mel vs the reference extractor (when transformers is installed)
 python3 tools/test_qtts_server_cpu.py  # Qwen3-TTS server: /ws/speak protocol, barge-in, queueing, /health, voice / language resolution (fake engine)
 python3 tools/test_decision_cpu.py  # Gemma 4 NVFP4 System One decision engine: protocol validation, block/branch tokenization, wire framing, image patchify, readout formatting

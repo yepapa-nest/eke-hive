@@ -958,7 +958,21 @@ __global__ void scatter_rows_bf16_k(const bf16* __restrict__ src, bf16* const* _
   if (idx >= (int64_t)B * D8) return;
   const int b = (int)(idx / D8);
   const int d8 = (int)(idx - (int64_t)b * D8);
-  reinterpret_cast<uint4*>(dst_ptrs[b])[d8] = reinterpret_cast<const uint4*>(src)[idx];
+  bf16* dst = dst_ptrs[b];
+  if (!dst) return;
+  reinterpret_cast<uint4*>(dst)[d8] = reinterpret_cast<const uint4*>(src)[idx];
+}
+
+__global__ void scatter_indexed_rows_bf16_k(const bf16* __restrict__ src, const int32_t* __restrict__ src_rows,
+                                            bf16* const* __restrict__ dst_ptrs, int B, int D8) {
+  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (int64_t)B * D8) return;
+  const int b = (int)(idx / D8);
+  const int d8 = (int)(idx - (int64_t)b * D8);
+  bf16* dst = dst_ptrs[b];
+  if (!dst) return;
+  const int r = src_rows[b];
+  reinterpret_cast<uint4*>(dst)[d8] = reinterpret_cast<const uint4*>(src)[(int64_t)r * D8 + d8];
 }
 
 __global__ void gather_ptrs_bf16_k(const bf16* const* __restrict__ src_ptrs, bf16* __restrict__ dst,
@@ -1750,6 +1764,15 @@ void ml5_scatter_rows_bf16(const bf16* src, bf16* const* dst_ptrs, int B, int D,
   const int D8 = D >> 3;
   const int64_t total = (int64_t)B * D8;
   scatter_rows_bf16_k<<<(int)((total + 255) / 256), 256, 0, st>>>(src, dst_ptrs, B, D8);
+}
+
+void ml5_scatter_indexed_rows_bf16(const bf16* src, const int32_t* src_rows, bf16* const* dst_ptrs,
+                                   int B, int D, cudaStream_t st) {
+  if (B <= 0 || D <= 0) return;
+  HIVE_CHECK((D & 7) == 0, "ml5_scatter_indexed_rows_bf16 requires D divisible by 8");
+  const int D8 = D >> 3;
+  const int64_t total = (int64_t)B * D8;
+  scatter_indexed_rows_bf16_k<<<(int)((total + 255) / 256), 256, 0, st>>>(src, src_rows, dst_ptrs, B, D8);
 }
 
 void ml5_gather_ptrs_bf16(const bf16* const* src_ptrs, bf16* dst, int B, int D, cudaStream_t st) {

@@ -714,7 +714,9 @@ dsa_idx_scores_fp8_tc_small_k(const uint8_t* __restrict__ q_e4m3,
       const int kr = i / 33;
       const int kw = i - kr * 33;
       uint32_t v = 0u;
-      if (kr < j_cnt) v = __ldg(reinterpret_cast<const uint32_t*>(k_base + (int64_t)(j0 + kr) * STRIDE_B) + kw);
+      if (kr < j_cnt && (int64_t)(j0 + kr) <= vis_max) {
+        v = __ldg(reinterpret_cast<const uint32_t*>(k_base + (int64_t)(j0 + kr) * STRIDE_B) + kw);
+      }
       *reinterpret_cast<uint32_t*>(sK + kr * STRIDE_B + kw * 4) = v;
     }
     __syncthreads();
@@ -1473,8 +1475,8 @@ void ml5_dsa_sparse_mqa_batch(const bf16* qkv, int qkv_stride,
                               float* splitk_scratch, int T_max) {
   if (B <= 0) return;
   const bool use_splitk = dsa_adapt_splitk_enabled() && (splitk_scratch != nullptr) &&
-                          (B <= 8) && (topk_idx != nullptr || T_max >= 256);
-  const int S = (B <= 2) ? 16 : kMl5DsaSplitK;
+                          (B <= 32) && (topk_idx != nullptr || T_max >= 256);
+  const int S = (B <= 2) ? 16 : ((B <= 8) ? kMl5DsaSplitK : ((B <= 16) ? 4 : 2));
   if ((n_heads & 7) == 0) {
     if (use_splitk) {
       dsa_sparse_mqa_mhead_k<true, true><<<dim3(n_heads / 8, B, S), 256, 0, st>>>(

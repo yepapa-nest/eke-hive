@@ -1,0 +1,1583 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 The Eke Hive Authors
+// Native DFlash-2 speculative drafter for Muse Glimmer 1.5 (W4A16 NVFP4, 2-tap grouped conv, codebook lattice selector).
+#include "hive/glimmer/glimmer_dflash2.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <tuple>
+
+#include "hive/safetensors.h"
+#include "hive/warp_reduce.cuh"
+
+namespace hive::glimmer {
+namespace {
+
+struct DfNvfp4 {
+  DevBuf packed;
+  DevBuf scales;
+  int N = 0, K = 0;
+  float scale2 = 1.f;
+  int n_segs = 1;
+  int seg_end[4] = {0, 0, 0, 0};
+  float seg_s2[4] = {1.f, 1.f, 1.f, 1.f};
+
+  k::Nvfp4Mat view() const {
+    k::Nvfp4Mat m{packed.as<uint8_t>(), scales.as<uint8_t>(), nullptr, N, K, scale2, 0.f, n_segs};
+    for (int i = 0; i < 4; ++i) {
+      m.seg_end[i] = seg_end[i];
+      m.seg_s2[i] = seg_s2[i];
+    }
+    return m;
+  }
+
+  k::Nvfp4Mat slice_view(int row0, int rows, float s2) const {
+    return {packed.as<uint8_t>() + (size_t)row0 * (K >> 1),
+            scales.as<uint8_t>() + (size_t)row0 * (K >> 4),
+            nullptr, rows, K, s2, 0.f, 1};
+  }
+};
+
+struct DfConv {
+  DevBuf base;  // bf16 [2, 2, H]
+  DevBuf proj;  // bf16 [1664, H]
+  int proj_dim = 1664;
+};
+
+struct DfLayer {
+  DevBuf in_norm, post_norm, q_norm, k_norm;
+  DfNvfp4 qkv, o, gu, down;
+  int q_dim = 4096, kv_dim = 1024;
+  float k_s2 = 1.f, v_s2 = 1.f;
+  DfConv attn_conv, mlp_conv;
+
+  k::Nvfp4Mat k_view() const { return qkv.slice_view(q_dim, kv_dim, k_s2); }
+  k::Nvfp4Mat v_view() const { return qkv.slice_view(q_dim + kv_dim, kv_dim, v_s2); }
+};
+
+DevBuf upload_bf16(const TensorInfo* t, const std::string& name, size_t& total, cudaStream_t st) {
+  HIVE_CHECK(t && t->dtype == "BF16", "glimmer-dflash2: missing or non-BF16 tensor " + name);
+  DevBuf b(t->nbytes);
+  CUDA_CHECK(cudaMemcpyAsync(b.p, t->data, t->nbytes, cudaMemcpyHostToDevice, st));
+  total += t->nbytes;
+  return b;
+}
+
+float read_f32(const TensorInfo* t, const std::string& name) {
+  HIVE_CHECK(t && t->dtype == "F32" && t->numel() == 1, "glimmer-dflash2: missing F32 scalar " + name);
+  float v = 1.f;
+  memcpy(&v, t->data, 4);
+  return v;
+}
+
+const TensorInfo* find_df_tensor(Checkpoint* idx, const SafetensorsFile* sf, const std::string& n) {
+  const TensorInfo* t = idx ? (idx->has(n) ? &idx->get(n) : nullptr) : sf->find(n);
+  if (!t) {
+    const std::string alt = "model." + n;
+    t = idx ? (idx->has(alt) ? &idx->get(alt) : nullptr) : sf->find(alt);
+  }
+  return t;
+}
+
+DfNvfp4 load_df_nvfp4(Checkpoint* idx, const SafetensorsFile* sf, const std::string& pfx,
+                      size_t& total, cudaStream_t st) {
+  const TensorInfo* tw = find_df_tensor(idx, sf, pfx + ".weight");
+  const TensorInfo* ts = find_df_tensor(idx, sf, pfx + ".weight_scale");
+  const TensorInfo* ts2 = find_df_tensor(idx, sf, pfx + ".weight_scale_2");
+  HIVE_CHECK(tw && ts && ts2, "glimmer-dflash2: missing NVFP4 " + pfx);
+  DfNvfp4 m;
+  m.N = (int)tw->shape[0];
+  m.K = (int)tw->shape[1] * 2;
+  m.packed.alloc(tw->nbytes);
+  m.scales.alloc(ts->nbytes);
+  CUDA_CHECK(cudaMemcpyAsync(m.packed.p, tw->data, tw->nbytes, cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(m.scales.p, ts->data, ts->nbytes, cudaMemcpyHostToDevice, st));
+  m.scale2 = read_f32(ts2, pfx + ".weight_scale_2");
+  m.n_segs = 1;
+  m.seg_end[0] = m.N;
+  m.seg_s2[0] = m.scale2;
+  total += tw->nbytes + ts->nbytes;
+  return m;
+}
+
+DfNvfp4 load_df_nvfp4_concat(Checkpoint* idx, const SafetensorsFile* sf, const std::vector<std::string>& pfxs,
+                             size_t& total, cudaStream_t st) {
+  HIVE_CHECK(!pfxs.empty() && pfxs.size() <= 4, "glimmer-dflash2: invalid concat count");
+  DfNvfp4 m;
+  size_t w_tot = 0, s_tot = 0;
+  std::vector<const TensorInfo*> tws, tss;
+  m.n_segs = (int)pfxs.size();
+  int n_acc = 0;
+  for (size_t i = 0; i < pfxs.size(); ++i) {
+    const TensorInfo* tw = find_df_tensor(idx, sf, pfxs[i] + ".weight");
+    const TensorInfo* ts = find_df_tensor(idx, sf, pfxs[i] + ".weight_scale");
+    const TensorInfo* ts2 = find_df_tensor(idx, sf, pfxs[i] + ".weight_scale_2");
+    HIVE_CHECK(tw && ts && ts2, "glimmer-dflash2: missing NVFP4 " + pfxs[i]);
+    const int k = (int)tw->shape[1] * 2;
+    if (i == 0) m.K = k;
+    else HIVE_CHECK(k == m.K, "glimmer-dflash2: concat K mismatch");
+    n_acc += (int)tw->shape[0];
+    m.seg_end[i] = n_acc;
+    m.seg_s2[i] = read_f32(ts2, pfxs[i] + ".weight_scale_2");
+    w_tot += tw->nbytes;
+    s_tot += ts->nbytes;
+    tws.push_back(tw);
+    tss.push_back(ts);
+  }
+  m.N = n_acc;
+  m.scale2 = m.seg_s2[0];
+  m.packed.alloc(w_tot);
+  m.scales.alloc(s_tot);
+  size_t wo = 0, so = 0;
+  for (size_t i = 0; i < pfxs.size(); ++i) {
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(m.packed.p) + wo, tws[i]->data, tws[i]->nbytes, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(m.scales.p) + so, tss[i]->data, tss[i]->nbytes, cudaMemcpyHostToDevice, st));
+    wo += tws[i]->nbytes;
+    so += tss[i]->nbytes;
+  }
+  total += w_tot + s_tot;
+  return m;
+}
+
+// ---- SM120 PTX helpers for TensorCore block attention ------------------------------------------------------------------
+__device__ __forceinline__ uint32_t df_smem_u32(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void df_cp_async16(void* dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(df_smem_u32(dst)), "l"(src));
+}
+__device__ __forceinline__ void df_cp_async_commit() { asm volatile("cp.async.commit_group;\n"); }
+template <int N>
+__device__ __forceinline__ void df_cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" : : "n"(N));
+}
+__device__ __forceinline__ void df_ldmatrix_x4(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(df_smem_u32(p)));
+}
+__device__ __forceinline__ void df_ldmatrix_x2(uint32_t (&r)[2], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+               : "=r"(r[0]), "=r"(r[1])
+               : "r"(df_smem_u32(p)));
+}
+__device__ __forceinline__ void df_ldmatrix_x4_trans(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(df_smem_u32(p)));
+}
+__device__ __forceinline__ void df_mma_bf16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                            uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t df_pack_bf16x2(float a, float b) {
+  const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// ---- DFlash-2 CUDA kernels ---------------------------------------------------------------------------------------------
+__global__ void capture_slot_k(const bf16* __restrict__ h, bf16* __restrict__ dst, int rows, int H, int slot) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)rows * H;
+  if (i >= tot) return;
+  const int r = (int)(i / H), d = (int)(i % H);
+  dst[((size_t)r * 5 + slot) * H + d] = h[i];
+}
+
+// Per-head weighted RMSNorm + NeoX split-half RoPE (D=128, pairs (t, t+64)) for single-sequence context append.
+__global__ void df_head_norm_rope_ring_k(const bf16* __restrict__ k_in, const bf16* __restrict__ v_in,
+                                         const bf16* __restrict__ k_norm_w, bf16* __restrict__ ring_k,
+                                         bf16* __restrict__ ring_v, int rows, int kv_heads, int64_t start_pos,
+                                         int ring_cap, float eps, float theta) {
+  constexpr int D = 128;
+  constexpr int HALF = 64;
+  __shared__ float red[4];
+  __shared__ float tmp[D];
+  const int r = blockIdx.x;
+  const int kh = blockIdx.y;
+  const int t = threadIdx.x;
+  if (r >= rows || kh >= kv_heads || t >= D) return;
+
+  const int64_t pos = start_pos + r;
+  const int slot = (int)(pos % ring_cap);
+  const size_t in_off = ((size_t)r * kv_heads + kh) * D;
+  const size_t dst_off = ((size_t)slot * kv_heads + kh) * D;
+  ring_v[dst_off + t] = v_in[in_off + t];
+
+  const float v = bf2f(k_in[in_off + t]);
+  const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
+  const float rs = rsqrtf(sum / (float)D + eps);
+  tmp[t] = bf2f(f2bf(v * rs)) * bf2f(k_norm_w[t]);
+  __syncthreads();
+  if (t < HALF) {
+    const float freq = 1.f / powf(theta, (float)t / (float)HALF);
+    const float ang = (float)pos * freq;
+    const float cs = cosf(ang), sn = sinf(ang);
+    const float a = tmp[t], b = tmp[t + HALF];
+    ring_k[dst_off + t] = f2bf(a * cs - b * sn);
+    ring_k[dst_off + t + HALF] = f2bf(b * cs + a * sn);
+  }
+}
+
+// Device-indirect batched context ring KV append (graph-capturable across S sequences).
+// When row_slot_pos != nullptr, RoPE uses row_pos[r] while ring slot uses row_slot_pos[r] % ring_cap (for trees).
+__global__ void df_head_norm_rope_ring_batch_k(const bf16* __restrict__ k_in, const bf16* __restrict__ v_in,
+                                               const bf16* __restrict__ k_norm_w,
+                                               bf16* const* __restrict__ ring_k_ptrs,
+                                               bf16* const* __restrict__ ring_v_ptrs,
+                                               const int32_t* __restrict__ row_seq,
+                                               const int64_t* __restrict__ row_pos,
+                                               const int64_t* __restrict__ row_slot_pos,
+                                               int rows, int kv_heads, int ring_cap, float eps, float theta) {
+  constexpr int D = 128;
+  constexpr int HALF = 64;
+  __shared__ float red[4];
+  __shared__ float tmp[D];
+  const int r = blockIdx.x;
+  const int kh = blockIdx.y;
+  const int t = threadIdx.x;
+  if (r >= rows || kh >= kv_heads || t >= D) return;
+
+  const int s = row_seq[r];
+  const int64_t pos = row_pos[r];
+  const int64_t spos = row_slot_pos ? row_slot_pos[r] : pos;
+  const int slot = (int)(spos % ring_cap);
+  const size_t in_off = ((size_t)r * kv_heads + kh) * D;
+  const size_t dst_off = ((size_t)slot * kv_heads + kh) * D;
+  bf16* rk = ring_k_ptrs[s];
+  bf16* rv = ring_v_ptrs[s];
+  rv[dst_off + t] = v_in[in_off + t];
+
+  const float v = bf2f(k_in[in_off + t]);
+  const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
+  const float rs = rsqrtf(sum / (float)D + eps);
+  tmp[t] = bf2f(f2bf(v * rs)) * bf2f(k_norm_w[t]);
+  __syncthreads();
+  if (t < HALF) {
+    const float freq = 1.f / powf(theta, (float)t / (float)HALF);
+    const float ang = (float)pos * freq;
+    const float cs = cosf(ang), sn = sinf(ang);
+    const float a = tmp[t], b = tmp[t + HALF];
+    rk[dst_off + t] = f2bf(a * cs - b * sn);
+    rk[dst_off + t + HALF] = f2bf(b * cs + a * sn);
+  }
+}
+
+// Read strided QKV [tot_rows, q_dim + 2*kv_dim], apply Q/K RMSNorm + NeoX RoPE, write contiguous q/k/v_blk.
+__global__ void df_qk_norm_rope_split_k(const bf16* __restrict__ qkv, int ld_qkv,
+                                        bf16* __restrict__ q_out, bf16* __restrict__ k_out, bf16* __restrict__ v_out,
+                                        const bf16* __restrict__ q_norm_w, const bf16* __restrict__ k_norm_w,
+                                        const int64_t* __restrict__ base_pos, int S, int block_rows,
+                                        int heads, int kv_heads, float eps, float theta) {
+  constexpr int D = 128;
+  constexpr int HALF = 64;
+  __shared__ float red[4];
+  __shared__ float tmp[D];
+  const int row = blockIdx.x;
+  const int blk = blockIdx.y;
+  const int t = threadIdx.x;
+  const int tot_rows = S * block_rows;
+  if (row >= tot_rows || t >= D) return;
+  const int s = row / block_rows;
+  const int r = row % block_rows;
+  const int64_t pos = base_pos[s] + r;
+  const bf16* qkv_r = qkv + (size_t)row * ld_qkv;
+  const int q_dim = heads * D;
+  const int kv_dim = kv_heads * D;
+
+  if (blk < heads) {
+    const bf16* qs = qkv_r + (size_t)blk * D;
+    bf16* qd = q_out + ((size_t)row * heads + blk) * D;
+    const float v = bf2f(qs[t]);
+    const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
+    const float rs = rsqrtf(sum / (float)D + eps);
+    tmp[t] = bf2f(f2bf(v * rs)) * bf2f(q_norm_w[t]);
+    __syncthreads();
+    if (t < HALF) {
+      const float freq = 1.f / powf(theta, (float)t / (float)HALF);
+      const float ang = (float)pos * freq;
+      const float cs = cosf(ang), sn = sinf(ang);
+      const float a = tmp[t], b = tmp[t + HALF];
+      qd[t] = f2bf(a * cs - b * sn);
+      qd[t + HALF] = f2bf(b * cs + a * sn);
+    }
+  } else {
+    const int kh = blk - heads;
+    const bf16* ks = qkv_r + q_dim + (size_t)kh * D;
+    const bf16* vs = qkv_r + q_dim + kv_dim + (size_t)kh * D;
+    bf16* kd = k_out + ((size_t)row * kv_heads + kh) * D;
+    bf16* vd = v_out + ((size_t)row * kv_heads + kh) * D;
+    vd[t] = vs[t];
+
+    const float v = bf2f(ks[t]);
+    const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
+    const float rs = rsqrtf(sum / (float)D + eps);
+    tmp[t] = bf2f(f2bf(v * rs)) * bf2f(k_norm_w[t]);
+    __syncthreads();
+    if (t < HALF) {
+      const float freq = 1.f / powf(theta, (float)t / (float)HALF);
+      const float ang = (float)pos * freq;
+      const float cs = cosf(ang), sn = sinf(ang);
+      const float a = tmp[t], b = tmp[t + HALF];
+      kd[t] = f2bf(a * cs - b * sn);
+      kd[t + HALF] = f2bf(b * cs + a * sn);
+    }
+  }
+}
+
+// SM120 BF16 TensorCore Shared-KV DFlash-2 Block Attention (32Q / 8KV = GQA 4:1, D=128, block_rows <= 16).
+// Grid: (S, kv_heads), Block: 128 (4 warps = all 4 Q heads of the KV head x all block_rows <= 16 queries!).
+// Reads the SWA-2048 ring KV cache ONCE per KV head instead of 16x (16x less HBM traffic!).
+__global__ void __launch_bounds__(128, 2)
+df_block_attn_tc_k(const bf16* __restrict__ q, const bf16* __restrict__ k_blk, const bf16* __restrict__ v_blk,
+                   const bf16* const* __restrict__ ring_k, const bf16* const* __restrict__ ring_v,
+                   const int64_t* __restrict__ ctx_len, int ring_cap, int window,
+                   int S, int block_rows, int heads, int kv_heads, float scale_log2e, bf16* __restrict__ out) {
+  constexpr int HD = 128;
+  constexpr int GQA = 4;
+  constexpr int MQ = 16;
+  constexpr int KT = 32;
+  constexpr int NT = 128;
+  constexpr int NQ = KT / 8;    // 4
+  constexpr int NO = HD / 8;    // 16
+  constexpr int QS = HD + 8;    // 136
+  constexpr int KS = HD + 8;
+  constexpr int kVec = HD / 8;  // 16
+
+  __shared__ __align__(128) bf16 sQ[GQA * MQ * QS];
+  __shared__ __align__(128) bf16 sK[KT * KS];
+  __shared__ __align__(128) bf16 sV[KT * KS];
+
+  const int s = blockIdx.x;
+  const int kv_h = blockIdx.y;
+  if (s >= S || kv_h >= kv_heads) return;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;  // 0..3
+  const int lane = tid & 31;
+  const int gq = lane >> 2;
+  const int c = lane & 3;
+  const int rowA = gq;
+  const int rowB = gq + 8;
+  const int qh = kv_h * GQA + warp;
+
+  const size_t q_stride = (size_t)heads * HD;
+  const size_t kv_stride = (size_t)kv_heads * HD;
+  const size_t kv_head_off = (size_t)kv_h * HD;
+  const int row0 = s * block_rows;
+
+  for (int x = tid; x < GQA * MQ * kVec; x += NT) {
+    const int w = x >> 8;
+    const int rr = (x >> 4) & 15;
+    const int cv = x & 15;
+    bf16* dst = sQ + (w * MQ + rr) * QS + cv * 8;
+    if (rr < block_rows) {
+      df_cp_async16(dst, q + (size_t)(row0 + rr) * q_stride + (size_t)(kv_h * GQA + w) * HD + cv * 8);
+    } else {
+      *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+  df_cp_async_commit();
+
+  const int64_t L = ctx_len[s];
+  const int64_t q_pos_min = L;
+  const int64_t q_pos_max = L + block_rows - 1;
+  const int64_t ctx_lo_min = min(L, max((int64_t)0, q_pos_min - (int64_t)(window - 1)));
+  const int64_t ctx_lo_max = min(L, max((int64_t)0, q_pos_max - (int64_t)(window - 1)));
+  const int64_t ctx_n = L - ctx_lo_min;
+  const int n_ctx_tiles = (int)((ctx_n + KT - 1) / KT);
+  const int total_tiles = n_ctx_tiles + 1;  // last tile = bidirectional current block [0, block_rows)
+
+  const bf16* rk = ring_k[s];
+  const bf16* rv = ring_v[s];
+
+  auto load_tile = [&](int t, bool is_v) {
+    bf16* dst_base = is_v ? sV : sK;
+    if (t < n_ctx_tiles) {
+      const int64_t j0 = ctx_lo_min + (int64_t)t * KT;
+      const bf16* src_ring = is_v ? rv : rk;
+      for (int x = tid; x < KT * kVec; x += NT) {
+        const int kk = x / kVec;
+        const int cv = x % kVec;
+        const int64_t j = j0 + kk;
+        bf16* dst = dst_base + kk * KS + cv * 8;
+        if (j < L) {
+          const int slot = (int)(j % ring_cap);
+          df_cp_async16(dst, src_ring + (size_t)slot * kv_stride + kv_head_off + cv * 8);
+        } else {
+          *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    } else {
+      const bf16* src_blk = is_v ? v_blk : k_blk;
+      for (int x = tid; x < KT * kVec; x += NT) {
+        const int kk = x / kVec;
+        const int cv = x % kVec;
+        bf16* dst = dst_base + kk * KS + cv * 8;
+        if (kk < block_rows) {
+          df_cp_async16(dst, src_blk + (size_t)(row0 + kk) * kv_stride + kv_head_off + cv * 8);
+        } else {
+          *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    }
+    df_cp_async_commit();
+  };
+
+  load_tile(0, false);
+
+  float mA = -INFINITY, mB = -INFINITY;
+  float lA = 0.f, lB = 0.f;
+  float acc[NO][4];
+#pragma unroll
+  for (int no = 0; no < NO; ++no) acc[no][0] = acc[no][1] = acc[no][2] = acc[no][3] = 0.f;
+
+  const int q_ld_row = warp * MQ + (lane & 15);
+  const int q_ld_col = (lane >> 4) * 8;
+  const int k_ld_row = lane & 7;
+  const int k_ld_col = ((lane >> 3) & 1) * 8;
+  const int v_ld_row = lane & 15;
+  const int v_ld_col = (lane >> 4) * 8;
+
+  const int64_t loA = max((int64_t)0, (L + rowA) - (int64_t)(window - 1));
+  const int64_t loB = max((int64_t)0, (L + rowB) - (int64_t)(window - 1));
+
+  for (int t = 0; t < total_tiles; ++t) {
+    df_cp_async_wait<0>();
+    __syncthreads();
+    load_tile(t, true);
+
+    float sc[NQ][4];
+#pragma unroll
+    for (int nt = 0; nt < NQ; ++nt) sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.f;
+
+#pragma unroll
+    for (int d0 = 0; d0 < HD; d0 += 16) {
+      uint32_t qa[4];
+      df_ldmatrix_x4(qa, sQ + q_ld_row * QS + d0 + q_ld_col);
+#pragma unroll
+      for (int nt = 0; nt < NQ; ++nt) {
+        uint32_t kb[2];
+        df_ldmatrix_x2(kb, sK + (nt * 8 + k_ld_row) * KS + d0 + k_ld_col);
+        df_mma_bf16(sc[nt], qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+      }
+    }
+
+    const bool is_blk_tile = (t == n_ctx_tiles);
+    const int64_t j0 = ctx_lo_min + (int64_t)t * KT;
+    const bool full_vis = (!is_blk_tile) && (j0 >= ctx_lo_max) && (j0 + KT <= L);
+    float xA = -INFINITY, xB = -INFINITY;
+#pragma unroll
+    for (int nt = 0; nt < NQ; ++nt) {
+      if (full_vis) {
+        sc[nt][0] *= scale_log2e; sc[nt][1] *= scale_log2e;
+        sc[nt][2] *= scale_log2e; sc[nt][3] *= scale_log2e;
+        xA = fmaxf(xA, fmaxf(sc[nt][0], sc[nt][1]));
+        xB = fmaxf(xB, fmaxf(sc[nt][2], sc[nt][3]));
+      } else {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int kk = nt * 8 + 2 * c + (e & 1);
+          bool ok = false;
+          if (is_blk_tile) {
+            ok = (kk < block_rows);
+          } else {
+            const int64_t j = j0 + kk;
+            const int64_t p_lo = (e < 2) ? loA : loB;
+            ok = (j >= p_lo) && (j < L);
+          }
+          const float val = ok ? (sc[nt][e] * scale_log2e) : -INFINITY;
+          sc[nt][e] = val;
+          if (e < 2) xA = fmaxf(xA, val);
+          else xB = fmaxf(xB, val);
+        }
+      }
+    }
+    xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 1));
+    xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 2));
+    xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
+    xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
+
+    const float nA = fmaxf(mA, xA);
+    const float nB = fmaxf(mB, xB);
+    const float scA = (mA == -INFINITY) ? 0.f : exp2f(mA - nA);
+    const float scB = (mB == -INFINITY) ? 0.f : exp2f(mB - nB);
+    mA = nA;
+    mB = nB;
+
+    if (t > 0) {
+      lA *= scA;
+      lB *= scB;
+#pragma unroll
+      for (int no = 0; no < NO; ++no) {
+        acc[no][0] *= scA; acc[no][1] *= scA;
+        acc[no][2] *= scB; acc[no][3] *= scB;
+      }
+    }
+
+    uint32_t pA[2][4];
+    float sumA = 0.f, sumB = 0.f;
+#pragma unroll
+    for (int nt = 0; nt < NQ; ++nt) {
+      const float p0 = (sc[nt][0] == -INFINITY) ? 0.f : exp2f(sc[nt][0] - mA);
+      const float p1 = (sc[nt][1] == -INFINITY) ? 0.f : exp2f(sc[nt][1] - mA);
+      const float p2 = (sc[nt][2] == -INFINITY) ? 0.f : exp2f(sc[nt][2] - mB);
+      const float p3 = (sc[nt][3] == -INFINITY) ? 0.f : exp2f(sc[nt][3] - mB);
+      sumA += p0 + p1;
+      sumB += p2 + p3;
+      const int k_half = nt >> 1;
+      const int sub = nt & 1;
+      if (sub == 0) {
+        pA[k_half][0] = df_pack_bf16x2(p0, p1);
+        pA[k_half][1] = df_pack_bf16x2(p2, p3);
+      } else {
+        pA[k_half][2] = df_pack_bf16x2(p0, p1);
+        pA[k_half][3] = df_pack_bf16x2(p2, p3);
+      }
+    }
+    sumA += __shfl_xor_sync(0xffffffffu, sumA, 1);
+    sumA += __shfl_xor_sync(0xffffffffu, sumA, 2);
+    sumB += __shfl_xor_sync(0xffffffffu, sumB, 1);
+    sumB += __shfl_xor_sync(0xffffffffu, sumB, 2);
+    lA += sumA;
+    lB += sumB;
+
+    df_cp_async_wait<0>();
+    __syncthreads();
+    if (t + 1 < total_tiles) load_tile(t + 1, false);
+
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+      const int k_base = kh * 16;
+#pragma unroll
+      for (int np = 0; np < NO; np += 2) {
+        uint32_t vb[4];
+        df_ldmatrix_x4_trans(vb, sV + (k_base + v_ld_row) * KS + np * 8 + v_ld_col);
+        df_mma_bf16(acc[np], pA[kh][0], pA[kh][1], pA[kh][2], pA[kh][3], vb[0], vb[1]);
+        df_mma_bf16(acc[np + 1], pA[kh][0], pA[kh][1], pA[kh][2], pA[kh][3], vb[2], vb[3]);
+      }
+    }
+  }
+
+  const float invA = (lA > 0.f) ? (1.f / lA) : 0.f;
+  const float invB = (lB > 0.f) ? (1.f / lB) : 0.f;
+  bf16* O_base = out + (size_t)row0 * q_stride + (size_t)qh * HD;
+  if (rowA < block_rows) {
+    bf16* oa = O_base + (size_t)rowA * q_stride;
+#pragma unroll
+    for (int no = 0; no < NO; ++no) {
+      oa[no * 8 + 2 * c] = f2bf(acc[no][0] * invA);
+      oa[no * 8 + 2 * c + 1] = f2bf(acc[no][1] * invA);
+    }
+  }
+  if (rowB < block_rows) {
+    bf16* ob = O_base + (size_t)rowB * q_stride;
+#pragma unroll
+    for (int no = 0; no < NO; ++no) {
+      ob[no * 8 + 2 * c] = f2bf(acc[no][2] * invB);
+      ob[no * 8 + 2 * c + 1] = f2bf(acc[no][3] * invB);
+    }
+  }
+}
+
+// Gather proposal rows [1..k] from each sequence's [k+1] block into contiguous [S*k, H].
+__global__ void df_gather_prop_k(const bf16* __restrict__ src, bf16* __restrict__ dst, int S, int k, int blk_rows, int H) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)S * k * H;
+  if (i >= tot) return;
+  const int r = (int)(i / H);
+  const int d = (int)(i % H);
+  const int s = r / k;
+  const int e = r % k;
+  dst[i] = src[(size_t)(s * blk_rows + 1 + e) * H + d];
+}
+
+// Fused output conv (phase=1) + residual add into `h` + next RMSNorm into `next_out` (1 kernel instead of 3!).
+// Grid: rows, Block: 256 (each thread handles 8-bf16 vectors -> H=6656 = 832 vectors).
+__global__ void df_conv_finish_add_rmsnorm_k(bf16* __restrict__ h, const bf16* __restrict__ y,
+                                             const bf16* __restrict__ delta, const bf16* __restrict__ base,
+                                             const bf16* __restrict__ norm_w, bf16* __restrict__ next_out,
+                                             int H, int block_rows, int group_size, float eps) {
+  __shared__ float red[8];
+  const int row = blockIdx.x;
+  const int r_in_blk = row % block_rows;
+  const int num_groups = H / group_size;
+  const int proj_dim = 4 * num_groups;
+  bf16* hr = h + (size_t)row * H;
+  const bf16* yr = y + (size_t)row * H;
+  const bf16* yr_prev = (r_in_blk >= 1) ? (y + (size_t)(row - 1) * H) : nullptr;
+  const bf16* dr = delta + (size_t)row * proj_dim;
+  const bf16* b0_p = base + (size_t)2 * H;  // phase=1, tap=0
+  const bf16* b1_p = base + (size_t)3 * H;  // phase=1, tap=1
+
+  float sq = 0.f;
+  for (int d = threadIdx.x * 8; d < H; d += blockDim.x * 8) {
+    const int grp = d / group_size;  // group_size=16, aligned to 8 -> all 8 elems share same group!
+    const float k0 = bf2f(dr[2 * num_groups + grp]);
+    const float k1 = (yr_prev != nullptr) ? bf2f(dr[3 * num_groups + grp]) : 0.f;
+
+    const uint4 hv = *reinterpret_cast<const uint4*>(hr + d);
+    const uint4 yv = *reinterpret_cast<const uint4*>(yr + d);
+    const uint4 b0v = *reinterpret_cast<const uint4*>(b0_p + d);
+    const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&hv);
+    const __nv_bfloat162* yp = reinterpret_cast<const __nv_bfloat162*>(&yv);
+    const __nv_bfloat162* b0p = reinterpret_cast<const __nv_bfloat162*>(&b0v);
+
+    uint4 ypv, b1v;
+    const __nv_bfloat162* ypp = nullptr;
+    const __nv_bfloat162* b1p = nullptr;
+    if (yr_prev) {
+      ypv = *reinterpret_cast<const uint4*>(yr_prev + d);
+      b1v = *reinterpret_cast<const uint4*>(b1_p + d);
+      ypp = reinterpret_cast<const __nv_bfloat162*>(&ypv);
+      b1p = reinterpret_cast<const __nv_bfloat162*>(&b1v);
+    }
+
+    __nv_bfloat162 oh[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 fh = __bfloat1622float2(hp[j]);
+      const float2 fy = __bfloat1622float2(yp[j]);
+      const float2 fb0 = __bfloat1622float2(b0p[j]);
+      float c0 = (fb0.x + k0) * fy.x;
+      float c1 = (fb0.y + k0) * fy.y;
+      if (yr_prev) {
+        const float2 fyp = __bfloat1622float2(ypp[j]);
+        const float2 fb1 = __bfloat1622float2(b1p[j]);
+        c0 += (fb1.x + k1) * fyp.x;
+        c1 += (fb1.y + k1) * fyp.y;
+      }
+      // Round conv output to bf16 before residual add to match unfused path
+      const float nh0 = fh.x + bf2f(f2bf(c0));
+      const float nh1 = fh.y + bf2f(f2bf(c1));
+      const __nv_bfloat162 nh = __floats2bfloat162_rn(nh0, nh1);
+      oh[j] = nh;
+      const float2 fn = __bfloat1622float2(nh);
+      sq += fn.x * fn.x + fn.y * fn.y;
+    }
+    *reinterpret_cast<uint4*>(hr + d) = *reinterpret_cast<const uint4*>(oh);
+  }
+  const float rs = rsqrtf(cu::block_allreduce<8>(sq, red, 0.f) / (float)H + eps);
+  bf16* nr = next_out + (size_t)row * H;
+  for (int d = threadIdx.x * 8; d < H; d += blockDim.x * 8) {
+    const uint4 hv = *reinterpret_cast<const uint4*>(hr + d);
+    const uint4 wv = *reinterpret_cast<const uint4*>(norm_w + d);
+    const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&hv);
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    __nv_bfloat162 np[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 fh = __bfloat1622float2(hp[j]);
+      const float2 fw = __bfloat1622float2(wp[j]);
+      np[j] = __floats2bfloat162_rn(fh.x * rs * fw.x, fh.y * rs * fw.y);
+    }
+    *reinterpret_cast<uint4*>(nr + d) = *reinterpret_cast<const uint4*>(np);
+  }
+}
+
+// Vectorized 8-bf16 grouped 2-tap dynamic depthwise convolution (phase 0 = input, STACK:0).
+__global__ void df_grouped_conv_vec_k(const bf16* __restrict__ x, const bf16* __restrict__ delta,
+                                      const bf16* __restrict__ base, bf16* __restrict__ y,
+                                      int rows, int H, int block_rows, int group_size) {
+  const int h8 = H >> 3;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)rows * h8) return;
+  const int row = (int)(idx / h8);
+  const int d = (int)(idx % h8) << 3;
+  const int num_groups = H / group_size;
+  const int grp = d / group_size;
+  const int r_in_blk = row % block_rows;
+  const int proj_dim = 4 * num_groups;
+
+  const float k0 = bf2f(delta[(size_t)row * proj_dim + grp]);
+  const uint4 xv = *reinterpret_cast<const uint4*>(x + (size_t)row * H + d);
+  const uint4 b0v = *reinterpret_cast<const uint4*>(base + d);
+  const uint32_t xa[4] = {xv.x, xv.y, xv.z, xv.w};
+  const uint32_t b0a[4] = {b0v.x, b0v.y, b0v.z, b0v.w};
+
+  uint32_t xpa[4] = {0u, 0u, 0u, 0u};
+  uint32_t b1a[4] = {0u, 0u, 0u, 0u};
+  float k1 = 0.f;
+  if (r_in_blk >= 1) {
+    k1 = bf2f(delta[(size_t)row * proj_dim + num_groups + grp]);
+    const uint4 xpv = *reinterpret_cast<const uint4*>(x + (size_t)(row - 1) * H + d);
+    const uint4 b1v = *reinterpret_cast<const uint4*>(base + H + d);
+    xpa[0] = xpv.x; xpa[1] = xpv.y; xpa[2] = xpv.z; xpa[3] = xpv.w;
+    b1a[0] = b1v.x; b1a[1] = b1v.y; b1a[2] = b1v.z; b1a[3] = b1v.w;
+  }
+  uint32_t ya[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 fx = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xa[j]));
+    const float2 fb0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b0a[j]));
+    float o0 = (fb0.x + k0) * fx.x;
+    float o1 = (fb0.y + k0) * fx.y;
+    if (r_in_blk >= 1) {
+      const float2 fxp = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xpa[j]));
+      const float2 fb1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b1a[j]));
+      o0 += (fb1.x + k1) * fxp.x;
+      o1 += (fb1.y + k1) * fxp.y;
+    }
+    const __nv_bfloat162 y2 = __floats2bfloat162_rn(o0, o1);
+    ya[j] = *reinterpret_cast<const uint32_t*>(&y2);
+  }
+  *reinterpret_cast<uint4*>(y + (size_t)row * H + d) = make_uint4(ya[0], ya[1], ya[2], ya[3]);
+}
+
+// Per-row Top-16 over [M, V] fp32 logits (2-stage: 64 chunks per row -> merge 64*16 -> top-16).
+__global__ void df_topk16_stage1_k(const float* __restrict__ logits, int V,
+                                   int32_t* __restrict__ part_ids, float* __restrict__ part_vals) {
+  constexpr int K = 16;
+  const int m = blockIdx.y;
+  const int ch = blockIdx.x;
+  const float* row = logits + (size_t)m * V;
+  const int chunk_sz = (V + 63) / 64;
+  const int lo = ch * chunk_sz;
+  const int hi = min(V, lo + chunk_sz);
+
+  __shared__ float s_vals[256];
+  __shared__ int32_t s_ids[256];
+
+  float tv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  int32_t ti[4] = {0, 0, 0, 0};
+  for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+    const float v = row[i];
+    if (v > tv[3]) {
+      tv[3] = v; ti[3] = i;
+      if (tv[3] > tv[2]) { float fv = tv[2]; int32_t fi = ti[2]; tv[2] = tv[3]; ti[2] = ti[3]; tv[3] = fv; ti[3] = fi; }
+      if (tv[2] > tv[1]) { float fv = tv[1]; int32_t fi = ti[1]; tv[1] = tv[2]; ti[1] = ti[2]; tv[2] = fv; ti[2] = fi; }
+      if (tv[1] > tv[0]) { float fv = tv[0]; int32_t fi = ti[0]; tv[0] = tv[1]; ti[0] = ti[1]; tv[1] = fv; ti[1] = fi; }
+    }
+  }
+  int cur = 0;
+  for (int k = 0; k < K; ++k) {
+    const float v = (cur < 4) ? tv[cur] : -INFINITY;
+    const int32_t id = (cur < 4) ? ti[cur] : -1;
+    s_vals[threadIdx.x] = v;
+    s_ids[threadIdx.x] = id;
+    __syncthreads();
+    for (int stride = 64; stride > 0; stride >>= 1) {
+      if (threadIdx.x < stride) {
+        const float ov = s_vals[threadIdx.x + stride];
+        const int32_t oi = s_ids[threadIdx.x + stride];
+        if (ov > s_vals[threadIdx.x] || (ov == s_vals[threadIdx.x] && oi < s_ids[threadIdx.x])) {
+          s_vals[threadIdx.x] = ov;
+          s_ids[threadIdx.x] = oi;
+        }
+      }
+      __syncthreads();
+    }
+    const int32_t win_id = s_ids[0];
+    if (threadIdx.x == 0) {
+      part_ids[((size_t)m * 64 + ch) * K + k] = win_id;
+      part_vals[((size_t)m * 64 + ch) * K + k] = s_vals[0];
+    }
+    if (cur < 4 && ti[cur] == win_id) ++cur;
+    __syncthreads();
+  }
+}
+
+__global__ void df_topk16_stage2_k(const int32_t* __restrict__ part_ids, const float* __restrict__ part_vals,
+                                   int M, int32_t* __restrict__ out_ids, float* __restrict__ out_vals) {
+  constexpr int K = 16;
+  constexpr int N = 64 * K;
+  __shared__ float sv[256];
+  __shared__ int32_t si[256];
+  const int m = blockIdx.x;
+  if (m >= M) return;
+  const int32_t* pids = part_ids + (size_t)m * N;
+  const float* pvals = part_vals + (size_t)m * N;
+  float lv[4];
+  int32_t li[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int idx = threadIdx.x * 4 + j;
+    lv[j] = pvals[idx];
+    li[j] = pids[idx];
+  }
+  for (int k = 0; k < K; ++k) {
+    float bv = -INFINITY;
+    int32_t bi = -1;
+    int bj = -1;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (lv[j] > bv || (lv[j] == bv && li[j] < bi)) { bv = lv[j]; bi = li[j]; bj = j; }
+    }
+    sv[threadIdx.x] = bv;
+    si[threadIdx.x] = bi;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+      if (threadIdx.x < stride) {
+        const float ov = sv[threadIdx.x + stride];
+        const int32_t oi = si[threadIdx.x + stride];
+        if (ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) {
+          sv[threadIdx.x] = ov;
+          si[threadIdx.x] = oi;
+        }
+      }
+      __syncthreads();
+    }
+    const int32_t win = si[0];
+    if (threadIdx.x == 0) {
+      out_ids[(size_t)m * K + k] = win;
+      out_vals[(size_t)m * K + k] = sv[0];
+    }
+    if (bj >= 0 && li[bj] == win) lv[bj] = -INFINITY;
+    __syncthreads();
+  }
+}
+
+// Score K x K transitions for CandidateSelector:
+//   score[b, e, p, c] = unary[b, e, c] + dot(pred_cb[pred_id] * proj_h[b, e], succ_cb[cand[b, e, c]])
+__global__ void df_score_edges_k(const bf16* __restrict__ pred_cb, const bf16* __restrict__ succ_cb,
+                                 const bf16* __restrict__ proj_h, const int32_t* __restrict__ cand_ids,
+                                 const float* __restrict__ unary, const int32_t* __restrict__ anchors,
+                                 int S, int k_slots, int rank, float* __restrict__ scores) {
+  constexpr int K = 16;
+  __shared__ float red[8];
+  const int row = blockIdx.x;
+  const int p = blockIdx.y;
+  const int r = threadIdx.x;
+  if (row >= S * k_slots || r >= rank) return;
+  const int b = row / k_slots;
+  const int e = row % k_slots;
+  if (e == 0 && p > 0) return;
+
+  const int32_t pred_id = (e == 0) ? anchors[b] : cand_ids[(size_t)(b * k_slots + (e - 1)) * K + p];
+  const float ph = bf2f(pred_cb[(size_t)pred_id * rank + r]) * bf2f(proj_h[(size_t)row * rank + r]);
+
+  const int32_t* cands = cand_ids + (size_t)row * K;
+  const float* un = unary + (size_t)row * K;
+  float* out = scores + ((size_t)row * K + p) * K;
+
+  for (int c = 0; c < K; ++c) {
+    const int32_t cid = cands[c];
+    const float prod = ph * bf2f(succ_cb[(size_t)cid * rank + r]);
+    const float dot = cu::block_allreduce<8>(prod, red, 0.f);
+    if (r == 0) out[c] = un[c] + dot;
+  }
+}
+
+// In-place sequential ring KV compaction for 5 DFlash-2 layers after tree verification.
+__global__ void df_compact_ring_kv_k(bf16* const* __restrict__ ring_k_ptrs, bf16* const* __restrict__ ring_v_ptrs,
+                                     int kv_dim, int ring_cap, int64_t pos0,
+                                     const int16_t* __restrict__ acc_nodes, int n_keep) {
+  const int l = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int vecs = kv_dim >> 3;  // 1024 / 8 = 128 uint4 vectors
+  if (l >= 5 || tid >= vecs) return;
+  bf16* rk = ring_k_ptrs[l];
+  bf16* rv = ring_v_ptrs[l];
+  for (int j = 1; j < n_keep; ++j) {
+    const int src_node = (int)acc_nodes[j];
+    if (src_node != j) {
+      const int src_slot = (int)((pos0 + src_node) % ring_cap);
+      const int dst_slot = (int)((pos0 + j) % ring_cap);
+      const uint4 vk = *reinterpret_cast<const uint4*>(rk + (size_t)src_slot * kv_dim + tid * 8);
+      const uint4 vv = *reinterpret_cast<const uint4*>(rv + (size_t)src_slot * kv_dim + tid * 8);
+      *reinterpret_cast<uint4*>(rk + (size_t)dst_slot * kv_dim + tid * 8) = vk;
+      *reinterpret_cast<uint4*>(rv + (size_t)dst_slot * kv_dim + tid * 8) = vv;
+    }
+    __syncthreads();
+  }
+}
+
+bool env_on_df(const char* name, bool def) {
+  const char* v = getenv(name);
+  if (!v || !*v) return def;
+  return std::atoi(v) != 0;
+}
+
+}  // namespace
+
+const char* dflash2_dir() {
+  const char* v = getenv("HIVE_GLIMMER_DFLASH2_DIR");
+  return (v && *v && std::strcmp(v, "0") != 0) ? v : nullptr;
+}
+
+int dflash2_max_drafts() {
+  int k = 15;
+  if (const char* v = getenv("HIVE_GLIMMER_DFLASH2_K"); v && *v) k = std::clamp(std::atoi(v), 1, 15);
+  if (const char* m = getenv("HIVE_GLIMMER_MTP_K"); m && *m) k = std::min(k, std::clamp(std::atoi(m), 0, 15));
+  return k;
+}
+
+std::string dflash2_cache_identity() {
+  const char* dir = dflash2_dir();
+  if (!dir) return {};
+  std::map<std::string, std::string> files;
+  if (std::filesystem::exists(dir)) {
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+      const auto ext = e.path().extension();
+      if (e.is_regular_file() && (ext == ".json" || ext == ".safetensors")) {
+        files[e.path().filename().string()] =
+            std::to_string(e.file_size()) + ":" + std::to_string(e.last_write_time().time_since_epoch().count());
+      }
+    }
+  }
+  std::string id = "\nGlimmerDFlash2-v2:" + std::string(dir);
+  for (const auto& [name, val] : files) id += "\n" + name + ":" + val;
+  return id;
+}
+
+void GlimmerDFlash2State::alloc(int window, int kvd) {
+  kv_dim = kvd;
+  capacity = window + kRingExtra;
+  length = 0;
+  const size_t bytes = (size_t)capacity * kv_dim * sizeof(bf16);
+  for (int l = 0; l < kLayers; ++l) {
+    key[l].alloc(bytes);
+    value[l].alloc(bytes);
+  }
+}
+
+void GlimmerDFlash2State::truncate(int64_t committed) {
+  HIVE_CHECK(committed >= 0 && committed <= length && length - committed <= kRingExtra,
+             "glimmer-dflash2: rollback exceeds ring extra headroom");
+  length = committed;
+}
+
+struct GlimmerDFlash2::Impl {
+  GlimmerDFlash2Config c;
+  GlimmerConfig tc;
+  k::Nvfp4Mat target_embed;
+  k::Nvfp4Mat target_lm_head;
+  Blas& blas;
+  cudaStream_t st;
+  size_t w_bytes = 0;
+  bool graph_on = true;
+
+  DfNvfp4 fc;
+  DevBuf hidden_norm, final_norm;
+  std::array<DfLayer, 5> L;
+  DevBuf sel_proj, pred_cb, succ_cb;
+
+  static constexpr int kMaxDraftRows = 128;
+  static constexpr int kMaxBatch = 8;
+  DevBuf w_deq;
+  DevBuf x_f16;
+  DevBuf ctx_proj, ctx_norm, ctx_k, ctx_v;
+  DevBuf ids_d, h_blk, h_norm, h_conv, conv_delta, qkv_blk, q_blk, k_blk, v_blk, o_blk, gu_blk, act_blk, y_blk;
+  DevBuf prop_h, logits_d, part_ids_d, part_vals_d, cand_ids_d, unary_d, proj_h_d, anchors_d, scores_d;
+  DevBuf base_pos_d, ring_k_ptrs_d, ring_v_ptrs_d;
+  DevBuf app_row_seq_d, app_row_pos_d, app_row_slot_d, app_ring_k_ptrs_d, app_ring_v_ptrs_d;
+
+  struct HostStage {
+    int32_t ids[kMaxDraftRows];
+    int64_t pos[kMaxBatch];
+    int32_t anchors[kMaxBatch];
+    const bf16* ring_k[5 * kMaxBatch];
+    const bf16* ring_v[5 * kMaxBatch];
+    int32_t cands[kMaxDraftRows * 16];
+    float scores[kMaxDraftRows * 16 * 16];
+    // Graph-capturable batched append metadata
+    int32_t app_row_seq[kMaxDraftRows];
+    int64_t app_row_pos[kMaxDraftRows];
+    int64_t app_row_slot[kMaxDraftRows];
+    bf16* app_ring_k[5 * kMaxBatch];
+    bf16* app_ring_v[5 * kMaxBatch];
+  };
+  HostStage* h_stage = nullptr;
+
+  struct GraphEntry {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+  };
+  std::map<std::tuple<int, int, int>, GraphEntry> propose_graphs;  // (S, k, ring_cap)
+
+  ~Impl() {
+    for (auto& [key, g] : propose_graphs) {
+      if (g.exec) cudaGraphExecDestroy(g.exec);
+      if (g.graph) cudaGraphDestroy(g.graph);
+    }
+    propose_graphs.clear();
+    if (h_stage) cudaFreeHost(h_stage);
+  }
+
+  Impl(const std::string& dir, const GlimmerConfig& tcfg, const k::Nvfp4Mat& emb, const k::Nvfp4Mat& head,
+       Blas& b, cudaStream_t s)
+      : c(GlimmerDFlash2Config::load(dir)), tc(tcfg), target_embed(emb), target_lm_head(head), blas(b), st(s) {
+    HIVE_CHECK(c.n_layers == 5 && c.hidden == tc.hidden && c.head_dim == 128 && c.selector_top_k == 16,
+               "glimmer-dflash2: unexpected assistant architecture dims");
+    graph_on = env_on_df("HIVE_GLIMMER_GRAPH", true);
+
+    std::unique_ptr<Checkpoint> idx;
+    std::unique_ptr<SafetensorsFile> sf;
+    if (std::ifstream(dir + "/model.safetensors.index.json").good()) idx = std::make_unique<Checkpoint>(dir);
+    else sf = std::make_unique<SafetensorsFile>(dir + "/model.safetensors");
+
+    auto find_t = [&](const std::string& n) { return find_df_tensor(idx.get(), sf.get(), n); };
+
+    fc = load_df_nvfp4(idx.get(), sf.get(), "fc", w_bytes, st);
+    hidden_norm = upload_bf16(find_t("hidden_norm.weight"), "hidden_norm.weight", w_bytes, st);
+    final_norm = upload_bf16(find_t("norm.weight"), "norm.weight", w_bytes, st);
+
+    for (int l = 0; l < 5; ++l) {
+      const std::string p = "layers." + std::to_string(l) + ".";
+      DfLayer& ly = L[l];
+      ly.in_norm = upload_bf16(find_t(p + "input_layernorm.weight"), p + "input_layernorm.weight", w_bytes, st);
+      ly.post_norm = upload_bf16(find_t(p + "post_attention_layernorm.weight"), p + "post_attention_layernorm.weight", w_bytes, st);
+      ly.q_norm = upload_bf16(find_t(p + "self_attn.q_norm.weight"), p + "self_attn.q_norm.weight", w_bytes, st);
+      ly.k_norm = upload_bf16(find_t(p + "self_attn.k_norm.weight"), p + "self_attn.k_norm.weight", w_bytes, st);
+      ly.q_dim = c.q_dim();
+      ly.kv_dim = c.kv_dim();
+      ly.qkv = load_df_nvfp4_concat(idx.get(), sf.get(),
+                                    {p + "self_attn.q_proj", p + "self_attn.k_proj", p + "self_attn.v_proj"},
+                                    w_bytes, st);
+      ly.k_s2 = ly.qkv.seg_s2[1];
+      ly.v_s2 = ly.qkv.seg_s2[2];
+      ly.o = load_df_nvfp4(idx.get(), sf.get(), p + "self_attn.o_proj", w_bytes, st);
+      ly.gu = load_df_nvfp4_concat(idx.get(), sf.get(), {p + "mlp.gate_proj", p + "mlp.up_proj"}, w_bytes, st);
+      ly.down = load_df_nvfp4(idx.get(), sf.get(), p + "mlp.down_proj", w_bytes, st);
+      ly.attn_conv.base = upload_bf16(find_t(p + "attention_conv.base_kernel"), p + "attention_conv.base_kernel", w_bytes, st);
+      ly.attn_conv.proj = upload_bf16(find_t(p + "attention_conv.kernel_projection.weight"), p + "attention_conv.kernel_projection.weight", w_bytes, st);
+      ly.attn_conv.proj_dim = c.conv_proj_dim();
+      ly.mlp_conv.base = upload_bf16(find_t(p + "mlp_conv.base_kernel"), p + "mlp_conv.base_kernel", w_bytes, st);
+      ly.mlp_conv.proj = upload_bf16(find_t(p + "mlp_conv.kernel_projection.weight"), p + "mlp_conv.kernel_projection.weight", w_bytes, st);
+      ly.mlp_conv.proj_dim = c.conv_proj_dim();
+    }
+
+    sel_proj = upload_bf16(find_t("candidate_selector.hidden_projection.weight"), "candidate_selector.hidden_projection.weight", w_bytes, st);
+    pred_cb = upload_bf16(find_t("candidate_selector.predecessor_codebook"), "candidate_selector.predecessor_codebook", w_bytes, st);
+    succ_cb = upload_bf16(find_t("candidate_selector.successor_codebook"), "candidate_selector.successor_codebook", w_bytes, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    const size_t max_mat_elems = std::max((size_t)c.inter * c.hidden, (size_t)c.hidden * c.hidden);
+    w_deq.alloc(max_mat_elems * sizeof(bf16));
+    x_f16.alloc((size_t)16 * (5 * c.hidden) * sizeof(uint16_t));  // <= 1.07 MiB for max K = 33280
+
+    const int max_ctx = c.window;
+    ctx_proj.alloc((size_t)max_ctx * c.hidden * sizeof(bf16));
+    ctx_norm.alloc((size_t)max_ctx * c.hidden * sizeof(bf16));
+    ctx_k.alloc((size_t)max_ctx * c.kv_dim() * sizeof(bf16));
+    ctx_v.alloc((size_t)max_ctx * c.kv_dim() * sizeof(bf16));
+
+    ids_d.alloc((size_t)kMaxDraftRows * sizeof(int32_t));
+    h_blk.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
+    h_norm.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
+    h_conv.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
+    conv_delta.alloc((size_t)kMaxDraftRows * c.conv_proj_dim() * sizeof(bf16));
+    qkv_blk.alloc((size_t)kMaxDraftRows * (c.q_dim() + 2 * c.kv_dim()) * sizeof(bf16));
+    q_blk.alloc((size_t)kMaxDraftRows * c.q_dim() * sizeof(bf16));
+    k_blk.alloc((size_t)kMaxDraftRows * c.kv_dim() * sizeof(bf16));
+    v_blk.alloc((size_t)kMaxDraftRows * c.kv_dim() * sizeof(bf16));
+    o_blk.alloc((size_t)kMaxDraftRows * c.q_dim() * sizeof(bf16));
+    gu_blk.alloc((size_t)kMaxDraftRows * (2 * c.inter) * sizeof(bf16));
+    act_blk.alloc((size_t)kMaxDraftRows * c.inter * sizeof(bf16));
+    y_blk.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
+
+    prop_h.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
+    logits_d.alloc((size_t)kMaxDraftRows * c.vocab * sizeof(float));
+    part_ids_d.alloc((size_t)kMaxDraftRows * 64 * 16 * sizeof(int32_t));
+    part_vals_d.alloc((size_t)kMaxDraftRows * 64 * 16 * sizeof(float));
+    cand_ids_d.alloc((size_t)kMaxDraftRows * 16 * sizeof(int32_t));
+    unary_d.alloc((size_t)kMaxDraftRows * 16 * sizeof(float));
+    proj_h_d.alloc((size_t)kMaxDraftRows * c.selector_rank * sizeof(bf16));
+    anchors_d.alloc((size_t)kMaxBatch * sizeof(int32_t));
+    scores_d.alloc((size_t)kMaxDraftRows * 16 * 16 * sizeof(float));
+    base_pos_d.alloc((size_t)kMaxBatch * sizeof(int64_t));
+    ring_k_ptrs_d.alloc((size_t)5 * kMaxBatch * sizeof(bf16*));
+    ring_v_ptrs_d.alloc((size_t)5 * kMaxBatch * sizeof(bf16*));
+
+    app_row_seq_d.alloc((size_t)kMaxDraftRows * sizeof(int32_t));
+    app_row_pos_d.alloc((size_t)kMaxDraftRows * sizeof(int64_t));
+    app_row_slot_d.alloc((size_t)kMaxDraftRows * sizeof(int64_t));
+    app_ring_k_ptrs_d.alloc((size_t)5 * kMaxBatch * sizeof(bf16*));
+    app_ring_v_ptrs_d.alloc((size_t)5 * kMaxBatch * sizeof(bf16*));
+    CUDA_CHECK(cudaHostAlloc(&h_stage, sizeof(HostStage), cudaHostAllocDefault));
+
+    // Pre-warm cuBLAS BF16 GEMM plans for multi-batch DFlash-2 draft shapes (S=1..4, M=16/32/48/64)
+    // so live concurrent sessions never hit a one-time cuBLAS heuristic JIT stall mid-decode.
+    if (env_on_df("HIVE_WARMUP", true)) {
+      CUDA_CHECK(cudaMemsetAsync(h_norm.p, 0, (size_t)64 * c.hidden * sizeof(bf16), st));
+      CUDA_CHECK(cudaMemsetAsync(w_deq.p, 0, (size_t)c.hidden * c.hidden * sizeof(bf16), st));
+      for (int wm : {16, 32, 48, 64}) {
+        blas.gemm_bf16(h_norm.as<bf16>(), L[0].attn_conv.proj.as<bf16>(), conv_delta.as<bf16>(), wm, L[0].attn_conv.proj_dim, c.hidden);
+        blas.gemm_bf16(h_norm.as<bf16>(), sel_proj.as<bf16>(), proj_h_d.as<bf16>(), wm, c.selector_rank, c.hidden);
+        if (wm > 16) {
+          blas.gemm_bf16(h_norm.as<bf16>(), w_deq.as<bf16>(), y_blk.as<bf16>(), wm, c.hidden, c.hidden);
+          blas.gemm_bf16(h_norm.as<bf16>(), w_deq.as<bf16>(), qkv_blk.as<bf16>(), wm, L[0].qkv.N, c.hidden);
+        }
+      }
+      CUDA_CHECK(cudaStreamSynchronize(st));
+    }
+  }
+
+  void matmul_nvfp4_mat(const k::Nvfp4Mat& W, const bf16* x, int M, bf16* y) {
+    if (M <= 16) {
+      k::nvfp4_w4a16_gemv(W, x, W.K, M, y, nullptr, W.N, st, 1.f, 0.f, x_f16.p);
+    } else {
+      const size_t cap_elems = w_deq.n / sizeof(bf16);
+      if ((size_t)W.N * W.K <= cap_elems) {
+        k::nvfp4_w4a16_dequant(W, w_deq.as<bf16>(), st);
+        blas.gemm_bf16(x, w_deq.as<bf16>(), y, M, W.N, W.K);
+      } else {
+        // Tile along N (for fc [6656, 33280] or merged gu [39936, 6656])
+        const int max_n = std::max(64, (int)(cap_elems / W.K) & ~63);
+        for (int n0 = 0; n0 < W.N; n0 += max_n) {
+          const int nc = std::min(max_n, W.N - n0);
+          k::Nvfp4Mat sub = W;
+          sub.packed = W.packed + (size_t)n0 * (W.K >> 1);
+          sub.scales = W.scales + (size_t)n0 * (W.K >> 4);
+          sub.N = nc;
+          if (W.n_segs > 1) {
+            // Rebase segment boundaries for this N-tile
+            int ns = 0;
+            for (int s = 0; s < W.n_segs; ++s) {
+              const int seg_lo = (s == 0) ? 0 : W.seg_end[s - 1];
+              const int seg_hi = W.seg_end[s];
+              if (seg_hi <= n0 || seg_lo >= n0 + nc) continue;
+              sub.seg_end[ns] = std::min(seg_hi, n0 + nc) - n0;
+              sub.seg_s2[ns] = W.seg_s2[s];
+              ++ns;
+            }
+            sub.n_segs = ns;
+            sub.scale2 = sub.seg_s2[0];
+          }
+          k::nvfp4_w4a16_dequant(sub, w_deq.as<bf16>(), st);
+          blas.gemm_bf16_batched_ld(x, W.K, 0, w_deq.as<bf16>(), W.K, 0, y + n0, W.N, 0, M, nc, W.K, 1);
+        }
+      }
+    }
+  }
+
+  void matmul_nvfp4(const DfNvfp4& W, const bf16* x, int M, bf16* y) {
+    matmul_nvfp4_mat(W.view(), x, M, y);
+  }
+
+  void run_propose_gpu(int S, int k, int ring_cap) {
+    const int blk_rows = k + 1;
+    const int tot_rows = S * blk_rows;
+    const int prop_rows = S * k;
+    const int ld_qkv = c.q_dim() + 2 * c.kv_dim();
+    const float scale_log2e = (1.f / sqrtf((float)c.head_dim)) * 1.4426950408889634f;
+    const size_t tot_h8 = (size_t)tot_rows * (c.hidden >> 3);
+
+    k::embed_nvfp4(target_embed, ids_d.as<int32_t>(), tot_rows, false, tc.eps, h_blk.as<bf16>(), c.hidden, st);
+    // Initial layer 0 input_layernorm (subsequent layers fuse conv_finish + add_res + next_rmsnorm!)
+    k::rmsnorm(h_blk.as<bf16>(), c.hidden, L[0].in_norm.as<bf16>(), tot_rows, c.hidden, c.eps, h_norm.as<bf16>(), c.hidden, st);
+
+    for (int l = 0; l < 5; ++l) {
+      const DfLayer& ly = L[l];
+
+      blas.gemm_bf16(h_norm.as<bf16>(), ly.attn_conv.proj.as<bf16>(), conv_delta.as<bf16>(), tot_rows, ly.attn_conv.proj_dim, c.hidden);
+      df_grouped_conv_vec_k<<<(unsigned)((tot_h8 + 255) / 256), 256, 0, st>>>(
+          h_norm.as<bf16>(), conv_delta.as<bf16>(), ly.attn_conv.base.as<bf16>(), h_conv.as<bf16>(),
+          tot_rows, c.hidden, blk_rows, c.conv_group_size);
+
+      // Merged QKV projection + fused QK norm/RoPE/split
+      matmul_nvfp4(ly.qkv, h_conv.as<bf16>(), tot_rows, qkv_blk.as<bf16>());
+      df_qk_norm_rope_split_k<<<dim3(tot_rows, c.heads + c.kv_heads), 128, 0, st>>>(
+          qkv_blk.as<bf16>(), ld_qkv, q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
+          ly.q_norm.as<bf16>(), ly.k_norm.as<bf16>(),
+          base_pos_d.as<int64_t>(), S, blk_rows, c.heads, c.kv_heads, c.eps, c.rope_theta);
+
+      // Shared-KV TensorCore ring + bidirectional block attention (16x less ring KV traffic!)
+      df_block_attn_tc_k<<<dim3(S, c.kv_heads), 128, 0, st>>>(
+          q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
+          ring_k_ptrs_d.as<const bf16*>() + l * S, ring_v_ptrs_d.as<const bf16*>() + l * S,
+          base_pos_d.as<int64_t>(), ring_cap, c.window,
+          S, blk_rows, c.heads, c.kv_heads, scale_log2e, o_blk.as<bf16>());
+
+      matmul_nvfp4(ly.o, o_blk.as<bf16>(), tot_rows, y_blk.as<bf16>());
+      // Fused attn_conv.finish + residual add + post_attention_layernorm (1 kernel instead of 3!)
+      df_conv_finish_add_rmsnorm_k<<<tot_rows, 256, 0, st>>>(
+          h_blk.as<bf16>(), y_blk.as<bf16>(), conv_delta.as<bf16>(), ly.attn_conv.base.as<bf16>(),
+          ly.post_norm.as<bf16>(), h_norm.as<bf16>(), c.hidden, blk_rows, c.conv_group_size, c.eps);
+
+      blas.gemm_bf16(h_norm.as<bf16>(), ly.mlp_conv.proj.as<bf16>(), conv_delta.as<bf16>(), tot_rows, ly.mlp_conv.proj_dim, c.hidden);
+      df_grouped_conv_vec_k<<<(unsigned)((tot_h8 + 255) / 256), 256, 0, st>>>(
+          h_norm.as<bf16>(), conv_delta.as<bf16>(), ly.mlp_conv.base.as<bf16>(), h_conv.as<bf16>(),
+          tot_rows, c.hidden, blk_rows, c.conv_group_size);
+
+      // Merged gate+up projection + SwiGLU + down
+      matmul_nvfp4(ly.gu, h_conv.as<bf16>(), tot_rows, gu_blk.as<bf16>());
+      k::silu_mul_gu(gu_blk.as<bf16>(), tot_rows, c.inter, act_blk.as<bf16>(), st);
+      matmul_nvfp4(ly.down, act_blk.as<bf16>(), tot_rows, y_blk.as<bf16>());
+
+      // Fused mlp_conv.finish + residual add + next layer input_layernorm (or final_norm)!
+      const bf16* next_w = (l + 1 < 5) ? L[l + 1].in_norm.as<bf16>() : final_norm.as<bf16>();
+      df_conv_finish_add_rmsnorm_k<<<tot_rows, 256, 0, st>>>(
+          h_blk.as<bf16>(), y_blk.as<bf16>(), conv_delta.as<bf16>(), ly.mlp_conv.base.as<bf16>(),
+          next_w, h_norm.as<bf16>(), c.hidden, blk_rows, c.conv_group_size, c.eps);
+    }
+
+    const size_t prop_tot = (size_t)prop_rows * c.hidden;
+    df_gather_prop_k<<<(unsigned)((prop_tot + 255) / 256), 256, 0, st>>>(
+        h_norm.as<bf16>(), prop_h.as<bf16>(), S, k, blk_rows, c.hidden);
+
+    // Target lm_head with draft_config unary transform (output_multiplier=1.0, softcap=0.0 for Muse Glimmer 1.5!)
+    k::nvfp4_w4a16_gemv(target_lm_head, prop_h.as<bf16>(), c.hidden, prop_rows,
+                        nullptr, logits_d.as<float>(), c.vocab, st, c.output_multiplier, c.softcap, x_f16.p);
+    df_topk16_stage1_k<<<dim3(64, prop_rows), 128, 0, st>>>(
+        logits_d.as<float>(), c.vocab, part_ids_d.as<int32_t>(), part_vals_d.as<float>());
+    df_topk16_stage2_k<<<prop_rows, 256, 0, st>>>(
+        part_ids_d.as<int32_t>(), part_vals_d.as<float>(), prop_rows,
+        cand_ids_d.as<int32_t>(), unary_d.as<float>());
+
+    blas.gemm_bf16(prop_h.as<bf16>(), sel_proj.as<bf16>(), proj_h_d.as<bf16>(), prop_rows, c.selector_rank, c.hidden);
+    df_score_edges_k<<<dim3(prop_rows, 16), c.selector_rank, 0, st>>>(
+        pred_cb.as<bf16>(), succ_cb.as<bf16>(), proj_h_d.as<bf16>(),
+        cand_ids_d.as<int32_t>(), unary_d.as<float>(), anchors_d.as<int32_t>(),
+        S, k, c.selector_rank, scores_d.as<float>());
+    CUDA_CHECK(cudaGetLastError());
+  }
+};
+
+GlimmerDFlash2::GlimmerDFlash2(const std::string& dir, const GlimmerConfig& target_cfg,
+                               const k::Nvfp4Mat& target_embed, const k::Nvfp4Mat& target_lm_head,
+                               Blas& blas, cudaStream_t st)
+    : p_(std::make_unique<Impl>(dir, target_cfg, target_embed, target_lm_head, blas, st)) {}
+GlimmerDFlash2::~GlimmerDFlash2() = default;
+const GlimmerDFlash2Config& GlimmerDFlash2::cfg() const { return p_->c; }
+size_t GlimmerDFlash2::weight_bytes() const { return p_->w_bytes; }
+
+int GlimmerDFlash2::capture_slot(int target_layer) const {
+  const auto& tl = p_->c.target_layers;
+  for (int i = 0; i < (int)tl.size(); ++i) {
+    if (tl[i] == target_layer) return i;
+  }
+  return -1;
+}
+
+void GlimmerDFlash2::capture_layer(bf16* capture_buf, int slot, const bf16* h, int rows) {
+  if (rows <= 0 || slot < 0) return;
+  const size_t tot = (size_t)rows * p_->c.hidden;
+  capture_slot_k<<<(unsigned)((tot + 255) / 256), 256, 0, p_->st>>>(h, capture_buf, rows, p_->c.hidden, slot);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void GlimmerDFlash2::append(GlimmerDFlash2State& state, int64_t start, const bf16* capture_buf, int rows) {
+  if (rows <= 0) return;
+  Impl& I = *p_;
+  const int keep = std::min(rows, I.c.window);
+  const int skip = rows - keep;
+  const int64_t pos0 = start + skip;
+  const bf16* src = capture_buf + (size_t)skip * (5 * I.c.hidden);
+
+  I.matmul_nvfp4(I.fc, src, keep, I.ctx_proj.as<bf16>());
+  k::rmsnorm(I.ctx_proj.as<bf16>(), I.c.hidden, I.hidden_norm.as<bf16>(), keep, I.c.hidden, I.c.eps,
+             I.ctx_norm.as<bf16>(), I.c.hidden, I.st);
+
+  for (int l = 0; l < 5; ++l) {
+    const DfLayer& ly = I.L[l];
+    I.matmul_nvfp4_mat(ly.k_view(), I.ctx_norm.as<bf16>(), keep, I.ctx_k.as<bf16>());
+    I.matmul_nvfp4_mat(ly.v_view(), I.ctx_norm.as<bf16>(), keep, I.ctx_v.as<bf16>());
+    df_head_norm_rope_ring_k<<<dim3(keep, I.c.kv_heads), 128, 0, I.st>>>(
+        I.ctx_k.as<bf16>(), I.ctx_v.as<bf16>(), ly.k_norm.as<bf16>(),
+        state.key[l].as<bf16>(), state.value[l].as<bf16>(),
+        keep, I.c.kv_heads, pos0, state.capacity, I.c.eps, I.c.rope_theta);
+  }
+  state.length = start + rows;
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void GlimmerDFlash2::prepare_append_batch(GlimmerDFlash2State* const* states, const int64_t* starts, const int* n_q_arr, int S) {
+  Impl& I = *p_;
+  int tot = 0;
+  for (int s = 0; s < S; ++s) {
+    for (int q = 0; q < n_q_arr[s]; ++q) {
+      I.h_stage->app_row_seq[tot] = s;
+      I.h_stage->app_row_pos[tot] = starts[s] + q;
+      ++tot;
+    }
+    for (int l = 0; l < 5; ++l) {
+      I.h_stage->app_ring_k[l * S + s] = states[s]->key[l].as<bf16>();
+      I.h_stage->app_ring_v[l * S + s] = states[s]->value[l].as<bf16>();
+    }
+  }
+  HIVE_CHECK(S <= Impl::kMaxBatch && tot <= Impl::kMaxDraftRows, "glimmer-dflash2: append_batch exceeds scratch");
+  CUDA_CHECK(cudaMemcpyAsync(I.app_row_seq_d.p, I.h_stage->app_row_seq, (size_t)tot * sizeof(int32_t), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.app_row_pos_d.p, I.h_stage->app_row_pos, (size_t)tot * sizeof(int64_t), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.app_ring_k_ptrs_d.p, I.h_stage->app_ring_k, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.app_ring_v_ptrs_d.p, I.h_stage->app_ring_v, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+}
+
+void GlimmerDFlash2::append_batch_gpu(const bf16* capture_buf, int tot_rows, int S, int ring_cap) {
+  if (tot_rows <= 0) return;
+  Impl& I = *p_;
+  I.matmul_nvfp4(I.fc, capture_buf, tot_rows, I.ctx_proj.as<bf16>());
+  k::rmsnorm(I.ctx_proj.as<bf16>(), I.c.hidden, I.hidden_norm.as<bf16>(), tot_rows, I.c.hidden, I.c.eps,
+             I.ctx_norm.as<bf16>(), I.c.hidden, I.st);
+  for (int l = 0; l < 5; ++l) {
+    const DfLayer& ly = I.L[l];
+    I.matmul_nvfp4_mat(ly.k_view(), I.ctx_norm.as<bf16>(), tot_rows, I.ctx_k.as<bf16>());
+    I.matmul_nvfp4_mat(ly.v_view(), I.ctx_norm.as<bf16>(), tot_rows, I.ctx_v.as<bf16>());
+    df_head_norm_rope_ring_batch_k<<<dim3(tot_rows, I.c.kv_heads), 128, 0, I.st>>>(
+        I.ctx_k.as<bf16>(), I.ctx_v.as<bf16>(), ly.k_norm.as<bf16>(),
+        I.app_ring_k_ptrs_d.as<bf16*>() + l * S, I.app_ring_v_ptrs_d.as<bf16*>() + l * S,
+        I.app_row_seq_d.as<int32_t>(), I.app_row_pos_d.as<int64_t>(), nullptr,
+        tot_rows, I.c.kv_heads, ring_cap, I.c.eps, I.c.rope_theta);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void GlimmerDFlash2::advance_append_batch(GlimmerDFlash2State* const* states, const int64_t* starts, const int* n_q_arr, int S) {
+  for (int s = 0; s < S; ++s) states[s]->length = starts[s] + n_q_arr[s];
+}
+
+void GlimmerDFlash2::prepare_append_tree(GlimmerDFlash2State& state, int64_t pos0, const int16_t* depth, int B) {
+  Impl& I = *p_;
+  HIVE_CHECK(B >= 1 && B <= Impl::kMaxDraftRows, "glimmer-dflash2: append_tree exceeds scratch");
+  for (int i = 0; i < B; ++i) {
+    I.h_stage->app_row_seq[i] = 0;
+    I.h_stage->app_row_pos[i] = pos0 + depth[i];
+    I.h_stage->app_row_slot[i] = pos0 + i;
+  }
+  for (int l = 0; l < 5; ++l) {
+    I.h_stage->app_ring_k[l] = state.key[l].as<bf16>();
+    I.h_stage->app_ring_v[l] = state.value[l].as<bf16>();
+  }
+  CUDA_CHECK(cudaMemcpyAsync(I.app_row_seq_d.p, I.h_stage->app_row_seq, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.app_row_pos_d.p, I.h_stage->app_row_pos, (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.app_row_slot_d.p, I.h_stage->app_row_slot, (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.app_ring_k_ptrs_d.p, I.h_stage->app_ring_k, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.app_ring_v_ptrs_d.p, I.h_stage->app_ring_v, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+}
+
+void GlimmerDFlash2::append_tree_gpu(const bf16* capture_buf, int B, int ring_cap) {
+  if (B <= 0) return;
+  Impl& I = *p_;
+  I.matmul_nvfp4(I.fc, capture_buf, B, I.ctx_proj.as<bf16>());
+  k::rmsnorm(I.ctx_proj.as<bf16>(), I.c.hidden, I.hidden_norm.as<bf16>(), B, I.c.hidden, I.c.eps,
+             I.ctx_norm.as<bf16>(), I.c.hidden, I.st);
+  for (int l = 0; l < 5; ++l) {
+    const DfLayer& ly = I.L[l];
+    I.matmul_nvfp4_mat(ly.k_view(), I.ctx_norm.as<bf16>(), B, I.ctx_k.as<bf16>());
+    I.matmul_nvfp4_mat(ly.v_view(), I.ctx_norm.as<bf16>(), B, I.ctx_v.as<bf16>());
+    df_head_norm_rope_ring_batch_k<<<dim3(B, I.c.kv_heads), 128, 0, I.st>>>(
+        I.ctx_k.as<bf16>(), I.ctx_v.as<bf16>(), ly.k_norm.as<bf16>(),
+        I.app_ring_k_ptrs_d.as<bf16*>() + l, I.app_ring_v_ptrs_d.as<bf16*>() + l,
+        I.app_row_seq_d.as<int32_t>(), I.app_row_pos_d.as<int64_t>(), I.app_row_slot_d.as<int64_t>(),
+        B, I.c.kv_heads, ring_cap, I.c.eps, I.c.rope_theta);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void GlimmerDFlash2::compact_ring_kv(GlimmerDFlash2State& state, int64_t pos0, const int16_t* acc_nodes_d, int n_keep) {
+  Impl& I = *p_;
+  if (n_keep > 1) {
+    for (int l = 0; l < 5; ++l) {
+      I.h_stage->app_ring_k[l] = state.key[l].as<bf16>();
+      I.h_stage->app_ring_v[l] = state.value[l].as<bf16>();
+    }
+    CUDA_CHECK(cudaMemcpyAsync(I.app_ring_k_ptrs_d.p, I.h_stage->app_ring_k, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+    CUDA_CHECK(cudaMemcpyAsync(I.app_ring_v_ptrs_d.p, I.h_stage->app_ring_v, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+    df_compact_ring_kv_k<<<5, I.c.kv_dim() >> 3, 0, I.st>>>(
+        I.app_ring_k_ptrs_d.as<bf16*>(), I.app_ring_v_ptrs_d.as<bf16*>(),
+        I.c.kv_dim(), state.capacity, pos0, acc_nodes_d, n_keep);
+    CUDA_CHECK(cudaGetLastError());
+  }
+  state.length = pos0 + n_keep;
+}
+
+void GlimmerDFlash2::propose_batch(const GlimmerDFlash2State* const* states, const int32_t* anchors, int S, int k_req,
+                                   std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf,
+                                   const std::vector<Df2SampleSpec>* specs,
+                                   std::vector<std::vector<hive::spec::Dist>>* q_dists) {
+  Impl& I = *p_;
+  const int k = std::clamp(k_req, 1, I.c.block_size - 1);
+  const int blk_rows = k + 1;
+  const int tot_rows = S * blk_rows;
+  const int prop_rows = S * k;
+  const int ring_cap = states[0]->capacity;
+  HIVE_CHECK(S >= 1 && S <= Impl::kMaxBatch && tot_rows <= Impl::kMaxDraftRows, "glimmer-dflash2: batch exceeds scratch");
+
+  for (int i = 0; i < tot_rows; ++i) I.h_stage->ids[i] = I.c.mask_token_id;
+  for (int s = 0; s < S; ++s) {
+    I.h_stage->ids[s * blk_rows] = anchors[s];
+    I.h_stage->pos[s] = states[s]->length;
+    I.h_stage->anchors[s] = anchors[s];
+    for (int l = 0; l < 5; ++l) {
+      I.h_stage->ring_k[l * S + s] = states[s]->key[l].as<bf16>();
+      I.h_stage->ring_v[l * S + s] = states[s]->value[l].as<bf16>();
+    }
+  }
+  CUDA_CHECK(cudaMemcpyAsync(I.ids_d.p, I.h_stage->ids, (size_t)tot_rows * 4, cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.base_pos_d.p, I.h_stage->pos, (size_t)S * 8, cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.anchors_d.p, I.h_stage->anchors, (size_t)S * 4, cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+
+  if (I.graph_on) {
+    const auto gkey = std::make_tuple(S, k, ring_cap);
+    auto it = I.propose_graphs.find(gkey);
+    if (it == I.propose_graphs.end()) {
+      // Warmup once eagerly so cuBLAS initializes any workspace/plans outside capture
+      I.run_propose_gpu(S, k, ring_cap);
+      CUDA_CHECK(cudaStreamSynchronize(I.st));
+      Impl::GraphEntry ge;
+      CUDA_CHECK(cudaStreamBeginCapture(I.st, cudaStreamCaptureModeRelaxed));
+      I.run_propose_gpu(S, k, ring_cap);
+      CUDA_CHECK(cudaStreamEndCapture(I.st, &ge.graph));
+      CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
+      I.propose_graphs.emplace(gkey, ge);
+    } else {
+      CUDA_CHECK(cudaGraphLaunch(it->second.exec, I.st));
+    }
+  } else {
+    I.run_propose_gpu(S, k, ring_cap);
+  }
+
+  CUDA_CHECK(cudaMemcpyAsync(I.h_stage->cands, I.cand_ids_d.p, (size_t)prop_rows * 16 * 4, cudaMemcpyDeviceToHost, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.h_stage->scores, I.scores_d.p, (size_t)prop_rows * 16 * 16 * 4, cudaMemcpyDeviceToHost, I.st));
+  CUDA_CHECK(cudaStreamSynchronize(I.st));
+
+  drafts.assign(S, {});
+  conf.assign(S, {});
+  if (q_dists) q_dists->assign(S, {});
+
+  for (int s = 0; s < S; ++s) {
+    const Df2SampleSpec* sp = (specs && s < (int)specs->size()) ? &(*specs)[s] : nullptr;
+    const bool sampled = (sp != nullptr && sp->temperature > 0.f && sp->rng != nullptr);
+    const float inv_t = sampled ? (1.f / sp->temperature) : 1.f;
+    drafts[s].resize(k);
+    conf[s].resize(k);
+    if (q_dists) (*q_dists)[s].resize(k);
+
+    int prev_idx = 0;
+    for (int e = 0; e < k; ++e) {
+      const int row = s * k + e;
+      const int32_t* cands = I.h_stage->cands + (size_t)row * 16;
+      const float* sc = I.h_stage->scores + ((size_t)row * 16 + prev_idx) * 16;
+
+      float mx = sc[0];
+      int best_c = 0;
+      for (int c = 1; c < 16; ++c) {
+        if (sc[c] > mx) { mx = sc[c]; best_c = c; }
+      }
+      float probs[16];
+      float sum = 0.f;
+      for (int c = 0; c < 16; ++c) {
+        probs[c] = std::exp((sc[c] - mx) * inv_t);
+        sum += probs[c];
+      }
+      const float inv_sum = sum > 0.f ? (1.f / sum) : 0.f;
+      for (int c = 0; c < 16; ++c) probs[c] *= inv_sum;
+
+      int chosen = best_c;
+      if (sampled) {
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        const double u = uni(*sp->rng);
+        double cdf = 0.0;
+        chosen = 15;
+        for (int c = 0; c < 16; ++c) {
+          cdf += probs[c];
+          if (u < cdf) { chosen = c; break; }
+        }
+      }
+      drafts[s][e] = cands[chosen];
+      conf[s][e] = probs[chosen];
+      if (q_dists) {
+        auto& dist = (*q_dists)[s][e];
+        dist.dense = false;
+        dist.kept.clear();
+        if (sampled) {
+          dist.kept.reserve(16);
+          for (int c = 0; c < 16; ++c) dist.kept.push_back({cands[c], probs[c]});
+          std::sort(dist.kept.begin(), dist.kept.end(),
+                    [](const auto& a, const auto& b) { return a.first < b.first; });
+        } else {
+          dist.kept.push_back({cands[chosen], 1.f});
+        }
+        dist.total = 1.0;
+      }
+      prev_idx = chosen;
+    }
+  }
+}
+
+int GlimmerDFlash2::propose(const GlimmerDFlash2State& state, int32_t anchor, int k,
+                            std::vector<int32_t>& drafts, std::vector<float>& conf,
+                            const Df2SampleSpec* spec, std::vector<hive::spec::Dist>* q_dists) {
+  const GlimmerDFlash2State* st_arr[1] = {&state};
+  std::vector<std::vector<int32_t>> d_b;
+  std::vector<std::vector<float>> c_b;
+  std::vector<Df2SampleSpec> sp_b;
+  std::vector<std::vector<hive::spec::Dist>> q_b;
+  if (spec) sp_b.push_back(*spec);
+  propose_batch(st_arr, &anchor, 1, k, d_b, c_b, spec ? &sp_b : nullptr, q_dists ? &q_b : nullptr);
+  drafts = std::move(d_b[0]);
+  conf = std::move(c_b[0]);
+  if (q_dists) *q_dists = std::move(q_b[0]);
+  return (int)drafts.size();
+}
+
+bool GlimmerDFlash2::propose_tree(const GlimmerDFlash2State& state, int32_t anchor, int k_req, int budget,
+                                  float temperature, std::mt19937_64* rng, const std::vector<int32_t>* suffix,
+                                  hive::tree::DraftTree& out_tree) {
+  Impl& I = *p_;
+  const int k = std::clamp(k_req, 1, I.c.block_size - 1);
+  const int blk_rows = k + 1;
+  const int ring_cap = state.capacity;
+
+  I.h_stage->ids[0] = anchor;
+  for (int i = 1; i < blk_rows; ++i) I.h_stage->ids[i] = I.c.mask_token_id;
+  I.h_stage->pos[0] = state.length;
+  I.h_stage->anchors[0] = anchor;
+  for (int l = 0; l < 5; ++l) {
+    I.h_stage->ring_k[l] = state.key[l].as<bf16>();
+    I.h_stage->ring_v[l] = state.value[l].as<bf16>();
+  }
+  CUDA_CHECK(cudaMemcpyAsync(I.ids_d.p, I.h_stage->ids, (size_t)blk_rows * 4, cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.base_pos_d.p, I.h_stage->pos, sizeof(int64_t), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.anchors_d.p, I.h_stage->anchors, sizeof(int32_t), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+
+  if (I.graph_on) {
+    const auto gkey = std::make_tuple(1, k, ring_cap);
+    auto it = I.propose_graphs.find(gkey);
+    if (it == I.propose_graphs.end()) {
+      I.run_propose_gpu(1, k, ring_cap);
+      CUDA_CHECK(cudaStreamSynchronize(I.st));
+      Impl::GraphEntry ge;
+      CUDA_CHECK(cudaStreamBeginCapture(I.st, cudaStreamCaptureModeRelaxed));
+      I.run_propose_gpu(1, k, ring_cap);
+      CUDA_CHECK(cudaStreamEndCapture(I.st, &ge.graph));
+      CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
+      I.propose_graphs.emplace(gkey, ge);
+    } else {
+      CUDA_CHECK(cudaGraphLaunch(it->second.exec, I.st));
+    }
+  } else {
+    I.run_propose_gpu(1, k, ring_cap);
+  }
+
+  CUDA_CHECK(cudaMemcpyAsync(I.h_stage->cands, I.cand_ids_d.p, (size_t)k * 16 * 4, cudaMemcpyDeviceToHost, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.h_stage->scores, I.scores_d.p, (size_t)k * 16 * 16 * 4, cudaMemcpyDeviceToHost, I.st));
+  CUDA_CHECK(cudaStreamSynchronize(I.st));
+
+  static const float base_tree_temp = [] {
+    const char* v = getenv("HIVE_GLIMMER_TREE_TEMP");
+    return (v && *v) ? std::max(0.25f, (float)std::atof(v)) : 2.5f;
+  }();
+  static const int max_branch = [] {
+    const char* v = getenv("HIVE_GLIMMER_TREE_BRANCH");
+    return (v && *v) ? std::clamp(std::atoi(v), 2, 8) : 4;
+  }();
+  static const float min_prob = [] {
+    const char* v = getenv("HIVE_GLIMMER_TREE_MINP");
+    return (v && *v) ? std::clamp((float)std::atof(v), 0.001f, 0.5f) : 0.015f;
+  }();
+  const float eff_temp = (temperature > 0.f) ? std::max(base_tree_temp, temperature * 3.0f) : base_tree_temp;
+
+  const int neural_budget = (suffix && !suffix->empty() && budget >= 24) ? (budget - std::min<int>((int)suffix->size(), 8)) : budget;
+  out_tree = hive::tree::build_dflash2_tree(anchor, I.h_stage->cands, I.h_stage->scores, k, 16,
+                                            neural_budget, eff_temp, max_branch, min_prob,
+                                            temperature, rng);
+  if (suffix && !suffix->empty()) {
+    hive::tree::merge_suffix_branch(out_tree, *suffix, budget);
+  }
+  return out_tree.size() >= 2;
+}
+
+}  // namespace hive::glimmer

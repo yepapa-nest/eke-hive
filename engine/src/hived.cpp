@@ -79,6 +79,7 @@
 #include "hive/json_mask.h"
 #include "hive/loop_guard.h"
 #include "hive/suffix_draft.h"
+#include "hive/tree_spec.h"
 #include "hive/tool_mask.h"
 #include "hive/vram_limit.h"
 #include "nlohmann/json.hpp"
@@ -109,6 +110,8 @@
 #include "hive/hy4/hived_family.h"
 #elif defined(HIVE_FAMILY_ML5)
 #include "hive/ml5/hived_family.h"
+#elif defined(HIVE_FAMILY_GLIMMER)
+#include "hive/glimmer/hived_family.h"
 #else
 #include "hive/bulk_load.h"
 #include "hive/expert_store.h"
@@ -139,6 +142,8 @@ using namespace hive::gemma::fam;
 using namespace hive::hy4::fam;
 #elif defined(HIVE_FAMILY_ML5)
 using namespace hive::ml5::fam;
+#elif defined(HIVE_FAMILY_GLIMMER)
+using namespace hive::glimmer::fam;
 #endif
 // HIVE_VRAM_LIMIT_MB (hive/vram_limit.h): only the GPU families take part; the CPU-only families have no device memory to limit.
 #if defined(HIVE_FAMILY_QWEN_CPU) || defined(HIVE_FAMILY_GLM_CPU) || defined(HIVE_FAMILY_DS_CPU) || defined(HIVE_FAMILY_Q27_CPU) || defined(HIVE_CPU_ONLY)
@@ -150,7 +155,7 @@ constexpr bool kVramReserve = false;
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::Glm;
 #elif defined(HIVE_FAMILY_QWEN)
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::Qwen;
-#elif defined(HIVE_FAMILY_Q27) || defined(HIVE_FAMILY_GEMMA) || defined(HIVE_FAMILY_HY4) || defined(HIVE_FAMILY_ML5)
+#elif defined(HIVE_FAMILY_Q27) || defined(HIVE_FAMILY_GEMMA) || defined(HIVE_FAMILY_HY4) || defined(HIVE_FAMILY_ML5) || defined(HIVE_FAMILY_GLIMMER)
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::None;  // no cost table yet: ballast only, no startup plan
 #else
 constexpr hive::vram_limit::Family kVramFamily = hive::vram_limit::Family::DeepSeek;
@@ -206,6 +211,18 @@ void rt_mtp_draft(R& r, S& q, int32_t tok, std::vector<int32_t>& d, std::vector<
 template <class R> void rt_draft_limit(R& r, int k) {
   if constexpr (requires { r.set_draft_limit(k); }) r.set_draft_limit(k);
 }
+template <class R, class S, class F>
+concept RtHasTreeSpec = requires(R& r, S& q, int32_t tok, hive::tree::DraftTree& tree,
+                                 const std::vector<int32_t>* sfx, int budget, int max_depth, float temp,
+                                 std::mt19937_64* rng, std::vector<float>& rows, F* st,
+                                 const std::vector<int16_t>& acc_nodes) {
+  { r.tree_spec_enabled() } -> std::convertible_to<bool>;
+  { r.tree_budget() } -> std::convertible_to<int>;
+  { r.mtp_draft_tree(q, tok, sfx, budget, max_depth, temp, rng, tree, st) } -> std::convertible_to<bool>;
+  r.forward_verify_tree(q, tree, rows, st);
+  r.commit_tree(q, tree, acc_nodes);
+};
+
 template <class R> concept RtHasVerifyLogits = requires(R& r) { r.set_verify_logits(true); };
 template <class R> void rt_set_verify_logits(R& r, bool on) { if constexpr (RtHasVerifyLogits<R>) r.set_verify_logits(on); }
 // Answer-span token filter (hive/token_mask.h): the runtime's token list (nullptr = none — the request is served unfiltered) and the row flags
@@ -348,6 +365,15 @@ bool sample_drafts_on() {
   const int ov = g_sample_drafts_override.load(std::memory_order_relaxed);
   return ov < 0 ? env : ov > 0;
 }
+// {"op":"set","tree_spec":0|1|-1}: HIVE_TREE_SPEC (default on for runtimes implementing RtHasTreeSpec, "0" = off) —
+//   lossless multi-branch tree speculative verification (Sequoia Theorem 1 exact without-replacement rejection) with hybrid suffix branch merging.
+std::atomic<int> g_tree_spec_override{-1};
+bool tree_spec_on() {
+  static const bool env = [] { const char* v = getenv("HIVE_TREE_SPEC"); return !(v && strcmp(v, "0") == 0); }();
+  const int ov = g_tree_spec_override.load(std::memory_order_relaxed);
+  return ov < 0 ? env : ov > 0;
+}
+
 // {"op":"set","block_verify":0|1|-1}: HIVE_MTP_BLOCK_VERIFY (default on, "0" = off) — sampled draft chains are verified jointly
 //   (hive/spec_sample.h block_accept) instead of token by token. Same output distribution; a different use of the request's random stream.
 std::atomic<int> g_block_verify_override{-1};
@@ -779,6 +805,9 @@ int main(int argc, char** argv) {
 #elif defined(HIVE_FAMILY_ML5)
     const bool mtp_on = !(getenv("HIVE_ML5_MTP_K") && strcmp(getenv("HIVE_ML5_MTP_K"), "0") == 0);
     const char* mtp_knob = "HIVE_ML5_MTP_K=0";
+#elif defined(HIVE_FAMILY_GLIMMER)
+    const bool mtp_on = !(getenv("HIVE_GLIMMER_MTP_K") && strcmp(getenv("HIVE_GLIMMER_MTP_K"), "0") == 0);
+    const char* mtp_knob = "HIVE_GLIMMER_MTP_K=0";
 #else
     const bool mtp_on = n_mtp > 0;
     const char* mtp_knob = "--no-mtp";
@@ -790,7 +819,7 @@ int main(int argc, char** argv) {
 #elif defined(HIVE_FAMILY_GLM)
       // GLM places layers on the CPU itself (GlmModel, HIVE_GLM_GPU_LAYERS / the limit)
       const char* placement = " — set a lower HIVE_GLM_GPU_LAYERS (or unset it to let the family choose from the limit)";
-#elif !defined(HIVE_FAMILY_Q27) && !defined(HIVE_FAMILY_GEMMA) && !defined(HIVE_FAMILY_HY4) && !defined(HIVE_FAMILY_ML5)
+#elif !defined(HIVE_FAMILY_Q27) && !defined(HIVE_FAMILY_GEMMA) && !defined(HIVE_FAMILY_HY4) && !defined(HIVE_FAMILY_ML5) && !defined(HIVE_FAMILY_GLIMMER)
       // DeepSeek places layers on the CPU itself (Model::plan_gpu_layers: HIVE_DS_GPU_LAYERS / the limit)
       const char* placement = " — set a lower HIVE_DS_GPU_LAYERS (or unset it to let the model choose from the limit; docs/vram-footprint.md §3.2)";
 #else
@@ -1331,6 +1360,8 @@ int main(int argc, char** argv) {
     cfg += hive::qwen::dflash2_cache_identity();
 #elif defined(HIVE_FAMILY_HY4)
     cfg += "\nhy4-kv-ring32-format=" + std::to_string((unsigned)rt.kv_fmt());
+#elif defined(HIVE_FAMILY_GLIMMER)
+    cfg += hive::glimmer::dflash2_cache_identity();
 #endif
     const std::string id = "store-format " + std::to_string(kStoreFormat) + "\n" + cfg + "\n" + shape.s;
     const std::string key = daemon + "-" + hive::store::hex16(hive::store::hash_bytes(reinterpret_cast<const uint8_t*>(id.data()), id.size()));
@@ -1862,6 +1893,11 @@ int main(int argc, char** argv) {
           g_block_verify_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
         }
         out["block_verify"] = g_block_verify_override.load();
+        if (j.contains("tree_spec") && j["tree_spec"].is_number()) {
+          const double v = j["tree_spec"].get<double>();
+          g_tree_spec_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["tree_spec"] = g_tree_spec_override.load();
         if (j.contains("suffix_sampled") && j["suffix_sampled"].is_number()) {
           const double v = j["suffix_sampled"].get<double>();
           g_suffix_sampled_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
@@ -4029,6 +4065,121 @@ int main(int argc, char** argv) {
       Active& A = *stepping[0];
       Seq& seq = *A.S->seq;
       const int32_t tok = step_ids[0];
+      // ---- Family-agnostic lossless Tree Speculative Decoding (Sequoia exact without-replacement + hybrid suffix tree) ----
+      const bool tree_handled = [&](auto& rt_t) -> bool {
+      if constexpr (RtHasTreeSpec<std::remove_reference_t<decltype(rt_t)>, Seq, ForwardStats>) {
+        if (tree_spec_on() && rt_t.tree_spec_enabled() && !A.pres.enabled() && !A.tool.on && !A.jmask.active() &&
+            !A.mstate.on && !(A.lguard.force_think_end && A.in_think)) {
+          int max_d = std::min({rt_t.mtp_block(), mtp_max, A.max_tokens - A.n});
+          if (A.think_cap > 0 && A.in_think) max_d = std::min(max_d, std::max(0, A.think_cap - A.think_n));
+          const int budget = std::clamp(rt_t.tree_budget(), 2, hive::tree::kMaxTreeNodes);
+          if (max_d >= 1 && budget >= 2) {
+            const double td_t = now_ms();
+            std::vector<int32_t> sfx_toks;
+            std::vector<float> sfx_conf;
+            if (hive::suffix::enabled()) {
+              hive::suffix::draft(A.S->tokens, tok, max_d, sfx_toks, sfx_conf);
+            }
+            hive::tree::DraftTree dtree;
+            ForwardStats dst_t{};
+            const bool drafted_ok = rt_t.mtp_draft_tree(seq, tok, sfx_toks.empty() ? nullptr : &sfx_toks,
+                                                        budget, max_d, A.temperature,
+                                                        A.temperature > 0.f ? &A.rng : nullptr, dtree, &dst_t);
+            if (drafted_ok && dtree.size() >= 2) {
+              const double tv_t = now_ms();
+              sh_draft += tv_t - td_t;
+              draft_routed += dst_t.n_routed; draft_hit += dst_t.n_hit; draft_cpu += dst_t.n_cpu;
+              draft_dma_rows += dst_t.n_dma_rows; draft_ms += tv_t - td_t;
+
+              const int B = dtree.size();
+              static thread_local std::vector<float> trows;
+              ForwardStats ds_t{};
+              for (int i = 0; i < B; ++i) rt_t.row_inv_temp()[i] = A.temperature > 0.f ? 1.f / A.temperature : 1.f;
+              bool lazy_tree = false;
+              if constexpr (RtHasLazyRows<std::remove_reference_t<decltype(rt_t)>>) {
+                const bool cands_decide = A.temperature <= 0.f || A.top_k <= rt_t.n_cands();
+                lazy_tree = cands_decide;
+                if (lazy_tree) rt_set_verify_mode(rt_t, false, A.temperature > 0.f);
+              }
+              if (!lazy_tree) rt_set_verify_logits(rt_t, A.temperature > 0.f);
+              sh_f0 = now_ms();
+              rt_t.forward_verify_tree(seq, dtree, trows, &ds_t);
+              rt_set_verify_logits(rt_t, true);
+              sh_f1 = now_ms(); sh_kind = 0;
+
+              const int V = c.vocab;
+              Cands rc_t;
+              std::vector<float*> tlazy_ptr((size_t)B, nullptr);
+              auto ensure_trow = [&](int ni) -> const float* {
+                if (!trows.empty()) return trows.data() + (size_t)ni * V;
+                if (!lazy_tree || ni < 0 || ni >= B) return nullptr;
+                if (!tlazy_ptr[ni]) tlazy_ptr[ni] = rt_verify_row(rt_t, ni);
+                return tlazy_ptr[ni];
+              };
+              hive::tree::VerifyResult vr;
+              if (A.temperature <= 0.f) {
+                vr = hive::tree::verify_tree_greedy(dtree, [&](int ni) -> int32_t {
+                  snapshot_cands(rt_t, ni, rc_t);
+                  if (rc_t.valid) return rc_t.argmax;
+                  const float* rp = ensure_trow(ni);
+                  return sample_cands(rc_t, rp, rp ? V : 0, 0.f, 1.f, 0, 0.f, A.rng);
+                });
+              } else {
+                vr = hive::tree::verify_tree_sampled(
+                    dtree,
+                    [&](int ni) -> hive::spec::Dist {
+                      snapshot_cands(rt_t, ni, rc_t);
+                      const float* rp = trows.empty() ? tlazy_ptr[ni] : (trows.data() + (size_t)ni * V);
+                      hive::spec::Dist p = hive::spec::dist_cands(rc_t, rp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+                      if (!p.valid() && !rp && lazy_tree) {
+                        rp = ensure_trow(ni);
+                        p = hive::spec::dist_cands(rc_t, rp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+                      }
+                      return p;
+                    },
+                    ensure_trow,
+                    A.rng);
+              }
+
+              int n_keep = 1;
+              bool cont = true;
+              for (int i = 0; i < vr.n_accepted_drafts; ++i) {
+                ++n_keep;
+                cont = emit(A, vr.emitted_tokens[i]);
+                if (!cont) break;
+              }
+              if ((int)vr.accepted_nodes.size() > n_keep) vr.accepted_nodes.resize(n_keep);
+              rt_t.commit_tree(seq, dtree, vr.accepted_nodes);
+              for (int i = 0; i < n_keep; ++i) A.S->tokens.push_back(dtree.tok[vr.accepted_nodes[i]]);
+              A.S->last_used = now_ms();
+              A.pending_tok = cont ? vr.bonus_tok : -1;
+              A.logits.clear();
+              const int max_dep = std::max(1, dtree.max_depth());
+              ++A.mtp_steps; A.mtp_drafted += max_dep; A.mtp_accepted += n_keep - 1;
+              ++tot_mtp_steps; tot_mtp_drafted += max_dep; tot_mtp_accepted += n_keep - 1; tot_mtp_tokens += n_keep;
+              A.ds.n_hit += ds_t.n_hit; A.ds.n_cpu += ds_t.n_cpu; A.ds.n_dma_rows += ds_t.n_dma_rows;
+              A.ds.ms_cpu_wait += ds_t.ms_cpu_wait; A.ds.ms_cpu_span += ds_t.ms_cpu_span; A.ds.ms_total += ds_t.ms_total;
+              tot_routed += ds_t.n_routed; tot_hit += ds_t.n_hit; tot_cpu += ds_t.n_cpu; tot_streamed += ds_t.n_streamed;
+              decode_dma_rows += ds_t.n_dma_rows;
+              if (trace_mtp) {
+                fprintf(stderr, "[tree] pos %lld draft %.1f ms · verify %d nodes %.1f ms · accepted %d/%d (sfx %zu)%s\n",
+                        (long long)seq.pos, tv_t - td_t, B, now_ms() - tv_t, n_keep - 1, max_dep,
+                        sfx_toks.size(), A.temperature > 0.f ? " · sampled" : "");
+              }
+              for (size_t i = 0; i < active.size();) {
+                Active& X = *active[i];
+                const bool done = !X.client_ok || X.cancel->load() || X.finish == "stop" || X.n >= X.max_tokens;
+                if (done) { if (X.cancel->load()) X.finish = "cancel"; finish_active(X); active.erase(active.begin() + i); }
+                else ++i;
+              }
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+      }(rt);
+      if (tree_handled) return;
       const double td = now_ms();
       const long cap_d = rt.graph_captures();  // HIVE_MTP_GATE3: filter cold drafter graph captures from draft EMA
       std::vector<int32_t> drafts; std::vector<float> conf;
