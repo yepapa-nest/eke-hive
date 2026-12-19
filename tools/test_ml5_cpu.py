@@ -233,6 +233,147 @@ def test_tekken_and_chat():
     print("[PASS] test_tekken_and_chat")
 
 
+def test_ml5_sampling_defaults_and_tok_think():
+    import asyncio
+    import hive_server
+    from families import ml5
+
+    # 1. Text fallback parser handles delayed and multiple [THINK] blocks
+    delayed = "prefix[THINK]step1[/THINK]mid[THINK]step2[/THINK]final</s>"
+    p_del = ml5.parse_message_from_completion_text(delayed)
+    assert p_del["reasoning_content"] == "step1\nstep2", f"unexpected reasoning: {p_del}"
+    assert p_del["content"] == "prefixmidfinal", f"unexpected content: {p_del}"
+
+    with tempfile.TemporaryDirectory() as td:
+        _make_mini_tekken(td)
+        tok = ml5.load_tokenizer(td)
+        ml5.init(tok, {"vision_encoder": {"patch_size": 14, "spatial_merge_size": 2, "max_image_size": 1540}}, td)
+
+        # Helpers to encode plain ASCII bytes (ordinary BPE tokens, never special token ids 34/35)
+        def raw_bytes_ids(s: str) -> list[int]:
+            return [1000 + b for b in s.encode("utf-8")]
+
+        class _FakeDaemon:
+            def __init__(self, seq: list[int]):
+                self.seq = list(seq)
+                self.calls: list[dict] = []
+
+            async def generate(self, session, ids, images, blob, **kw):
+                self.calls.append({"session": session, "ids": list(ids), **kw})
+                for tid in self.seq:
+                    yield {"id": tid}
+                yield {"done": True, "n": len(self.seq), "finish": "stop", "prefill_ms": 1.0, "decode_ms": 1.0, "cached_prefix": 0}
+
+            def cancel(self, session, rid=None):
+                return None
+
+        class _Req:
+            headers = {}
+            def __init__(self, body: dict):
+                self._body = body
+            async def json(self):
+                return self._body
+            async def is_disconnected(self):
+                return False
+
+        old = (hive_server.TOK, hive_server.ENC, hive_server.FAMILY, hive_server.DAEMON,
+               hive_server.STOP_IDS, hive_server.EOS_TEXTS, hive_server._THINK_IDS)
+        try:
+            hive_server.TOK = tok
+            hive_server.ENC = ml5
+            hive_server.FAMILY = "mistral_large5"
+            hive_server.STOP_IDS = [2]
+            hive_server.EOS_TEXTS = ["</s>"]
+            hive_server._THINK_IDS = None
+
+            async def _run():
+                # 2. Sampling defaults: min_p=0.005 flows through family_default for both OpenAI & Anthropic paths
+                seq_basic = [34] + raw_bytes_ids("plan") + [35] + raw_bytes_ids("ok") + [2]
+                d = _FakeDaemon(seq_basic)
+                hive_server.DAEMON = d
+                res = await hive_server.chat(_Req({"messages": [{"role": "user", "content": "hi"}]}))
+                assert d.calls[-1]["temperature"] == 1.0
+                assert d.calls[-1]["top_p"] == 1.0
+                assert d.calls[-1]["min_p"] == 0.005, f"expected min_p=0.005, got {d.calls[-1]}"
+                assert res["choices"][0]["message"]["reasoning_content"] == "plan"
+                assert res["choices"][0]["message"]["content"] == "ok"
+
+                # Explicit min_p=0 overrides family default
+                await hive_server.chat(_Req({"messages": [{"role": "user", "content": "hi"}], "min_p": 0}))
+                assert d.calls[-1]["min_p"] == 0.0
+
+                # Anthropic /v1/messages inherits family defaults when sampling fields are omitted
+                res_a = await hive_server.anthropic_messages(_Req({"messages": [{"role": "user", "content": "hi"}]}))
+                assert d.calls[-1]["temperature"] == 1.0
+                assert d.calls[-1]["top_p"] == 1.0
+                assert d.calls[-1]["min_p"] == 0.005
+                assert any(b.get("type") == "thinking" and b.get("thinking") == "plan" for b in res_a["content"])
+                assert any(b.get("type") == "text" and b.get("text") == "ok" for b in res_a["content"])
+
+                # 3. Delayed [THINK] after spurious prefix + literal "[/THINK]" inside reasoning + literal "[THINK]" in answer
+                seq_complex = (
+                    raw_bytes_ids("err ")
+                    + [34]
+                    + raw_bytes_ids("note [/THINK] still thinking")
+                    + [35]
+                    + raw_bytes_ids("say [THINK] literally")
+                    + [2]
+                )
+                # 3a. Streaming
+                d_s = _FakeDaemon(seq_complex)
+                hive_server.DAEMON = d_s
+                resp = await hive_server.chat(_Req({"messages": [{"role": "user", "content": "hi"}], "stream": True}))
+                s_reason, s_content = [], []
+                async for chunk in resp.body_iterator:
+                    if isinstance(chunk, bytes):
+                        chunk = chunk.decode("utf-8")
+                    for line in chunk.splitlines():
+                        if not line.startswith("data: ") or line[6:] == "[DONE]":
+                            continue
+                        obj = json.loads(line[6:])
+                        delta = (obj.get("choices") or [{}])[0].get("delta") or {}
+                        if "reasoning_content" in delta:
+                            s_reason.append(delta["reasoning_content"])
+                        if "content" in delta:
+                            s_content.append(delta["content"])
+                assert "".join(s_reason) == "note [/THINK] still thinking", f"stream reason: {s_reason}"
+                assert "".join(s_content) == "err say [THINK] literally", f"stream content: {s_content}"
+
+                # 3b. Non-streaming
+                d_ns = _FakeDaemon(seq_complex)
+                hive_server.DAEMON = d_ns
+                res_ns = await hive_server.chat(_Req({"messages": [{"role": "user", "content": "hi"}]}))
+                m_ns = res_ns["choices"][0]["message"]
+                assert m_ns["reasoning_content"] == "note [/THINK] still thinking", f"non-stream reason: {m_ns}"
+                assert m_ns["content"] == "err say [THINK] literally", f"non-stream content: {m_ns}"
+
+                # 4. Leading whitespace before special [THINK] id 34 must not leak into content
+                seq_ws = raw_bytes_ids("\n ") + [34] + raw_bytes_ids("hmm") + [35] + raw_bytes_ids("ans") + [2]
+                d_ws = _FakeDaemon(seq_ws)
+                hive_server.DAEMON = d_ws
+                resp_ws = await hive_server.chat(_Req({"messages": [{"role": "user", "content": "hi"}], "stream": True}))
+                ws_r, ws_c = [], []
+                async for chunk in resp_ws.body_iterator:
+                    if isinstance(chunk, bytes):
+                        chunk = chunk.decode("utf-8")
+                    for line in chunk.splitlines():
+                        if not line.startswith("data: ") or line[6:] == "[DONE]":
+                            continue
+                        delta = (json.loads(line[6:]).get("choices") or [{}])[0].get("delta") or {}
+                        if "reasoning_content" in delta:
+                            ws_r.append(delta["reasoning_content"])
+                        if "content" in delta:
+                            ws_c.append(delta["content"])
+                assert "".join(ws_r) == "hmm", f"ws reason: {ws_r}"
+                assert "".join(ws_c) == "ans", f"ws content: {ws_c}"
+
+            asyncio.run(_run())
+        finally:
+            (hive_server.TOK, hive_server.ENC, hive_server.FAMILY, hive_server.DAEMON,
+             hive_server.STOP_IDS, hive_server.EOS_TEXTS, hive_server._THINK_IDS) = old
+    print("[PASS] test_ml5_sampling_defaults_and_tok_think")
+
+
 def test_real_checkpoint_if_present():
     ckpt = os.environ.get("HIVE_ML5_TEST_CKPT")
     if not ckpt or not os.path.isfile(os.path.join(ckpt, "tekken.json")):
@@ -252,5 +393,6 @@ def test_real_checkpoint_if_present():
 
 if __name__ == "__main__":
     test_tekken_and_chat()
+    test_ml5_sampling_defaults_and_tok_think()
     test_real_checkpoint_if_present()
     print("[ALL PASS] test_ml5_cpu.py")

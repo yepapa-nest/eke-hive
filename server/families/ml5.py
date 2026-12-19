@@ -659,17 +659,31 @@ def parse_message_from_completion_text(text: str, thinking_mode: str = "thinking
     del thinking_mode
     for e in EOS_TEXTS:
         text = text.replace(e, "")
-    reasoning = ""
-    lstripped = text.lstrip()
-    if lstripped.startswith(THINK_START):
-        body = lstripped[len(THINK_START):]
-        j = body.find(THINK_END)
-        if j < 0:
-            return {"reasoning_content": body, "content": ""}
-        reasoning, text = body[:j], body[j + len(THINK_END):]
+    reason_parts: list[str] = []
+    body_parts: list[str] = []
+    if THINK_START in text:
+        pos = 0
+        while True:
+            i = text.find(THINK_START, pos)
+            if i < 0:
+                body_parts.append(text[pos:])
+                break
+            if i > pos:
+                body_parts.append(text[pos:i])
+            start = i + len(THINK_START)
+            j = text.find(THINK_END, start)
+            if j < 0:
+                reason_parts.append(text[start:])
+                break
+            reason_parts.append(text[start:j])
+            pos = j + len(THINK_END)
+        reasoning = "\n".join(p.strip() for p in reason_parts if p.strip())
+        text = "".join(body_parts)
     elif THINK_END in text:
         j = text.find(THINK_END)
         reasoning, text = text[:j], text[j + len(THINK_END):]
+    else:
+        reasoning = ""
 
     k = text.find(TOOL_START)
     content, tool_part = (text, "") if k < 0 else (text[:k], text[k:])

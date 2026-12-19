@@ -3618,10 +3618,31 @@ class VisibleStop:
     The raw text passes through unchanged (thinking -> </think> -> content -> <｜DSML｜ tool block — the same boundaries as
     sse() and the reference parser); only the content span goes through StopBuffer."""
 
-    def __init__(self, stops, thinking: bool):
+    def __init__(self, stops, thinking: bool, tok_think: bool = False):
         self.sb = StopBuffer(stops)
-        self.mode = "think" if thinking else "content"
+        self.tok_think = tok_think
+        self.mode = "content" if tok_think else ("think" if thinking else "content")
         self.pend = ""
+
+    def enter_think(self) -> str:
+        """Token-ID thinking start (tok_think): flush buffered content through StopBuffer and enter think mode."""
+        out = ""
+        if self.sb.stops and self.mode == "content":
+            if self.pend:
+                out += self.sb.push(self.pend)
+                self.pend = ""
+            if not self.sb.stopped:
+                out += self.sb.finish()
+        self.mode = "think"
+        return out
+
+    def exit_think(self) -> str:
+        """Token-ID thinking end (tok_think): leave think mode back to content."""
+        out = self.pend
+        self.pend = ""
+        if self.mode == "think":
+            self.mode = "content"
+        return out
 
     @property
     def stopped(self): return self.sb.stopped
@@ -3632,6 +3653,8 @@ class VisibleStop:
     def push(self, piece: str) -> str:
         if not self.sb.stops:
             return piece  # no stop strings: plain pass-through
+        if self.tok_think and self.mode == "think":
+            return piece  # token-ID boundaries own think/content transitions
         self.pend += piece
         out = ""
         while self.pend:
@@ -4609,7 +4632,7 @@ async def chat(request: Request):
         "temperature": _num(body.get("temperature"), family_default("temperature", 1.0, thinking_mode)),
         "top_p": _num(body.get("top_p"), family_default("top_p", 0.95, thinking_mode)),
         "top_k": int(_num(body.get("top_k"), family_default("top_k", 0, thinking_mode))),
-        "min_p": _num(body.get("min_p"), 0.0),
+        "min_p": _num(body.get("min_p"), family_default("min_p", 0.0, thinking_mode)),
         # presence_penalty & frequency_penalty (OpenAI: −2..2, applied at every sampled row including verify rows)
         **({"presence_penalty": max(-2.0, min(2.0, float(pp)))} if FAMILY in ("qwen4_exp", "qwen4_moe", "muse_glimmer") and (pp := _num(body.get("presence_penalty"), family_default("presence_penalty", 0.0, thinking_mode))) else {}),
         **({"frequency_penalty": max(-2.0, min(2.0, float(fp)))} if FAMILY in ("qwen4_exp", "qwen4_moe", "muse_glimmer") and (fp := _num(body.get("frequency_penalty"), 0.0)) else {}),
@@ -4814,11 +4837,23 @@ async def chat(request: Request):
             metas, payload, held = [{**m, "key": k} for m, k in zip(images, image_keys)], blob, 0
             req_rec.update(images_resent=True, image_bytes=len(blob))
 
+    # Families whose model emits dedicated single-token think start/end markers (e.g. Mistral 5 [THINK]/[\/THINK] ids 34/35):
+    #   track thinking spans by token ID rather than leading string match so mid-stream or delayed [THINK] blocks always route
+    #   to reasoning_content while literal "[THINK]" / "[/THINK]" text inside answers stays untouched.
+    _tok_think_start, _tok_think_end = think_token_ids() if adapter_family() else (None, None)
+    tok_think = bool(
+        adapter_family()
+        and getattr(ENC, "THINK_OPENED_BY_MODEL", False)
+        and getattr(ENC, "OPEN_HEADER_RE", None) is None
+        and _tok_think_start is not None
+        and _tok_think_end is not None
+    )
+
     async def run():
         det = Detok()
         stage_text = StageText(thinking_mode == "thinking") if STAGE_STATUS else None
         stop_ids = set(sampling["stop_ids"])
-        stop_text = VisibleStop(body.get('stop'), thinking_mode == "thinking")  # D12: content only
+        stop_text = VisibleStop(body.get('stop'), thinking_mode == "thinking", tok_think=tok_think)  # D12: content only
         terminal = False
         generated = 0
         gen_ids: list = []   # generated ids without stop ids, the raw text they decode to, its length after each (broken tool block retry)
@@ -4856,6 +4891,24 @@ async def chat(request: Request):
                         gen_cum.append(len(gen_raw))
                         if stage_text is not None and (stage_text.feed(raw) or generated == 1):  # the first id ends the prefill stage
                             stage_update(rid, stage=stage_text.stage, **({"tool_name": stage_text.tool} if stage_text.tool else {}))
+                        if tok_think and msg["id"] == _tok_think_start:
+                            pre = stop_text.enter_think()
+                            if pre:
+                                yield ("delta", pre)
+                            if stop_text.stopped:
+                                terminal = True
+                                req_rec["outcome"] = "stop_sequence"
+                                await asyncio.shield(send_cancel())
+                                yield ('done', {'done': True, 'n': generated, 'finish': 'stop', 'stop_sequence': stop_text.matched})
+                                break
+                            yield ("think_open", raw)
+                            continue
+                        if tok_think and msg["id"] == _tok_think_end:
+                            pre = stop_text.exit_think()
+                            if pre:
+                                yield ("delta", pre)
+                            yield ("think_close", raw)
+                            continue
                         piece = stop_text.push(raw)
                         if piece: yield ("delta", piece)
                         if stop_text.stopped:
@@ -4940,13 +4993,24 @@ async def chat(request: Request):
                 release_session()
 
     async def complete_once():
-        text_parts, done = [], {}
+        text_parts, think_parts, body_parts, done = [], [], [], {}
+        in_tok_think = False
         async with aclosing(run()) as source:
             async for kind, val in source:
                 if hasattr(request, 'is_disconnected') and await request.is_disconnected():
                     return JSONResponse({'error': {'message': 'client disconnected'}}, status_code=499)
                 if kind == "delta":
                     text_parts.append(val)
+                    if tok_think:
+                        (think_parts if in_tok_think else body_parts).append(val)
+                elif kind == "think_open":
+                    text_parts.append(val)
+                    if think_parts and not think_parts[-1].endswith("\n"):
+                        think_parts.append("\n")
+                    in_tok_think = True
+                elif kind == "think_close":
+                    text_parts.append(val)
+                    in_tok_think = False
                 elif kind == "retool":  # broken tool block: the text from val["at"] on is replaced (retry_tool_block)
                     text_parts = ["".join(text_parts)[:val["at"]] + val["text"]]
                 elif kind == "done":
@@ -4956,23 +5020,37 @@ async def chat(request: Request):
                 elif kind == "error":
                     return JSONResponse({"error": {"message": val, "type": "server_error"}, 'partial_content': ''.join(text_parts)}, status_code=502)
         text = strip_eos("".join(text_parts))
-        try:
-            parsed = parse_completion(text + TOK.eos_token if done.get("finish") == "stop" else text, thinking_mode, tools)
-        except Exception:
-            # If the reference parser rejects the text (e.g. cut at max_tokens): thinking mode without </think> = all thinking; with it, split before/after
-            if thinking_mode == "thinking":
-                j, end = _find_think_end(text)
-                parsed = {"reasoning_content": text, "content": ""} if j < 0 else {"reasoning_content": text[:j], "content": text[end:]}
-            else:
-                parsed = {"content": text}
-            # 2026-11-11: content that writes DSML itself and then a real tool block — the reference parser rejects the whole text
-            #   (the notation in the content), so the block went out as text. The block is read on its own (as the stream does).
-            if done.get("finish") == "stop" and tools and not adapter_family() and "content" in parsed and (thinking_mode != "thinking" or j >= 0):
-                base = len(text) - len(parsed["content"])
-                p = tool_block_head(text, base)
-                calls = tool_block_calls(text, p, tools) if p is not None else None
+        if tok_think:
+            reasoning = strip_eos("".join(think_parts)).strip()
+            body_text = strip_eos("".join(body_parts))
+            tool_marker = getattr(ENC, "TOOL_START", "")
+            k = body_text.find(tool_marker) if tool_marker else -1
+            content, tool_part = (body_text, "") if k < 0 else (body_text[:k], body_text[k:])
+            parsed = {"content": content.strip()}
+            if reasoning:
+                parsed["reasoning_content"] = reasoning
+            if tool_part and hasattr(ENC, "parse_tool_calls"):
+                calls = ENC.parse_tool_calls(tool_part, tools)
                 if calls:
-                    parsed = {**parsed, "content": text[base:p].rstrip("\n"), "tool_calls": calls}
+                    parsed["tool_calls"] = calls
+        else:
+            try:
+                parsed = parse_completion(text + TOK.eos_token if done.get("finish") == "stop" else text, thinking_mode, tools)
+            except Exception:
+                # If the reference parser rejects the text (e.g. cut at max_tokens): thinking mode without </think> = all thinking; with it, split before/after
+                if thinking_mode == "thinking":
+                    j, end = _find_think_end(text)
+                    parsed = {"reasoning_content": text, "content": ""} if j < 0 else {"reasoning_content": text[:j], "content": text[end:]}
+                else:
+                    parsed = {"content": text}
+                # 2026-11-11: content that writes DSML itself and then a real tool block — the reference parser rejects the whole text
+                #   (the notation in the content), so the block went out as text. The block is read on its own (as the stream does).
+                if done.get("finish") == "stop" and tools and not adapter_family() and "content" in parsed and (thinking_mode != "thinking" or j >= 0):
+                    base = len(text) - len(parsed["content"])
+                    p = tool_block_head(text, base)
+                    calls = tool_block_calls(text, p, tools) if p is not None else None
+                    if calls:
+                        parsed = {**parsed, "content": text[base:p].rstrip("\n"), "tool_calls": calls}
         message = {"role": "assistant", "content": parsed.get("content") or ""}
         note_cut_leak(message["content"], bool(parsed.get("tool_calls")))
         if done.get("finish") == "stop" and not parsed.get("tool_calls"):
@@ -5022,8 +5100,9 @@ async def chat(request: Request):
         buf = ""
         ts = getattr(ENC, "THINK_START", "") if adapter_family() else ""
         te = think_end()
-        wait_think = bool(ts and adapter_family() and getattr(ENC, "THINK_OPENED_BY_MODEL", False))
-        in_think = (thinking_mode == "thinking") and not wait_think
+        wait_think = bool(ts and adapter_family() and getattr(ENC, "THINK_OPENED_BY_MODEL", False)) and not tok_think
+        in_think = (thinking_mode == "thinking") and not wait_think and not tok_think
+        emitted_content = False
         tool_buf = ""
         in_tool = False
         tstream = None
@@ -5062,6 +5141,25 @@ async def chat(request: Request):
                     kind, val = "delta", val["text"]
                     if not val:
                         continue
+                if kind == "think_open":
+                    gen_text += val
+                    if not in_think and not in_tool:
+                        if buf and (emitted_content or buf.strip()):
+                            yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'content': buf}, 'finish_reason': None}]})}\n\n"
+                            emitted_content = True
+                        buf = ""
+                        wait_think = False
+                        in_think = True
+                    continue
+                if kind == "think_close":
+                    gen_text += val
+                    if in_think:
+                        if buf:
+                            yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'reasoning_content': buf}, 'finish_reason': None}]})}\n\n"
+                            buf = ""
+                        in_think = False
+                        body_at = len(gen_text)
+                    continue
                 if kind == "delta":
                     gen_text += val
                     buf += val
@@ -5103,6 +5201,10 @@ async def chat(request: Request):
                                 wait_think = False
                                 body_at = len(gen_text) - len(buf)
                         if in_think:
+                            if tok_think:
+                                yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'reasoning_content': buf}, 'finish_reason': None}]})}\n\n"
+                                buf = ""
+                                break
                             j, end, recip = _find_think_end_recip(buf)
                             if j < 0:
                                 # protect a partial tag
@@ -5163,12 +5265,15 @@ async def chat(request: Request):
                                 yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'content': pre}, 'finish_reason': None}]})}\n\n"
                             held_nl, buf, in_tool = buf[len(pre):j], buf[j:], True
                             continue  # the block's text goes through the in_tool branch above (tool_call deltas, the block-end check)
+                        if tok_think and not emitted_content and not buf.strip():
+                            break
                         h = _tag_hold(buf, DSML_START) if narrow else _tool_tag_hold(buf)
                         if has_chan_rx:
                             h = max(h, _think_end_hold(buf))
                         safe = buf if not h else buf[:-h]
                         safe = safe[: len(safe.rstrip("\n"))]  # hold trailing newlines — they may start a "\n\n<｜DSML｜" tool block (emitted with the next piece or the final flush)
                         if safe:
+                            emitted_content = True
                             yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'content': safe}, 'finish_reason': None}]})}\n\n"
                             buf = buf[len(safe):]
                         break
@@ -5359,9 +5464,12 @@ async def anthropic_messages(request: Request):
     if bad is not None:
         return bad
     messages, tools = anthropic_to_openai(body)
-    oa = {"messages": messages, "tools": tools, "max_tokens": body.get("max_tokens") or 0, "temperature": body.get("temperature", 1.0),
-          "top_p": body.get("top_p", 0.95), "stream": bool(body.get('stream')),
+    oa = {"messages": messages, "tools": tools, "max_tokens": body.get("max_tokens") or 0,
+          "stream": bool(body.get('stream')),
           "stop": body.get('stop_sequences'), "user": (body.get('metadata') or {}).get('user_id')}
+    for _k in ("temperature", "top_p", "top_k", "min_p"):
+        if body.get(_k) is not None:
+            oa[_k] = body[_k]
     if body.get('hive_session_id'): oa['hive_session_id'] = body['hive_session_id']
     th = body.get("thinking")
     if isinstance(th, dict):
