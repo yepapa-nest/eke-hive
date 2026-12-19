@@ -74,6 +74,68 @@ class _TekkenAddedToken:
         return self.content
 
 
+_SPELL_ESC = "\U0010fffd"
+_SPELL_CODE0 = 0x100000
+
+
+class _TekkenSpellings:
+    """Protect literal control-token spellings inside user/tool text via same-length sentinels."""
+
+    def __init__(self, spellings: list[str]):
+        texts = sorted((s for s in spellings if len(s) >= 2), key=lambda x: (-len(x), x))
+        self.code = {t: chr(_SPELL_CODE0 + k) for k, t in enumerate(texts)}
+        self.text_of = {c: t for t, c in self.code.items()}
+        self.find = re.compile("|".join(map(re.escape, texts))) if texts else None
+        self.mark = (
+            re.compile(re.escape(_SPELL_ESC) + "[" + chr(_SPELL_CODE0) + "-" + chr(_SPELL_CODE0 + len(texts) - 1) + "]")
+            if texts
+            else None
+        )
+        anchors = ("[", "<")
+        need: list[str] = []
+        for t in texts:
+            a = next((a for a in anchors if a in t), None)
+            if a is None:
+                need = []
+                break
+            if a not in need:
+                need.append(a)
+        self.anchors = tuple(need) if need else None
+
+    def _sentinel(self, m) -> str:
+        t = m.group(0)
+        return _SPELL_ESC + self.code[t] + _SPELL_ESC * (len(t) - 2)
+
+    def protect(self, s: str) -> str:
+        if not self.find:
+            return s
+        if _SPELL_ESC in s:
+            s = s.replace(_SPELL_ESC, "\ufffd")
+        elif (self.anchors is not None and not any(a in s for a in self.anchors)) or not self.find.search(s):
+            return s
+        return self.find.sub(self._sentinel, s)
+
+    def unprotect(self, seg: str) -> str:
+        if not self.mark or _SPELL_ESC not in seg:
+            return seg
+        out: list[str] = []
+        prev = 0
+        for m in self.mark.finditer(seg):
+            i = m.start()
+            if i < prev:
+                continue
+            t = self.text_of[m.group(0)[1]]
+            if seg[i + 2 : i + len(t)] != _SPELL_ESC * (len(t) - 2):
+                continue
+            out.append(seg[prev:i])
+            out.append(t)
+            prev = i + len(t)
+        if not out:
+            return seg
+        out.append(seg[prev:])
+        return "".join(out)
+
+
 class TekkenTokenizer:
     """Minimal, exact Tekken v15 byte-level BPE tokenizer loaded from `tekken.json`."""
 
@@ -122,6 +184,7 @@ class TekkenTokenizer:
             reverse=True,
         )
         self._special_re = re.compile("|".join(re.escape(s) for s in named_specials)) if named_specials else None
+        self._hive_spellings = _TekkenSpellings(named_specials) if named_specials else None
         self.added_tokens_decoder: dict[int, _TekkenAddedToken] = {
             self.special_str_to_id[s]: _TekkenAddedToken(s, special=True) for s in named_specials
         }
@@ -232,8 +295,9 @@ class TekkenTokenizer:
             offs.append((0, 0))
         if not text:
             return {"input_ids": ids, "offset_mapping": offs}
+        unprot = self._hive_spellings.unprotect if self._hive_spellings is not None else (lambda s: s)
         if self._special_re is None:
-            self._encode_ordinary_with_offsets(text, 0, ids, offs)
+            self._encode_ordinary_with_offsets(unprot(text), 0, ids, offs)
             return {"input_ids": ids, "offset_mapping": offs}
         pos = 0
         sp_map = self.special_str_to_id
@@ -241,29 +305,30 @@ class TekkenTokenizer:
             ms = m.start()
             me = m.end()
             if ms > pos:
-                self._encode_ordinary_with_offsets(text[pos:ms], pos, ids, offs)
+                self._encode_ordinary_with_offsets(unprot(text[pos:ms]), pos, ids, offs)
             ids.append(sp_map[m.group(0)])
             offs.append((ms, me))
             pos = me
         if pos < len(text):
-            self._encode_ordinary_with_offsets(text[pos:], pos, ids, offs)
+            self._encode_ordinary_with_offsets(unprot(text[pos:]), pos, ids, offs)
         return {"input_ids": ids, "offset_mapping": offs}
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         if not text:
             return [self.bos_token_id] if add_special_tokens else []
         out: list[int] = [self.bos_token_id] if add_special_tokens else []
+        unprot = self._hive_spellings.unprotect if self._hive_spellings is not None else (lambda s: s)
         if self._special_re is None:
-            out.extend(self._encode_ordinary(text))
+            out.extend(self._encode_ordinary(unprot(text)))
             return out
         pos = 0
         for m in self._special_re.finditer(text):
             if m.start() > pos:
-                out.extend(self._encode_ordinary(text[pos : m.start()]))
+                out.extend(self._encode_ordinary(unprot(text[pos : m.start()])))
             out.append(self.special_str_to_id[m.group(0)])
             pos = m.end()
         if pos < len(text):
-            out.extend(self._encode_ordinary(text[pos:]))
+            out.extend(self._encode_ordinary(unprot(text[pos:])))
         return out
 
     def decode(self, token_ids: list[int] | tuple[int, ...], skip_special_tokens: bool = False) -> str:

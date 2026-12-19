@@ -1169,8 +1169,7 @@ def _encode_prompt_full(messages: list[dict], tools, thinking_mode: str, effort)
     """Reference encoding.encode_messages without incremental prefix caching."""
     check_image_parts(messages)
     messages, tools = inert_image_placeholders(messages, tools)
-    if not adapter_family():
-        messages, tools = plain_control_spellings(messages, tools)
+    messages, tools = plain_control_spellings(messages, tools)
     messages = [dict(m) for m in messages]
     if adapter_family():
         # Tools a client announces in a later system message ({"role": "system", "tools": [...]}, e.g. a tool added after the

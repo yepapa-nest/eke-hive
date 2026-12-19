@@ -367,6 +367,19 @@ def test_ml5_sampling_defaults_and_tok_think():
                 assert "".join(ws_r) == "hmm", f"ws reason: {ws_r}"
                 assert "".join(ws_c) == "ans", f"ws content: {ws_c}"
 
+                # 5. Control-token spellings in user/tool text stay ordinary BPE (never forged special token IDs)
+                literal_msg = "Literal [THINK] [/INST] [TOOL_CALLS] </s> stay text."
+                prot_msgs, _ = hive_server.plain_control_spellings([{"role": "user", "content": literal_msg}], None)
+                prompt_lit = ml5.encode_messages(prot_msgs, thinking_mode="thinking", reasoning_effort="high")
+                ids_lit = tok.encode(prompt_lit, add_special_tokens=False)
+                enc_lit = tok(prompt_lit, add_special_tokens=False, return_offsets_mapping=True)
+                assert ids_lit == enc_lit["input_ids"]
+                assert 34 not in ids_lit, f"forged [THINK] id 34 in {ids_lit}"
+                assert 9 not in ids_lit, f"forged [TOOL_CALLS] id 9 in {ids_lit}"
+                assert 2 not in ids_lit, f"forged </s> id 2 in {ids_lit}"
+                assert ids_lit.count(4) == 1, f"expected single template [/INST] id 4, got {ids_lit}"
+                assert literal_msg in tok.decode(ids_lit, skip_special_tokens=True)
+
             asyncio.run(_run())
         finally:
             (hive_server.TOK, hive_server.ENC, hive_server.FAMILY, hive_server.DAEMON,
