@@ -107,6 +107,13 @@ void gemm_fp4_grouped(int route, const GroupDesc* tiles, int ntiles, int which, 
                       const int32_t* rref, const uint8_t* A, const uint8_t* sa, int N, int K, bf16* C0, bf16* C1, cudaStream_t st);
 void gemm_bs_mx_tiled_grouped(const GroupDesc* tiles, int ntiles, int which, const uint8_t* const* a_base, const uint8_t* const* s_base, const int32_t* rref,
                               const uint8_t* A, const uint8_t* sa, int N, int K, bf16* C0, bf16* C1, cudaStream_t st);
+void gemm_bs_mx_tiled_grouped_bm32(const GroupDesc* tiles, int ntiles, int which, const uint8_t* const* a_base, const uint8_t* const* s_base, const int32_t* rref,
+                                   const uint8_t* A, const uint8_t* sa, int N, int K, bf16* C0, bf16* C1, cudaStream_t st);
+// Optimized grouped W4A8 with tile_m in {32, 64, 128}, coalesced B-scale preload, and optional fused clamped_relu2+MXFP8 quant (out_q/out_s != nullptr).
+void gemm_bs_mx_tiled_grouped_ex(const GroupDesc* tiles, int ntiles, int which, int tile_m,
+                                 const uint8_t* const* a_base, const uint8_t* const* s_base, const int32_t* rref,
+                                 const uint8_t* A, const uint8_t* sa, int N, int K,
+                                 bf16* C0, bf16* C1, uint8_t* out_q, uint8_t* out_s, float clamp_scale, cudaStream_t st);
 void gemm_bs_tc_grouped(const GroupDesc* tiles, int ntiles, int which, const uint8_t* const* a_base, const uint8_t* const* s_base, const int32_t* rref,
                         const uint8_t* A, const uint8_t* sa, int N, int K, bf16* C0, bf16* C1, cudaStream_t st);
 // Row-map gather: gathered row r in [r0, r0+n) -> dq[r, :dim] = xq_base[s][m, :], ds[r, :dim/32] = xs_base[s][m, :]  (s, m decoded from rref[r])

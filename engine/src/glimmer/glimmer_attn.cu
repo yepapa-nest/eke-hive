@@ -44,7 +44,8 @@ __global__ void qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_i
       if (d < D / 2) {
         const int half = D / 2;
         const float ang = (float)pos[r] * inv_freq[d];
-        const float cs = cosf(ang), sn = sinf(ang);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
         const float x0 = buf[d], x1 = buf[d + half];
         qdst[d] = f2bf(x0 * cs - x1 * sn);
         qdst[d + half] = f2bf(x1 * cs + x0 * sn);
@@ -76,7 +77,8 @@ __global__ void qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_i
       if (d < D / 2) {
         const int half = D / 2;
         const float ang = (float)p * inv_freq[d];
-        const float cs = cosf(ang), sn = sinf(ang);
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
         const float x0 = buf[d], x1 = buf[d + half];
         k_dst[d] = f2bf(x0 * cs - x1 * sn);
         k_dst[d + half] = f2bf(x1 * cs + x0 * sn);
@@ -293,27 +295,28 @@ __device__ __forceinline__ uint32_t gl_pack_bf16x2(float a, float b) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// ---- SM120 BF16 Tensor Core GQA-16x Shared-KV Paged FlashAttention for Prefill (HD=128, MQ=16, KT=64, 16 warps) --------
-// Grid: (n_seqs * max_mt, Hkv), Block: 512 (16 warps = all 16 Q heads sharing 1 KV head per CTA), 96 KiB XOR-swizzled smem.
-// Each KT=64 tile aligns 1:1 with kPage=64 (single page-table lookup per tile) and uses PTX ex2.approx.ftz.f32.
+// ---- SM120 BF16 Tensor Core GQA-16x Shared-KV Paged FlashAttention for Prefill (HD=128, MQ=16, KT=32, 16 warps) --------
+// Grid: (n_seqs * max_mt, Hkv), Block: 512 (16 warps = all 16 Q heads sharing 1 KV head per CTA), 80 KiB XOR-swizzled smem.
+// KT=32 eliminates the 56B register spill (STACK:0!) and reverse causal tile scheduling prevents tail-wave SM idling.
 __global__ void __launch_bounds__(512, 1)
 attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvLayout L, int type_layer,
                   const AttnSeq* __restrict__ seqs, int n_seqs, int max_mt, float scale_log2e, int window) {
   constexpr int HD = 128;
   constexpr int GQA = 16;
   constexpr int MQ = 16;
-  constexpr int KT = 64;
-  constexpr int NQ = KT / 8;    // 8
+  constexpr int KT = 32;
+  constexpr int NQ = KT / 8;    // 4
   constexpr int NO = HD / 8;    // 16
   constexpr int kVec = HD / 8;  // 16
 
   extern __shared__ __align__(128) bf16 smem[];
   bf16* sQ = smem;                     // 16 * 16 * 128 = 64 KiB
-  bf16* sK = sQ + GQA * MQ * HD;       // 64 * 128      = 16 KiB
-  bf16* sV = sK + KT * HD;             // 64 * 128      = 16 KiB -> 96 KiB total
+  bf16* sK = sQ + GQA * MQ * HD;       // 32 * 128      =  8 KiB
+  bf16* sV = sK + KT * HD;             // 32 * 128      =  8 KiB -> 80 KiB total
 
   const int seq_i = blockIdx.x / max_mt;
-  const int mt = blockIdx.x % max_mt;
+  // Reverse causal schedule: longest query tiles (highest mt) launch first to eliminate tail-wave load imbalance
+  const int mt = max_mt - 1 - (blockIdx.x % max_mt);
   const int kv_h = blockIdx.y;
   if (seq_i >= n_seqs) return;
 
@@ -354,24 +357,21 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
   const int j_max_excl = q_pos_max + 1;
   const int t_start = j_min / KT;
   const int t_end = (j_max_excl + KT - 1) / KT;
-  const int kk0 = tid >> 4;
+  const int kk = tid >> 4;   // 0..31 (512 threads = 32 rows x 16 uint4 vectors in 1 shot!)
   const int cv_tid = tid & 15;
 
   auto load_kv = [&](int t, bool is_v) {
     const int j0 = t * KT;
     bf16* base_s = is_v ? sV : sK;
     const bf16* pg = sq.pages[j0 >> 6];
+    const int slot = (j0 & 63) + kk;
     const size_t extra = (is_v ? v_delta : 0) + kv_head_off + cv_tid * 8;
-#pragma unroll
-    for (int h2 = 0; h2 < 2; ++h2) {
-      const int kk = kk0 + h2 * 32;
-      bf16* dst = base_s + gl_swz128(kk, cv_tid * 8);
-      const int j = j0 + kk;
-      if (j < j_max_excl && j >= j_min) {
-        gl_cp_async16(dst, pg + L.k_off_elems(kk, type_layer) + extra);
-      } else {
-        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
-      }
+    bf16* dst = base_s + gl_swz128(kk, cv_tid * 8);
+    const int j = j0 + kk;
+    if (j < j_max_excl && j >= j_min) {
+      gl_cp_async16(dst, pg + L.k_off_elems(slot, type_layer) + extra);
+    } else {
+      *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
     }
     gl_cp_async_commit();
   };
@@ -466,7 +466,7 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
       }
     }
 
-    uint32_t pA[4][4];
+    uint32_t pA[2][4];
     float sumA = 0.f, sumB = 0.f;
     if (full_vis) {
 #pragma unroll
@@ -517,7 +517,7 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
     if (t + 1 < t_end) load_kv(t + 1, false);
 
 #pragma unroll
-    for (int kh = 0; kh < 4; ++kh) {
+    for (int kh = 0; kh < 2; ++kh) {
       const int k_base = kh * 16;
 #pragma unroll
       for (int np = 0; np < NO; np += 2) {
@@ -1457,12 +1457,13 @@ size_t attn_split_bytes(int max_rows, int H, int D, int max_splits) {
   return (size_t)max_rows * H * max_splits * (D + 2) * sizeof(float);
 }
 
-int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf) {
+int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf, int n_seqs) {
   if (!has_split_buf || max_q_per_seq > 16) return 1;
   const int eff_k = (window > 0) ? std::min(max_k_len, window) : max_k_len;
-  if (eff_k <= 512) return 1;
-  if (window > 0) return 4;
-  if (eff_k <= 2048) return 4;
+  if (eff_k <= 256) return 1;
+  if (eff_k <= 512) return (n_seqs <= 2) ? 4 : 1;
+  if (window > 0) return (n_seqs == 1) ? 8 : 4;
+  if (eff_k <= 2048) return (n_seqs == 1) ? 8 : 4;
   if (eff_k <= 16384) return 16;
   if (eff_k <= 32768) return 32;
   if (eff_k <= 65536) return 64;
@@ -1476,20 +1477,20 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
   HIVE_CHECK(L.D == 128 && H == L.Hkv * 16, "glimmer attn_paged_bf16 expects D=128, GQA=16");
   static bool smem_configured = false;
   if (!smem_configured) {
-    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 81920));
     CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tc_splitk_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
     smem_configured = true;
   }
   const float scale_log2e = scale * 1.4426950408889634f;
   if (max_q_per_seq == 1) {
-    const int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(1, max_k_len, window, split_buf != nullptr);
+    const int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(1, max_k_len, window, split_buf != nullptr, n_seqs);
     attn_decode_gqa16_splitk_k<<<dim3(n_seqs, L.Hkv, n_splits), 512, 0, st>>>(
         q, out, split_buf, H, L, type_layer, seqs, n_seqs, 1, scale_log2e, window, n_splits);
     if (n_splits > 1) {
       attn_decode_reduce_k<<<dim3(rows, H), 128, 0, st>>>(split_buf, out, rows, H, n_splits);
     }
   } else if (max_q_per_seq <= 16) {
-    const int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(max_q_per_seq, max_k_len, window, split_buf != nullptr);
+    const int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(max_q_per_seq, max_k_len, window, split_buf != nullptr, n_seqs);
     // Hybrid GQA dispatch: use 4-head/CTA (2 CTAs/SM, 4x more CTAs) for SWA and short/medium context (n_splits <= 32),
     // and 16-head/CTA (4x less HBM KV traffic) for long global context (n_splits > 32, i.e., >32K tokens).
     if (n_splits > 32) {
@@ -1504,7 +1505,7 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
     }
   } else {
     const int max_mt = (max_q_per_seq + 15) / 16;
-    attn_prefill_tc_k<<<dim3(n_seqs * max_mt, L.Hkv), 512, 98304, st>>>(
+    attn_prefill_tc_k<<<dim3(n_seqs * max_mt, L.Hkv), 512, 81920, st>>>(
         q, out, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window);
   }
   CUDA_CHECK(cudaGetLastError());

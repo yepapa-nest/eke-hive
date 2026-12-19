@@ -293,6 +293,7 @@ class Runtime {
 
   void set_verify_logits(bool on) { verify_logits_ = on; }
   void set_verify_mode(bool copy, bool full_cands) { verify_logits_ = copy; verify_full_cands_ = full_cands; }
+  void set_batch_full_cands(bool on) { batch_full_cands_ = on; }
   float* verify_row(int row);
   void forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows, ForwardStats* stats);
   std::span<float> forward_verify_view(Seq& seq, const int32_t* ids, int M, ForwardStats* stats);
@@ -313,7 +314,7 @@ class Runtime {
   bool mtp_batch_enabled() const { return mtp_batch_ && model_.eng().mtp_on(); }
   void set_mtp_batch(bool on) { mtp_batch_ = on && model_.eng().mtp_on(); }
   int mtp_batch_rows() const { return mtp_batch_enabled() ? 64 : 0; }
-  long graph_captures() const { return 0; }
+  long graph_captures() const { return model_.eng().graph_captures(); }
   long graph_eager_runs() const { return 0; }
 
  private:
@@ -326,10 +327,12 @@ class Runtime {
   bool prefill_pending_ = false;
   bool verify_logits_ = true;
   bool verify_full_cands_ = true;
+  bool batch_full_cands_ = false;
   bool mtp_batch_ = false;
   bool tree_spec_on_ = true;
   int tree_budget_ = 32;
   int draft_limit_ = 15;
+  int mtp_batch_k_ = 0;
   int rows_cap_ = 128;
 
   ly::State ly_;

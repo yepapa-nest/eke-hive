@@ -691,10 +691,12 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
 
 void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::vector<int32_t>& next,
                             std::vector<std::vector<float>>* logits_out, ForwardStats* stats) {
-  verify_rows_ = 0;
+  const int B = (int)seqs.size();
+  verify_rows_ = B;
+  const bool full_cands = batch_full_cands_;
+  batch_full_cands_ = false;
   const double t0 = hive::mono_ms();
   const Ml5CacheStats before = store_.experts().stats();
-  const int B = (int)seqs.size();
   std::vector<Ml5Seq*> raw(B);
   for (int i = 0; i < B; ++i) {
     wait_kv_grow(*seqs[i], 1);
@@ -707,7 +709,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
     seqs[i]->mtp_hidden_valid = seqs[i]->h_last_valid && eng_->mtp_on();
   }
   apply_token_mask_dev(B);
-  cands_dev(B, logits_out == nullptr);
+  cands_dev(B, logits_out == nullptr && !full_cands);
 
   next.resize(B);
   for (int i = 0; i < B; ++i) next[i] = next_h_[i];

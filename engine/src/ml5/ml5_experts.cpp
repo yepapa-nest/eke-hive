@@ -822,7 +822,7 @@ int Ml5Experts::alloc_cache(size_t bytes) {
   if (slots < total_keys) {
     CUDA_CHECK(cudaMalloc(&stage_dev_, stage_bytes));
   }
-  constexpr size_t kDirectMaxPairs = 384;
+  constexpr size_t kDirectMaxPairs = 640;
   ensure_dev(grp_ptrs_d_, kDirectMaxPairs * sizeof(const uint8_t*));
   ensure_dev(grp_off_d_, kDirectMaxPairs * sizeof(int32_t));
   ensure_dev(grp_cnt_d_, kDirectMaxPairs * sizeof(int32_t));
@@ -1270,8 +1270,8 @@ void Ml5Experts::run_layer(int moe_li, int M, const int32_t* ids_dev, const floa
                            const bf16* x_dev, float* out_f32_dev, cudaStream_t st) {
   if (M <= 0) return;
 
-  // Fast Zero-Sync GPU-Direct path for 100%-resident decode & batched MTP verify (M <= 32, CUDA-Graph safe!).
-  if (mx_direct_ && all_resident_ && M <= 32 && M * top_k_ <= 384) {
+  // Fast Zero-Sync GPU-Direct path for 100%-resident decode, verify, & short prefills (M <= 64, CUDA-Graph safe!).
+  if (mx_direct_ && all_resident_ && M <= 64 && M * top_k_ <= 640) {
     CUDA_CHECK(cudaMemsetAsync(out_f32_dev, 0, (size_t)M * lay_.H * sizeof(float), st));
     const uint8_t* layer_base = slots_dev_ + (size_t)moe_li * E_ * lay_.total;
     ml5_mx_direct_group(ids_dev, w_dev, layer_base, lay_, M, top_k_, E_,
@@ -1305,15 +1305,31 @@ void Ml5Experts::run_layer(int moe_li, int M, const int32_t* ids_dev, const floa
     const char* v = getenv("HIVE_ML5_PREFILL_MOE_V2");
     return !(v && *v && atoi(v) == 0);
   }();
-  if (mx_prefill_direct && mx_direct_ && all_resident_ && M > 32 && M <= 4096 && E_ <= 1024) {
+  static const int moe_tile_cfg = [] {
+    const char* v = getenv("HIVE_ML5_MOE_TILE");
+    return (v && *v) ? atoi(v) : 0;  // 0 = auto (M<=512 -> 32, M>512 -> 64); or explicit 32/64/128
+  }();
+  static const bool moe_fuse_w1 = [] {
+    const char* v = getenv("HIVE_ML5_MOE_FUSE_W1");
+    return !(v && *v && atoi(v) == 0);
+  }();
+  if (mx_prefill_direct && mx_direct_ && all_resident_ && M > 64 && M <= 4096 && E_ <= 1024) {
     const size_t tot_p = (size_t)M * (size_t)top_k_;
-    const int max_descs = E_ + (int)(tot_p / 128);
+    int tile_m = 64;
+    if (moe_tile_cfg == 32 || moe_tile_cfg == 64 || moe_tile_cfg == 128) {
+      tile_m = moe_tile_cfg;
+    } else {
+      tile_m = (M <= 512) ? 32 : 64;
+    }
+    const int max_descs = E_ + (int)(tot_p / tile_m);
     ensure_dev(pre_exp_cnt_d_, (size_t)E_ * sizeof(int32_t));
     ensure_dev(pre_exp_off_d_, (size_t)E_ * sizeof(int32_t));
     ensure_dev(pre_exp_cur_d_, (size_t)E_ * sizeof(int32_t));
     ensure_dev(gather_rows_d_, tot_p * sizeof(int32_t));
     ensure_dev(scatter_w_d_, tot_p * sizeof(float));
-    ensure_dev(pre_mid_bf16_, tot_p * lay_.I * sizeof(bf16));
+    if (!moe_fuse_w1 || !prefill_moe_v2) {
+      ensure_dev(pre_mid_bf16_, tot_p * lay_.I * sizeof(bf16));
+    }
     ensure_dev(mid_q_, tot_p * lay_.I);
     ensure_dev(mid_s_, tot_p * (lay_.I / 32));
     ensure_dev(out_bf16_, tot_p * lay_.H * sizeof(bf16));
@@ -1346,21 +1362,32 @@ void Ml5Experts::run_layer(int moe_li, int M, const int32_t* ids_dev, const floa
                            static_cast<int32_t*>(gather_rows_d_.p),
                            static_cast<float*>(scatter_w_d_.p),
                            gdesc_w1_d_.p, gdesc_w2_d_.p, st,
-                           static_cast<int32_t*>(pair_pos_d_.p));
+                           static_cast<int32_t*>(pair_pos_d_.p), tile_m);
       // Quantize x_dev [M, H] ONCE (10x less quant work + 100% L2-resident direct rref loads in W1 GEMM).
       k::act_quant_fp8(x_dev, M, lay_.H,
                        static_cast<uint8_t*>(x_act_q_.p), static_cast<uint8_t*>(x_act_s_.p), st);
       const auto* a_base_d = static_cast<const uint8_t* const*>(x_q_ptrs_d_.p);
       const auto* s_base_d = a_base_d + 1;
-      k::gemm_bs_mx_tiled_grouped(g1, max_descs, 1, a_base_d, s_base_d, r_ptr,
-                                  nullptr, nullptr, lay_.I, lay_.H,
-                                  static_cast<bf16*>(pre_mid_bf16_.p), nullptr, st);
-      ml5_clamped_relu2_quant_fp8(static_cast<const bf16*>(pre_mid_bf16_.p),
-                                  static_cast<uint8_t*>(mid_q_.p), static_cast<uint8_t*>(mid_s_.p),
-                                  (int)tot_p, lay_.I, clamp_scale_, st);
-      k::gemm_bs_mx_tiled_grouped(g2, max_descs, 1, nullptr, nullptr, nullptr,
-                                  static_cast<const uint8_t*>(mid_q_.p), static_cast<const uint8_t*>(mid_s_.p),
-                                  lay_.H, lay_.I, static_cast<bf16*>(out_bf16_.p), nullptr, st);
+      if (moe_fuse_w1) {
+        // Register-fused W1 + clamped_relu2 + MXFP8 quant: skips 17.4 GB pre_mid_bf16 DRAM traffic & separate quant kernel!
+        k::gemm_bs_mx_tiled_grouped_ex(g1, max_descs, 1, tile_m, a_base_d, s_base_d, r_ptr,
+                                       nullptr, nullptr, lay_.I, lay_.H,
+                                       nullptr, nullptr,
+                                       static_cast<uint8_t*>(mid_q_.p), static_cast<uint8_t*>(mid_s_.p),
+                                       clamp_scale_, st);
+      } else {
+        k::gemm_bs_mx_tiled_grouped_ex(g1, max_descs, 1, tile_m, a_base_d, s_base_d, r_ptr,
+                                       nullptr, nullptr, lay_.I, lay_.H,
+                                       static_cast<bf16*>(pre_mid_bf16_.p), nullptr,
+                                       nullptr, nullptr, 0.f, st);
+        ml5_clamped_relu2_quant_fp8(static_cast<const bf16*>(pre_mid_bf16_.p),
+                                    static_cast<uint8_t*>(mid_q_.p), static_cast<uint8_t*>(mid_s_.p),
+                                    (int)tot_p, lay_.I, clamp_scale_, st);
+      }
+      k::gemm_bs_mx_tiled_grouped_ex(g2, max_descs, 1, tile_m, nullptr, nullptr, nullptr,
+                                     static_cast<const uint8_t*>(mid_q_.p), static_cast<const uint8_t*>(mid_s_.p),
+                                     lay_.H, lay_.I, static_cast<bf16*>(out_bf16_.p), nullptr,
+                                     nullptr, nullptr, 0.f, st);
       ml5_gather_sum_weighted_bf16(static_cast<const bf16*>(out_bf16_.p),
                                    static_cast<const int32_t*>(pair_pos_d_.p), w_dev,
                                    M, top_k_, lay_.H, out_f32_dev, st);
@@ -1375,19 +1402,22 @@ void Ml5Experts::run_layer(int moe_li, int M, const int32_t* ids_dev, const floa
                            static_cast<int32_t*>(pre_exp_cur_d_.p),
                            static_cast<int32_t*>(gather_rows_d_.p),
                            static_cast<float*>(scatter_w_d_.p),
-                           gdesc_w1_d_.p, gdesc_w2_d_.p, st);
+                           gdesc_w1_d_.p, gdesc_w2_d_.p, st,
+                           nullptr, tile_m);
       ml5_gather_rows_bf16(x_dev, r_ptr, (int)tot_p, lay_.H, static_cast<bf16*>(gather_x_d_.p), st);
       k::act_quant_fp8(static_cast<const bf16*>(gather_x_d_.p), (int)tot_p, lay_.H,
                        static_cast<uint8_t*>(x_act_q_.p), static_cast<uint8_t*>(x_act_s_.p), st);
-      k::gemm_bs_mx_tiled_grouped(g1, max_descs, 1, nullptr, nullptr, nullptr,
-                                  static_cast<const uint8_t*>(x_act_q_.p), static_cast<const uint8_t*>(x_act_s_.p),
-                                  lay_.I, lay_.H, static_cast<bf16*>(pre_mid_bf16_.p), nullptr, st);
+      k::gemm_bs_mx_tiled_grouped_ex(g1, max_descs, 1, tile_m, nullptr, nullptr, nullptr,
+                                     static_cast<const uint8_t*>(x_act_q_.p), static_cast<const uint8_t*>(x_act_s_.p),
+                                     lay_.I, lay_.H, static_cast<bf16*>(pre_mid_bf16_.p), nullptr,
+                                     nullptr, nullptr, 0.f, st);
       ml5_clamped_relu2_quant_fp8(static_cast<const bf16*>(pre_mid_bf16_.p),
                                   static_cast<uint8_t*>(mid_q_.p), static_cast<uint8_t*>(mid_s_.p),
                                   (int)tot_p, lay_.I, clamp_scale_, st);
-      k::gemm_bs_mx_tiled_grouped(g2, max_descs, 1, nullptr, nullptr, nullptr,
-                                  static_cast<const uint8_t*>(mid_q_.p), static_cast<const uint8_t*>(mid_s_.p),
-                                  lay_.H, lay_.I, static_cast<bf16*>(out_bf16_.p), nullptr, st);
+      k::gemm_bs_mx_tiled_grouped_ex(g2, max_descs, 1, tile_m, nullptr, nullptr, nullptr,
+                                     static_cast<const uint8_t*>(mid_q_.p), static_cast<const uint8_t*>(mid_s_.p),
+                                     lay_.H, lay_.I, static_cast<bf16*>(out_bf16_.p), nullptr,
+                                     nullptr, nullptr, 0.f, st);
       ml5_scatter_add_weighted_bf16(static_cast<const bf16*>(out_bf16_.p),
                                     r_ptr, w_ptr, (int)tot_p, lay_.H, out_f32_dev, st);
     }

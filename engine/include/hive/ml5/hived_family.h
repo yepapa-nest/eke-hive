@@ -341,6 +341,7 @@ class Runtime {
                                std::vector<std::vector<hive::spec::Dist>>& qd, ForwardStats* stats);
   void set_verify_logits(bool on) { verify_logits_ = on; verify_full_cands_ = true; }
   void set_verify_mode(bool copy, bool full_cands) { verify_logits_ = copy; verify_full_cands_ = full_cands; }
+  void set_batch_full_cands(bool on) { batch_full_cands_ = on; }
   float* verify_row(int row);
   void forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows, ForwardStats* stats);
   std::span<float> forward_verify_view(Seq& seq, const int32_t* ids, int M, ForwardStats* stats);
@@ -351,7 +352,14 @@ class Runtime {
   void rollback_batch(const std::vector<int>& n_keep);
   bool mtp_batch_enabled() const { return eng_->mtp_on() && mtp_batch_on_; }
   void set_mtp_batch(bool on) { mtp_batch_on_ = on; }
-  int mtp_batch_rows() const { return eng_->mtp_on() ? 32 : 0; }
+  int mtp_batch_rows() const {
+    if (!eng_->mtp_on()) return 0;
+    static const int cap = [] {
+      const char* v = getenv("HIVE_ML5_MTP_BATCH_ROWS");
+      return (v && *v) ? std::max(0, std::min(32, atoi(v))) : 8;
+    }();
+    return cap;
+  }
   long graph_captures() const { return eng_->graph_captures(); }
   long graph_eager_runs() const { return 0; }
   long graph_replays() const { return eng_->graph_replays(); }
@@ -386,6 +394,7 @@ class Runtime {
   bool prefill_pending_ = false;
   bool verify_logits_ = true;
   bool verify_full_cands_ = true;
+  bool batch_full_cands_ = false;
   bool verify_view_ = false;
   int verify_rows_ = 0;
   size_t verify_view_size_ = 0;

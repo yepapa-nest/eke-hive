@@ -146,6 +146,25 @@ void quantize_bf16_dynamic_mxfp8(const uint16_t* bf16_w, int N, int K,
   }
 }
 
+inline void swizzle_mxfp8_scales_host(const uint8_t* src_lin, int rows, int nb, std::vector<uint8_t>& dst_swz) {
+  const int n_ktiles = (nb + 3) / 4;
+  const int rows_pad = ((rows + 127) / 128) * 128;
+  dst_swz.assign((size_t)rows_pad * (size_t)(n_ktiles * 4), 127u);
+  for (int r = 0; r < rows; ++r) {
+    const size_t tr = (size_t)(r >> 7);
+    const size_t rin = (size_t)(r & 127);
+    const size_t rsub = rin & 31u;
+    const size_t rgrp = rin >> 5;
+    const uint8_t* srow = src_lin + (size_t)r * (size_t)nb;
+    for (int kb = 0; kb < nb; ++kb) {
+      const size_t tk = (size_t)(kb >> 2);
+      const size_t kin = (size_t)(kb & 3);
+      const size_t idx = (((tr * (size_t)n_ktiles + tk) * 32u + rsub) * 4u + rgrp) * 4u + kin;
+      dst_swz[idx] = srow[kb];
+    }
+  }
+}
+
 int trunk_mxfp8_mode() {
   const char* v = getenv("HIVE_ML5_TRUNK_MXFP8");
   return (v && *v) ? atoi(v) : 0;
@@ -422,6 +441,12 @@ LinearW Ml5Model::upload_linear(const std::string& prefix, bool allow_mxfp8) {
     L.s = static_cast<uint8_t*>(alloc_dev(s_bytes));
     CUDA_CHECK(cudaMemcpy(L.q, q_host.data(), q_bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(L.s, s_host.data(), s_bytes, cudaMemcpyHostToDevice));
+    if ((L.K % 128) == 0 && (L.N % 16) == 0) {
+      std::vector<uint8_t> swz_host;
+      swizzle_mxfp8_scales_host(s_host.data(), L.N, L.K / 32, swz_host);
+      L.s_swz = static_cast<uint8_t*>(alloc_dev(swz_host.size()));
+      CUDA_CHECK(cudaMemcpy(L.s_swz, swz_host.data(), swz_host.size(), cudaMemcpyHostToDevice));
+    }
   } else {
     L.is_mxfp8 = false;
     std::vector<bf16> host;
@@ -490,6 +515,12 @@ LinearW Ml5Model::upload_stacked_linear(const std::vector<std::string>& prefixes
     L.s = static_cast<uint8_t*>(alloc_dev(s_bytes));
     CUDA_CHECK(cudaMemcpy(L.q, q_host.data(), q_bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(L.s, s_host.data(), s_bytes, cudaMemcpyHostToDevice));
+    if ((L.K % 128) == 0 && (L.N % 16) == 0) {
+      std::vector<uint8_t> swz_host;
+      swizzle_mxfp8_scales_host(s_host.data(), L.N, L.K / 32, swz_host);
+      L.s_swz = static_cast<uint8_t*>(alloc_dev(swz_host.size()));
+      CUDA_CHECK(cudaMemcpy(L.s_swz, swz_host.data(), swz_host.size(), cudaMemcpyHostToDevice));
+    }
   } else {
     std::vector<bf16> w_host((size_t)total_N * K);
     size_t row_off = 0;
@@ -509,8 +540,12 @@ LinearW Ml5Model::upload_stacked_linear(const std::vector<std::string>& prefixes
 
 void Ml5Model::load_dsa(const std::string& pfx, bool has_indexer, DsaLayerW& out) {
   const bool keep_sensitive = trunk_mxfp8_mode() >= 2;
+  const bool dsa_wo_bf16 = getenv("HIVE_ML5_DSA_WO_BF16") && atoi(getenv("HIVE_ML5_DSA_WO_BF16")) != 0;
+  const bool dsa_wo_has_ckpt_scale = ckpt_.has(pfx + ".attention.wo.qscale_weight") ||
+                                     ckpt_.has(pfx + ".attention.wo.weight_scale");
   out.qkv = upload_stacked_linear({pfx + ".attention.wq", pfx + ".attention.wk", pfx + ".attention.wv"});
-  out.wo = upload_linear(pfx + ".attention.wo", !keep_sensitive);
+  // Preserve checkpoint-native FP8 on DSA wo (when checkpoint carries official qscale_weight) unless forced BF16.
+  out.wo = upload_linear(pfx + ".attention.wo", (!keep_sensitive) || (dsa_wo_has_ckpt_scale && !dsa_wo_bf16));
   out.has_indexer = has_indexer;
   if (has_indexer) {
     const std::string ip = pfx + ".attention.indexer";

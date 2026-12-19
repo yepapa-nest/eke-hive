@@ -193,13 +193,10 @@ class Ml5Engine {
   cudaEvent_t ev_moe_fork_ = nullptr;
   cudaEvent_t ev_moe_join_ = nullptr;
 
-  // CUDA Graph cache for zero-sync single-seq decode / MTP verify (all-resident mode).
+  // Session-independent CUDA Graph caches (all per-seq pointers indirect through device pointer tables).
   struct DecodeGraphEntry {
-    const Ml5Seq* seq = nullptr;
-    const void* state_tag = nullptr;  // device ptr of seq.gdp_ssm[0] / dsa_kv[0]
     int M = 0;
-    int64_t kv_cap = 0;
-    int T_bucket = 0;  // -1: <256, 0: 256..dsa_topk, >0: bucketed T_stride
+    int T_bucket = 0;  // 0: <=dsa_topk, >0: bucketed T_stride
     bool compute_logits = false;
     bool all_logits = false;
     bool record_snaps = false;
@@ -208,9 +205,6 @@ class Ml5Engine {
   };
   std::vector<DecodeGraphEntry> decode_graphs_;
   struct MtpGraphEntry {
-    const Ml5Seq* seq = nullptr;
-    const void* kv_tag = nullptr;
-    int64_t mtp_kv_cap = 0;
     int T_bucket = 0;
     int k0 = 0;
     int k1 = 0;

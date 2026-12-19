@@ -198,12 +198,29 @@ class TekkenTokenizer:
         self.unk_token: str = "<unk>"
         self.pad_token: str = "<pad>"
 
-        # Per-instance LRU cache for byte-piece BPE merges (262K covers full 200K+ prompts cleanly)
-        self._bpe_piece_cached = lru_cache(maxsize=262144)(self._bpe_piece)
-        self._str_piece_cached = lru_cache(maxsize=262144)(self._encode_str_piece)
+        # Per-instance flat dict cache for byte/str piece BPE merges (avoids Python lru_cache call overhead)
+        self._bpe_cache: dict[bytes, tuple[int, ...]] = {}
+        self._str_cache: dict[str, tuple[int, ...]] = {}
+        self._bpe_piece_cached = self._bpe_piece_lookup
+        self._str_piece_cached = self._encode_str_piece
+
+    def _bpe_piece_lookup(self, piece: bytes) -> tuple[int, ...]:
+        res = self._bpe_cache.get(piece)
+        if res is None:
+            res = self._bpe_piece(piece)
+            if len(self._bpe_cache) >= 262144:
+                self._bpe_cache.clear()
+            self._bpe_cache[piece] = res
+        return res
 
     def _encode_str_piece(self, piece: str) -> tuple[int, ...]:
-        return self._bpe_piece_cached(piece.encode("utf-8"))
+        res = self._str_cache.get(piece)
+        if res is None:
+            res = self._bpe_piece_lookup(piece.encode("utf-8"))
+            if len(self._str_cache) >= 262144:
+                self._str_cache.clear()
+            self._str_cache[piece] = res
+        return res
 
     def _bpe_piece(self, piece: bytes) -> tuple[int, ...]:
         if not piece:
@@ -239,9 +256,18 @@ class TekkenTokenizer:
         if not text:
             return []
         out: list[int] = []
-        enc = self._str_piece_cached
+        cache = self._str_cache
+        cache_get = cache.get
+        bpe_lookup = self._bpe_piece_lookup
+        extend = out.extend
         for s in self._pat.findall(text):
-            out.extend(enc(s))
+            t = cache_get(s)
+            if t is None:
+                t = bpe_lookup(s.encode("utf-8"))
+                if len(cache) >= 262144:
+                    cache.clear()
+                cache[s] = t
+            extend(t)
         return out
 
     def _encode_ordinary_with_offsets(self, text: str, base: int, ids: list[int], offs: list[tuple[int, int]]) -> None:

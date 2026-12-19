@@ -25,6 +25,22 @@ bool env_on_or(const char* name, bool def) {
   return std::atoi(v) != 0;
 }
 
+int batch_draft_k(int S, int k_max, int env_cap) {
+  if (env_cap > 0) return std::min(k_max, env_cap);
+  if (S <= 1) return k_max;
+  if (S == 2) return std::min(k_max, 7);
+  if (S <= 4) return std::min(k_max, 4);
+  return std::min(k_max, 3);
+}
+
+// Convert DFlash-2 draft probabilities p in [0, 1] to log-odds log(p / (1 - p)) matching hive::mtpg::bucket().
+void probs_to_logodds(std::vector<float>& c) {
+  for (float& x : c) {
+    const float p = std::min(std::max(x, 1e-6f), 1.f - 1e-6f);
+    x = std::log(p / (1.f - p));
+  }
+}
+
 }  // namespace
 
 Model::Model(const std::string& ckpt, int, int64_t max_ctx) {
@@ -50,6 +66,7 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   tree_budget_ = std::clamp(env_int_or("HIVE_GLIMMER_TREE_BUDGET", 32), 2, hive::tree::kMaxTreeNodes);
   ckpt_async_ = env_on_or("HIVE_GLIMMER_CKPT_ASYNC", true);
   draft_limit_ = model_.eng().mtp_k();
+  mtp_batch_k_ = env_int_or("HIVE_GLIMMER_MTP_BATCH_K", 0);
 
   rows_cap_ = std::max(128, opt_.max_batch * 16);
   const int NC = opt_.sampler_cands;
@@ -417,6 +434,8 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   const double t0 = hive::mono_ms();
   const int M = (int)seqs.size();
   const int V = model_.eng().cfg().vocab;
+  const bool full_cands = batch_full_cands_;
+  batch_full_cands_ = false;
   std::vector<GlimmerSeq*> raw(M);
   for (int i = 0; i < M; ++i) raw[i] = seqs[i];
   model_.eng().set_host_logits(false);
@@ -436,7 +455,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
                                  (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, st));
     }
   }
-  cands(M, false);
+  cands(M, logits_out == nullptr && !full_cands);
   next.assign(next_.begin(), next_.begin() + M);
   if (stats) {
     stats->row_hit.assign(M, 0);
@@ -458,6 +477,7 @@ void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std
     sp.rng = sd->rng;
   }
   model_.eng().mtp_draft(seq, tok, mtp_block(), drafts, conf, sd ? &sp : nullptr, qd);
+  probs_to_logodds(conf);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
 }
 
@@ -468,7 +488,9 @@ void Runtime::mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t
   const int S = (int)seqs.size();
   std::vector<GlimmerSeq*> raw(S);
   for (int i = 0; i < S; ++i) raw[i] = seqs[i];
-  model_.eng().mtp_draft_batch(raw.data(), toks.data(), S, mtp_block(), drafts, conf, nullptr, nullptr);
+  const int kb = batch_draft_k(S, mtp_block(), mtp_batch_k_);
+  model_.eng().mtp_draft_batch(raw.data(), toks.data(), S, kb, drafts, conf, nullptr, nullptr);
+  for (auto& c : conf) probs_to_logodds(c);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
 }
 
@@ -486,7 +508,9 @@ void Runtime::mtp_draft_batch_sampled(std::vector<Seq*>& seqs, const std::vector
       sp[i] = {sd[i].temperature, sd[i].top_p, sd[i].top_k, sd[i].min_p, sd[i].rng};
     }
   }
-  model_.eng().mtp_draft_batch(raw.data(), toks.data(), S, mtp_block(), drafts, conf, &sp, &qd);
+  const int kb = batch_draft_k(S, mtp_block(), mtp_batch_k_);
+  model_.eng().mtp_draft_batch(raw.data(), toks.data(), S, kb, drafts, conf, &sp, &qd);
+  for (auto& c : conf) probs_to_logodds(c);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
 }
 

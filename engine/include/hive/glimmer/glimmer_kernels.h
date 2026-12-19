@@ -42,8 +42,22 @@ void nvfp4_w4a16_gemv(const Nvfp4Mat& W, const bf16* x, int ldx, int M, bf16* yb
 void nvfp4_w4a4_mma16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w, const uint8_t* ws,
                       int N, int K, float alpha, bf16* yb, float* yf, int ldy, cudaStream_t st);
 
+// High-bandwidth SM120 NVFP4 W4A4 GEMM for 1 <= M <= 16 (zero syncthreads in K-loop, 1,495-1,774 GB/s, STACK:0).
+void nvfp4_w4a4_nostall(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w, const uint8_t* ws,
+                        int N, int K, float alpha, bf16* yb, int ldy, cudaStream_t st);
+
 // Dequantize NVFP4 matrix [N, K] into BF16 [N, K] (for prefill cuBLAS BF16 GEMM on W4A16 attention layers).
 void nvfp4_w4a16_dequant(const Nvfp4Mat& W, bf16* out, cudaStream_t st);
+
+// SM120 cuBLASLt MXFP8 (VEC32_UE8M0) block-scale swizzle size and conversion helpers for high-throughput prefill/vision.
+inline size_t mxfp8_swz_bytes(int rows, int K) {
+  const int rows_pad = ((rows + 127) >> 7) << 7;
+  const int n_ktiles = ((K >> 5) + 3) >> 2;
+  return (size_t)rows_pad * (size_t)(n_ktiles * 4);
+}
+void nvfp4_to_mxfp8_swz(const Nvfp4Mat& W, uint8_t* wq, uint8_t* ws_swz, cudaStream_t st);
+void act_quant_mxfp8_swz(const bf16* x, int M, int M_pad, int K, uint8_t* xq, uint8_t* xs_swz, cudaStream_t st);
+void swizzle_mxfp8_scales(const uint8_t* sc_rm, int N, int K, uint8_t* sc_swz, cudaStream_t st);
 
 // Row-wise RMSNorm: out = bf16(x * rsqrt(mean(x^2) + eps) * (w ? w : 1)).
 void rmsnorm(const bf16* x, int ldx, const bf16* w, int M, int K, float eps, bf16* out, int ldo, cudaStream_t st);
@@ -133,7 +147,7 @@ void qk_norm_rope_kv_write(const bf16* q_in, int ldq_in, bf16* q_out,
 // window > 0 enforces sliding window [q_pos - (window - 1), q_pos]; window == 0 is full causal [0, q_pos].
 // split_buf is temporary fp32 scratch for decode Split-K (size from attn_split_bytes()).
 size_t attn_split_bytes(int max_rows, int H, int D, int max_splits = 96);
-int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf);
+int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf, int n_seqs = 1);
 void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& L, int type_layer,
                      const AttnSeq* seqs, int n_seqs, int max_q_per_seq, int max_k_len,
                      float scale, int window, float* split_buf, cudaStream_t st, int force_splits = 0);

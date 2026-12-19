@@ -63,6 +63,7 @@ class GlimmerDFlash2 {
 
   const GlimmerDFlash2Config& cfg() const;
   size_t weight_bytes() const;
+  long graph_captures() const;
   int capture_slot(int target_layer) const;
 
   // Capture target layer hidden_states [rows, hidden] into capture_buf [rows, 5 * hidden] at slot s.

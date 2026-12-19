@@ -100,6 +100,7 @@ class GlimmerEngine {
   void set_host_logits(bool on);
   cudaStream_t stream() const;
   size_t weight_bytes() const;
+  long graph_captures() const;
 
  private:
   struct Impl;

@@ -134,7 +134,7 @@ void ml5_mx_prefill_group(const int32_t* ids_d, const float* w_d,
                           int32_t* exp_cnt_d, int32_t* exp_off_d, int32_t* exp_cur_d,
                           int32_t* gather_rows_d, float* scatter_w_d,
                           void* gdesc_w1_d, void* gdesc_w2_d, cudaStream_t st,
-                          int32_t* pair_pos_d = nullptr);
+                          int32_t* pair_pos_d = nullptr, int tile_m = 128);
 
 class Ml5Experts {
  public:

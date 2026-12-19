@@ -241,6 +241,8 @@ std::span<float> rt_forward_verify_rows(R& r, S& seq, const int32_t* ids, int M,
 }
 template <class R> float* rt_verify_row(R& r, int row) { if constexpr (RtHasLazyRows<R>) return r.verify_row(row); else return nullptr; }
 template <class R> void rt_set_verify_mode(R& r, bool copy, bool full_cands) { if constexpr (RtHasLazyRows<R>) r.set_verify_mode(copy, full_cands); }
+template <class R> concept RtHasBatchLazyRows = RtHasLazyRows<R> && requires(R& r) { r.set_batch_full_cands(true); };
+template <class R> void rt_set_batch_full_cands(R& r, bool on) { if constexpr (RtHasBatchLazyRows<R>) r.set_batch_full_cands(on); }
 // Staged draft chain (the Qwen runtime, 2026-12-04): steps k0 .. k1−1, so the gate can look at the first drafts before the later ones are made.
 template <class R, class S, class F>
 concept RtHasDraftStage = requires(R& r, S& q, std::vector<int32_t>& d, std::vector<float>& c, F* f) { { r.mtp_draft_stage(q, 0, 0, 1, d, c, f) } -> std::convertible_to<int>; };
@@ -4801,11 +4803,19 @@ int main(int argc, char** argv) {
       sh_f0 = tb;
       const bool dev_pen_d = rt_has_row_penalty(rt);
       bool any_sampled_d = false;
-      for (Active* X : stepping) any_sampled_d |= X->temperature > 0.f || (!dev_pen_d && X->pres.active()) || X->tool.on || X->jmask.on;   // host penalty and grammar constraints read the full row
-      // greedy batch: no rows × vocab copy (16 rows = 16 MB per step) — the device candidates carry the argmax. Only where the runtime has
-      //   candidates (n_cands > 0): otherwise sample_cands falls back to the full rows, which must then exist.
-      const bool skip_logits = !any_sampled_d && !fake_head && rt.n_cands() > 0;
+      bool can_lazy_batch = (!getenv("HIVE_BATCH_LAZY_ROWS") || strcmp(getenv("HIVE_BATCH_LAZY_ROWS"), "0") != 0) &&
+                            RtHasBatchLazyRows<Runtime> && !fake_head && rt.n_cands() > 0;
+      for (Active* X : stepping) {
+        const bool constrained = (!dev_pen_d && X->pres.active()) || X->tool.on || X->jmask.on;
+        any_sampled_d |= X->temperature > 0.f || constrained;   // host penalty and grammar constraints read the full row
+        if (constrained || (X->temperature > 0.f && X->top_k > rt.n_cands())) can_lazy_batch = false;
+      }
+      // Skip full rows x vocab D2H transfer for both greedy and candidates-only sampled batches (RtHasBatchLazyRows):
+      // eliminates B x V x 4B (8.4 MB at B=8, V=262K) unpinned sync copies per step while fetching any rare tail row on demand.
+      const bool lazy_batch = can_lazy_batch && any_sampled_d;
+      const bool skip_logits = (!any_sampled_d && !fake_head && rt.n_cands() > 0) || lazy_batch;
       if (skip_logits) step_logits.clear();
+      if (lazy_batch) rt_set_batch_full_cands(rt, true);
       if (dev_pen_d) {
         hive::presence::GpuBatch pb;
         for (size_t i = 0; i < stepping.size(); ++i)
@@ -4837,6 +4847,24 @@ int main(int argc, char** argv) {
         if (!fake_head) snapshot_cands(rt, (int)i, A.cands);
         A.dev_masked = masking;
         A.dev_penalized = dev_pen_d && A.pres.active();
+        if (lazy_batch) {
+          // Sample immediately while device logits are still valid for any rare (<0.01%) top-p/min-p tail row fetch.
+          if (A.temperature <= 0.f && A.cands.valid) {
+            A.pending_tok = A.cands.argmax;
+          } else if (A.cands.valid && A.temperature > 0.f) {
+            hive::spec::Dist p = hive::spec::dist_cands(A.cands, nullptr, (int)c.vocab, A.temperature, A.top_p, A.top_k, A.min_p);
+            if (p.valid()) {
+              A.pending_tok = hive::spec::draw_lazy(p, A.rng, [&] { return rt_verify_row(rt, (int)i); });
+            } else {
+              float* rp = rt_verify_row(rt, (int)i);
+              A.pending_tok = sample_cands(A.cands, rp, rp ? (int)c.vocab : 0, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+            }
+          } else {
+            float* rp = rt_verify_row(rt, (int)i);
+            A.pending_tok = sample_cands(A.cands, rp, rp ? (int)c.vocab : 0, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+          }
+          A.cands.valid = false;
+        }
         fake_logits(A.logits, (uint64_t)A.S->tokens.size() * 7919 + (uint64_t)step_ids[i]);
         A.S->tokens.push_back(step_ids[i]);
         A.S->last_used = now_ms();

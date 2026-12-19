@@ -120,14 +120,15 @@ struct Ml5Config {
   static Ml5Config parse_params_json(const std::string& json_text);
 };
 
-// Linear weight stored either in BF16 or MXFP8 (E4M3 [N, K] + UE8M0 [N, K/32]).
+// Linear weight stored either in BF16 or MXFP8 (E4M3 [N, K] + UE8M0 [N, K/32] + optional cuBLASLt 128x4 swizzled scales).
 struct LinearW {
   int N = 0;
   int K = 0;
   bool is_mxfp8 = false;
-  bf16* w = nullptr;       // BF16 [N, K] if !is_mxfp8
-  uint8_t* q = nullptr;    // E4M3 [N, K] if is_mxfp8
-  uint8_t* s = nullptr;    // UE8M0 [N, K/32] if is_mxfp8
+  bf16* w = nullptr;         // BF16 [N, K] if !is_mxfp8
+  uint8_t* q = nullptr;      // E4M3 [N, K] if is_mxfp8
+  uint8_t* s = nullptr;      // UE8M0 [N, K/32] linear layout (decode GEMV)
+  uint8_t* s_swz = nullptr;  // UE8M0 128x4 swizzled layout (cuBLASLt MXFP8 prefill)
 };
 
 struct WideConnW {

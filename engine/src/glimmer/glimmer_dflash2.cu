@@ -36,12 +36,6 @@ struct DfNvfp4 {
     }
     return m;
   }
-
-  k::Nvfp4Mat slice_view(int row0, int rows, float s2) const {
-    return {packed.as<uint8_t>() + (size_t)row0 * (K >> 1),
-            scales.as<uint8_t>() + (size_t)row0 * (K >> 4),
-            nullptr, rows, K, s2, 0.f, 1};
-  }
 };
 
 struct DfConv {
@@ -57,8 +51,16 @@ struct DfLayer {
   float k_s2 = 1.f, v_s2 = 1.f;
   DfConv attn_conv, mlp_conv;
 
-  k::Nvfp4Mat k_view() const { return qkv.slice_view(q_dim, kv_dim, k_s2); }
-  k::Nvfp4Mat v_view() const { return qkv.slice_view(q_dim + kv_dim, kv_dim, v_s2); }
+  k::Nvfp4Mat kv_view() const {
+    k::Nvfp4Mat m{qkv.packed.as<uint8_t>() + (size_t)q_dim * (qkv.K >> 1),
+                  qkv.scales.as<uint8_t>() + (size_t)q_dim * (qkv.K >> 4),
+                  nullptr, 2 * kv_dim, qkv.K, k_s2, 0.f, 2};
+    m.seg_end[0] = kv_dim;
+    m.seg_end[1] = 2 * kv_dim;
+    m.seg_s2[0] = k_s2;
+    m.seg_s2[1] = v_s2;
+    return m;
+  }
 };
 
 DevBuf upload_bf16(const TensorInfo* t, const std::string& name, size_t& total, cudaStream_t st) {
@@ -193,10 +195,10 @@ __global__ void capture_slot_k(const bf16* __restrict__ h, bf16* __restrict__ ds
 }
 
 // Per-head weighted RMSNorm + NeoX split-half RoPE (D=128, pairs (t, t+64)) for single-sequence context append.
-__global__ void df_head_norm_rope_ring_k(const bf16* __restrict__ k_in, const bf16* __restrict__ v_in,
+__global__ void df_head_norm_rope_ring_k(const bf16* __restrict__ kv_in, int ld_kv,
                                          const bf16* __restrict__ k_norm_w, bf16* __restrict__ ring_k,
                                          bf16* __restrict__ ring_v, int rows, int kv_heads, int64_t start_pos,
-                                         int ring_cap, float eps, float theta) {
+                                         int ring_cap, float eps, const float* __restrict__ inv_freq) {
   constexpr int D = 128;
   constexpr int HALF = 64;
   __shared__ float red[4];
@@ -208,19 +210,21 @@ __global__ void df_head_norm_rope_ring_k(const bf16* __restrict__ k_in, const bf
 
   const int64_t pos = start_pos + r;
   const int slot = (int)(pos % ring_cap);
-  const size_t in_off = ((size_t)r * kv_heads + kh) * D;
+  const int kv_dim = kv_heads * D;
+  const bf16* k_row = kv_in + (size_t)r * ld_kv + (size_t)kh * D;
+  const bf16* v_row = kv_in + (size_t)r * ld_kv + kv_dim + (size_t)kh * D;
   const size_t dst_off = ((size_t)slot * kv_heads + kh) * D;
-  ring_v[dst_off + t] = v_in[in_off + t];
+  ring_v[dst_off + t] = v_row[t];
 
-  const float v = bf2f(k_in[in_off + t]);
+  const float v = bf2f(k_row[t]);
   const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
   const float rs = rsqrtf(sum / (float)D + eps);
   tmp[t] = bf2f(f2bf(v * rs)) * bf2f(k_norm_w[t]);
   __syncthreads();
   if (t < HALF) {
-    const float freq = 1.f / powf(theta, (float)t / (float)HALF);
-    const float ang = (float)pos * freq;
-    const float cs = cosf(ang), sn = sinf(ang);
+    const float ang = (float)pos * inv_freq[t];
+    float sn, cs;
+    __sincosf(ang, &sn, &cs);
     const float a = tmp[t], b = tmp[t + HALF];
     ring_k[dst_off + t] = f2bf(a * cs - b * sn);
     ring_k[dst_off + t + HALF] = f2bf(b * cs + a * sn);
@@ -229,14 +233,15 @@ __global__ void df_head_norm_rope_ring_k(const bf16* __restrict__ k_in, const bf
 
 // Device-indirect batched context ring KV append (graph-capturable across S sequences).
 // When row_slot_pos != nullptr, RoPE uses row_pos[r] while ring slot uses row_slot_pos[r] % ring_cap (for trees).
-__global__ void df_head_norm_rope_ring_batch_k(const bf16* __restrict__ k_in, const bf16* __restrict__ v_in,
+__global__ void df_head_norm_rope_ring_batch_k(const bf16* __restrict__ kv_in, int ld_kv,
                                                const bf16* __restrict__ k_norm_w,
                                                bf16* const* __restrict__ ring_k_ptrs,
                                                bf16* const* __restrict__ ring_v_ptrs,
                                                const int32_t* __restrict__ row_seq,
                                                const int64_t* __restrict__ row_pos,
                                                const int64_t* __restrict__ row_slot_pos,
-                                               int rows, int kv_heads, int ring_cap, float eps, float theta) {
+                                               int rows, int kv_heads, int ring_cap, float eps,
+                                               const float* __restrict__ inv_freq) {
   constexpr int D = 128;
   constexpr int HALF = 64;
   __shared__ float red[4];
@@ -250,21 +255,23 @@ __global__ void df_head_norm_rope_ring_batch_k(const bf16* __restrict__ k_in, co
   const int64_t pos = row_pos[r];
   const int64_t spos = row_slot_pos ? row_slot_pos[r] : pos;
   const int slot = (int)(spos % ring_cap);
-  const size_t in_off = ((size_t)r * kv_heads + kh) * D;
+  const int kv_dim = kv_heads * D;
+  const bf16* k_row = kv_in + (size_t)r * ld_kv + (size_t)kh * D;
+  const bf16* v_row = kv_in + (size_t)r * ld_kv + kv_dim + (size_t)kh * D;
   const size_t dst_off = ((size_t)slot * kv_heads + kh) * D;
   bf16* rk = ring_k_ptrs[s];
   bf16* rv = ring_v_ptrs[s];
-  rv[dst_off + t] = v_in[in_off + t];
+  rv[dst_off + t] = v_row[t];
 
-  const float v = bf2f(k_in[in_off + t]);
+  const float v = bf2f(k_row[t]);
   const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
   const float rs = rsqrtf(sum / (float)D + eps);
   tmp[t] = bf2f(f2bf(v * rs)) * bf2f(k_norm_w[t]);
   __syncthreads();
   if (t < HALF) {
-    const float freq = 1.f / powf(theta, (float)t / (float)HALF);
-    const float ang = (float)pos * freq;
-    const float cs = cosf(ang), sn = sinf(ang);
+    const float ang = (float)pos * inv_freq[t];
+    float sn, cs;
+    __sincosf(ang, &sn, &cs);
     const float a = tmp[t], b = tmp[t + HALF];
     rk[dst_off + t] = f2bf(a * cs - b * sn);
     rk[dst_off + t + HALF] = f2bf(b * cs + a * sn);
@@ -276,7 +283,7 @@ __global__ void df_qk_norm_rope_split_k(const bf16* __restrict__ qkv, int ld_qkv
                                         bf16* __restrict__ q_out, bf16* __restrict__ k_out, bf16* __restrict__ v_out,
                                         const bf16* __restrict__ q_norm_w, const bf16* __restrict__ k_norm_w,
                                         const int64_t* __restrict__ base_pos, int S, int block_rows,
-                                        int heads, int kv_heads, float eps, float theta) {
+                                        int heads, int kv_heads, float eps, const float* __restrict__ inv_freq) {
   constexpr int D = 128;
   constexpr int HALF = 64;
   __shared__ float red[4];
@@ -302,9 +309,9 @@ __global__ void df_qk_norm_rope_split_k(const bf16* __restrict__ qkv, int ld_qkv
     tmp[t] = bf2f(f2bf(v * rs)) * bf2f(q_norm_w[t]);
     __syncthreads();
     if (t < HALF) {
-      const float freq = 1.f / powf(theta, (float)t / (float)HALF);
-      const float ang = (float)pos * freq;
-      const float cs = cosf(ang), sn = sinf(ang);
+      const float ang = (float)pos * inv_freq[t];
+      float sn, cs;
+      __sincosf(ang, &sn, &cs);
       const float a = tmp[t], b = tmp[t + HALF];
       qd[t] = f2bf(a * cs - b * sn);
       qd[t + HALF] = f2bf(b * cs + a * sn);
@@ -323,9 +330,9 @@ __global__ void df_qk_norm_rope_split_k(const bf16* __restrict__ qkv, int ld_qkv
     tmp[t] = bf2f(f2bf(v * rs)) * bf2f(k_norm_w[t]);
     __syncthreads();
     if (t < HALF) {
-      const float freq = 1.f / powf(theta, (float)t / (float)HALF);
-      const float ang = (float)pos * freq;
-      const float cs = cosf(ang), sn = sinf(ang);
+      const float ang = (float)pos * inv_freq[t];
+      float sn, cs;
+      __sincosf(ang, &sn, &cs);
       const float a = tmp[t], b = tmp[t + HALF];
       kd[t] = f2bf(a * cs - b * sn);
       kd[t + HALF] = f2bf(b * cs + a * sn);
@@ -954,6 +961,7 @@ struct GlimmerDFlash2::Impl {
   cudaStream_t st;
   size_t w_bytes = 0;
   bool graph_on = true;
+  bool prefill_mxfp8 = true;
 
   DfNvfp4 fc;
   DevBuf hidden_norm, final_norm;
@@ -964,11 +972,13 @@ struct GlimmerDFlash2::Impl {
   static constexpr int kMaxBatch = 8;
   DevBuf w_deq;
   DevBuf x_f16;
-  DevBuf ctx_proj, ctx_norm, ctx_k, ctx_v;
+  DevBuf inv_freq_d;
+  DevBuf ctx_proj, ctx_norm, ctx_kv;
   DevBuf ids_d, h_blk, h_norm, h_conv, conv_delta, qkv_blk, q_blk, k_blk, v_blk, o_blk, gu_blk, act_blk, y_blk;
   DevBuf prop_h, logits_d, part_ids_d, part_vals_d, cand_ids_d, unary_d, proj_h_d, anchors_d, scores_d;
   DevBuf base_pos_d, ring_k_ptrs_d, ring_v_ptrs_d;
   DevBuf app_row_seq_d, app_row_pos_d, app_row_slot_d, app_ring_k_ptrs_d, app_ring_v_ptrs_d;
+  long n_graph_captures = 0;
 
   struct HostStage {
     int32_t ids[kMaxDraftRows];
@@ -1008,6 +1018,7 @@ struct GlimmerDFlash2::Impl {
     HIVE_CHECK(c.n_layers == 5 && c.hidden == tc.hidden && c.head_dim == 128 && c.selector_top_k == 16,
                "glimmer-dflash2: unexpected assistant architecture dims");
     graph_on = env_on_df("HIVE_GLIMMER_GRAPH", true);
+    prefill_mxfp8 = env_on_df("HIVE_GLIMMER_PREFILL_MXFP8", true);
 
     std::unique_ptr<Checkpoint> idx;
     std::unique_ptr<SafetensorsFile> sf;
@@ -1052,13 +1063,20 @@ struct GlimmerDFlash2::Impl {
 
     const size_t max_mat_elems = std::max((size_t)c.inter * c.hidden, (size_t)c.hidden * c.hidden);
     w_deq.alloc(max_mat_elems * sizeof(bf16));
-    x_f16.alloc((size_t)16 * (5 * c.hidden) * sizeof(uint16_t));  // <= 1.07 MiB for max K = 33280
+    x_f16.alloc((size_t)64 * (5 * c.hidden) * sizeof(uint16_t));  // <= 4.26 MiB for M <= 64, K <= 33280
+    {
+      std::vector<float> inv(c.head_dim / 2);
+      for (int i = 0; i < c.head_dim / 2; ++i) {
+        inv[i] = 1.f / std::pow(c.rope_theta, (float)i / (float)(c.head_dim / 2));
+      }
+      inv_freq_d.alloc(inv.size() * sizeof(float));
+      CUDA_CHECK(cudaMemcpy(inv_freq_d.p, inv.data(), inv.size() * sizeof(float), cudaMemcpyHostToDevice));
+    }
 
     const int max_ctx = c.window;
     ctx_proj.alloc((size_t)max_ctx * c.hidden * sizeof(bf16));
     ctx_norm.alloc((size_t)max_ctx * c.hidden * sizeof(bf16));
-    ctx_k.alloc((size_t)max_ctx * c.kv_dim() * sizeof(bf16));
-    ctx_v.alloc((size_t)max_ctx * c.kv_dim() * sizeof(bf16));
+    ctx_kv.alloc((size_t)max_ctx * 2 * c.kv_dim() * sizeof(bf16));
 
     ids_d.alloc((size_t)kMaxDraftRows * sizeof(int32_t));
     h_blk.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
@@ -1112,39 +1130,72 @@ struct GlimmerDFlash2::Impl {
   }
 
   void matmul_nvfp4_mat(const k::Nvfp4Mat& W, const bf16* x, int M, bf16* y) {
-    if (M <= 16) {
+    // Direct SM120 NVFP4 W4A16 TensorCore GEMV reads 0.5625 B/param (eliminates 6,951x dequant + BF16 GEMM on batched drafts!)
+    if (M <= 64) {
       k::nvfp4_w4a16_gemv(W, x, W.K, M, y, nullptr, W.N, st, 1.f, 0.f, x_f16.p);
-    } else {
-      const size_t cap_elems = w_deq.n / sizeof(bf16);
-      if ((size_t)W.N * W.K <= cap_elems) {
-        k::nvfp4_w4a16_dequant(W, w_deq.as<bf16>(), st);
-        blas.gemm_bf16(x, w_deq.as<bf16>(), y, M, W.N, W.K);
-      } else {
-        // Tile along N (for fc [6656, 33280] or merged gu [39936, 6656])
-        const int max_n = std::max(64, (int)(cap_elems / W.K) & ~63);
-        for (int n0 = 0; n0 < W.N; n0 += max_n) {
-          const int nc = std::min(max_n, W.N - n0);
-          k::Nvfp4Mat sub = W;
-          sub.packed = W.packed + (size_t)n0 * (W.K >> 1);
-          sub.scales = W.scales + (size_t)n0 * (W.K >> 4);
-          sub.N = nc;
-          if (W.n_segs > 1) {
-            // Rebase segment boundaries for this N-tile
-            int ns = 0;
-            for (int s = 0; s < W.n_segs; ++s) {
-              const int seg_lo = (s == 0) ? 0 : W.seg_end[s - 1];
-              const int seg_hi = W.seg_end[s];
-              if (seg_hi <= n0 || seg_lo >= n0 + nc) continue;
-              sub.seg_end[ns] = std::min(seg_hi, n0 + nc) - n0;
-              sub.seg_s2[ns] = W.seg_s2[s];
-              ++ns;
-            }
-            sub.n_segs = ns;
-            sub.scale2 = sub.seg_s2[0];
-          }
-          k::nvfp4_w4a16_dequant(sub, w_deq.as<bf16>(), st);
-          blas.gemm_bf16_batched_ld(x, W.K, 0, w_deq.as<bf16>(), W.K, 0, y + n0, W.N, 0, M, nc, W.K, 1);
+      return;
+    }
+    // Prefill append (M > 64): convert NVFP4 -> MXFP8 once and run SM120 cuBLASLt MXFP8 (chunked along M inside w_deq).
+    if (prefill_mxfp8 && (W.K % 128) == 0 && (W.N % 16) == 0) {
+      auto a256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+      const size_t wq_b = a256((size_t)W.N * W.K);
+      const size_t ws_b = a256(k::mxfp8_swz_bytes(W.N, W.K));
+      const size_t min_x = a256((size_t)16 * W.K) + a256(k::mxfp8_swz_bytes(16, W.K));
+      if (wq_b + ws_b + min_x <= w_deq.n) {
+        uint8_t* base = w_deq.as<uint8_t>();
+        uint8_t* wq = base;
+        uint8_t* ws = wq + wq_b;
+        uint8_t* xq = ws + ws_b;
+        const size_t rem_b = w_deq.n - (wq_b + ws_b);
+        int m_step = std::min(M, 2048);
+        m_step = ((m_step + 15) / 16) * 16;
+        while (m_step > 16 && (a256((size_t)m_step * W.K) + a256(k::mxfp8_swz_bytes(m_step, W.K)) > rem_b)) {
+          m_step = std::max(16, (m_step / 2) & ~15);
         }
+        k::nvfp4_to_mxfp8_swz(W, wq, ws, st);
+        bool all_ok = true;
+        for (int m0 = 0; m0 < M; m0 += m_step) {
+          const int mc = std::min(m_step, M - m0);
+          const int mc_pad = ((mc + 15) / 16) * 16;
+          uint8_t* xs = xq + a256((size_t)mc_pad * W.K);
+          k::act_quant_mxfp8_swz(x + (size_t)m0 * W.K, mc, mc_pad, W.K, xq, xs, st);
+          if (!blas.gemm_mxfp8(xq, xs, wq, ws, y + (size_t)m0 * W.N, nullptr, mc_pad, W.N, W.K)) {
+            all_ok = false;
+            break;
+          }
+        }
+        if (all_ok) return;
+      }
+    }
+    const size_t cap_elems = w_deq.n / sizeof(bf16);
+    if ((size_t)W.N * W.K <= cap_elems) {
+      k::nvfp4_w4a16_dequant(W, w_deq.as<bf16>(), st);
+      blas.gemm_bf16(x, w_deq.as<bf16>(), y, M, W.N, W.K);
+    } else {
+      // Tile along N (for fc [6656, 33280] or merged gu [39936, 6656])
+      const int max_n = std::max(64, (int)(cap_elems / W.K) & ~63);
+      for (int n0 = 0; n0 < W.N; n0 += max_n) {
+        const int nc = std::min(max_n, W.N - n0);
+        k::Nvfp4Mat sub = W;
+        sub.packed = W.packed + (size_t)n0 * (W.K >> 1);
+        sub.scales = W.scales + (size_t)n0 * (W.K >> 4);
+        sub.N = nc;
+        if (W.n_segs > 1) {
+          // Rebase segment boundaries for this N-tile
+          int ns = 0;
+          for (int s = 0; s < W.n_segs; ++s) {
+            const int seg_lo = (s == 0) ? 0 : W.seg_end[s - 1];
+            const int seg_hi = W.seg_end[s];
+            if (seg_hi <= n0 || seg_lo >= n0 + nc) continue;
+            sub.seg_end[ns] = std::min(seg_hi, n0 + nc) - n0;
+            sub.seg_s2[ns] = W.seg_s2[s];
+            ++ns;
+          }
+          sub.n_segs = ns;
+          sub.scale2 = sub.seg_s2[0];
+        }
+        k::nvfp4_w4a16_dequant(sub, w_deq.as<bf16>(), st);
+        blas.gemm_bf16_batched_ld(x, W.K, 0, w_deq.as<bf16>(), W.K, 0, y + n0, W.N, 0, M, nc, W.K, 1);
       }
     }
   }
@@ -1178,7 +1229,7 @@ struct GlimmerDFlash2::Impl {
       df_qk_norm_rope_split_k<<<dim3(tot_rows, c.heads + c.kv_heads), 128, 0, st>>>(
           qkv_blk.as<bf16>(), ld_qkv, q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
           ly.q_norm.as<bf16>(), ly.k_norm.as<bf16>(),
-          base_pos_d.as<int64_t>(), S, blk_rows, c.heads, c.kv_heads, c.eps, c.rope_theta);
+          base_pos_d.as<int64_t>(), S, blk_rows, c.heads, c.kv_heads, c.eps, inv_freq_d.as<float>());
 
       // Shared-KV TensorCore ring + bidirectional block attention (16x less ring KV traffic!)
       df_block_attn_tc_k<<<dim3(S, c.kv_heads), 128, 0, st>>>(
@@ -1239,6 +1290,7 @@ GlimmerDFlash2::GlimmerDFlash2(const std::string& dir, const GlimmerConfig& targ
 GlimmerDFlash2::~GlimmerDFlash2() = default;
 const GlimmerDFlash2Config& GlimmerDFlash2::cfg() const { return p_->c; }
 size_t GlimmerDFlash2::weight_bytes() const { return p_->w_bytes; }
+long GlimmerDFlash2::graph_captures() const { return p_->n_graph_captures; }
 
 int GlimmerDFlash2::capture_slot(int target_layer) const {
   const auto& tl = p_->c.target_layers;
@@ -1269,12 +1321,11 @@ void GlimmerDFlash2::append(GlimmerDFlash2State& state, int64_t start, const bf1
 
   for (int l = 0; l < 5; ++l) {
     const DfLayer& ly = I.L[l];
-    I.matmul_nvfp4_mat(ly.k_view(), I.ctx_norm.as<bf16>(), keep, I.ctx_k.as<bf16>());
-    I.matmul_nvfp4_mat(ly.v_view(), I.ctx_norm.as<bf16>(), keep, I.ctx_v.as<bf16>());
+    I.matmul_nvfp4_mat(ly.kv_view(), I.ctx_norm.as<bf16>(), keep, I.ctx_kv.as<bf16>());
     df_head_norm_rope_ring_k<<<dim3(keep, I.c.kv_heads), 128, 0, I.st>>>(
-        I.ctx_k.as<bf16>(), I.ctx_v.as<bf16>(), ly.k_norm.as<bf16>(),
+        I.ctx_kv.as<bf16>(), 2 * I.c.kv_dim(), ly.k_norm.as<bf16>(),
         state.key[l].as<bf16>(), state.value[l].as<bf16>(),
-        keep, I.c.kv_heads, pos0, state.capacity, I.c.eps, I.c.rope_theta);
+        keep, I.c.kv_heads, pos0, state.capacity, I.c.eps, I.inv_freq_d.as<float>());
   }
   state.length = start + rows;
   CUDA_CHECK(cudaGetLastError());
@@ -1309,13 +1360,12 @@ void GlimmerDFlash2::append_batch_gpu(const bf16* capture_buf, int tot_rows, int
              I.ctx_norm.as<bf16>(), I.c.hidden, I.st);
   for (int l = 0; l < 5; ++l) {
     const DfLayer& ly = I.L[l];
-    I.matmul_nvfp4_mat(ly.k_view(), I.ctx_norm.as<bf16>(), tot_rows, I.ctx_k.as<bf16>());
-    I.matmul_nvfp4_mat(ly.v_view(), I.ctx_norm.as<bf16>(), tot_rows, I.ctx_v.as<bf16>());
+    I.matmul_nvfp4_mat(ly.kv_view(), I.ctx_norm.as<bf16>(), tot_rows, I.ctx_kv.as<bf16>());
     df_head_norm_rope_ring_batch_k<<<dim3(tot_rows, I.c.kv_heads), 128, 0, I.st>>>(
-        I.ctx_k.as<bf16>(), I.ctx_v.as<bf16>(), ly.k_norm.as<bf16>(),
+        I.ctx_kv.as<bf16>(), 2 * I.c.kv_dim(), ly.k_norm.as<bf16>(),
         I.app_ring_k_ptrs_d.as<bf16*>() + l * S, I.app_ring_v_ptrs_d.as<bf16*>() + l * S,
         I.app_row_seq_d.as<int32_t>(), I.app_row_pos_d.as<int64_t>(), nullptr,
-        tot_rows, I.c.kv_heads, ring_cap, I.c.eps, I.c.rope_theta);
+        tot_rows, I.c.kv_heads, ring_cap, I.c.eps, I.inv_freq_d.as<float>());
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1351,13 +1401,12 @@ void GlimmerDFlash2::append_tree_gpu(const bf16* capture_buf, int B, int ring_ca
              I.ctx_norm.as<bf16>(), I.c.hidden, I.st);
   for (int l = 0; l < 5; ++l) {
     const DfLayer& ly = I.L[l];
-    I.matmul_nvfp4_mat(ly.k_view(), I.ctx_norm.as<bf16>(), B, I.ctx_k.as<bf16>());
-    I.matmul_nvfp4_mat(ly.v_view(), I.ctx_norm.as<bf16>(), B, I.ctx_v.as<bf16>());
+    I.matmul_nvfp4_mat(ly.kv_view(), I.ctx_norm.as<bf16>(), B, I.ctx_kv.as<bf16>());
     df_head_norm_rope_ring_batch_k<<<dim3(B, I.c.kv_heads), 128, 0, I.st>>>(
-        I.ctx_k.as<bf16>(), I.ctx_v.as<bf16>(), ly.k_norm.as<bf16>(),
+        I.ctx_kv.as<bf16>(), 2 * I.c.kv_dim(), ly.k_norm.as<bf16>(),
         I.app_ring_k_ptrs_d.as<bf16*>() + l, I.app_ring_v_ptrs_d.as<bf16*>() + l,
         I.app_row_seq_d.as<int32_t>(), I.app_row_pos_d.as<int64_t>(), I.app_row_slot_d.as<int64_t>(),
-        B, I.c.kv_heads, ring_cap, I.c.eps, I.c.rope_theta);
+        B, I.c.kv_heads, ring_cap, I.c.eps, I.inv_freq_d.as<float>());
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1420,6 +1469,7 @@ void GlimmerDFlash2::propose_batch(const GlimmerDFlash2State* const* states, con
       CUDA_CHECK(cudaStreamEndCapture(I.st, &ge.graph));
       CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
       I.propose_graphs.emplace(gkey, ge);
+      ++I.n_graph_captures;
     } else {
       CUDA_CHECK(cudaGraphLaunch(it->second.exec, I.st));
     }
@@ -1545,6 +1595,7 @@ bool GlimmerDFlash2::propose_tree(const GlimmerDFlash2State& state, int32_t anch
       CUDA_CHECK(cudaStreamEndCapture(I.st, &ge.graph));
       CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
       I.propose_graphs.emplace(gkey, ge);
+      ++I.n_graph_captures;
     } else {
       CUDA_CHECK(cudaGraphLaunch(it->second.exec, I.st));
     }

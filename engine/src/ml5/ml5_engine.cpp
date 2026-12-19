@@ -79,7 +79,8 @@ Ml5Engine::Ml5Engine(Ml5Model& model, Ml5Experts& experts, int64_t max_ctx,
   ml5_warm_blas(stream_);
   ml5_warm_blas(moe_side_stream_);
 
-  const int Mmax = std::max(max_chunk_, std::max(max_batch_, 32));
+  // Round Mmax up to 16 so prefill cuBLASLt MXFP8 (M % 16 == 0) & BF16 (M % 8 == 0) padding stays in bounds.
+  const int Mmax = ((std::max(max_chunk_, std::max(max_batch_, 32)) + 15) & ~15);
   const int D = cfg_.dim;
   const int S = cfg_.num_residuals;
   const int H_lat = cfg_.expert_latent_dim;
@@ -1340,15 +1341,16 @@ int32_t Ml5Engine::forward(Ml5Seq& seq, const int32_t* ids_host, int M,
                                    (int)seq.gdp_conv_snap.size() == cfg_.n_gdp;
   if (record_verify_snaps) seq.verify_steps_recorded = M;
 
-  // Zero-Sync CUDA Graph fast path for single-seq decode & MTP verify (M <= 8, all-resident GPU-Direct).
+  // Session-independent Zero-Sync CUDA Graph fast path for single-seq decode & MTP verify (M <= 8, all-resident GPU-Direct).
+  // All per-sequence pointers indirect through persistent device tables -> zero recaptures across session swaps or KV grows!
   const bool can_graph = decode_graph_on_ && experts_.mx_direct_on() && model_.tok_emb_on_gpu() &&
-                         M <= 8 && (!images || images->empty()) && !layer_yield && nb > 0;
+                         M <= 8 && (!images || images->empty()) && !layer_yield && nb > 0 &&
+                         cfg_.gdp_conv_kernel == 4;
   if (can_graph) {
-    const int T_bucket = (pos0 + M < 256)
-                             ? -1
-                             : ((pos0 + M <= cfg_.dsa_topk)
-                                    ? 0
-                                    : (int)(((pos0 + M + 2047) / 2048) * 2048));
+    const int T_bucket = (pos0 + M <= cfg_.dsa_topk)
+                             ? 0
+                             : (int)(((pos0 + M + 2047) / 2048) * 2048);
+    const int T_arg = (T_bucket > 0) ? T_bucket : cfg_.dsa_topk;
     if (T_bucket > 0) {
       ensure_scratch(idx_scores_d_, (size_t)M * (size_t)T_bucket * sizeof(float));
     }
@@ -1356,45 +1358,89 @@ int32_t Ml5Engine::forward(Ml5Seq& seq, const int32_t* ids_host, int M,
       ensure_scratch(logits_dev_, (size_t)M * cfg_.vocab_size * sizeof(float));
     }
     std::memcpy(ids_pin_, ids_host, (size_t)M * sizeof(int32_t));
-    *pos_pin_ = pos0;
-    CUDA_CHECK(cudaMemcpyAsync(ids_dev_.p, ids_pin_, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(pos_d_.p, pos_pin_, sizeof(int64_t), cudaMemcpyHostToDevice, stream_));
+    for (int j = 0; j < M; ++j) {
+      batch_pos_pin_[j] = pos0 + j;
+      batch_h_snap_pin_[j] = (record_verify_snaps && seq.h_verify_snap.p)
+                                 ? (static_cast<bf16*>(seq.h_verify_snap.p) + (size_t)j * cfg_.dim)
+                                 : nullptr;
+    }
+    batch_h_last_pin_[0] = static_cast<bf16*>(seq.h_last.p);
+    batch_h_last_row_pin_[0] = M - 1;
+    batch_row_off_pin_[0] = 0;
+    batch_row_m_pin_[0] = M;
+    for (int gi = 0; gi < cfg_.n_gdp; ++gi) {
+      batch_conv_pin_[gi] = static_cast<bf16*>(seq.gdp_conv[gi].p);
+      batch_ssm_pin_[gi] = static_cast<float*>(seq.gdp_ssm[gi].p);
+      batch_conv_snap_pin_[gi] = (record_verify_snaps && seq.gdp_snap_valid && gi < (int)seq.gdp_conv_snap.size())
+                                     ? static_cast<bf16*>(seq.gdp_conv_snap[gi].p)
+                                     : nullptr;
+      batch_ssm_snap_pin_[gi] = (record_verify_snaps && seq.gdp_snap_valid && gi < (int)seq.gdp_ssm_snap.size())
+                                    ? static_cast<float*>(seq.gdp_ssm_snap[gi].p)
+                                    : nullptr;
+    }
+    for (int di = 0; di < cfg_.n_dsa; ++di) {
+      uint8_t* kv_p = static_cast<uint8_t*>(seq.dsa_kv[di].p);
+      uint8_t* ik_p = (seq.dsa_idx_k[di].n > 0) ? static_cast<uint8_t*>(seq.dsa_idx_k[di].p) : nullptr;
+      for (int j = 0; j < M; ++j) {
+        batch_kv_pin_[(size_t)di * M + j] = kv_p;
+        batch_idx_pin_[(size_t)di * M + j] = ik_p;
+      }
+    }
 
-    const void* state_tag = !seq.gdp_ssm.empty() ? seq.gdp_ssm[0].p : (!seq.dsa_kv.empty() ? seq.dsa_kv[0].p : nullptr);
-    DecodeGraphEntry* hit = nullptr;
-    for (auto& g : decode_graphs_) {
-      if (g.seq == &seq && g.state_tag == state_tag && g.M == M && g.kv_cap == seq.kv_cap &&
-          g.T_bucket == T_bucket && g.compute_logits == compute_logits && g.all_logits == all_logits &&
-          g.record_snaps == record_verify_snaps) {
-        hit = &g;
+    CUDA_CHECK(cudaMemcpyAsync(ids_dev_.p, ids_pin_, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(batch_pos_d_.p, batch_pos_pin_, (size_t)M * sizeof(int64_t), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(batch_h_last_d_.p, batch_h_last_pin_, sizeof(bf16*), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(batch_h_last_row_d_.p, batch_h_last_row_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    if (record_verify_snaps) {
+      CUDA_CHECK(cudaMemcpyAsync(batch_h_snap_d_.p, batch_h_snap_pin_, (size_t)M * sizeof(bf16*), cudaMemcpyHostToDevice, stream_));
+    }
+    if (cfg_.n_gdp > 0) {
+      CUDA_CHECK(cudaMemcpyAsync(batch_row_off_d_.p, batch_row_off_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(batch_row_m_d_.p, batch_row_m_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(batch_conv_d_.p, batch_conv_pin_, (size_t)cfg_.n_gdp * sizeof(bf16*), cudaMemcpyHostToDevice, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(batch_ssm_d_.p, batch_ssm_pin_, (size_t)cfg_.n_gdp * sizeof(float*), cudaMemcpyHostToDevice, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(batch_conv_snap_d_.p, batch_conv_snap_pin_, (size_t)cfg_.n_gdp * sizeof(bf16*), cudaMemcpyHostToDevice, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(batch_ssm_snap_d_.p, batch_ssm_snap_pin_, (size_t)cfg_.n_gdp * sizeof(float*), cudaMemcpyHostToDevice, stream_));
+    }
+    if (cfg_.n_dsa > 0) {
+      CUDA_CHECK(cudaMemcpyAsync(batch_kv_d_.p, batch_kv_pin_, (size_t)cfg_.n_dsa * M * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(batch_idx_d_.p, batch_idx_pin_, (size_t)cfg_.n_dsa * M * sizeof(uint8_t*), cudaMemcpyHostToDevice, stream_));
+    }
+
+    int hit_idx = -1;
+    for (int i = 0; i < (int)decode_graphs_.size(); ++i) {
+      const auto& g = decode_graphs_[i];
+      if (g.M == M && g.T_bucket == T_bucket && g.compute_logits == compute_logits &&
+          g.all_logits == all_logits && g.record_snaps == record_verify_snaps) {
+        hit_idx = i;
         break;
       }
     }
-    if (!hit) {
-      if (decode_graphs_.size() >= 16) {
+    DecodeGraphEntry* hit = nullptr;
+    if (hit_idx < 0) {
+      if (decode_graphs_.size() >= 64) {
         auto& old = decode_graphs_.front();
         if (old.exec) cudaGraphExecDestroy(old.exec);
         if (old.graph) cudaGraphDestroy(old.graph);
         decode_graphs_.erase(decode_graphs_.begin());
       }
-      const int64_t* pos_dev_ptr = static_cast<const int64_t*>(pos_d_.p);
-      const int T_stride = (T_bucket > 0) ? T_bucket : (int)(pos0 + M);
-      // Warmup / capture body onto stream_
+      std::vector<Ml5VerifyPart> p1(1);
+      p1[0] = Ml5VerifyPart{&seq, ids_host, M};
+      std::vector<int> roff1(1, 0);
       CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
       bf16* emb = static_cast<bf16*>(emb_d_.p);
       ml5_embed_gather(model_.tok_embeddings(), static_cast<const int32_t*>(ids_dev_.p), M, cfg_.dim, emb, stream_);
       ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), M, cfg_.dim, cfg_.num_residuals, stream_);
       for (int i = 0; i < nb; ++i) {
         const Ml5BlockW* nxt = (i + 1 < nb) ? &blks[i + 1] : nullptr;
-        run_block_single(seq, blks[i], M, pos0, pos_dev_ptr, T_stride, i > 0, nxt, i + 1 == nb, record_verify_snaps);
+        run_block_verify_multi(p1, roff1, blks[i], M, i > 0, nxt, i + 1 == nb, true, T_arg);
       }
       bf16* h_final = static_cast<bf16*>(normed_d_.p);
-      if (record_verify_snaps && seq.h_verify_snap.p) {
-        CUDA_CHECK(cudaMemcpyAsync(seq.h_verify_snap.p, h_final,
-                                   (size_t)M * cfg_.dim * sizeof(bf16), cudaMemcpyDeviceToDevice, stream_));
+      if (record_verify_snaps) {
+        ml5_scatter_rows_bf16(h_final, static_cast<bf16* const*>(batch_h_snap_d_.p), M, cfg_.dim, stream_);
       }
-      CUDA_CHECK(cudaMemcpyAsync(seq.h_last.p, h_final + (size_t)(M - 1) * cfg_.dim,
-                                 (size_t)cfg_.dim * sizeof(bf16), cudaMemcpyDeviceToDevice, stream_));
+      ml5_scatter_indexed_rows_bf16(h_final, static_cast<const int32_t*>(batch_h_last_row_d_.p),
+                                    static_cast<bf16* const*>(batch_h_last_d_.p), 1, cfg_.dim, stream_);
       if (compute_logits) {
         if (all_logits) {
           compute_lm_head(h_final, M);
@@ -1406,10 +1452,7 @@ int32_t Ml5Engine::forward(Ml5Seq& seq, const int32_t* ids_host, int M,
         }
       }
       DecodeGraphEntry entry;
-      entry.seq = &seq;
-      entry.state_tag = state_tag;
       entry.M = M;
-      entry.kv_cap = seq.kv_cap;
       entry.T_bucket = T_bucket;
       entry.compute_logits = compute_logits;
       entry.all_logits = all_logits;
@@ -1420,6 +1463,12 @@ int32_t Ml5Engine::forward(Ml5Seq& seq, const int32_t* ids_host, int M,
       hit = &decode_graphs_.back();
       ++graph_captures_;
     } else {
+      if (hit_idx + 1 < (int)decode_graphs_.size()) {
+        DecodeGraphEntry e = decode_graphs_[hit_idx];
+        decode_graphs_.erase(decode_graphs_.begin() + hit_idx);
+        decode_graphs_.push_back(e);
+      }
+      hit = &decode_graphs_.back();
       ++graph_replays_;
     }
     const bool need_mtp_graph_sync = mtp_on_ && !all_logits && (pos0 + M - 1 > seq.mtp_pos);
@@ -1627,29 +1676,29 @@ void Ml5Engine::forward_batch(std::vector<Ml5Seq*>& seqs, const int32_t* ids_hos
   const bool can_batch_graph = decode_graph_on_ && experts_.mx_direct_on() && model_.tok_emb_on_gpu() &&
                                B >= 2 && B <= 8 && nb > 0;
   if (can_batch_graph) {
-    const int T_bucket = (T_max < 256)
-                             ? -1
-                             : ((T_max <= cfg_.dsa_topk) ? 0 : (int)(((T_max + 2047) / 2048) * 2048));
+    const int T_bucket = (T_max <= cfg_.dsa_topk) ? 0 : (int)(((T_max + 2047) / 2048) * 2048);
     if (T_bucket > 0) ensure_scratch(idx_scores_d_, (size_t)B * (size_t)T_bucket * sizeof(float));
     ensure_scratch(logits_dev_, (size_t)B * cfg_.vocab_size * sizeof(float));
     std::memcpy(ids_pin_, ids_host, (size_t)B * sizeof(int32_t));
     CUDA_CHECK(cudaMemcpyAsync(ids_dev_.p, ids_pin_, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
 
-    BatchGraphEntry* hit = nullptr;
-    for (auto& g : batch_graphs_) {
+    int hit_idx = -1;
+    for (int i = 0; i < (int)batch_graphs_.size(); ++i) {
+      const auto& g = batch_graphs_[i];
       if (g.B == B && g.T_bucket == T_bucket && g.sync_mtp_all == sync_mtp_all) {
-        hit = &g;
+        hit_idx = i;
         break;
       }
     }
-    if (!hit) {
-      if (batch_graphs_.size() >= 16) {
+    BatchGraphEntry* hit = nullptr;
+    if (hit_idx < 0) {
+      if (batch_graphs_.size() >= 64) {
         auto& old = batch_graphs_.front();
         if (old.exec) cudaGraphExecDestroy(old.exec);
         if (old.graph) cudaGraphDestroy(old.graph);
         batch_graphs_.erase(batch_graphs_.begin());
       }
-      const int T_arg = (T_bucket < 0) ? 128 : ((T_bucket == 0) ? cfg_.dsa_topk : T_bucket);
+      const int T_arg = (T_bucket > 0) ? T_bucket : cfg_.dsa_topk;
       CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
       bf16* emb = static_cast<bf16*>(emb_d_.p);
       ml5_embed_gather(model_.tok_embeddings(), static_cast<const int32_t*>(ids_dev_.p), B, cfg_.dim, emb, stream_);
@@ -1673,6 +1722,12 @@ void Ml5Engine::forward_batch(std::vector<Ml5Seq*>& seqs, const int32_t* ids_hos
       hit = &batch_graphs_.back();
       ++graph_captures_;
     } else {
+      if (hit_idx + 1 < (int)batch_graphs_.size()) {
+        BatchGraphEntry e = batch_graphs_[hit_idx];
+        batch_graphs_.erase(batch_graphs_.begin() + hit_idx);
+        batch_graphs_.push_back(e);
+      }
+      hit = &batch_graphs_.back();
       ++graph_replays_;
     }
     CUDA_CHECK(cudaGraphLaunch(hit->exec, stream_));
@@ -1772,12 +1827,10 @@ void Ml5Engine::forward_verify_multi(const std::vector<Ml5VerifyPart>& parts) {
                          model_.tok_emb_on_gpu() && nb > 0 && np <= max_batch_ && R <= 32 &&
                          cfg_.gdp_conv_kernel == 4;
   if (can_graph) {
-    const int T_bucket = (T_max < 256)
-                             ? -1
-                             : ((T_max <= cfg_.dsa_topk)
-                                    ? 0
-                                    : (int)(((T_max + 2047) / 2048) * 2048));
-    const int T_arg = (T_bucket > 0) ? T_bucket : ((T_bucket == 0) ? cfg_.dsa_topk : 0);
+    const int T_bucket = (T_max <= cfg_.dsa_topk)
+                             ? 0
+                             : (int)(((T_max + 2047) / 2048) * 2048);
+    const int T_arg = (T_bucket > 0) ? T_bucket : cfg_.dsa_topk;
     if (T_bucket > 0) {
       ensure_scratch(idx_scores_d_, (size_t)R * (size_t)T_bucket * sizeof(float));
     }
@@ -1822,15 +1875,17 @@ void Ml5Engine::forward_verify_multi(const std::vector<Ml5VerifyPart>& parts) {
     CUDA_CHECK(cudaMemcpyAsync(batch_h_last_d_.p, batch_h_last_pin_, (size_t)np * sizeof(bf16*), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(batch_h_last_row_d_.p, batch_h_last_row_pin_, (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
 
-    VerifyMultiGraphEntry* hit = nullptr;
-    for (auto& g : verify_multi_graphs_) {
+    int hit_idx = -1;
+    for (int i = 0; i < (int)verify_multi_graphs_.size(); ++i) {
+      const auto& g = verify_multi_graphs_[i];
       if (g.np == np && g.R == R && g.T_bucket == T_bucket) {
-        hit = &g;
+        hit_idx = i;
         break;
       }
     }
-    if (!hit) {
-      if (verify_multi_graphs_.size() >= 48) {
+    VerifyMultiGraphEntry* hit = nullptr;
+    if (hit_idx < 0) {
+      if (verify_multi_graphs_.size() >= 256) {
         auto& old = verify_multi_graphs_.front();
         if (old.exec) cudaGraphExecDestroy(old.exec);
         if (old.graph) cudaGraphDestroy(old.graph);
@@ -1860,6 +1915,12 @@ void Ml5Engine::forward_verify_multi(const std::vector<Ml5VerifyPart>& parts) {
       hit = &verify_multi_graphs_.back();
       ++graph_captures_;
     } else {
+      if (hit_idx + 1 < (int)verify_multi_graphs_.size()) {
+        VerifyMultiGraphEntry e = verify_multi_graphs_[hit_idx];
+        verify_multi_graphs_.erase(verify_multi_graphs_.begin() + hit_idx);
+        verify_multi_graphs_.push_back(e);
+      }
+      hit = &verify_multi_graphs_.back();
       ++graph_replays_;
     }
     CUDA_CHECK(cudaGraphLaunch(hit->exec, stream_));
@@ -2441,7 +2502,6 @@ int Ml5Engine::mtp_draft_stage(Ml5Seq& seq, int32_t last_tok, int k0, int k1,
   const int cnt = k1 - k0;
 
   auto tb_of = [&](int64_t mpos) -> int {
-    if (mpos + 1 < 256) return -1;
     if (mpos + 1 <= cfg_.mtp_dsa_topk) return 0;
     return (int)(((mpos + 1 + 2047) / 2048) * 2048);
   };
@@ -2459,6 +2519,7 @@ int Ml5Engine::mtp_draft_stage(Ml5Seq& seq, int32_t last_tok, int k0, int k1,
     }
   }
 
+  std::vector<Ml5Seq*> single_seq_vec(1, &seq);
   auto emit_single_step = [&](int step, int T_stride, const int64_t* pos_dev_ptr) {
     const int slot_in = step & 1;
     const int slot_out = slot_in ^ 1;
@@ -2466,7 +2527,7 @@ int Ml5Engine::mtp_draft_stage(Ml5Seq& seq, int32_t last_tok, int k0, int k1,
     bf16* h_out = static_cast<bf16*>(mtp_h_ping_d_.p) + (size_t)slot_out * D;
     ml5_embed_gather(model_.tok_embeddings(), static_cast<const int32_t*>(mtp_tok_d_.p), 1, D,
                      static_cast<bf16*>(emb_d_.p), stream_);
-    run_mtp_step(seq, static_cast<const bf16*>(emb_d_.p), h_in, h_out, base_pos + step, pos_dev_ptr, T_stride);
+    run_mtp_step_batch(single_seq_vec, static_cast<const bf16*>(emb_d_.p), h_in, h_out, 1, T_stride, pos_dev_ptr);
     const int lg_v = compute_draft_head(h_out, 1, static_cast<float*>(logits_dev_.p));
     if (sampled) {
       ml5_draft_sample_sparse(static_cast<const float*>(logits_dev_.p), 1, lg_v, Kq, vmap,
@@ -2491,6 +2552,10 @@ int Ml5Engine::mtp_draft_stage(Ml5Seq& seq, int32_t last_tok, int k0, int k1,
   const int tb1 = tb_of(base_pos + k1 - 1);
   if (can_mtp_graph && tb0 == tb1) {
     if (tb0 > 0) ensure_scratch(idx_scores_d_, (size_t)tb0 * sizeof(float));
+    batch_kv_pin_[0] = static_cast<uint8_t*>(seq.mtp_kv.p);
+    batch_idx_pin_[0] = static_cast<uint8_t*>(seq.mtp_idx_k.p);
+    CUDA_CHECK(cudaMemcpyAsync(batch_kv_d_.p, batch_kv_pin_, sizeof(uint8_t*), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(batch_idx_d_.p, batch_idx_pin_, sizeof(uint8_t*), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(static_cast<int64_t*>(mtp_pos_d_.p) + k0, batch_pos_pin_ + k0,
                                (size_t)cnt * sizeof(int64_t), cudaMemcpyHostToDevice, stream_));
     if (sampled) {
@@ -2498,31 +2563,28 @@ int Ml5Engine::mtp_draft_stage(Ml5Seq& seq, int32_t last_tok, int k0, int k1,
                                  mtp_sd_params_pin_ + k0, (size_t)cnt * sizeof(Ml5DraftSdParams),
                                  cudaMemcpyHostToDevice, stream_));
     }
-    const void* kv_tag = seq.mtp_kv.p;
-    MtpGraphEntry* hit = nullptr;
-    for (auto& g : mtp_graphs_) {
-      if (g.seq == &seq && g.kv_tag == kv_tag && g.mtp_kv_cap == seq.mtp_kv_cap &&
-          g.T_bucket == tb0 && g.k0 == k0 && g.k1 == k1 && g.sampled == sampled) {
-        hit = &g;
+    int hit_idx = -1;
+    for (int i = 0; i < (int)mtp_graphs_.size(); ++i) {
+      const auto& g = mtp_graphs_[i];
+      if (g.T_bucket == tb0 && g.k0 == k0 && g.k1 == k1 && g.sampled == sampled) {
+        hit_idx = i;
         break;
       }
     }
-    if (!hit) {
-      if (mtp_graphs_.size() >= 24) {
+    MtpGraphEntry* hit = nullptr;
+    if (hit_idx < 0) {
+      if (mtp_graphs_.size() >= 64) {
         auto& old = mtp_graphs_.front();
         if (old.exec) cudaGraphExecDestroy(old.exec);
         if (old.graph) cudaGraphDestroy(old.graph);
         mtp_graphs_.erase(mtp_graphs_.begin());
       }
-      const int T_stride = (tb0 > 0) ? tb0 : (int)(base_pos + k1);
+      const int T_stride = (tb0 > 0) ? tb0 : cfg_.mtp_dsa_topk;
       CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
       for (int step = k0; step < k1; ++step) {
         emit_single_step(step, T_stride, static_cast<const int64_t*>(mtp_pos_d_.p) + step);
       }
       MtpGraphEntry entry;
-      entry.seq = &seq;
-      entry.kv_tag = kv_tag;
-      entry.mtp_kv_cap = seq.mtp_kv_cap;
       entry.T_bucket = tb0;
       entry.k0 = k0;
       entry.k1 = k1;
@@ -2533,6 +2595,12 @@ int Ml5Engine::mtp_draft_stage(Ml5Seq& seq, int32_t last_tok, int k0, int k1,
       hit = &mtp_graphs_.back();
       ++graph_captures_;
     } else {
+      if (hit_idx + 1 < (int)mtp_graphs_.size()) {
+        MtpGraphEntry e = mtp_graphs_[hit_idx];
+        mtp_graphs_.erase(mtp_graphs_.begin() + hit_idx);
+        mtp_graphs_.push_back(e);
+      }
+      hit = &mtp_graphs_.back();
       ++graph_replays_;
     }
     CUDA_CHECK(cudaGraphLaunch(hit->exec, stream_));
@@ -2688,24 +2756,25 @@ void Ml5Engine::mtp_draft_batch(std::vector<Ml5Seq*>& seqs, const std::vector<in
 
   const bool can_batch_graph = decode_graph_on_ && experts_.mx_direct_on() && model_.tok_emb_on_gpu() && B <= 8;
   auto tb_of = [&](int64_t p) -> int {
-    if (p + 1 < 256) return -1;
     return (p + 1 <= cfg_.mtp_dsa_topk) ? 0 : (int)(((p + 1 + 2047) / 2048) * 2048);
   };
   const int tb0 = tb_of(max_base);
   const int tb1 = tb_of(max_base + K - 1);
 
   if (can_batch_graph && tb0 == tb1) {
-    const int T_stride = (tb0 > 0) ? tb0 : ((tb0 == 0) ? cfg_.mtp_dsa_topk : (int)(max_base + K));
+    const int T_stride = (tb0 > 0) ? tb0 : cfg_.mtp_dsa_topk;
     if (tb0 > 0) ensure_scratch(idx_scores_d_, (size_t)B * (size_t)tb0 * sizeof(float));
-    MtpBatchGraphEntry* hit = nullptr;
-    for (auto& g : mtp_batch_graphs_) {
+    int hit_idx = -1;
+    for (int i = 0; i < (int)mtp_batch_graphs_.size(); ++i) {
+      const auto& g = mtp_batch_graphs_[i];
       if (g.B == B && g.K == K && g.T_bucket == tb0 && g.sampled == any_sd) {
-        hit = &g;
+        hit_idx = i;
         break;
       }
     }
-    if (!hit) {
-      if (mtp_batch_graphs_.size() >= 16) {
+    MtpBatchGraphEntry* hit = nullptr;
+    if (hit_idx < 0) {
+      if (mtp_batch_graphs_.size() >= 64) {
         auto& old = mtp_batch_graphs_.front();
         if (old.exec) cudaGraphExecDestroy(old.exec);
         if (old.graph) cudaGraphDestroy(old.graph);
@@ -2751,6 +2820,12 @@ void Ml5Engine::mtp_draft_batch(std::vector<Ml5Seq*>& seqs, const std::vector<in
       hit = &mtp_batch_graphs_.back();
       ++graph_captures_;
     } else {
+      if (hit_idx + 1 < (int)mtp_batch_graphs_.size()) {
+        MtpBatchGraphEntry e = mtp_batch_graphs_[hit_idx];
+        mtp_batch_graphs_.erase(mtp_batch_graphs_.begin() + hit_idx);
+        mtp_batch_graphs_.push_back(e);
+      }
+      hit = &mtp_batch_graphs_.back();
       ++graph_replays_;
     }
     CUDA_CHECK(cudaGraphLaunch(hit->exec, stream_));
