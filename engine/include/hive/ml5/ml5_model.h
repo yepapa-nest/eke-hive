@@ -153,6 +153,7 @@ struct DsaIndexerW {
   LinearW wq_b;                  // [dsa_n_heads * 128, dim]
   LinearW wk;                    // [128, dim]
   LinearW weights_proj;          // [dsa_n_heads, dim]
+  LinearW wk_wproj;              // [128 + dsa_n_heads, dim] stacked BF16 view (+0 B VRAM)
   bf16* k_norm_w = nullptr;      // [128]
   bf16* k_norm_b = nullptr;      // [128]
 };

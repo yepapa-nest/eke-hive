@@ -56,7 +56,7 @@ struct Nvfp4Owned {
 
 struct VisLayer {
   DevBuf norm1_w, norm1_b, norm2_w, norm2_b;
-  Mxfp8Mat q, k, v, proj, fc2;
+  Mxfp8Mat qkv, proj, fc2;
   Nvfp4Owned fc1;
 };
 
@@ -89,6 +89,73 @@ Mxfp8Mat load_mxfp8(Checkpoint& ckpt, const std::string& pfx, cudaStream_t st) {
   }
   if (const TensorInfo* tb = ckpt_find(ckpt, pfx + ".bias")) m.b = upload_t(tb, (pfx + ".bias").c_str());
   return m;
+}
+
+Mxfp8Mat load_mxfp8_concat(Checkpoint& ckpt, const std::vector<std::string>& pfxs, cudaStream_t st) {
+  Mxfp8Mat m;
+  size_t q_bytes = 0, s_bytes = 0, b_bytes = 0;
+  std::vector<const TensorInfo*> tws, tss, tbs;
+  bool any_bias = false;
+  for (size_t i = 0; i < pfxs.size(); ++i) {
+    const TensorInfo* tw = ckpt_find(ckpt, pfxs[i] + ".weight");
+    const TensorInfo* ts = ckpt_find(ckpt, pfxs[i] + ".weight_scale_inv");
+    const TensorInfo* tb = ckpt_find(ckpt, pfxs[i] + ".bias");
+    HIVE_CHECK(tw && ts, "glimmer-vision: missing MXFP8 " + pfxs[i]);
+    if (i == 0) m.K = (int)tw->shape[1];
+    else HIVE_CHECK((int)tw->shape[1] == m.K, "glimmer-vision: MXFP8 concat K mismatch");
+    m.N += (int)tw->shape[0];
+    q_bytes += tw->nbytes;
+    s_bytes += ts->nbytes;
+    b_bytes += (size_t)tw->shape[0] * sizeof(bf16);
+    if (tb) any_bias = true;
+    tws.push_back(tw);
+    tss.push_back(ts);
+    tbs.push_back(tb);
+  }
+  m.q.alloc(q_bytes);
+  m.sc.alloc(s_bytes);
+  if (any_bias) {
+    m.b.alloc(b_bytes);
+    CUDA_CHECK(cudaMemset(m.b.p, 0, b_bytes));
+  }
+  size_t qo = 0, so = 0, bo = 0;
+  for (size_t i = 0; i < pfxs.size(); ++i) {
+    CUDA_CHECK(cudaMemcpy(m.q.as<uint8_t>() + qo, tws[i]->data, tws[i]->nbytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(m.sc.as<uint8_t>() + so, tss[i]->data, tss[i]->nbytes, cudaMemcpyHostToDevice));
+    if (any_bias && tbs[i]) {
+      CUDA_CHECK(cudaMemcpy(m.b.as<uint8_t>() + bo, tbs[i]->data, tbs[i]->nbytes, cudaMemcpyHostToDevice));
+    }
+    qo += tws[i]->nbytes;
+    so += tss[i]->nbytes;
+    bo += (size_t)tws[i]->shape[0] * sizeof(bf16);
+  }
+  if ((m.K % 128) == 0 && (m.N % 16) == 0) {
+    m.sc_swz.alloc(k::mxfp8_swz_bytes(m.N, m.K));
+    k::swizzle_mxfp8_scales(m.sc.as<uint8_t>(), m.N, m.K, m.sc_swz.as<uint8_t>(), st);
+  }
+  return m;
+}
+
+__device__ __forceinline__ uint8_t vt_f32_ceil_pow2_e8m0(float v) {
+  if (!(v > 0.0f)) return 0u;
+  const uint32_t bits = __float_as_uint(v);
+  int exp = (int)((bits >> 23) & 0xFFu);
+  if ((bits & 0x7FFFFFu) != 0u) ++exp;
+  if (exp < 0) exp = 0;
+  if (exp > 254) exp = 254;
+  return static_cast<uint8_t>(exp);
+}
+
+__device__ __forceinline__ uint16_t vt_cvt_f32x2_e4m3x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint16_t out;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
+  return out;
+#else
+  const __nv_fp8_storage_t lo = __nv_cvt_float_to_fp8(a, __NV_SATFINITE, __NV_E4M3);
+  const __nv_fp8_storage_t hi = __nv_cvt_float_to_fp8(b, __NV_SATFINITE, __NV_E4M3);
+  return (uint16_t)lo | ((uint16_t)hi << 8);
+#endif
 }
 
 Nvfp4Owned load_nvfp4(Checkpoint& ckpt, const std::string& pfx) {
@@ -197,6 +264,98 @@ __global__ void layernorm_k(const bf16* __restrict__ x, const bf16* __restrict__
       yp[j] = __floats2bfloat162_rn((fx.x - mean) * rs * fw.x + fb.x, (fx.y - mean) * rs * fw.y + fb.y);
     }
     *reinterpret_cast<uint4*>(yr + i) = *reinterpret_cast<const uint4*>(yp);
+  }
+}
+
+// Fused LayerNorm + SM120 cuBLASLt MXFP8 (VEC32_UE8M0 swizzled) activation quantization (skips hn HBM write+read!).
+__global__ void __launch_bounds__(256)
+layernorm_quant_mxfp8_swz_k(const bf16* __restrict__ x, const bf16* __restrict__ w, const bf16* __restrict__ b,
+                            int P, int P_pad, int K, float eps,
+                            uint8_t* __restrict__ yq, uint8_t* __restrict__ ys_swz) {
+  __shared__ float red[8];
+  const int row = (int)blockIdx.x;
+  const int nb = K >> 5;
+  const int n_ktiles = (nb + 3) >> 2;
+  const int sub = threadIdx.x & 3;
+  const int grp = threadIdx.x >> 2;  // 0..63
+
+  const size_t tr = (size_t)(row >> 7);
+  const size_t rin = (size_t)(row & 127);
+  const size_t rsub = rin & 31u;
+  const size_t rgrp = rin >> 5;
+
+  if (row >= P) {
+    for (int kb = grp; kb < nb; kb += 64) {
+      if (row < P_pad) {
+        *reinterpret_cast<uint2*>(yq + (size_t)row * K + (size_t)kb * 32 + sub * 8) = make_uint2(0u, 0u);
+      }
+      if (sub == 0) {
+        const size_t soff = (((tr * (size_t)n_ktiles + (size_t)(kb >> 2)) * 32u + rsub) * 4u + rgrp) * 4u + (size_t)(kb & 3);
+        ys_swz[soff] = 127u;
+      }
+    }
+    return;
+  }
+
+  const bf16* xr = x + (size_t)row * K;
+  float sum = 0.f;
+  for (int i = threadIdx.x * 8; i < K; i += blockDim.x * 8) {
+    const uint4 xv = *reinterpret_cast<const uint4*>(xr + i);
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(xp[j]);
+      sum += f.x + f.y;
+    }
+  }
+  const float mean = cu::block_allreduce<8>(sum, red, 0.f) / (float)K;
+  float var = 0.f;
+  for (int i = threadIdx.x * 8; i < K; i += blockDim.x * 8) {
+    const uint4 xv = *reinterpret_cast<const uint4*>(xr + i);
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(xp[j]);
+      const float d0 = f.x - mean, d1 = f.y - mean;
+      var += d0 * d0 + d1 * d1;
+    }
+  }
+  const float rs = rsqrtf(cu::block_allreduce<8>(var, red, 0.f) / (float)K + eps);
+
+  for (int kb = grp; kb < nb; kb += 64) {
+    const int off = kb * 32 + sub * 8;
+    const uint4 xv = *reinterpret_cast<const uint4*>(xr + off);
+    const uint4 wv = *reinterpret_cast<const uint4*>(w + off);
+    const uint4 bv = *reinterpret_cast<const uint4*>(b + off);
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    float2 f[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 fx = __bfloat1622float2(xp[j]);
+      const float2 fw = __bfloat1622float2(wp[j]);
+      const float2 fb = __bfloat1622float2(bp[j]);
+      f[j] = __bfloat1622float2(__floats2bfloat162_rn((fx.x - mean) * rs * fw.x + fb.x,
+                                                      (fx.y - mean) * rs * fw.y + fb.y));
+    }
+    float amax = fmaxf(fmaxf(fabsf(f[0].x), fabsf(f[0].y)), fmaxf(fabsf(f[1].x), fabsf(f[1].y)));
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f[2].x), fabsf(f[2].y)), fmaxf(fabsf(f[3].x), fabsf(f[3].y))));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+    const uint8_t e8 = vt_f32_ceil_pow2_e8m0(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+    const float inv = (e8 == 0u) ? 0.0f : __int_as_float((254 - (int)e8) << 23);
+    uint2 out_q;
+    out_q.x = (uint32_t)vt_cvt_f32x2_e4m3x2(f[0].x * inv, f[0].y * inv) |
+              ((uint32_t)vt_cvt_f32x2_e4m3x2(f[1].x * inv, f[1].y * inv) << 16);
+    out_q.y = (uint32_t)vt_cvt_f32x2_e4m3x2(f[2].x * inv, f[2].y * inv) |
+              ((uint32_t)vt_cvt_f32x2_e4m3x2(f[3].x * inv, f[3].y * inv) << 16);
+    *reinterpret_cast<uint2*>(yq + (size_t)row * K + off) = out_q;
+    if (sub == 0) {
+      const size_t soff = (((tr * (size_t)n_ktiles + (size_t)(kb >> 2)) * 32u + rsub) * 4u + rgrp) * 4u + (size_t)(kb & 3);
+      ys_swz[soff] = e8;
+    }
   }
 }
 
@@ -310,30 +469,123 @@ __global__ void add_bias_gelu_vec8_k(bf16* __restrict__ y, const bf16* __restric
   *reinterpret_cast<uint4*>(y + idx * 8) = *reinterpret_cast<const uint4*>(op);
 }
 
-// 2D NeoX half-rotate RoPE on Q/K [N, heads=16, hd=96] using precomputed inv_freq (STACK:0):
-__global__ void vision_rope2d_k(bf16* __restrict__ q, bf16* __restrict__ k,
-                                const int32_t* __restrict__ pos_wh, int N, int heads, int hd,
-                                const float* __restrict__ inv_freq) {
+// Fused Bias + Exact GELU + MXFP8 (VEC32_UE8M0 swizzled) activation quantization (eliminates 2.4 GB HBM traffic on 896x896!).
+__global__ void __launch_bounds__(256)
+add_bias_gelu_quant_mxfp8_swz_k(const bf16* __restrict__ y, const bf16* __restrict__ b,
+                                int P, int P_pad, int C,
+                                uint8_t* __restrict__ yq, uint8_t* __restrict__ ys_swz) {
+  const int nb = C >> 5;
+  const int n_ktiles = (nb + 3) >> 2;
+  const int rows_s = ((P_pad + 127) >> 7) << 7;
+  const int64_t gtid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t blk_id = gtid >> 2;
+  const int sub = (int)(gtid & 3);
+  const int64_t total_blks = (int64_t)rows_s * nb;
+  if (blk_id >= total_blks) return;
+  const int row = (int)(blk_id / nb);
+  const int kb = (int)(blk_id - (int64_t)row * nb);
+
+  const size_t tr = (size_t)(row >> 7);
+  const size_t rin = (size_t)(row & 127);
+  const size_t rsub = rin & 31u;
+  const size_t rgrp = rin >> 5;
+  const size_t tk = (size_t)(kb >> 2);
+  const size_t kin = (size_t)(kb & 3);
+  const size_t soff = (((tr * (size_t)n_ktiles + tk) * 32u + rsub) * 4u + rgrp) * 4u + kin;
+  const int col = kb * 32 + sub * 8;
+
+  if (row >= P) {
+    if (row < P_pad) {
+      *reinterpret_cast<uint2*>(yq + (size_t)row * C + col) = make_uint2(0u, 0u);
+    }
+    if (sub == 0) ys_swz[soff] = 127u;
+    return;
+  }
+
+  const uint4 yv = __ldg(reinterpret_cast<const uint4*>(y + (size_t)row * C + col));
+  const __nv_bfloat162* yp = reinterpret_cast<const __nv_bfloat162*>(&yv);
+  float2 f[4];
+  if (b) {
+    const uint4 bv = __ldg(reinterpret_cast<const uint4*>(b + col));
+    const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 fy = __bfloat1622float2(yp[j]);
+      const float2 fb = __bfloat1622float2(bp[j]);
+      const float v0 = bf2f(f2bf(fy.x + fb.x));
+      const float v1 = bf2f(f2bf(fy.y + fb.y));
+      f[j] = __bfloat1622float2(__floats2bfloat162_rn(
+          0.5f * v0 * (1.f + erff(v0 * 0.70710678118654752440f)),
+          0.5f * v1 * (1.f + erff(v1 * 0.70710678118654752440f))));
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 fy = __bfloat1622float2(yp[j]);
+      f[j] = __bfloat1622float2(__floats2bfloat162_rn(
+          0.5f * fy.x * (1.f + erff(fy.x * 0.70710678118654752440f)),
+          0.5f * fy.y * (1.f + erff(fy.y * 0.70710678118654752440f))));
+    }
+  }
+
+  float amax = fmaxf(fmaxf(fabsf(f[0].x), fabsf(f[0].y)), fmaxf(fabsf(f[1].x), fabsf(f[1].y)));
+  amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f[2].x), fabsf(f[2].y)), fmaxf(fabsf(f[3].x), fabsf(f[3].y))));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+  const uint8_t e8 = vt_f32_ceil_pow2_e8m0(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+  const float inv = (e8 == 0u) ? 0.0f : __int_as_float((254 - (int)e8) << 23);
+  uint2 out_q;
+  out_q.x = (uint32_t)vt_cvt_f32x2_e4m3x2(f[0].x * inv, f[0].y * inv) |
+            ((uint32_t)vt_cvt_f32x2_e4m3x2(f[1].x * inv, f[1].y * inv) << 16);
+  out_q.y = (uint32_t)vt_cvt_f32x2_e4m3x2(f[2].x * inv, f[2].y * inv) |
+            ((uint32_t)vt_cvt_f32x2_e4m3x2(f[3].x * inv, f[3].y * inv) << 16);
+  *reinterpret_cast<uint2*>(yq + (size_t)row * C + col) = out_q;
+  if (sub == 0) ys_swz[soff] = e8;
+}
+
+// Fused QKV bias add + 2D NeoX half-rotate RoPE + split from merged [P, 3 * Hv] into contiguous q, k, v [P, Hv].
+__global__ void __launch_bounds__(64)
+vision_qkv_bias_rope2d_split_k(const bf16* __restrict__ qkv, const bf16* __restrict__ qkv_bias,
+                               bf16* __restrict__ q_out, bf16* __restrict__ k_out, bf16* __restrict__ v_out,
+                               const int32_t* __restrict__ pos_wh, int N, int heads, int hd,
+                               const float* __restrict__ inv_freq) {
   const int p = blockIdx.x;
   const int h = blockIdx.y;
-  const int d = threadIdx.x;  // 0..47 (hd/2)
+  const int d = threadIdx.x;  // 0..47 (hd/2 = 48)
   const int half = hd >> 1;
   if (p >= N || h >= heads || d >= half) return;
+
+  const int Hv = heads * hd;
+  const bf16* row_in = qkv + (size_t)p * (3 * Hv);
+  const size_t h_off = (size_t)h * hd;
+
   const int quarter = half >> 1;  // 24
   const float coord = (d < quarter) ? (float)pos_wh[2 * p] : (float)pos_wh[2 * p + 1];
   const int fi = (d < quarter) ? d : (d - quarter);
-  const float ang = coord * inv_freq[fi];
   float sn, cs;
-  __sincosf(ang, &sn, &cs);
+  __sincosf(coord * inv_freq[fi], &sn, &cs);
 
-  const size_t base = ((size_t)p * heads + h) * hd;
-  const float q0 = bf2f(q[base + d]), q1 = bf2f(q[base + d + half]);
-  q[base + d] = f2bf(q0 * cs - q1 * sn);
-  q[base + d + half] = f2bf(q1 * cs + q0 * sn);
+  const float qb0 = qkv_bias ? bf2f(qkv_bias[h_off + d]) : 0.f;
+  const float qb1 = qkv_bias ? bf2f(qkv_bias[h_off + d + half]) : 0.f;
+  const float kb0 = qkv_bias ? bf2f(qkv_bias[Hv + h_off + d]) : 0.f;
+  const float kb1 = qkv_bias ? bf2f(qkv_bias[Hv + h_off + d + half]) : 0.f;
+  const float vb0 = qkv_bias ? bf2f(qkv_bias[2 * Hv + h_off + d]) : 0.f;
+  const float vb1 = qkv_bias ? bf2f(qkv_bias[2 * Hv + h_off + d + half]) : 0.f;
 
-  const float k0 = bf2f(k[base + d]), k1 = bf2f(k[base + d + half]);
-  k[base + d] = f2bf(k0 * cs - k1 * sn);
-  k[base + d + half] = f2bf(k1 * cs + k0 * sn);
+  // Match exact BF16 bias-add rounding before RoPE
+  const float q0 = bf2f(f2bf(bf2f(row_in[h_off + d]) + qb0));
+  const float q1 = bf2f(f2bf(bf2f(row_in[h_off + d + half]) + qb1));
+  const float k0 = bf2f(f2bf(bf2f(row_in[Hv + h_off + d]) + kb0));
+  const float k1 = bf2f(f2bf(bf2f(row_in[Hv + h_off + d + half]) + kb1));
+
+  const size_t out_base = (size_t)p * Hv + h_off;
+  q_out[out_base + d] = f2bf(q0 * cs - q1 * sn);
+  q_out[out_base + d + half] = f2bf(q1 * cs + q0 * sn);
+  k_out[out_base + d] = f2bf(k0 * cs - k1 * sn);
+  k_out[out_base + d + half] = f2bf(k1 * cs + k0 * sn);
+  v_out[out_base + d] = f2bf(bf2f(row_in[2 * Hv + h_off + d]) + vb0);
+  v_out[out_base + d + half] = f2bf(bf2f(row_in[2 * Hv + h_off + d + half]) + vb1);
 }
 
 // 2x2 pixel shuffle matching MuseGlimmerVisionModel.pixel_shuffle:
@@ -401,7 +653,7 @@ __device__ __forceinline__ uint32_t vt_pack_bf16x2(float a, float b) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-__global__ void __launch_bounds__(128, 2)
+__global__ void __launch_bounds__(128, 3)
 vision_flash_attn_96_k(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v,
                        const VisTile* __restrict__ tiles, int n_tiles, int heads, float scale_log2e,
                        bf16* __restrict__ out) {
@@ -672,15 +924,12 @@ struct GlimmerVision::Impl {
       ly.norm1_b = upload_t(ckpt_find(ckpt, p + ".norm1.bias"), "norm1.b");
       ly.norm2_w = upload_t(ckpt_find(ckpt, p + ".norm2.weight"), "norm2.w");
       ly.norm2_b = upload_t(ckpt_find(ckpt, p + ".norm2.bias"), "norm2.b");
-      ly.q = load_mxfp8(ckpt, p + ".attn.q_proj", st);
-      ly.k = load_mxfp8(ckpt, p + ".attn.k_proj", st);
-      ly.v = load_mxfp8(ckpt, p + ".attn.v_proj", st);
+      ly.qkv = load_mxfp8_concat(ckpt, {p + ".attn.q_proj", p + ".attn.k_proj", p + ".attn.v_proj"}, st);
       ly.proj = load_mxfp8(ckpt, p + ".attn.proj", st);
       ly.fc1 = load_nvfp4(ckpt, p + ".mlp.fc1");
       ly.fc2 = load_mxfp8(ckpt, p + ".mlp.fc2", st);
       w_bytes += ly.norm1_w.n + ly.norm1_b.n + ly.norm2_w.n + ly.norm2_b.n +
-                 ly.q.q.n + ly.q.sc.n + ly.q.sc_swz.n + ly.k.q.n + ly.k.sc.n + ly.k.sc_swz.n +
-                 ly.v.q.n + ly.v.sc.n + ly.v.sc_swz.n + ly.proj.q.n + ly.proj.sc.n + ly.proj.sc_swz.n +
+                 ly.qkv.q.n + ly.qkv.sc.n + ly.qkv.sc_swz.n + ly.proj.q.n + ly.proj.sc.n + ly.proj.sc_swz.n +
                  ly.fc1.packed.n + ly.fc1.scales.n + ly.fc2.q.n + ly.fc2.sc.n + ly.fc2.sc_swz.n;
     }
     w_deq.alloc((size_t)c.v_inter * c.v_hidden * sizeof(bf16));
@@ -757,7 +1006,7 @@ struct GlimmerVision::Impl {
     }
   }
 
-  void linear_nvfp4(const Nvfp4Owned& W, const bf16* x, int P, bf16* y, bool add_b = true) {
+  void linear_nvfp4(const Nvfp4Owned& W, const bf16* x, int P, bf16* y, bool add_b = true, bool x_already_quant = false) {
     const int P_pad = (P + 15) & ~15;
     bool ok = false;
     if (use_mxfp8_tc && (W.K % 128) == 0 && (W.N % 16) == 0) {
@@ -767,7 +1016,9 @@ struct GlimmerVision::Impl {
         uint8_t* wq = w_deq.as<uint8_t>();
         uint8_t* ws = wq + wq_bytes;
         k::nvfp4_to_mxfp8_swz(W.view(), wq, ws, st);
-        k::act_quant_mxfp8_swz(x, P, P_pad, W.K, act_q_buf.as<uint8_t>(), act_s_buf.as<uint8_t>(), st);
+        if (!x_already_quant) {
+          k::act_quant_mxfp8_swz(x, P, P_pad, W.K, act_q_buf.as<uint8_t>(), act_s_buf.as<uint8_t>(), st);
+        }
         ok = blas.gemm_mxfp8(act_q_buf.as<uint8_t>(), act_s_buf.as<uint8_t>(), wq, ws, y, nullptr, P_pad, W.N, W.K);
       }
     }
@@ -837,21 +1088,31 @@ void GlimmerVision::encode(const bf16* patches_dev, int gh, int gw, bf16* dst) {
   layernorm_k<<<P, 256, 0, I.st>>>(I.h_a.as<bf16>(), I.ln_pre_w.as<bf16>(), I.ln_pre_b.as<bf16>(), Hv, I.c.v_eps, I.h_b.as<bf16>());
   permute_rows_k<<<P, 256, 0, I.st>>>(I.h_b.as<bf16>(), I.win_idx_d.as<int32_t>(), I.h_a.as<bf16>(), P, Hv);
 
-  // 2. 50 ViT layers (window / full attention, native SM120 cuBLASLt MXFP8 + fused bias/gelu/residual)
+  // 2. 50 ViT layers (window / full attention, merged QKV MXFP8 + fused LN/GELU MXFP8 quant + 3-CTA/SM FlashAttn)
   const float scale_log2e = (1.f / sqrtf((float)I.c.v_head_dim)) * 1.4426950408889634f;
   const size_t tot_h8 = (size_t)P * (Hv >> 3);
   const size_t tot_i8 = (size_t)P * (Iv >> 3);
+  const int P_pad = (P + 15) & ~15;
+  const int rows_s = ((P_pad + 127) >> 7) << 7;
+  const int64_t gelu_q_threads = (int64_t)rows_s * (Iv >> 5) * 4;
 
   for (int l = 0; l < I.c.v_layers; ++l) {
     const VisLayer& ly = I.L[l];
-    layernorm_k<<<P, 256, 0, I.st>>>(I.h_a.as<bf16>(), ly.norm1_w.as<bf16>(), ly.norm1_b.as<bf16>(), Hv, I.c.v_eps, I.hn.as<bf16>());
-    // Quantize I.hn ONCE and reuse across Q, K, V projections!
-    I.linear_mxfp8(ly.q, I.hn.as<bf16>(), P, I.q_buf.as<bf16>(), true, false);
-    I.linear_mxfp8(ly.k, I.hn.as<bf16>(), P, I.k_buf.as<bf16>(), true, true);
-    I.linear_mxfp8(ly.v, I.hn.as<bf16>(), P, I.v_buf.as<bf16>(), true, true);
+    const bool mxfp8_qkv = I.use_mxfp8_tc && ly.qkv.sc_swz.p && (Hv % 128) == 0;
+    if (mxfp8_qkv) {
+      layernorm_quant_mxfp8_swz_k<<<rows_s, 256, 0, I.st>>>(
+          I.h_a.as<bf16>(), ly.norm1_w.as<bf16>(), ly.norm1_b.as<bf16>(),
+          P, P_pad, Hv, I.c.v_eps, I.act_q_buf.as<uint8_t>(), I.act_s_buf.as<uint8_t>());
+      I.linear_mxfp8(ly.qkv, nullptr, P, I.mlp_buf.as<bf16>(), false, true);
+    } else {
+      layernorm_k<<<P, 256, 0, I.st>>>(I.h_a.as<bf16>(), ly.norm1_w.as<bf16>(), ly.norm1_b.as<bf16>(), Hv, I.c.v_eps, I.hn.as<bf16>());
+      I.linear_mxfp8(ly.qkv, I.hn.as<bf16>(), P, I.mlp_buf.as<bf16>(), false, false);
+    }
 
-    vision_rope2d_k<<<dim3(P, I.c.v_heads), I.c.v_head_dim / 2, 0, I.st>>>(
-        I.q_buf.as<bf16>(), I.k_buf.as<bf16>(), I.pos_wh_d.as<int32_t>(), P, I.c.v_heads, I.c.v_head_dim, I.inv_freq_d.as<float>());
+    vision_qkv_bias_rope2d_split_k<<<dim3(P, I.c.v_heads), 64, 0, I.st>>>(
+        I.mlp_buf.as<bf16>(), ly.qkv.b.as<bf16>(),
+        I.q_buf.as<bf16>(), I.k_buf.as<bf16>(), I.v_buf.as<bf16>(),
+        I.pos_wh_d.as<int32_t>(), P, I.c.v_heads, I.c.v_head_dim, I.inv_freq_d.as<float>());
 
     const bool is_win = I.c.v_window_attn[l];
     const VisTile* td = is_win ? I.win_tiles_d.as<VisTile>() : I.full_tiles_d.as<VisTile>();
@@ -863,11 +1124,30 @@ void GlimmerVision::encode(const bf16* patches_dev, int gh, int gw, bf16* dst) {
     add_bias_residual_vec8_k<<<(unsigned)((tot_h8 + 255) / 256), 256, 0, I.st>>>(
         I.h_a.as<bf16>(), I.hn.as<bf16>(), ly.proj.b.as<bf16>(), P, Hv);
 
-    layernorm_k<<<P, 256, 0, I.st>>>(I.h_a.as<bf16>(), ly.norm2_w.as<bf16>(), ly.norm2_b.as<bf16>(), Hv, I.c.v_eps, I.hn.as<bf16>());
-    I.linear_nvfp4(ly.fc1, I.hn.as<bf16>(), P, I.mlp_buf.as<bf16>(), false);
-    add_bias_gelu_vec8_k<<<(unsigned)((tot_i8 + 255) / 256), 256, 0, I.st>>>(
-        I.mlp_buf.as<bf16>(), ly.fc1.b.as<bf16>(), P, Iv);
-    I.linear_mxfp8(ly.fc2, I.mlp_buf.as<bf16>(), P, I.hn.as<bf16>(), false, false);
+    const size_t fc1_wq_b = ((size_t)ly.fc1.N * ly.fc1.K + 255u) & ~size_t(255u);
+    const bool mxfp8_fc1 = I.use_mxfp8_tc && (ly.fc1.K % 128) == 0 && (ly.fc1.N % 16) == 0 &&
+                           (I.w_deq.n >= fc1_wq_b + k::mxfp8_swz_bytes(ly.fc1.N, ly.fc1.K));
+    if (mxfp8_fc1) {
+      layernorm_quant_mxfp8_swz_k<<<rows_s, 256, 0, I.st>>>(
+          I.h_a.as<bf16>(), ly.norm2_w.as<bf16>(), ly.norm2_b.as<bf16>(),
+          P, P_pad, Hv, I.c.v_eps, I.act_q_buf.as<uint8_t>(), I.act_s_buf.as<uint8_t>());
+      I.linear_nvfp4(ly.fc1, nullptr, P, I.mlp_buf.as<bf16>(), false, true);
+    } else {
+      layernorm_k<<<P, 256, 0, I.st>>>(I.h_a.as<bf16>(), ly.norm2_w.as<bf16>(), ly.norm2_b.as<bf16>(), Hv, I.c.v_eps, I.hn.as<bf16>());
+      I.linear_nvfp4(ly.fc1, I.hn.as<bf16>(), P, I.mlp_buf.as<bf16>(), false, false);
+    }
+
+    const bool mxfp8_fc2 = I.use_mxfp8_tc && ly.fc2.sc_swz.p && (Iv % 128) == 0 && (ly.fc2.N % 16) == 0;
+    if (mxfp8_fc2) {
+      add_bias_gelu_quant_mxfp8_swz_k<<<(int)((gelu_q_threads + 255) / 256), 256, 0, I.st>>>(
+          I.mlp_buf.as<bf16>(), ly.fc1.b.as<bf16>(), P, P_pad, Iv,
+          I.act_q_buf.as<uint8_t>(), I.act_s_buf.as<uint8_t>());
+      I.linear_mxfp8(ly.fc2, nullptr, P, I.hn.as<bf16>(), false, true);
+    } else {
+      add_bias_gelu_vec8_k<<<(unsigned)((tot_i8 + 255) / 256), 256, 0, I.st>>>(
+          I.mlp_buf.as<bf16>(), ly.fc1.b.as<bf16>(), P, Iv);
+      I.linear_mxfp8(ly.fc2, I.mlp_buf.as<bf16>(), P, I.hn.as<bf16>(), false, false);
+    }
     add_bias_residual_vec8_k<<<(unsigned)((tot_h8 + 255) / 256), 256, 0, I.st>>>(
         I.h_a.as<bf16>(), I.hn.as<bf16>(), ly.fc2.b.as<bf16>(), P, Hv);
   }

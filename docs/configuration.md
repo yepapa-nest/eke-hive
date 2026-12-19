@@ -388,6 +388,7 @@ scripts/hive-run.sh '"./$HIVE_BUILD/test_decode_attn3" 12 1 4096,32768,131072 fp
 | --- | --- | --- | --- | --- |
 | `HIVE_CKPT_ASYNC` | off | `1` | Prompt checkpoints copied to pinned memory asynchronously with completion fences | adopted, no separate A/B |
 | `HIVE_CKPT_PINNED_POOL_MB` | 0 | `4096` | Pool of reusable pinned buffers for async checkpoints (only with `HIVE_CKPT_ASYNC`) | adopted, no separate A/B |
+| `HIVE_GLIMMER_CKPT_BOUNCE_MB` | 512 (≥ 64 GiB RAM) / 64 | — | Pinned device-to-host bounce buffer (16–2048 MiB) for Glimmer async prompt checkpoints and coalesced 16-page KV slab transfers | adopted (2026-12-20): keeps 16K–48K prefix snapshots off the engine thread |
 | `HIVE_CKPT_DELTA` | off | `1` | Share the completed compressed-KV/index prefix between checkpoints of the same generation; copy only the suffix (GLM: the DSA latent / indexer and exact MTP rows — glm.md) | adopted; GLM measured together: [performance.md](performance.md#steps-in-order-1) GLM step 23 |
 | `HIVE_CKPT_VERIFY` | off | (monitoring) | GLM: every N-th snapshot with a shared prefix compares that prefix with the device rows and prints `[glm-ckpt] verify … ok` or a mismatch (the monitor reports it as an error) | check, not a behaviour change |
 | `HIVE_CKPT_HISTORY` | 1 | `4` | Prompt checkpoints kept per session (≥ 1) | adopted, no separate A/B |

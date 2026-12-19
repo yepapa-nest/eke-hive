@@ -73,6 +73,111 @@ __global__ void gdp_conv1d_silu_k4_k(bf16* __restrict__ mixed_qkv,
 // Step 2 processes all (channel, tile) pairs in parallel — bit-exact against the sequential kernel!
 constexpr int kConvTileM = 64;
 
+// Vectorized uint4 (8x BF16 = 16B) 2D-parallel depthwise conv1d (K=4) + SiLU for C % 8 == 0 and qkv_stride % 8 == 0.
+__global__ void gdp_conv1d_save_halo_vec8_k(const bf16* __restrict__ mixed_qkv,
+                                            bf16* __restrict__ conv_state,
+                                            bf16* __restrict__ halo,
+                                            int M, int C, int qkv_stride, int n_tiles) {
+  const int c8 = blockIdx.x * blockDim.x + threadIdx.x;
+  const int tile = blockIdx.y;
+  const int C8 = C >> 3;
+  if (c8 >= C8 || tile >= n_tiles) return;
+  const int qs8 = qkv_stride >> 3;
+  uint4* h_base = reinterpret_cast<uint4*>(halo) + (int64_t)tile * 3 * C8;
+  if (tile == 0) {
+    const int c = c8 << 3;
+    __align__(16) bf16 t0[8], t1[8], t2[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const bf16* st_row = conv_state + (int64_t)(c + j) * 3;
+      t0[j] = st_row[0]; t1[j] = st_row[1]; t2[j] = st_row[2];
+    }
+    h_base[0 * C8 + c8] = *reinterpret_cast<const uint4*>(t0);
+    h_base[1 * C8 + c8] = *reinterpret_cast<const uint4*>(t1);
+    h_base[2 * C8 + c8] = *reinterpret_cast<const uint4*>(t2);
+  } else {
+    const int m0 = tile * kConvTileM;
+    const uint4* src = reinterpret_cast<const uint4*>(mixed_qkv);
+    h_base[0 * C8 + c8] = __ldg(src + (int64_t)(m0 - 3) * qs8 + c8);
+    h_base[1 * C8 + c8] = __ldg(src + (int64_t)(m0 - 2) * qs8 + c8);
+    h_base[2 * C8 + c8] = __ldg(src + (int64_t)(m0 - 1) * qs8 + c8);
+  }
+  if (tile == n_tiles - 1) {
+    const uint4* src = reinterpret_cast<const uint4*>(mixed_qkv);
+    const uint4 u0 = __ldg(src + (int64_t)(M - 3) * qs8 + c8);
+    const uint4 u1 = __ldg(src + (int64_t)(M - 2) * qs8 + c8);
+    const uint4 u2 = __ldg(src + (int64_t)(M - 1) * qs8 + c8);
+    const bf16* p0 = reinterpret_cast<const bf16*>(&u0);
+    const bf16* p1 = reinterpret_cast<const bf16*>(&u1);
+    const bf16* p2 = reinterpret_cast<const bf16*>(&u2);
+    const int c = c8 << 3;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      bf16* st_row = conv_state + (int64_t)(c + j) * 3;
+      st_row[0] = p0[j]; st_row[1] = p1[j]; st_row[2] = p2[j];
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+gdp_conv1d_silu_2d_k4_vec8_k(bf16* __restrict__ mixed_qkv,
+                             const bf16* __restrict__ conv_w,
+                             const bf16* __restrict__ halo,
+                             int M, int C, int qkv_stride) {
+  const int c8 = blockIdx.x * blockDim.x + threadIdx.x;
+  const int tile = blockIdx.y;
+  const int C8 = C >> 3;
+  if (c8 >= C8) return;
+  const int qs8 = qkv_stride >> 3;
+  const int m0 = tile * kConvTileM;
+  const int m1 = min(M, m0 + kConvTileM);
+  const int c = c8 << 3;
+
+  float w0[8], w1[8], w2[8], w3[8];
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const uint2 wv = __ldg(reinterpret_cast<const uint2*>(conv_w + (int64_t)(c + j) * 4));
+    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+    w0[j] = fa.x; w1[j] = fa.y; w2[j] = fb.x; w3[j] = fb.y;
+  }
+
+  auto unpack8 = [](uint4 v, float (&o)[8]) {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+    o[0] = f0.x; o[1] = f0.y; o[2] = f1.x; o[3] = f1.y;
+    o[4] = f2.x; o[5] = f2.y; o[6] = f3.x; o[7] = f3.y;
+  };
+  const uint4* h_base = reinterpret_cast<const uint4*>(halo) + (int64_t)tile * 3 * C8;
+  float b0[8], b1[8], b2[8];
+  unpack8(__ldg(h_base + 0 * C8 + c8), b0);
+  unpack8(__ldg(h_base + 1 * C8 + c8), b1);
+  unpack8(__ldg(h_base + 2 * C8 + c8), b2);
+
+  uint4* qkv8 = reinterpret_cast<uint4*>(mixed_qkv);
+  for (int m = m0; m < m1; ++m) {
+    const int64_t off = (int64_t)m * qs8 + c8;
+    float cur[8], res[8];
+    unpack8(qkv8[off], cur);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float acc = fmaf(cur[j], w3[j], fmaf(b2[j], w2[j], fmaf(b1[j], w1[j], b0[j] * w0[j])));
+      res[j] = siluf_dev(acc);
+      b0[j] = b1[j]; b1[j] = b2[j]; b2[j] = cur[j];
+    }
+    const __nv_bfloat162 r0 = __floats2bfloat162_rn(res[0], res[1]);
+    const __nv_bfloat162 r1 = __floats2bfloat162_rn(res[2], res[3]);
+    const __nv_bfloat162 r2 = __floats2bfloat162_rn(res[4], res[5]);
+    const __nv_bfloat162 r3 = __floats2bfloat162_rn(res[6], res[7]);
+    qkv8[off] = make_uint4(*reinterpret_cast<const uint32_t*>(&r0),
+                           *reinterpret_cast<const uint32_t*>(&r1),
+                           *reinterpret_cast<const uint32_t*>(&r2),
+                           *reinterpret_cast<const uint32_t*>(&r3));
+  }
+}
+
 // Vectorized 2D-parallel depthwise conv1d (K=4) + SiLU for C % 4 == 0 and qkv_stride % 4 == 0:
 //   Stores halo as [tile, 3, C] so every global read/write is 100% coalesced uint2 (4x bf16 = 8B)!
 __global__ void gdp_conv1d_save_halo_vec4_k(const bf16* __restrict__ mixed_qkv,
@@ -484,6 +589,30 @@ gdp_recur_splitv_k(const bf16* __restrict__ mixed_qkv,
     float* srow = sh + (v0 + rv) * QK + lane * 4;
     *reinterpret_cast<float4*>(srow) = make_float4(S[rv][0], S[rv][1], S[rv][2], S[rv][3]);
   }
+}
+
+// Vectorized __nv_bfloat162 per-head gated RMSNorm specialization for v_dim == 64 (1 warp = 32 x bfloat162 = 64 elems).
+__global__ void gdp_o_norm_v64_vec2_k(const bf16* __restrict__ x, const bf16* __restrict__ gate,
+                                      int gate_stride, const bf16* __restrict__ weight, float eps,
+                                      int M, int H, bf16* __restrict__ out) {
+  const int mh = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (mh >= M * H) return;
+  const int m = mh / H;
+  const int h = mh - m * H;
+  const __nv_bfloat162 xv = __ldg(reinterpret_cast<const __nv_bfloat162*>(x + (int64_t)mh * 64) + lane);
+  const __nv_bfloat162 gv = __ldg(reinterpret_cast<const __nv_bfloat162*>(gate + (int64_t)m * gate_stride + (int64_t)h * 64) + lane);
+  const float2 xf = __bfloat1622float2(xv);
+  const float2 gf = __bfloat1622float2(gv);
+  const float y0 = xf.x * siluf_dev(gf.x);
+  const float y1 = xf.y * siluf_dev(gf.y);
+  float sum2 = fmaf(y0, y0, y1 * y1);
+  #pragma unroll
+  for (int d = 16; d > 0; d >>= 1) sum2 += __shfl_xor_sync(0xFFFFFFFFu, sum2, d);
+  const float rstd = rsqrtf(sum2 * (1.0f / 64.0f) + eps);
+  const float2 wf = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(weight + h * 64) + lane));
+  reinterpret_cast<__nv_bfloat162*>(out + (int64_t)mh * 64)[lane] =
+      __floats2bfloat162_rn(y0 * rstd * wf.x, y1 * rstd * wf.y);
 }
 
 __global__ void gdp_o_norm_k(const bf16* __restrict__ x, const bf16* __restrict__ gate,
@@ -1973,6 +2102,17 @@ void ml5_gdp_conv1d_silu(bf16* mixed_qkv, const bf16* conv_w, bf16* conv_state,
       const size_t need = (size_t)n_tiles * (size_t)C * 3 * sizeof(bf16);
       auto& ws = gdp_ws();
       if (ws.conv_halo.n < need) ws.conv_halo.alloc(need);
+      if ((C & 7) == 0 && (qkv_stride & 7) == 0 &&
+          ((reinterpret_cast<uintptr_t>(mixed_qkv) & 15u) == 0) &&
+          ((reinterpret_cast<uintptr_t>(conv_w) & 7u) == 0)) {
+        const int C8 = C >> 3;
+        dim3 g((C8 + 255) / 256, n_tiles);
+        gdp_conv1d_save_halo_vec8_k<<<g, 256, 0, st>>>(mixed_qkv, conv_state, static_cast<bf16*>(ws.conv_halo.p),
+                                                       M, C, qkv_stride, n_tiles);
+        gdp_conv1d_silu_2d_k4_vec8_k<<<g, 256, 0, st>>>(mixed_qkv, conv_w, static_cast<const bf16*>(ws.conv_halo.p),
+                                                        M, C, qkv_stride);
+        return;
+      }
       if ((C & 3) == 0 && (qkv_stride & 3) == 0 &&
           ((reinterpret_cast<uintptr_t>(mixed_qkv) & 7u) == 0) &&
           ((reinterpret_cast<uintptr_t>(conv_w) & 7u) == 0)) {
@@ -2121,8 +2261,18 @@ void ml5_gdp_o_norm(const bf16* x, const bf16* gate, int gate_stride, const bf16
                     int M, int H, int v_dim, bf16* out, cudaStream_t st) {
   if (M <= 0) return;
   HIVE_CHECK(v_dim <= 64, "ml5_gdp_o_norm supports v_dim <= 64");
-  constexpr int kWarps = 8;
   const int total = M * H;
+  if (v_dim == 64 && (gate_stride & 1) == 0 &&
+      ((reinterpret_cast<uintptr_t>(x) & 3u) == 0) &&
+      ((reinterpret_cast<uintptr_t>(gate) & 3u) == 0) &&
+      ((reinterpret_cast<uintptr_t>(weight) & 3u) == 0) &&
+      ((reinterpret_cast<uintptr_t>(out) & 3u) == 0)) {
+    const int warps = (total <= 192) ? 2 : 4;
+    gdp_o_norm_v64_vec2_k<<<(total + warps - 1) / warps, warps * 32, 0, st>>>(
+        x, gate, gate_stride, weight, eps, M, H, out);
+    return;
+  }
+  constexpr int kWarps = 8;
   gdp_o_norm_k<<<(total + kWarps - 1) / kWarps, kWarps * 32, 0, st>>>(
       x, gate, gate_stride, weight, eps, M, H, v_dim, out);
 }

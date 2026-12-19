@@ -73,6 +73,10 @@ class GlimmerDFlash2 {
   // When rows > window, only the last `window` rows are projected.
   void append(GlimmerDFlash2State& state, int64_t start, const bf16* capture_buf, int rows);
 
+  // Gather accepted tree nodes on GPU (when need_gather=true) and append to DFlash-2 ring KV in one pass.
+  void append_accepted_tree(GlimmerDFlash2State& state, int64_t start, const bf16* capture_buf,
+                            const int16_t* acc_nodes_d, int n_keep, bool need_gather, bf16* gather_buf);
+
   // Graph-capturable batched append across S sequences (tot_rows <= 128).
   // Call prepare_append_batch() before graph launch, append_batch_gpu() inside the captured graph,
   // and advance_append_batch() after launch.

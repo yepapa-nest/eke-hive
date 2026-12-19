@@ -107,8 +107,9 @@ Ml5Engine::Ml5Engine(Ml5Model& model, Ml5Experts& experts, int64_t max_ctx,
   dsa_attn_d_.alloc((size_t)Mmax * cfg_.n_heads * cfg_.head_dim * sizeof(bf16));
   idx_q_in_d_.alloc((size_t)Mmax * D * sizeof(bf16));
   const int idx_hi = std::max(cfg_.dsa_n_heads, cfg_.mtp_dsa_n_heads);
+  const int idx_k_stride = (128 + idx_hi + 7) & ~7;
   idx_q_d_.alloc((size_t)Mmax * idx_hi * 128 * sizeof(bf16));
-  idx_k_d_.alloc((size_t)Mmax * 128 * sizeof(bf16));
+  idx_k_d_.alloc((size_t)Mmax * idx_k_stride * sizeof(bf16));
   idx_w_d_.alloc((size_t)Mmax * idx_hi * sizeof(bf16));
   idx_q_fp8_d_.alloc((size_t)Mmax * idx_hi * 128);
   idx_w_eff_d_.alloc((size_t)Mmax * idx_hi * sizeof(float));
@@ -646,7 +647,6 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
     bf16* attn_out = static_cast<bf16*>(dsa_attn_d_.p);
 
     ml5_linear(b.dsa.qkv, normed, M, qkv, nullptr, deq, linear_deq_elems_, stream_);
-    ml5_dsa_write_kv_fp8(qkv, q_dim, M, pos0, pos0_d, static_cast<uint8_t*>(seq.dsa_kv[di].p), stream_);
 
     const int32_t* topk_ptr = nullptr;
     const bool need_sparse = (T_stride > cfg_.dsa_topk);
@@ -655,37 +655,55 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
                     M, D, static_cast<bf16*>(idx_q_in_d_.p), stream_);
       ml5_linear(b.dsa.idx.wq_b, static_cast<const bf16*>(idx_q_in_d_.p), M,
                  static_cast<bf16*>(idx_q_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-      ml5_linear(b.dsa.idx.wk, normed, M, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-      ml5_linear(b.dsa.idx.weights_proj, normed, M, static_cast<bf16*>(idx_w_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-      ml5_dsa_idx_write_k(static_cast<const bf16*>(idx_k_d_.p), b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b,
-                          cfg_.dsa_norm_eps, M, pos0, pos0_d, static_cast<uint8_t*>(seq.dsa_idx_k[di].p), stream_);
+      const bf16* w_idx_ptr = nullptr;
+      int k_str = 128;
+      int w_str = cfg_.dsa_n_heads;
+      if (b.dsa.idx.wk_wproj.w != nullptr) {
+        k_str = b.dsa.idx.wk_wproj.N;
+        w_str = k_str;
+        ml5_linear(b.dsa.idx.wk_wproj, normed, M, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+        w_idx_ptr = static_cast<const bf16*>(idx_k_d_.p) + 128;
+      } else {
+        ml5_linear(b.dsa.idx.wk, normed, M, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+        ml5_linear(b.dsa.idx.weights_proj, normed, M, static_cast<bf16*>(idx_w_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+        w_idx_ptr = static_cast<const bf16*>(idx_w_d_.p);
+      }
+      ml5_dsa_write_kv_and_idx(qkv, q_dim, M, pos0, pos0_d, static_cast<uint8_t*>(seq.dsa_kv[di].p),
+                               static_cast<const bf16*>(idx_k_d_.p), k_str,
+                               b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b, cfg_.dsa_norm_eps,
+                               static_cast<uint8_t*>(seq.dsa_idx_k[di].p), stream_);
       if (need_sparse) {
         if (M > 512 && T_stride >= 8192 && !pos0_d) {
           for (int m0 = 0; m0 < M; m0 += 512) {
             const int cm = std::min(512, M - m0);
             ml5_dsa_indexer_topk(
                 static_cast<const bf16*>(idx_q_d_.p) + (size_t)m0 * cfg_.dsa_n_heads * 128,
-                static_cast<const bf16*>(idx_w_d_.p) + (size_t)m0 * cfg_.dsa_n_heads,
+                w_idx_ptr + (size_t)m0 * w_str,
                 static_cast<const uint8_t*>(seq.dsa_idx_k[di].p),
                 cm, cfg_.dsa_n_heads, pos0 + m0, nullptr, T_stride, cfg_.dsa_topk,
                 static_cast<float*>(idx_scores_d_.p),
                 static_cast<int32_t*>(topk_idx_d_.p) + (size_t)m0 * cfg_.dsa_topk, stream_,
                 topk_ws_d_.p, topk_ws_d_.n,
-                static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+                static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p),
+                w_str);
           }
         } else {
           if (!pos0_d) ensure_scratch(idx_scores_d_, (size_t)M * (size_t)T_stride * sizeof(float));
-          ml5_dsa_indexer_topk(static_cast<const bf16*>(idx_q_d_.p), static_cast<const bf16*>(idx_w_d_.p),
+          ml5_dsa_indexer_topk(static_cast<const bf16*>(idx_q_d_.p), w_idx_ptr,
                                static_cast<const uint8_t*>(seq.dsa_idx_k[di].p),
                                M, cfg_.dsa_n_heads, pos0, pos0_d, T_stride, cfg_.dsa_topk,
                                static_cast<float*>(idx_scores_d_.p), static_cast<int32_t*>(topk_idx_d_.p), stream_,
                                topk_ws_d_.p, topk_ws_d_.n,
-                               static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+                               static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p),
+                               w_str);
         }
         topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
       }
-    } else if (b.spec.use_sparse && need_sparse) {
-      topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
+    } else {
+      ml5_dsa_write_kv_fp8(qkv, q_dim, M, pos0, pos0_d, static_cast<uint8_t*>(seq.dsa_kv[di].p), stream_);
+      if (b.spec.use_sparse && need_sparse) {
+        topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
+      }
     }
 
     const float scale = 1.0f / sqrtf((float)cfg_.head_dim);
@@ -740,15 +758,13 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
     bf16* mid = static_cast<bf16*>(dense_mid_d_.p);
     bf16* ffn_out = static_cast<bf16*>(ffn_out_d_.p);
     ml5_linear(b.dense_ffn.w1, ffn_in, M, mid, nullptr, deq, linear_deq_elems_, stream_);
-    ml5_clamped_relu2(mid, mid, (int64_t)M * cfg_.hidden_dim, cfg_.clamp_scale, stream_);
-    ml5_linear(b.dense_ffn.w2, mid, M, ffn_out, nullptr, deq, linear_deq_elems_, stream_);
+    ml5_clamped_relu2_linear(b.dense_ffn.w2, mid, M, cfg_.clamp_scale, ffn_out, deq, linear_deq_elems_, stream_);
     write_and_read_next(ffn_out, nullptr, b.ffn_conn);
   } else {
-    const int shared_I = cfg_.expert_hidden_dim * cfg_.num_shared_experts;
     bf16* sh_mid = static_cast<bf16*>(dense_mid_d_.p);
     ml5_linear(b.moe.shared_w1, ffn_in, M, sh_mid, nullptr, deq, linear_deq_elems_, stream_);
-    ml5_clamped_relu2(sh_mid, sh_mid, (int64_t)M * shared_I, cfg_.clamp_scale, stream_);
-    ml5_linear(b.moe.shared_w2, sh_mid, M, static_cast<bf16*>(shared_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+    ml5_clamped_relu2_linear(b.moe.shared_w2, sh_mid, M, cfg_.clamp_scale,
+                             static_cast<bf16*>(shared_out_d_.p), deq, linear_deq_elems_, stream_);
 
     if (gpu_side_overlap) {
       CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_moe_join_, 0));
@@ -886,8 +902,6 @@ void Ml5Engine::run_block_batch(std::vector<Ml5Seq*>& seqs, const Ml5BlockW& b, 
     uint8_t* const* idx_ptrs_d = static_cast<uint8_t* const*>(batch_idx_d_.p) + (size_t)di * B;
 
     ml5_linear(b.dsa.qkv, normed, B, qkv, nullptr, deq, linear_deq_elems_, stream_);
-    ml5_dsa_write_kv_fp8_batch(qkv, q_dim, B, static_cast<const int64_t*>(batch_pos_d_.p),
-                               kv_ptrs_d, stream_);
 
     const int32_t* topk_ptr = nullptr;
     if (b.dsa.has_indexer) {
@@ -895,24 +909,41 @@ void Ml5Engine::run_block_batch(std::vector<Ml5Seq*>& seqs, const Ml5BlockW& b, 
                     B, D, static_cast<bf16*>(idx_q_in_d_.p), stream_);
       ml5_linear(b.dsa.idx.wq_b, static_cast<const bf16*>(idx_q_in_d_.p), B,
                  static_cast<bf16*>(idx_q_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-      ml5_linear(b.dsa.idx.wk, normed, B, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-      ml5_linear(b.dsa.idx.weights_proj, normed, B, static_cast<bf16*>(idx_w_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-      ml5_dsa_idx_write_k_batch(static_cast<const bf16*>(idx_k_d_.p), b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b,
-                                cfg_.dsa_norm_eps, B, static_cast<const int64_t*>(batch_pos_d_.p),
-                                idx_ptrs_d, stream_);
+      const bf16* w_idx_ptr = nullptr;
+      int k_str = 128;
+      int w_str = cfg_.dsa_n_heads;
+      if (b.dsa.idx.wk_wproj.w != nullptr) {
+        k_str = b.dsa.idx.wk_wproj.N;
+        w_str = k_str;
+        ml5_linear(b.dsa.idx.wk_wproj, normed, B, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+        w_idx_ptr = static_cast<const bf16*>(idx_k_d_.p) + 128;
+      } else {
+        ml5_linear(b.dsa.idx.wk, normed, B, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+        ml5_linear(b.dsa.idx.weights_proj, normed, B, static_cast<bf16*>(idx_w_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+        w_idx_ptr = static_cast<const bf16*>(idx_w_d_.p);
+      }
+      ml5_dsa_write_kv_and_idx_batch(qkv, q_dim, B, static_cast<const int64_t*>(batch_pos_d_.p),
+                                     kv_ptrs_d, static_cast<const bf16*>(idx_k_d_.p), k_str,
+                                     b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b, cfg_.dsa_norm_eps,
+                                     idx_ptrs_d, stream_);
       if (T_max > cfg_.dsa_topk) {
         ensure_scratch(idx_scores_d_, (size_t)B * (size_t)T_max * sizeof(float));
-        ml5_dsa_indexer_topk_batch(static_cast<const bf16*>(idx_q_d_.p), static_cast<const bf16*>(idx_w_d_.p),
+        ml5_dsa_indexer_topk_batch(static_cast<const bf16*>(idx_q_d_.p), w_idx_ptr,
                                    idx_ptrs_d,
                                    static_cast<const int64_t*>(batch_pos_d_.p),
                                    B, cfg_.dsa_n_heads, T_max, cfg_.dsa_topk,
                                    static_cast<float*>(idx_scores_d_.p), static_cast<int32_t*>(topk_idx_d_.p), stream_,
                                    topk_ws_d_.p, topk_ws_d_.n,
-                                   static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+                                   static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p),
+                                   w_str);
         topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
       }
-    } else if (b.spec.use_sparse && T_max > cfg_.dsa_topk) {
-      topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
+    } else {
+      ml5_dsa_write_kv_fp8_batch(qkv, q_dim, B, static_cast<const int64_t*>(batch_pos_d_.p),
+                                 kv_ptrs_d, stream_);
+      if (b.spec.use_sparse && T_max > cfg_.dsa_topk) {
+        topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
+      }
     }
 
     const float scale = 1.0f / sqrtf((float)cfg_.head_dim);
@@ -960,15 +991,13 @@ void Ml5Engine::run_block_batch(std::vector<Ml5Seq*>& seqs, const Ml5BlockW& b, 
     bf16* mid = static_cast<bf16*>(dense_mid_d_.p);
     bf16* ffn_out = static_cast<bf16*>(ffn_out_d_.p);
     ml5_linear(b.dense_ffn.w1, ffn_in, B, mid, nullptr, deq, linear_deq_elems_, stream_);
-    ml5_clamped_relu2(mid, mid, (int64_t)B * cfg_.hidden_dim, cfg_.clamp_scale, stream_);
-    ml5_linear(b.dense_ffn.w2, mid, B, ffn_out, nullptr, deq, linear_deq_elems_, stream_);
+    ml5_clamped_relu2_linear(b.dense_ffn.w2, mid, B, cfg_.clamp_scale, ffn_out, deq, linear_deq_elems_, stream_);
     write_and_read_next(ffn_out, nullptr, b.ffn_conn);
   } else {
-    const int shared_I = cfg_.expert_hidden_dim * cfg_.num_shared_experts;
     bf16* sh_mid = static_cast<bf16*>(dense_mid_d_.p);
     ml5_linear(b.moe.shared_w1, ffn_in, B, sh_mid, nullptr, deq, linear_deq_elems_, stream_);
-    ml5_clamped_relu2(sh_mid, sh_mid, (int64_t)B * shared_I, cfg_.clamp_scale, stream_);
-    ml5_linear(b.moe.shared_w2, sh_mid, B, static_cast<bf16*>(shared_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+    ml5_clamped_relu2_linear(b.moe.shared_w2, sh_mid, B, cfg_.clamp_scale,
+                             static_cast<bf16*>(shared_out_d_.p), deq, linear_deq_elems_, stream_);
 
     if (gpu_side_overlap) {
       CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_moe_join_, 0));
@@ -1123,13 +1152,24 @@ void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, 
     bf16* attn_out = static_cast<bf16*>(dsa_attn_d_.p);
 
     ml5_linear(b.dsa.qkv, normed, R, qkv, nullptr, deq, linear_deq_elems_, stream_);
+    const bf16* w_idx_ptr = nullptr;
+    int k_str = 128;
+    int w_str = cfg_.dsa_n_heads;
     if (b.dsa.has_indexer) {
       ml5_layernorm(normed, b.dsa.idx.q_in_norm_w, b.dsa.idx.q_in_norm_b, cfg_.dsa_norm_eps,
                     R, D, static_cast<bf16*>(idx_q_in_d_.p), stream_);
       ml5_linear(b.dsa.idx.wq_b, static_cast<const bf16*>(idx_q_in_d_.p), R,
                  static_cast<bf16*>(idx_q_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-      ml5_linear(b.dsa.idx.wk, normed, R, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-      ml5_linear(b.dsa.idx.weights_proj, normed, R, static_cast<bf16*>(idx_w_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+      if (b.dsa.idx.wk_wproj.w != nullptr) {
+        k_str = b.dsa.idx.wk_wproj.N;
+        w_str = k_str;
+        ml5_linear(b.dsa.idx.wk_wproj, normed, R, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+        w_idx_ptr = static_cast<const bf16*>(idx_k_d_.p) + 128;
+      } else {
+        ml5_linear(b.dsa.idx.wk, normed, R, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+        ml5_linear(b.dsa.idx.weights_proj, normed, R, static_cast<bf16*>(idx_w_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+        w_idx_ptr = static_cast<const bf16*>(idx_w_d_.p);
+      }
     }
 
     const float scale = 1.0f / sqrtf((float)cfg_.head_dim);
@@ -1137,26 +1177,30 @@ void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, 
       uint8_t* const* kv_ptrs_d = static_cast<uint8_t* const*>(batch_kv_d_.p) + (size_t)di * R;
       uint8_t* const* idx_ptrs_d = static_cast<uint8_t* const*>(batch_idx_d_.p) + (size_t)di * R;
       const int64_t* pos_d = static_cast<const int64_t*>(batch_pos_d_.p);
-      ml5_dsa_write_kv_fp8_batch(qkv, q_dim, R, pos_d, kv_ptrs_d, stream_);
       const int32_t* topk_ptr = nullptr;
       const bool need_sparse = (T_arg > cfg_.dsa_topk);
       if (b.dsa.has_indexer) {
-        ml5_dsa_idx_write_k_batch(static_cast<const bf16*>(idx_k_d_.p),
-                                  b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b, cfg_.dsa_norm_eps,
-                                  R, pos_d, idx_ptrs_d, stream_);
+        ml5_dsa_write_kv_and_idx_batch(qkv, q_dim, R, pos_d, kv_ptrs_d,
+                                       static_cast<const bf16*>(idx_k_d_.p), k_str,
+                                       b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b, cfg_.dsa_norm_eps,
+                                       idx_ptrs_d, stream_);
         if (need_sparse) {
           ml5_dsa_indexer_topk_batch(static_cast<const bf16*>(idx_q_d_.p),
-                                     static_cast<const bf16*>(idx_w_d_.p),
+                                     w_idx_ptr,
                                      idx_ptrs_d, pos_d,
                                      R, cfg_.dsa_n_heads, T_arg, cfg_.dsa_topk,
                                      static_cast<float*>(idx_scores_d_.p),
                                      static_cast<int32_t*>(topk_idx_d_.p), stream_,
                                      topk_ws_d_.p, topk_ws_d_.n,
-                                     static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+                                     static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p),
+                                     w_str);
           topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
         }
-      } else if (b.spec.use_sparse && need_sparse) {
-        topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
+      } else {
+        ml5_dsa_write_kv_fp8_batch(qkv, q_dim, R, pos_d, kv_ptrs_d, stream_);
+        if (b.spec.use_sparse && need_sparse) {
+          topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
+        }
       }
       float* sk_buf = (R <= 32) ? static_cast<float*>(splitk_scratch_d_.p) : nullptr;
       ml5_dsa_sparse_mqa_batch(qkv, qkv_stride, kv_ptrs_d, pos_d, topk_ptr, cfg_.dsa_topk,
@@ -1168,28 +1212,33 @@ void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, 
         const int r0 = row_off[s];
         const int64_t pos0 = seq.pos;
         const int T_stride = (int)(pos0 + m);
-        ml5_dsa_write_kv_fp8(qkv + (size_t)r0 * qkv_stride, q_dim, m, pos0, nullptr,
-                             static_cast<uint8_t*>(seq.dsa_kv[di].p), stream_);
         const int32_t* topk_ptr = nullptr;
         const bool need_sparse = (T_stride > cfg_.dsa_topk);
         if (b.dsa.has_indexer) {
-          ml5_dsa_idx_write_k(static_cast<const bf16*>(idx_k_d_.p) + (size_t)r0 * 128,
-                              b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b, cfg_.dsa_norm_eps,
-                              m, pos0, nullptr, static_cast<uint8_t*>(seq.dsa_idx_k[di].p), stream_);
+          ml5_dsa_write_kv_and_idx(qkv + (size_t)r0 * qkv_stride, q_dim, m, pos0, nullptr,
+                                   static_cast<uint8_t*>(seq.dsa_kv[di].p),
+                                   static_cast<const bf16*>(idx_k_d_.p) + (size_t)r0 * k_str, k_str,
+                                   b.dsa.idx.k_norm_w, b.dsa.idx.k_norm_b, cfg_.dsa_norm_eps,
+                                   static_cast<uint8_t*>(seq.dsa_idx_k[di].p), stream_);
           if (need_sparse) {
             ensure_scratch(idx_scores_d_, (size_t)m * (size_t)T_stride * sizeof(float));
             ml5_dsa_indexer_topk(static_cast<const bf16*>(idx_q_d_.p) + (size_t)r0 * cfg_.dsa_n_heads * 128,
-                                 static_cast<const bf16*>(idx_w_d_.p) + (size_t)r0 * cfg_.dsa_n_heads,
+                                 w_idx_ptr + (size_t)r0 * w_str,
                                  static_cast<const uint8_t*>(seq.dsa_idx_k[di].p),
                                  m, cfg_.dsa_n_heads, pos0, nullptr, T_stride, cfg_.dsa_topk,
                                  static_cast<float*>(idx_scores_d_.p),
                                  static_cast<int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk, stream_,
                                  topk_ws_d_.p, topk_ws_d_.n,
-                                 static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+                                 static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p),
+                                 w_str);
             topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk;
           }
-        } else if (b.spec.use_sparse && need_sparse) {
-          topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk;
+        } else {
+          ml5_dsa_write_kv_fp8(qkv + (size_t)r0 * qkv_stride, q_dim, m, pos0, nullptr,
+                               static_cast<uint8_t*>(seq.dsa_kv[di].p), stream_);
+          if (b.spec.use_sparse && need_sparse) {
+            topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p) + (size_t)r0 * cfg_.dsa_topk;
+          }
         }
         float* sk_buf = (m <= 8) ? static_cast<float*>(splitk_scratch_d_.p) : nullptr;
         ml5_dsa_sparse_mqa(qkv + (size_t)r0 * qkv_stride, qkv_stride,
@@ -1238,15 +1287,13 @@ void Ml5Engine::run_block_verify_multi(const std::vector<Ml5VerifyPart>& parts, 
     bf16* mid = static_cast<bf16*>(dense_mid_d_.p);
     bf16* ffn_out = static_cast<bf16*>(ffn_out_d_.p);
     ml5_linear(b.dense_ffn.w1, ffn_in, R, mid, nullptr, deq, linear_deq_elems_, stream_);
-    ml5_clamped_relu2(mid, mid, (int64_t)R * cfg_.hidden_dim, cfg_.clamp_scale, stream_);
-    ml5_linear(b.dense_ffn.w2, mid, R, ffn_out, nullptr, deq, linear_deq_elems_, stream_);
+    ml5_clamped_relu2_linear(b.dense_ffn.w2, mid, R, cfg_.clamp_scale, ffn_out, deq, linear_deq_elems_, stream_);
     write_and_read_next(ffn_out, nullptr, b.ffn_conn);
   } else {
-    const int shared_I = cfg_.expert_hidden_dim * cfg_.num_shared_experts;
     bf16* sh_mid = static_cast<bf16*>(dense_mid_d_.p);
     ml5_linear(b.moe.shared_w1, ffn_in, R, sh_mid, nullptr, deq, linear_deq_elems_, stream_);
-    ml5_clamped_relu2(sh_mid, sh_mid, (int64_t)R * shared_I, cfg_.clamp_scale, stream_);
-    ml5_linear(b.moe.shared_w2, sh_mid, R, static_cast<bf16*>(shared_out_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+    ml5_clamped_relu2_linear(b.moe.shared_w2, sh_mid, R, cfg_.clamp_scale,
+                             static_cast<bf16*>(shared_out_d_.p), deq, linear_deq_elems_, stream_);
 
     if (gpu_side_overlap) {
       CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_moe_join_, 0));
@@ -1439,10 +1486,17 @@ int32_t Ml5Engine::forward(Ml5Seq& seq, const int32_t* ids_host, int M,
       CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
       bf16* emb = static_cast<bf16*>(emb_d_.p);
       ml5_embed_gather(model_.tok_embeddings(), static_cast<const int32_t*>(ids_dev_.p), M, cfg_.dim, emb, stream_);
-      ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), M, cfg_.dim, cfg_.num_residuals, stream_);
+      const bool sc0_g = (blks[0].spec.ffn == FfnKind::MoE && cfg_.shortcut_moe_pos1);
+      ml5_wide_init_read_rmsnorm(
+          emb, static_cast<bf16*>(streams_d_.p),
+          blks[0].attn_conn.read_logit, blks[0].attn_norm, static_cast<bf16*>(normed_d_.p),
+          sc0_g ? blks[0].moe.shortcut_read_logit : nullptr,
+          sc0_g ? blks[0].moe.shortcut_pre_norm : nullptr,
+          sc0_g ? static_cast<bf16*>(shortcut_d_.p) : nullptr,
+          cfg_.norm_eps, M, cfg_.dim, cfg_.num_residuals, stream_);
       for (int i = 0; i < nb; ++i) {
         const Ml5BlockW* nxt = (i + 1 < nb) ? &blks[i + 1] : nullptr;
-        run_block_verify_multi(p1, roff1, blks[i], M, i > 0, nxt, i + 1 == nb, true, T_arg);
+        run_block_verify_multi(p1, roff1, blks[i], M, true, nxt, i + 1 == nb, true, T_arg);
       }
       bf16* h_final = static_cast<bf16*>(normed_d_.p);
       if (record_verify_snaps) {
@@ -1547,12 +1601,23 @@ int32_t Ml5Engine::forward(Ml5Seq& seq, const int32_t* ids_host, int M,
     }
   }
 
-  ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), M, cfg_.dim, cfg_.num_residuals, stream_);
+  if (nb > 0) {
+    const bool sc0 = (blks[0].spec.ffn == FfnKind::MoE && cfg_.shortcut_moe_pos1);
+    ml5_wide_init_read_rmsnorm(
+        emb, static_cast<bf16*>(streams_d_.p),
+        blks[0].attn_conn.read_logit, blks[0].attn_norm, static_cast<bf16*>(normed_d_.p),
+        sc0 ? blks[0].moe.shortcut_read_logit : nullptr,
+        sc0 ? blks[0].moe.shortcut_pre_norm : nullptr,
+        sc0 ? static_cast<bf16*>(shortcut_d_.p) : nullptr,
+        cfg_.norm_eps, M, cfg_.dim, cfg_.num_residuals, stream_);
+  } else {
+    ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), M, cfg_.dim, cfg_.num_residuals, stream_);
+  }
 
   const int T_stride = (int)(pos0 + M);
   for (int i = 0; i < nb; ++i) {
     const Ml5BlockW* nxt = (i + 1 < nb) ? &blks[i + 1] : nullptr;
-    run_block_single(seq, blks[i], M, pos0, nullptr, T_stride, i > 0, nxt, i + 1 == nb, record_verify_snaps);
+    run_block_single(seq, blks[i], M, pos0, nullptr, T_stride, true, nxt, i + 1 == nb, record_verify_snaps);
     if (layer_yield) layer_yield();
   }
 
@@ -1712,10 +1777,17 @@ void Ml5Engine::forward_batch(std::vector<Ml5Seq*>& seqs, const int32_t* ids_hos
       bf16* emb = static_cast<bf16*>(emb_d_.p);
       ml5_embed_gather(model_.tok_embeddings(), static_cast<const int32_t*>(ids_dev_.p), B, cfg_.dim, emb, stream_);
       if (sync_mtp_all) run_mtp_kv_only_batch(emb, B);
-      ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), B, cfg_.dim, cfg_.num_residuals, stream_);
+      const bool sc0_b = (blks[0].spec.ffn == FfnKind::MoE && cfg_.shortcut_moe_pos1);
+      ml5_wide_init_read_rmsnorm(
+          emb, static_cast<bf16*>(streams_d_.p),
+          blks[0].attn_conn.read_logit, blks[0].attn_norm, static_cast<bf16*>(normed_d_.p),
+          sc0_b ? blks[0].moe.shortcut_read_logit : nullptr,
+          sc0_b ? blks[0].moe.shortcut_pre_norm : nullptr,
+          sc0_b ? static_cast<bf16*>(shortcut_d_.p) : nullptr,
+          cfg_.norm_eps, B, cfg_.dim, cfg_.num_residuals, stream_);
       for (int i = 0; i < nb; ++i) {
         const Ml5BlockW* nxt = (i + 1 < nb) ? &blks[i + 1] : nullptr;
-        run_block_batch(seqs, blks[i], B, T_arg, i > 0, nxt, i + 1 == nb);
+        run_block_batch(seqs, blks[i], B, T_arg, true, nxt, i + 1 == nb);
       }
       bf16* h_final = static_cast<bf16*>(normed_d_.p);
       ml5_scatter_rows_bf16(h_final, static_cast<bf16* const*>(batch_h_last_d_.p), B, cfg_.dim, stream_);
@@ -1754,11 +1826,22 @@ void Ml5Engine::forward_batch(std::vector<Ml5Seq*>& seqs, const int32_t* ids_hos
     run_mtp_kv_only_batch(emb, B);
     for (int i = 0; i < B; ++i) seqs[i]->mtp_pos = seqs[i]->pos;
   }
-  ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), B, cfg_.dim, cfg_.num_residuals, stream_);
+  if (nb > 0) {
+    const bool sc0 = (blks[0].spec.ffn == FfnKind::MoE && cfg_.shortcut_moe_pos1);
+    ml5_wide_init_read_rmsnorm(
+        emb, static_cast<bf16*>(streams_d_.p),
+        blks[0].attn_conn.read_logit, blks[0].attn_norm, static_cast<bf16*>(normed_d_.p),
+        sc0 ? blks[0].moe.shortcut_read_logit : nullptr,
+        sc0 ? blks[0].moe.shortcut_pre_norm : nullptr,
+        sc0 ? static_cast<bf16*>(shortcut_d_.p) : nullptr,
+        cfg_.norm_eps, B, cfg_.dim, cfg_.num_residuals, stream_);
+  } else {
+    ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), B, cfg_.dim, cfg_.num_residuals, stream_);
+  }
 
   for (int i = 0; i < nb; ++i) {
     const Ml5BlockW* nxt = (i + 1 < nb) ? &blks[i + 1] : nullptr;
-    run_block_batch(seqs, blks[i], B, T_max, i > 0, nxt, i + 1 == nb);
+    run_block_batch(seqs, blks[i], B, T_max, true, nxt, i + 1 == nb);
   }
   for (int i = 0; i < B; ++i) seqs[i]->pos += 1;
 
@@ -1903,10 +1986,17 @@ void Ml5Engine::forward_verify_multi(const std::vector<Ml5VerifyPart>& parts) {
       CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
       bf16* emb = static_cast<bf16*>(emb_d_.p);
       ml5_embed_gather(model_.tok_embeddings(), static_cast<const int32_t*>(ids_dev_.p), R, cfg_.dim, emb, stream_);
-      ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), R, cfg_.dim, cfg_.num_residuals, stream_);
+      const bool sc0_v = (blks[0].spec.ffn == FfnKind::MoE && cfg_.shortcut_moe_pos1);
+      ml5_wide_init_read_rmsnorm(
+          emb, static_cast<bf16*>(streams_d_.p),
+          blks[0].attn_conn.read_logit, blks[0].attn_norm, static_cast<bf16*>(normed_d_.p),
+          sc0_v ? blks[0].moe.shortcut_read_logit : nullptr,
+          sc0_v ? blks[0].moe.shortcut_pre_norm : nullptr,
+          sc0_v ? static_cast<bf16*>(shortcut_d_.p) : nullptr,
+          cfg_.norm_eps, R, cfg_.dim, cfg_.num_residuals, stream_);
       for (int i = 0; i < nb; ++i) {
         const Ml5BlockW* nxt = (i + 1 < nb) ? &blks[i + 1] : nullptr;
-        run_block_verify_multi(parts, row_off, blks[i], R, i > 0, nxt, i + 1 == nb, true, T_arg);
+        run_block_verify_multi(parts, row_off, blks[i], R, true, nxt, i + 1 == nb, true, T_arg);
       }
       bf16* h_final = static_cast<bf16*>(normed_d_.p);
       ml5_scatter_rows_bf16(h_final, static_cast<bf16* const*>(batch_h_snap_d_.p), R, cfg_.dim, stream_);
@@ -1944,11 +2034,22 @@ void Ml5Engine::forward_verify_multi(const std::vector<Ml5VerifyPart>& parts) {
 
   bf16* emb = static_cast<bf16*>(emb_d_.p);
   embed_tokens(all_ids.data(), R, emb);
-  ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), R, cfg_.dim, cfg_.num_residuals, stream_);
+  if (nb > 0) {
+    const bool sc0 = (blks[0].spec.ffn == FfnKind::MoE && cfg_.shortcut_moe_pos1);
+    ml5_wide_init_read_rmsnorm(
+        emb, static_cast<bf16*>(streams_d_.p),
+        blks[0].attn_conn.read_logit, blks[0].attn_norm, static_cast<bf16*>(normed_d_.p),
+        sc0 ? blks[0].moe.shortcut_read_logit : nullptr,
+        sc0 ? blks[0].moe.shortcut_pre_norm : nullptr,
+        sc0 ? static_cast<bf16*>(shortcut_d_.p) : nullptr,
+        cfg_.norm_eps, R, cfg_.dim, cfg_.num_residuals, stream_);
+  } else {
+    ml5_wide_init(emb, static_cast<bf16*>(streams_d_.p), R, cfg_.dim, cfg_.num_residuals, stream_);
+  }
 
   for (int i = 0; i < nb; ++i) {
     const Ml5BlockW* nxt = (i + 1 < nb) ? &blks[i + 1] : nullptr;
-    run_block_verify_multi(parts, row_off, blks[i], R, i > 0, nxt, i + 1 == nb);
+    run_block_verify_multi(parts, row_off, blks[i], R, true, nxt, i + 1 == nb);
   }
 
   bf16* h_final = static_cast<bf16*>(normed_d_.p);
@@ -2076,14 +2177,16 @@ void Ml5Engine::run_mtp_kv_only_batch(const bf16* tok_embs_d, int B) {
   const int q_dim = cfg_.n_heads * cfg_.head_dim;
   bf16* qkv = static_cast<bf16*>(dsa_qkv_d_.p);
   ml5_linear(m.dsa.qkv, normed, B, qkv, nullptr, deq, linear_deq_elems_, stream_);
-  ml5_dsa_write_kv_fp8_batch(qkv, q_dim, B, static_cast<const int64_t*>(batch_mtp_pos_d_.p),
-                             static_cast<uint8_t* const*>(batch_mtp_kv_d_.p), stream_);
-
   if (m.dsa.has_indexer) {
     ml5_linear(m.dsa.idx.wk, normed, B, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-    ml5_dsa_idx_write_k_batch(static_cast<const bf16*>(idx_k_d_.p), m.dsa.idx.k_norm_w, m.dsa.idx.k_norm_b,
-                              cfg_.mtp_dsa_norm_eps, B, static_cast<const int64_t*>(batch_mtp_pos_d_.p),
-                              static_cast<uint8_t* const*>(batch_mtp_idx_d_.p), stream_);
+    ml5_dsa_write_kv_and_idx_batch(qkv, q_dim, B, static_cast<const int64_t*>(batch_mtp_pos_d_.p),
+                                   static_cast<uint8_t* const*>(batch_mtp_kv_d_.p),
+                                   static_cast<const bf16*>(idx_k_d_.p), 128,
+                                   m.dsa.idx.k_norm_w, m.dsa.idx.k_norm_b, cfg_.mtp_dsa_norm_eps,
+                                   static_cast<uint8_t* const*>(batch_mtp_idx_d_.p), stream_);
+  } else {
+    ml5_dsa_write_kv_fp8_batch(qkv, q_dim, B, static_cast<const int64_t*>(batch_mtp_pos_d_.p),
+                               static_cast<uint8_t* const*>(batch_mtp_kv_d_.p), stream_);
   }
 }
 
@@ -2121,12 +2224,14 @@ void Ml5Engine::run_mtp_kv_only(Ml5Seq& seq, const bf16* tok_embs_d, const bf16*
     const int q_dim = cfg_.n_heads * cfg_.head_dim;
     bf16* qkv = static_cast<bf16*>(dsa_qkv_d_.p);
     ml5_linear(m.dsa.qkv, normed, cm, qkv, nullptr, deq, linear_deq_elems_, stream_);
-    ml5_dsa_write_kv_fp8(qkv, q_dim, cm, pos0 + off, nullptr, static_cast<uint8_t*>(seq.mtp_kv.p), stream_);
-
     if (m.dsa.has_indexer) {
       ml5_linear(m.dsa.idx.wk, normed, cm, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-      ml5_dsa_idx_write_k(static_cast<const bf16*>(idx_k_d_.p), m.dsa.idx.k_norm_w, m.dsa.idx.k_norm_b,
-                          cfg_.mtp_dsa_norm_eps, cm, pos0 + off, nullptr, static_cast<uint8_t*>(seq.mtp_idx_k.p), stream_);
+      ml5_dsa_write_kv_and_idx(qkv, q_dim, cm, pos0 + off, nullptr, static_cast<uint8_t*>(seq.mtp_kv.p),
+                               static_cast<const bf16*>(idx_k_d_.p), 128,
+                               m.dsa.idx.k_norm_w, m.dsa.idx.k_norm_b, cfg_.mtp_dsa_norm_eps,
+                               static_cast<uint8_t*>(seq.mtp_idx_k.p), stream_);
+    } else {
+      ml5_dsa_write_kv_fp8(qkv, q_dim, cm, pos0 + off, nullptr, static_cast<uint8_t*>(seq.mtp_kv.p), stream_);
     }
   }
 }
@@ -2242,7 +2347,6 @@ void Ml5Engine::run_mtp_step(Ml5Seq& seq, const bf16* tok_emb_d, const bf16* h_i
   bf16* mixer_out = static_cast<bf16*>(mixer_out_d_.p);
 
   ml5_linear(m.dsa.qkv, normed, 1, qkv, nullptr, deq, linear_deq_elems_, stream_);
-  ml5_dsa_write_kv_fp8(qkv, q_dim, 1, pos, pos_d, static_cast<uint8_t*>(seq.mtp_kv.p), stream_);
 
   const int32_t* topk_ptr = nullptr;
   const bool need_sparse = (T_stride > cfg_.mtp_dsa_topk);
@@ -2251,20 +2355,36 @@ void Ml5Engine::run_mtp_step(Ml5Seq& seq, const bf16* tok_emb_d, const bf16* h_i
                   1, D, static_cast<bf16*>(idx_q_in_d_.p), stream_);
     ml5_linear(m.dsa.idx.wq_b, static_cast<const bf16*>(idx_q_in_d_.p), 1,
                static_cast<bf16*>(idx_q_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-    ml5_linear(m.dsa.idx.wk, normed, 1, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-    ml5_linear(m.dsa.idx.weights_proj, normed, 1, static_cast<bf16*>(idx_w_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-    ml5_dsa_idx_write_k(static_cast<const bf16*>(idx_k_d_.p), m.dsa.idx.k_norm_w, m.dsa.idx.k_norm_b,
-                        cfg_.mtp_dsa_norm_eps, 1, pos, pos_d, static_cast<uint8_t*>(seq.mtp_idx_k.p), stream_);
+    const bf16* w_idx_ptr = nullptr;
+    int k_str = 128;
+    int w_str = cfg_.mtp_dsa_n_heads;
+    if (m.dsa.idx.wk_wproj.w != nullptr) {
+      k_str = m.dsa.idx.wk_wproj.N;
+      w_str = k_str;
+      ml5_linear(m.dsa.idx.wk_wproj, normed, 1, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+      w_idx_ptr = static_cast<const bf16*>(idx_k_d_.p) + 128;
+    } else {
+      ml5_linear(m.dsa.idx.wk, normed, 1, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+      ml5_linear(m.dsa.idx.weights_proj, normed, 1, static_cast<bf16*>(idx_w_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+      w_idx_ptr = static_cast<const bf16*>(idx_w_d_.p);
+    }
+    ml5_dsa_write_kv_and_idx(qkv, q_dim, 1, pos, pos_d, static_cast<uint8_t*>(seq.mtp_kv.p),
+                             static_cast<const bf16*>(idx_k_d_.p), k_str,
+                             m.dsa.idx.k_norm_w, m.dsa.idx.k_norm_b, cfg_.mtp_dsa_norm_eps,
+                             static_cast<uint8_t*>(seq.mtp_idx_k.p), stream_);
     if (need_sparse) {
       if (!pos_d) ensure_scratch(idx_scores_d_, (size_t)T_stride * sizeof(float));
-      ml5_dsa_indexer_topk(static_cast<const bf16*>(idx_q_d_.p), static_cast<const bf16*>(idx_w_d_.p),
+      ml5_dsa_indexer_topk(static_cast<const bf16*>(idx_q_d_.p), w_idx_ptr,
                            static_cast<const uint8_t*>(seq.mtp_idx_k.p),
                            1, cfg_.mtp_dsa_n_heads, pos, pos_d, T_stride, cfg_.mtp_dsa_topk,
                            static_cast<float*>(idx_scores_d_.p), static_cast<int32_t*>(topk_idx_d_.p), stream_,
                            topk_ws_d_.p, topk_ws_d_.n,
-                           static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+                           static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p),
+                           w_str);
       topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
     }
+  } else {
+    ml5_dsa_write_kv_fp8(qkv, q_dim, 1, pos, pos_d, static_cast<uint8_t*>(seq.mtp_kv.p), stream_);
   }
   const float scale = 1.0f / sqrtf((float)cfg_.head_dim);
   ml5_dsa_sparse_mqa(qkv, qkv_stride, static_cast<const uint8_t*>(seq.mtp_kv.p),
@@ -2389,7 +2509,6 @@ void Ml5Engine::run_mtp_step_batch(std::vector<Ml5Seq*>& seqs, const bf16* tok_e
   uint8_t* const* idx_ptrs_d = static_cast<uint8_t* const*>(batch_idx_d_.p);
 
   ml5_linear(m.dsa.qkv, normed, B, qkv, nullptr, deq, linear_deq_elems_, stream_);
-  ml5_dsa_write_kv_fp8_batch(qkv, q_dim, B, pos_ptr, kv_ptrs_d, stream_);
 
   const int32_t* topk_ptr = nullptr;
   if (m.dsa.has_indexer) {
@@ -2397,20 +2516,36 @@ void Ml5Engine::run_mtp_step_batch(std::vector<Ml5Seq*>& seqs, const bf16* tok_e
                   B, D, static_cast<bf16*>(idx_q_in_d_.p), stream_);
     ml5_linear(m.dsa.idx.wq_b, static_cast<const bf16*>(idx_q_in_d_.p), B,
                static_cast<bf16*>(idx_q_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-    ml5_linear(m.dsa.idx.wk, normed, B, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-    ml5_linear(m.dsa.idx.weights_proj, normed, B, static_cast<bf16*>(idx_w_d_.p), nullptr, deq, linear_deq_elems_, stream_);
-    ml5_dsa_idx_write_k_batch(static_cast<const bf16*>(idx_k_d_.p), m.dsa.idx.k_norm_w, m.dsa.idx.k_norm_b,
-                              cfg_.mtp_dsa_norm_eps, B, pos_ptr, idx_ptrs_d, stream_);
+    const bf16* w_idx_ptr = nullptr;
+    int k_str = 128;
+    int w_str = cfg_.mtp_dsa_n_heads;
+    if (m.dsa.idx.wk_wproj.w != nullptr) {
+      k_str = m.dsa.idx.wk_wproj.N;
+      w_str = k_str;
+      ml5_linear(m.dsa.idx.wk_wproj, normed, B, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+      w_idx_ptr = static_cast<const bf16*>(idx_k_d_.p) + 128;
+    } else {
+      ml5_linear(m.dsa.idx.wk, normed, B, static_cast<bf16*>(idx_k_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+      ml5_linear(m.dsa.idx.weights_proj, normed, B, static_cast<bf16*>(idx_w_d_.p), nullptr, deq, linear_deq_elems_, stream_);
+      w_idx_ptr = static_cast<const bf16*>(idx_w_d_.p);
+    }
+    ml5_dsa_write_kv_and_idx_batch(qkv, q_dim, B, pos_ptr, kv_ptrs_d,
+                                   static_cast<const bf16*>(idx_k_d_.p), k_str,
+                                   m.dsa.idx.k_norm_w, m.dsa.idx.k_norm_b, cfg_.mtp_dsa_norm_eps,
+                                   idx_ptrs_d, stream_);
     if (T_max > cfg_.mtp_dsa_topk) {
       ensure_scratch(idx_scores_d_, (size_t)B * (size_t)T_max * sizeof(float));
-      ml5_dsa_indexer_topk_batch(static_cast<const bf16*>(idx_q_d_.p), static_cast<const bf16*>(idx_w_d_.p),
+      ml5_dsa_indexer_topk_batch(static_cast<const bf16*>(idx_q_d_.p), w_idx_ptr,
                                  idx_ptrs_d, pos_ptr,
                                  B, cfg_.mtp_dsa_n_heads, T_max, cfg_.mtp_dsa_topk,
                                  static_cast<float*>(idx_scores_d_.p), static_cast<int32_t*>(topk_idx_d_.p), stream_,
                                  topk_ws_d_.p, topk_ws_d_.n,
-                                 static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p));
+                                 static_cast<uint8_t*>(idx_q_fp8_d_.p), static_cast<float*>(idx_w_eff_d_.p),
+                                 w_str);
       topk_ptr = static_cast<const int32_t*>(topk_idx_d_.p);
     }
+  } else {
+    ml5_dsa_write_kv_fp8_batch(qkv, q_dim, B, pos_ptr, kv_ptrs_d, stream_);
   }
   const float scale = 1.0f / sqrtf((float)cfg_.head_dim);
   float* sk_buf = (B <= 8) ? static_cast<float*>(splitk_scratch_d_.p) : nullptr;

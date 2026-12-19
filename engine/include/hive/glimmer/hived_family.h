@@ -265,12 +265,12 @@ class Runtime {
   void set_row_penalties(const hive::presence::GpuBatch& b) { row_pen_ = b; }
 
   int n_cands() const { return opt_.sampler_cands; }
-  float* row_inv_temp() { return inv_temp_.data(); }
-  const int32_t* cand_idx(int m) const { return cand_idx_.data() + (size_t)m * opt_.sampler_cands; }
-  const float* cand_val(int m) const { return cand_val_.data() + (size_t)m * opt_.sampler_cands; }
-  float row_max(int m) const { return rmax_[m]; }
-  float row_sumexp(int m) const { return rsum_[m]; }
-  int32_t row_argmax(int m) const { return next_[m]; }
+  float* row_inv_temp() { return cand_it_h_; }
+  const int32_t* cand_idx(int m) const { return cand_idx_h_ + (size_t)m * opt_.sampler_cands; }
+  const float* cand_val(int m) const { return cand_val_h_ + (size_t)m * opt_.sampler_cands; }
+  float row_max(int m) const { return cand_max_h_[m]; }
+  float row_sumexp(int m) const { return cand_sum_h_[m]; }
+  int32_t row_argmax(int m) const { return next_h_[m]; }
 
   // DFlash-2 speculative decoding hooks
   struct DraftSampling {
@@ -342,9 +342,14 @@ class Runtime {
   hive::presence::GpuBatch row_pen_;
   DevBuf pen_ids_d_, pen_cnts_d_, pen_offs_d_, pen_p_d_, pen_f_d_;
 
-  std::vector<float> inv_temp_, cand_val_, rmax_, rsum_;
-  std::vector<int32_t> cand_idx_, next_;
-  DevBuf c_it_, c_idx_, c_val_, c_max_, c_sum_, c_next_;
+  float* cand_it_h_ = nullptr;
+  float* cand_it_d_ = nullptr;
+  int32_t* next_h_ = nullptr;
+  float* cand_max_h_ = nullptr;
+  float* cand_sum_h_ = nullptr;
+  int32_t* cand_idx_h_ = nullptr;
+  float* cand_val_h_ = nullptr;
+  DevBuf cand_results_, cand_ws_;
 
   static constexpr size_t kPinChunk = 8u << 20;  // 8 MiB x 2 = 16 MiB pinned double-buffer for save_image/load_image
   mutable uint8_t* pin_buf_[2] = {nullptr, nullptr};
@@ -364,7 +369,7 @@ class Runtime {
   };
   void flush_async_ckpt() const;
   bool ckpt_async_ = true;
-  static constexpr size_t kAsyncBounceBytes = 96u << 20;  // 96 MiB pinned bounce for incremental turn snapshots
+  size_t async_bounce_bytes_ = 96u << 20;
   mutable uint8_t* async_bounce_ = nullptr;
   mutable cudaEvent_t async_ev_ = nullptr;
   mutable std::mutex async_mu_;

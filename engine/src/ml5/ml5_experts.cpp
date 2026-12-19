@@ -1272,7 +1272,6 @@ void Ml5Experts::run_layer(int moe_li, int M, const int32_t* ids_dev, const floa
 
   // Fast Zero-Sync GPU-Direct path for 100%-resident decode, verify, & short prefills (M <= 64, CUDA-Graph safe!).
   if (mx_direct_ && all_resident_ && M <= 64 && M * top_k_ <= 640) {
-    CUDA_CHECK(cudaMemsetAsync(out_f32_dev, 0, (size_t)M * lay_.H * sizeof(float), st));
     const uint8_t* layer_base = slots_dev_ + (size_t)moe_li * E_ * lay_.total;
     ml5_mx_direct_group(ids_dev, w_dev, layer_base, lay_, M, top_k_, E_,
                         static_cast<const uint8_t**>(grp_ptrs_d_.p),
@@ -1280,12 +1279,13 @@ void Ml5Experts::run_layer(int moe_li, int M, const int32_t* ids_dev, const floa
                         static_cast<int32_t*>(grp_cnt_d_.p),
                         static_cast<int32_t*>(pair_row_d_.p),
                         static_cast<float*>(pair_w_d_.p),
-                        static_cast<int32_t*>(n_groups_d_.p), st);
+                        static_cast<int32_t*>(n_groups_d_.p), st,
+                        out_f32_dev, M * lay_.H);
     ml5_moe_mxfp4_decode_grouped(
         static_cast<const uint8_t* const*>(grp_ptrs_d_.p),
         static_cast<const int32_t*>(grp_off_d_.p),
         static_cast<const int32_t*>(grp_cnt_d_.p),
-        M * top_k_, static_cast<const int32_t*>(n_groups_d_.p), M,
+        std::min(E_, M * top_k_), static_cast<const int32_t*>(n_groups_d_.p), M,
         lay_,
         static_cast<const int32_t*>(pair_row_d_.p),
         static_cast<const float*>(pair_w_d_.p),

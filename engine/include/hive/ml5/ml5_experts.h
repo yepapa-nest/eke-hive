@@ -116,14 +116,16 @@ void ml5_moe_mxfp4_decode_grouped(const uint8_t* const* grp_rec_ptrs_d,
                                   const bf16* x_d, float clamp_scale,
                                   bf16* mid_buf_d, float* out_f32_d, cudaStream_t st);
 
-// Zero-sync GPU-direct grouping kernel for 100%-resident MoE layers (M <= 8, M*K <= 128, E <= 1024).
-// Reads ids_d/w_d on device, fills grp_* / pair_* / n_groups_d without host synchronization.
+// Zero-sync GPU-direct grouping kernel for 100%-resident MoE layers (M <= 64, M*K <= 640, E <= 1024).
+// Reads ids_d/w_d on device, fills grp_* / pair_* / n_groups_d without host synchronization,
+// and optionally zeros zero_out_f32[0..zero_f32_elems) in the same kernel launch.
 void ml5_mx_direct_group(const int32_t* ids_d, const float* w_d,
                          const uint8_t* layer_slots_base, const Ml5ExpertLayout& L,
                          int M, int K, int E,
                          const uint8_t** grp_rec_ptrs_d, int32_t* grp_off_d, int32_t* grp_cnt_d,
                          int32_t* pair_row_d, float* pair_w_d, int32_t* n_groups_d,
-                         cudaStream_t st);
+                         cudaStream_t st,
+                         float* zero_out_f32 = nullptr, int zero_f32_elems = 0);
 
 // Zero-sync GPU-direct prefill grouping kernel for 100%-resident MoE layers (M > 32, E <= 1024).
 // Builds gather_rows_d, scatter_w_d, and GroupDesc arrays [max_descs] on device without host syncs.

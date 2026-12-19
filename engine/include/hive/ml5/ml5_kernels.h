@@ -15,6 +15,12 @@ namespace hive::ml5 {
 // Initialize 3-stream wide residual by repeating x [M, D] across S streams -> streams [M, S, D] (BF16).
 void ml5_wide_init(const bf16* x, bf16* streams, int M, int D, int S, cudaStream_t st);
 
+// Fused Block-0 wide residual init + 1 or 2 RMSNorm reads directly from x [M, D] (skips 2 global reads of streams).
+void ml5_wide_init_read_rmsnorm(const bf16* x, bf16* streams,
+                                const float* read_logit1, const bf16* w_norm1, bf16* out1,
+                                const float* read_logit2, const bf16* w_norm2, bf16* out2,
+                                float eps, int M, int D, int S, cudaStream_t st);
+
 // Read wide residual streams [M, S, D] with sigmoid(read_logit[s]) and apply RMSNorm(w, eps) -> out [M, D].
 void ml5_wide_read_rmsnorm(const bf16* streams, const float* read_logit, const bf16* w_norm, float eps,
                            int M, int D, int S, bf16* out, cudaStream_t st);
@@ -69,6 +75,10 @@ void ml5_warm_blas(cudaStream_t st);
 // MXFP8 via W8A16 GEMV (M<=16) or dequant+cuBLAS (M>16).
 void ml5_linear(const LinearW& W, const bf16* x, int M, bf16* y, float* yf,
                 bf16* deq_scratch, size_t scratch_elems, cudaStream_t st);
+
+// Fused ClampedReLU^2(x, clamp_scale) + Linear projection W: skips intermediate BF16 write+read when M > 16 MXFP8 TC is used.
+void ml5_clamped_relu2_linear(const LinearW& W, bf16* x_inplace, int M, float clamp_scale, bf16* y,
+                              bf16* deq_scratch, size_t scratch_elems, cudaStream_t st);
 
 // Token embedding gather on GPU (or host-staged when tok_emb is on host).
 void ml5_embed_gather(const bf16* table, const int32_t* ids, int M, int D, bf16* out, cudaStream_t st);
@@ -213,11 +223,23 @@ void ml5_dsa_write_kv_fp8_batch(const bf16* qkv, int q_dim, int B, const int64_t
 
 // Indexer K LayerNorm + FP8 quant + write into idx_k_cache at [pos0..pos0+M) (or [*pos0_d..*pos0_d+M)).
 void ml5_dsa_idx_write_k(const bf16* k_raw, const bf16* ln_w, const bf16* ln_b, float eps,
-                         int M, int64_t pos0, const int64_t* pos0_d, uint8_t* idx_k_cache, cudaStream_t st);
+                         int M, int64_t pos0, const int64_t* pos0_d, uint8_t* idx_k_cache, cudaStream_t st,
+                         int k_stride = 128);
 
 // Batched single-token Indexer K write.
 void ml5_dsa_idx_write_k_batch(const bf16* k_raw, const bf16* ln_w, const bf16* ln_b, float eps,
-                               int B, const int64_t* pos_d, uint8_t* const* idx_k_ptrs, cudaStream_t st);
+                               int B, const int64_t* pos_d, uint8_t* const* idx_k_ptrs, cudaStream_t st,
+                               int k_stride = 128);
+
+// Fused parallel 5-slice KV (4 x 128) + optional Indexer K (128) FP8 cache write in 1 kernel launch.
+void ml5_dsa_write_kv_and_idx(const bf16* qkv, int q_dim, int M, int64_t pos0, const int64_t* pos0_d,
+                              uint8_t* kv_cache, const bf16* k_raw, int k_stride,
+                              const bf16* ln_w, const bf16* ln_b, float eps, uint8_t* idx_k_cache,
+                              cudaStream_t st);
+void ml5_dsa_write_kv_and_idx_batch(const bf16* qkv, int q_dim, int B, const int64_t* pos_d,
+                                    uint8_t* const* kv_ptrs, const bf16* k_raw, int k_stride,
+                                    const bf16* ln_w, const bf16* ln_b, float eps, uint8_t* const* idx_k_ptrs,
+                                    cudaStream_t st);
 
 // Compute causal DSA indexer scores and select top-K indices [M, topk] (int32, -1 padded).
 // Single sequence: query m is at causal position (pos0_d ? *pos0_d : pos0) + m; T_stride >= visible_pos + 1.
@@ -227,7 +249,8 @@ void ml5_dsa_indexer_topk(const bf16* q_idx, const bf16* w_idx, const uint8_t* i
                           int M, int Hi, int64_t pos0, const int64_t* pos0_d, int T_stride, int topk,
                           float* score_scratch, int32_t* topk_out, cudaStream_t st,
                           void* topk_ws = nullptr, size_t topk_ws_bytes = 0,
-                          uint8_t* q_fp8_ws = nullptr, float* w_eff_ws = nullptr);
+                          uint8_t* q_fp8_ws = nullptr, float* w_eff_ws = nullptr,
+                          int w_stride = 0);
 
 // Batched single-token indexer top-K across B sequences (T_max known on host -> zero host sync).
 void ml5_dsa_indexer_topk_batch(const bf16* q_idx, const bf16* w_idx,
@@ -235,7 +258,8 @@ void ml5_dsa_indexer_topk_batch(const bf16* q_idx, const bf16* w_idx,
                                 int B, int Hi, int T_max, int topk,
                                 float* score_scratch, int32_t* topk_out, cudaStream_t st,
                                 void* topk_ws = nullptr, size_t topk_ws_bytes = 0,
-                                uint8_t* q_fp8_ws = nullptr, float* w_eff_ws = nullptr);
+                                uint8_t* q_fp8_ws = nullptr, float* w_eff_ws = nullptr,
+                                int w_stride = 0);
 
 // Sparse MQA attention (n_kv_heads = 1, head_dim = 256, scale = 1/sqrt(256)):
 //   If splitk_scratch != nullptr and M <= 4 and (topk_idx != nullptr || pos0 + M >= 256), uses Split-K FlashDecoding.

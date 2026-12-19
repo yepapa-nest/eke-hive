@@ -189,6 +189,134 @@ static int run_kernel_unit() {
       attn_paged_bf16(q_d.as<bf16>(), o_tc.as<bf16>(), QN, 32, lay, 0, sq_d.as<AttnSeq>(), 1, QN, K100, sc, 0, sp_d.as<float>(), st, 32);
     });
   }
+
+  // R5 unit checks: nostall32 (M=27, 32), fused add_postnorm_quant_nvfp4 (rm & swz), fused add_postnorm_quant_mxfp8
+  {
+    using namespace hive::glimmer::k;
+    const int M32 = 32;
+    std::vector<bf16> hx32((size_t)M32 * K);
+    for (size_t i = 0; i < hx32.size(); ++i) hx32[i] = __float2bfloat16_rn(((int)((i * 13 + 5) % 23) - 11) * 0.06f);
+    hive::DevBuf dx32(hx32.size() * 2), xq32((size_t)M32 * (K / 2)), xs32((size_t)M32 * (K / 16));
+    CUDA_CHECK(cudaMemcpy(dx32.p, hx32.data(), hx32.size() * 2, cudaMemcpyHostToDevice));
+    for (int m_test : {27, 32}) {
+      hive::q27::lowp::quant_nvfp4_rm(dx32.as<bf16>(), K, m_test, K, 10.f, xq32.as<uint8_t>(), xs32.as<uint8_t>(), st);
+      hive::DevBuf y_ns((size_t)m_test * N * 2), y_r0((size_t)m_test * N * 2);
+      nvfp4_w4a4_nostall(xq32.as<uint8_t>(), xs32.as<uint8_t>(), m_test, dw.as<uint8_t>(), ds.as<uint8_t>(), N, K, 0.01f, y_ns.as<bf16>(), N, st);
+      // Compare top 16 rows + bottom (m_test-16) rows against nostall16 (M<=16)
+      nvfp4_w4a4_nostall(xq32.as<uint8_t>(), xs32.as<uint8_t>(), 16, dw.as<uint8_t>(), ds.as<uint8_t>(), N, K, 0.01f, y_r0.as<bf16>(), N, st);
+      nvfp4_w4a4_nostall(xq32.as<uint8_t>() + (size_t)16 * (K / 2), xs32.as<uint8_t>() + (size_t)16 * (K / 16),
+                         m_test - 16, dw.as<uint8_t>(), ds.as<uint8_t>(), N, K, 0.01f, y_r0.as<bf16>() + (size_t)16 * N, N, st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      std::vector<uint16_t> h_ns((size_t)m_test * N), h_r0((size_t)m_test * N);
+      CUDA_CHECK(cudaMemcpy(h_ns.data(), y_ns.p, h_ns.size() * 2, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(h_r0.data(), y_r0.p, h_r0.size() * 2, cudaMemcpyDeviceToHost));
+      size_t mismatches = 0;
+      for (size_t i = 0; i < h_ns.size(); ++i) if (h_ns[i] != h_r0[i]) ++mismatches;
+      printf("UNIT nostall32(M=%d) vs 2x nostall16: bit_mismatches=%zu\n", m_test, mismatches);
+      if (mismatches != 0) return 1;
+    }
+
+    // Fused add_postnorm_quant_nvfp4 (rm & swz) bitwise parity
+    const int MP = 29, MP_PAD = 64;
+    std::vector<bf16> hh((size_t)MP * K), hy((size_t)MP * K), hpw(K), hnw(K);
+    for (size_t i = 0; i < hh.size(); ++i) {
+      hh[i] = __float2bfloat16_rn(((int)((i * 7 + 3) % 19) - 9) * 0.09f);
+      hy[i] = __float2bfloat16_rn(((int)((i * 11 + 1) % 17) - 8) * 0.07f);
+    }
+    for (int i = 0; i < K; ++i) {
+      hpw[i] = __float2bfloat16_rn(0.8f + (i % 13) * 0.03f);
+      hnw[i] = __float2bfloat16_rn(0.9f + (i % 11) * 0.02f);
+    }
+    hive::DevBuf dh1(hh.size() * 2), dh2(hh.size() * 2), dy(hy.size() * 2), dpw(K * 2), dnw(K * 2), dhn(hh.size() * 2);
+    CUDA_CHECK(cudaMemcpy(dh1.p, hh.data(), hh.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dh2.p, hh.data(), hh.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dy.p, hy.data(), hy.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dpw.p, hpw.data(), K * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dnw.p, hnw.data(), K * 2, cudaMemcpyHostToDevice));
+
+    hive::DevBuf q_ref((size_t)MP_PAD * (K / 2)), s_ref(hive::q27::lowp::swz_bytes(MP_PAD, K));
+    hive::DevBuf q_fus((size_t)MP_PAD * (K / 2)), s_fus(hive::q27::lowp::swz_bytes(MP_PAD, K));
+    // RM parity
+    add_postnorm(dh1.as<bf16>(), dy.as<bf16>(), K, dpw.as<bf16>(), MP, K, 1e-6f, st, dnw.as<bf16>(), 1e-6f, dhn.as<bf16>(), K);
+    hive::q27::lowp::quant_nvfp4_rm(dhn.as<bf16>(), K, MP, K, 12.5f, q_ref.as<uint8_t>(), s_ref.as<uint8_t>(), st);
+    add_postnorm_quant_nvfp4(dh2.as<bf16>(), dy.as<bf16>(), K, dpw.as<bf16>(), MP, MP, K, 1e-6f, dnw.as<bf16>(), 1e-6f, 12.5f,
+                             q_fus.as<uint8_t>(), s_fus.as<uint8_t>(), false, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    std::vector<uint8_t> hq1((size_t)MP * (K / 2)), hq2((size_t)MP * (K / 2)), hs1((size_t)MP * (K / 16)), hs2((size_t)MP * (K / 16));
+    CUDA_CHECK(cudaMemcpy(hq1.data(), q_ref.p, hq1.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hq2.data(), q_fus.p, hq2.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hs1.data(), s_ref.p, hs1.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hs2.data(), s_fus.p, hs2.size(), cudaMemcpyDeviceToHost));
+    if (hq1 != hq2 || hs1 != hs2) { printf("FAIL add_postnorm_quant_nvfp4 RM mismatch!\n"); return 1; }
+    printf("UNIT add_postnorm_quant_nvfp4(RM, M=%d): 100%% BIT-IDENTICAL\n", MP);
+
+    // SWZ parity
+    CUDA_CHECK(cudaMemcpy(dh1.p, hh.data(), hh.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dh2.p, hh.data(), hh.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemsetAsync(s_ref.p, 0, s_ref.n, st));
+    CUDA_CHECK(cudaMemsetAsync(s_fus.p, 0, s_fus.n, st));
+    add_postnorm(dh1.as<bf16>(), dy.as<bf16>(), K, dpw.as<bf16>(), MP, K, 1e-6f, st, dnw.as<bf16>(), 1e-6f, dhn.as<bf16>(), K);
+    quant_nvfp4_swz_fast(dhn.as<bf16>(), K, MP, MP_PAD, K, 12.5f, q_ref.as<uint8_t>(), s_ref.as<uint8_t>(), st);
+    add_postnorm_quant_nvfp4(dh2.as<bf16>(), dy.as<bf16>(), K, dpw.as<bf16>(), MP, MP_PAD, K, 1e-6f, dnw.as<bf16>(), 1e-6f, 12.5f,
+                             q_fus.as<uint8_t>(), s_fus.as<uint8_t>(), true, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    hq1.resize(q_ref.n); hq2.resize(q_fus.n); hs1.resize(s_ref.n); hs2.resize(s_fus.n);
+    CUDA_CHECK(cudaMemcpy(hq1.data(), q_ref.p, q_ref.n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hq2.data(), q_fus.p, q_fus.n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hs1.data(), s_ref.p, s_ref.n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hs2.data(), s_fus.p, s_fus.n, cudaMemcpyDeviceToHost));
+    if (hq1 != hq2 || hs1 != hs2) { printf("FAIL add_postnorm_quant_nvfp4 SWZ mismatch!\n"); return 1; }
+    printf("UNIT add_postnorm_quant_nvfp4(SWZ, M=%d->%d): 100%% BIT-IDENTICAL\n", MP, MP_PAD);
+
+    // MXFP8 parity (M=131, M_pad=144)
+    const int MMX = 131, MMX_PAD = 144;
+    std::vector<bf16> hh_m((size_t)MMX * K), hy_m((size_t)MMX * K);
+    for (size_t i = 0; i < hh_m.size(); ++i) {
+      hh_m[i] = __float2bfloat16_rn(((int)((i * 5 + 2) % 21) - 10) * 0.08f);
+      hy_m[i] = __float2bfloat16_rn(((int)((i * 9 + 4) % 15) - 7) * 0.05f);
+    }
+    hive::DevBuf dhm1(hh_m.size() * 2), dhm2(hh_m.size() * 2), dym(hy_m.size() * 2), dhnm(hh_m.size() * 2);
+    CUDA_CHECK(cudaMemcpy(dhm1.p, hh_m.data(), hh_m.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dhm2.p, hh_m.data(), hh_m.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dym.p, hy_m.data(), hy_m.size() * 2, cudaMemcpyHostToDevice));
+    hive::DevBuf mxq1((size_t)MMX_PAD * K), mxs1(mxfp8_swz_bytes(MMX_PAD, K));
+    hive::DevBuf mxq2((size_t)MMX_PAD * K), mxs2(mxfp8_swz_bytes(MMX_PAD, K));
+    add_postnorm(dhm1.as<bf16>(), dym.as<bf16>(), K, dpw.as<bf16>(), MMX, K, 1e-6f, st, dnw.as<bf16>(), 1e-6f, dhnm.as<bf16>(), K);
+    act_quant_mxfp8_swz(dhnm.as<bf16>(), MMX, MMX_PAD, K, mxq1.as<uint8_t>(), mxs1.as<uint8_t>(), st);
+    add_postnorm_quant_mxfp8(dhm2.as<bf16>(), dym.as<bf16>(), K, dpw.as<bf16>(), MMX, MMX_PAD, K, 1e-6f, dnw.as<bf16>(), 1e-6f,
+                             mxq2.as<uint8_t>(), mxs2.as<uint8_t>(), st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    hq1.resize(mxq1.n); hq2.resize(mxq2.n); hs1.resize(mxs1.n); hs2.resize(mxs2.n);
+    CUDA_CHECK(cudaMemcpy(hq1.data(), mxq1.p, mxq1.n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hq2.data(), mxq2.p, mxq2.n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hs1.data(), mxs1.p, mxs1.n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hs2.data(), mxs2.p, mxs2.n, cudaMemcpyDeviceToHost));
+    if (hq1 != hq2 || hs1 != hs2) { printf("FAIL add_postnorm_quant_mxfp8 mismatch!\n"); return 1; }
+    printf("UNIT add_postnorm_quant_mxfp8(M=%d->%d): 100%% BIT-IDENTICAL\n", MMX, MMX_PAD);
+
+    // Benchmark R5 M=32 shapes: nostall32 vs cuBLASLt M_pad=64/32 + lm_head(262144) M=32
+    const int V262 = 262144, KI = 19968;
+    hive::DevBuf dw262((size_t)V262 * (K / 2)), ds262((size_t)V262 * (K / 16)), dy262((size_t)32 * V262 * 4);
+    hive::DevBuf dxf32((size_t)32 * K * 2);
+    hive::DevBuf dxq64((size_t)64 * (KI / 2)), dxs64(hive::q27::lowp::swz_bytes(64, KI)), dmy64((size_t)64 * NGU * 2);
+    hive::DevBuf dw_dn((size_t)K * (KI / 2)), ds_dn((size_t)K * (KI / 16)), dswz_dn(hive::q27::lowp::swz_bytes(K, KI)), dy_dn((size_t)32 * K * 2);
+    Nvfp4Mat lm262{dw262.as<uint8_t>(), ds262.as<uint8_t>(), nullptr, V262, K, 0.01f, 0.f, 1};
+    bench("R5 mlp_gu(39936) nostall32 M=32", (size_t)NGU * K * 9 / 16, [&]() {
+      nvfp4_w4a4_nostall(dxq64.as<uint8_t>(), dxs64.as<uint8_t>(), 32, dlw.as<uint8_t>(), dls.as<uint8_t>(), NGU, K, 0.01f, dmy64.as<bf16>(), NGU, st);
+    });
+    bench("R4 mlp_gu(39936) cuBLASLt M=64", (size_t)NGU * K * 9 / 16, [&]() {
+      lt.nvfp4_bf16(dxq64.as<uint8_t>(), dxs64.as<uint8_t>(), dlw.as<uint8_t>(), dlswz.as<uint8_t>(), 64, NGU, K, 0.01f, dmy64.as<bf16>(), NGU);
+    });
+    bench("R5 mlp_down(6656x19968) nostall32 M=32", (size_t)K * KI * 9 / 16, [&]() {
+      nvfp4_w4a4_nostall(dxq64.as<uint8_t>(), dxs64.as<uint8_t>(), 32, dw_dn.as<uint8_t>(), ds_dn.as<uint8_t>(), K, KI, 0.01f, dy_dn.as<bf16>(), K, st);
+    });
+    bench("R4 mlp_down(6656x19968) cuBLASLt M=32", (size_t)K * KI * 9 / 16, [&]() {
+      lt.nvfp4_bf16(dxq64.as<uint8_t>(), dxs64.as<uint8_t>(), dw_dn.as<uint8_t>(), dswz_dn.as<uint8_t>(), 32, K, KI, 0.01f, dy_dn.as<bf16>(), K);
+    });
+    bench("R5 lm_head(262144) cpasync<2,4,2> M=32", (size_t)V262 * K * 9 / 16, [&]() {
+      nvfp4_w4a16_gemv(lm262, dx32.as<bf16>(), K, 32, nullptr, dy262.as<float>(), V262, st, 1.f, 0.f, dxf32.p);
+    });
+  }
   cudaStreamDestroy(st);
   return 0;
 }

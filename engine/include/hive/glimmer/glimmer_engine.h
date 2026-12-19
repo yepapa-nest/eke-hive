@@ -65,6 +65,7 @@ class GlimmerEngine {
   ~GlimmerEngine();
 
   const GlimmerConfig& cfg() const;
+  int max_chunk() const;
   void init_seq(GlimmerSeq& s, int64_t cap);
   void reset_seq(GlimmerSeq& s);
   void release_kv(GlimmerSeq& s);

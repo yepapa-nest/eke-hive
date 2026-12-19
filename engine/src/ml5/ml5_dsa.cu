@@ -49,46 +49,43 @@ __device__ __forceinline__ float ue8m0_scale_f32(float amax, float floor_v) {
   return __uint_as_float(bits);
 }
 
-// Write one token's K[256] and V[256] as a 528-byte FP8 row:
+// Write one 128-element slice (`part` in 0..3) of a token's 528-byte FP8 KV row in 1 barrier:
 //   [K_e4m3 (256) | V_e4m3 (256) | 4 x fp32 scales (16)] (1 scale per 128 elements).
-__device__ void write_kv_row_528(const bf16* k_src, const bf16* v_src, uint8_t* row) {
+__device__ __forceinline__ void write_kv_slice_128(const bf16* src128, uint8_t* row, int part) {
   const int tid = threadIdx.x;  // 0..127
-  float* scales = reinterpret_cast<float*>(row + 512);
+  const float x = bf2f(src128[tid]);
+  float am = fabsf(x);
+  #pragma unroll
+  for (int d = 16; d > 0; d >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
   __shared__ float warp_max[4];
-
-  for (int part = 0; part < 4; ++part) {
-    const bf16* src = (part < 2) ? (k_src + part * 128) : (v_src + (part - 2) * 128);
-    const float x = bf2f(src[tid]);
-    float am = fabsf(x);
-    for (int d = 16; d > 0; d >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
-    if ((tid & 31) == 0) warp_max[tid >> 5] = am;
-    __syncthreads();
-    const float gmax = fmaxf(fmaxf(warp_max[0], warp_max[1]), fmaxf(warp_max[2], warp_max[3]));
-    const float sc = ue8m0_scale_f32(gmax, 0.0f);
-    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    row[part * 128 + tid] = f32_to_e4m3(x * inv);
-    if (tid == 0) scales[part] = sc;
-    __syncthreads();
-  }
+  if ((tid & 31) == 0) warp_max[tid >> 5] = am;
+  __syncthreads();
+  const float gmax = fmaxf(fmaxf(warp_max[0], warp_max[1]), fmaxf(warp_max[2], warp_max[3]));
+  const float sc = ue8m0_scale_f32(gmax, 0.0f);
+  const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  row[part * 128 + tid] = f32_to_e4m3(x * inv);
+  if (tid == 0) reinterpret_cast<float*>(row + 512)[part] = sc;
 }
 
 __global__ void dsa_write_kv_k(const bf16* __restrict__ qkv, int q_dim, int stride,
                                int64_t pos0, const int64_t* __restrict__ pos0_d,
                                uint8_t* __restrict__ kv_cache) {
   const int m = blockIdx.x;
+  const int part = blockIdx.y;  // 0..3
   const int64_t base_pos = pos0_d ? pos0_d[0] : pos0;
   const bf16* row_qkv = qkv + (int64_t)m * stride;
   uint8_t* dst = kv_cache + (base_pos + m) * kMl5KvRowBytes;
-  write_kv_row_528(row_qkv + q_dim, row_qkv + q_dim + 256, dst);
+  write_kv_slice_128(row_qkv + q_dim + part * 128, dst, part);
 }
 
 __global__ void dsa_write_kv_batch_k(const bf16* __restrict__ qkv, int q_dim, int stride,
                                      const int64_t* __restrict__ pos_d,
                                      uint8_t* const* __restrict__ kv_ptrs) {
   const int b = blockIdx.x;
+  const int part = blockIdx.y;  // 0..3
   const bf16* row_qkv = qkv + (int64_t)b * stride;
   uint8_t* dst = kv_ptrs[b] + pos_d[b] * kMl5KvRowBytes;
-  write_kv_row_528(row_qkv + q_dim, row_qkv + q_dim + 256, dst);
+  write_kv_slice_128(row_qkv + q_dim + part * 128, dst, part);
 }
 
 // Indexer K LayerNorm(128) + FP8 quant -> 132-byte row [128 e4m3 | 1 fp32 scale].
@@ -99,6 +96,7 @@ __device__ void write_idx_k_row_132(const bf16* k_src, const bf16* ln_w, const b
   __shared__ float warp_tmp[4];
 
   float s = x;
+  #pragma unroll
   for (int d = 16; d > 0; d >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, d);
   if ((tid & 31) == 0) warp_tmp[tid >> 5] = s;
   __syncthreads();
@@ -106,6 +104,7 @@ __device__ void write_idx_k_row_132(const bf16* k_src, const bf16* ln_w, const b
 
   const float diff = x - mean;
   float v = diff * diff;
+  #pragma unroll
   for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, d);
   if ((tid & 31) == 0) warp_tmp[tid >> 5] = v;
   __syncthreads();
@@ -113,6 +112,7 @@ __device__ void write_idx_k_row_132(const bf16* k_src, const bf16* ln_w, const b
 
   const float normed = bf2f(f2bf(diff * rstd * bf2f(ln_w[tid]) + bf2f(ln_b[tid])));
   float am = fabsf(normed);
+  #pragma unroll
   for (int d = 16; d > 0; d >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
   if ((tid & 31) == 0) warp_tmp[tid >> 5] = am;
   __syncthreads();
@@ -123,25 +123,67 @@ __device__ void write_idx_k_row_132(const bf16* k_src, const bf16* ln_w, const b
   if (tid == 0) *reinterpret_cast<float*>(dst + 128) = sc;
 }
 
-__global__ void dsa_idx_write_k_k(const bf16* __restrict__ k_raw,
+__global__ void dsa_idx_write_k_k(const bf16* __restrict__ k_raw, int k_stride,
                                   const bf16* __restrict__ ln_w,
                                   const bf16* __restrict__ ln_b, float eps,
                                   int64_t pos0, const int64_t* __restrict__ pos0_d,
                                   uint8_t* __restrict__ idx_cache) {
   const int m = blockIdx.x;
   const int64_t base_pos = pos0_d ? pos0_d[0] : pos0;
-  write_idx_k_row_132(k_raw + (int64_t)m * 128, ln_w, ln_b, eps,
+  write_idx_k_row_132(k_raw + (int64_t)m * k_stride, ln_w, ln_b, eps,
                       idx_cache + (base_pos + m) * kMl5IdxRowBytes);
 }
 
-__global__ void dsa_idx_write_k_batch_k(const bf16* __restrict__ k_raw,
+__global__ void dsa_idx_write_k_batch_k(const bf16* __restrict__ k_raw, int k_stride,
                                         const bf16* __restrict__ ln_w,
                                         const bf16* __restrict__ ln_b, float eps,
                                         const int64_t* __restrict__ pos_d,
                                         uint8_t* const* __restrict__ idx_ptrs) {
   const int b = blockIdx.x;
-  write_idx_k_row_132(k_raw + (int64_t)b * 128, ln_w, ln_b, eps,
+  write_idx_k_row_132(k_raw + (int64_t)b * k_stride, ln_w, ln_b, eps,
                       idx_ptrs[b] + pos_d[b] * kMl5IdxRowBytes);
+}
+
+// Fused parallel 5-slice KV (blockIdx.y = 0..3) + Indexer K (blockIdx.y = 4) FP8 cache write in 1 launch.
+__global__ void dsa_write_kv_and_idx_k(const bf16* __restrict__ qkv, int q_dim, int qkv_stride,
+                                       int64_t pos0, const int64_t* __restrict__ pos0_d,
+                                       uint8_t* __restrict__ kv_cache,
+                                       const bf16* __restrict__ k_raw, int k_stride,
+                                       const bf16* __restrict__ ln_w, const bf16* __restrict__ ln_b,
+                                       float eps, uint8_t* __restrict__ idx_cache) {
+  const int m = blockIdx.x;
+  const int part = blockIdx.y;
+  const int64_t base_pos = pos0_d ? pos0_d[0] : pos0;
+  if (part < 4) {
+    const bf16* row_qkv = qkv + (int64_t)m * qkv_stride;
+    uint8_t* dst = kv_cache + (base_pos + m) * kMl5KvRowBytes;
+    write_kv_slice_128(row_qkv + q_dim + part * 128, dst, part);
+  } else if (idx_cache && k_raw) {
+    write_idx_k_row_132(k_raw + (int64_t)m * k_stride, ln_w, ln_b, eps,
+                        idx_cache + (base_pos + m) * kMl5IdxRowBytes);
+  }
+}
+
+__global__ void dsa_write_kv_and_idx_batch_k(const bf16* __restrict__ qkv, int q_dim, int qkv_stride,
+                                             const int64_t* __restrict__ pos_d,
+                                             uint8_t* const* __restrict__ kv_ptrs,
+                                             const bf16* __restrict__ k_raw, int k_stride,
+                                             const bf16* __restrict__ ln_w, const bf16* __restrict__ ln_b,
+                                             float eps, uint8_t* const* __restrict__ idx_ptrs) {
+  const int b = blockIdx.x;
+  const int part = blockIdx.y;
+  const int64_t pos = pos_d[b];
+  if (part < 4) {
+    const bf16* row_qkv = qkv + (int64_t)b * qkv_stride;
+    uint8_t* dst = kv_ptrs[b] + pos * kMl5KvRowBytes;
+    write_kv_slice_128(row_qkv + q_dim + part * 128, dst, part);
+  } else if (idx_ptrs && k_raw) {
+    uint8_t* idx_dst = idx_ptrs[b];
+    if (idx_dst) {
+      write_idx_k_row_132(k_raw + (int64_t)b * k_stride, ln_w, ln_b, eps,
+                          idx_dst + pos * kMl5IdxRowBytes);
+    }
+  }
 }
 
 // Compute causal DSA indexer scores using hardware PTX cvt.rn.f16x2.e4m3x2 + coalesced uint32 loads:
@@ -149,7 +191,7 @@ __global__ void dsa_idx_write_k_batch_k(const bf16* __restrict__ k_raw,
 //                 -INF for j > vis.
 template <bool BATCHED>
 __global__ void dsa_idx_scores_k(const bf16* __restrict__ q_idx,
-                                 const bf16* __restrict__ w_idx,
+                                 const bf16* __restrict__ w_idx, int w_stride,
                                  const uint8_t* __restrict__ single_k,
                                  const uint8_t* const* __restrict__ batch_k,
                                  int64_t pos0, const int64_t* __restrict__ pos_d,
@@ -173,7 +215,7 @@ __global__ void dsa_idx_scores_k(const bf16* __restrict__ q_idx,
     const float sc = ue8m0_scale_f32(gmax, 1e-10f);
     const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
     q_sh[h][tid] = e4m3_fast_f32(f32_to_e4m3(qv * inv));
-    if (tid == 0) w_sh[h] = bf2f(w_idx[(int64_t)m * Hi + h]) * sc * w_scale;
+    if (tid == 0) w_sh[h] = bf2f(w_idx[(int64_t)m * w_stride + h]) * sc * w_scale;
     __syncthreads();
   }
 
@@ -211,7 +253,7 @@ __global__ void dsa_idx_scores_k(const bf16* __restrict__ q_idx,
 // Quantize indexer queries Q [M, Hi, 128] (BF16) -> E4M3 [M, Hi, 128] + effective head weights [M, Hi] (FP32) ONCE
 // instead of re-quantizing Q inside every key-tile block.
 __global__ void dsa_idx_quant_q_k(const bf16* __restrict__ q_idx,
-                                  const bf16* __restrict__ w_idx,
+                                  const bf16* __restrict__ w_idx, int w_stride,
                                   int M, int Hi, float w_scale,
                                   uint8_t* __restrict__ q_e4m3,
                                   float* __restrict__ w_eff) {
@@ -229,7 +271,11 @@ __global__ void dsa_idx_quant_q_k(const bf16* __restrict__ q_idx,
   const float sc = ue8m0_scale_f32(gmax, 1e-10f);
   const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
   q_e4m3[(int64_t)mh * 128 + tid] = f32_to_e4m3(qv * inv);
-  if (tid == 0) w_eff[mh] = bf2f(w_idx[mh]) * sc * w_scale;
+  if (tid == 0) {
+    const int m = mh / Hi;
+    const int h = mh - m * Hi;
+    w_eff[mh] = bf2f(w_idx[(int64_t)m * w_stride + h]) * sc * w_scale;
+  }
 }
 
 __device__ __forceinline__ void mma_e4m3_m16n8k32(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -1582,36 +1628,62 @@ __global__ void dsa_sparse_mqa_reduce_k(const float* __restrict__ split_buf,
 void ml5_dsa_write_kv_fp8(const bf16* qkv, int q_dim, int M, int64_t pos0, const int64_t* pos0_d,
                           uint8_t* kv_cache, cudaStream_t st) {
   if (M <= 0) return;
-  dsa_write_kv_k<<<M, 128, 0, st>>>(qkv, q_dim, q_dim + 512, pos0, pos0_d, kv_cache);
+  dsa_write_kv_k<<<dim3(M, 4), 128, 0, st>>>(qkv, q_dim, q_dim + 512, pos0, pos0_d, kv_cache);
 }
 
 void ml5_dsa_write_kv_fp8_batch(const bf16* qkv, int q_dim, int B, const int64_t* pos_d,
                                 uint8_t* const* kv_ptrs, cudaStream_t st) {
   if (B <= 0) return;
-  dsa_write_kv_batch_k<<<B, 128, 0, st>>>(qkv, q_dim, q_dim + 512, pos_d, kv_ptrs);
+  dsa_write_kv_batch_k<<<dim3(B, 4), 128, 0, st>>>(qkv, q_dim, q_dim + 512, pos_d, kv_ptrs);
 }
 
 void ml5_dsa_idx_write_k(const bf16* k_raw, const bf16* ln_w, const bf16* ln_b, float eps,
-                         int M, int64_t pos0, const int64_t* pos0_d, uint8_t* idx_k_cache, cudaStream_t st) {
+                         int M, int64_t pos0, const int64_t* pos0_d, uint8_t* idx_k_cache, cudaStream_t st,
+                         int k_stride) {
   if (M <= 0) return;
-  dsa_idx_write_k_k<<<M, 128, 0, st>>>(k_raw, ln_w, ln_b, eps, pos0, pos0_d, idx_k_cache);
+  dsa_idx_write_k_k<<<M, 128, 0, st>>>(k_raw, k_stride > 0 ? k_stride : 128, ln_w, ln_b, eps, pos0, pos0_d, idx_k_cache);
 }
 
 void ml5_dsa_idx_write_k_batch(const bf16* k_raw, const bf16* ln_w, const bf16* ln_b, float eps,
-                               int B, const int64_t* pos_d, uint8_t* const* idx_k_ptrs, cudaStream_t st) {
+                               int B, const int64_t* pos_d, uint8_t* const* idx_k_ptrs, cudaStream_t st,
+                               int k_stride) {
   if (B <= 0) return;
-  dsa_idx_write_k_batch_k<<<B, 128, 0, st>>>(k_raw, ln_w, ln_b, eps, pos_d, idx_k_ptrs);
+  dsa_idx_write_k_batch_k<<<B, 128, 0, st>>>(k_raw, k_stride > 0 ? k_stride : 128, ln_w, ln_b, eps, pos_d, idx_k_ptrs);
+}
+
+void ml5_dsa_write_kv_and_idx(const bf16* qkv, int q_dim, int M, int64_t pos0, const int64_t* pos0_d,
+                              uint8_t* kv_cache, const bf16* k_raw, int k_stride,
+                              const bf16* ln_w, const bf16* ln_b, float eps, uint8_t* idx_k_cache,
+                              cudaStream_t st) {
+  if (M <= 0) return;
+  const int ny = (idx_k_cache && k_raw) ? 5 : 4;
+  dsa_write_kv_and_idx_k<<<dim3(M, ny), 128, 0, st>>>(
+      qkv, q_dim, q_dim + 512, pos0, pos0_d, kv_cache,
+      k_raw, k_stride > 0 ? k_stride : 128, ln_w, ln_b, eps, idx_k_cache);
+}
+
+void ml5_dsa_write_kv_and_idx_batch(const bf16* qkv, int q_dim, int B, const int64_t* pos_d,
+                                    uint8_t* const* kv_ptrs, const bf16* k_raw, int k_stride,
+                                    const bf16* ln_w, const bf16* ln_b, float eps, uint8_t* const* idx_k_ptrs,
+                                    cudaStream_t st) {
+  if (B <= 0) return;
+  const int ny = (idx_k_ptrs && k_raw) ? 5 : 4;
+  dsa_write_kv_and_idx_batch_k<<<dim3(B, ny), 128, 0, st>>>(
+      qkv, q_dim, q_dim + 512, pos_d, kv_ptrs,
+      k_raw, k_stride > 0 ? k_stride : 128, ln_w, ln_b, eps, idx_k_ptrs);
 }
 
 void ml5_dsa_indexer_topk(const bf16* q_idx, const bf16* w_idx, const uint8_t* idx_k_cache,
                           int M, int Hi, int64_t pos0, const int64_t* pos0_d, int T_stride, int topk,
                           float* score_scratch, int32_t* topk_out, cudaStream_t st,
                           void* topk_ws, size_t topk_ws_bytes,
-                          uint8_t* q_fp8_ws, float* w_eff_ws) {
+                          uint8_t* q_fp8_ws, float* w_eff_ws,
+                          int w_stride) {
   if (M <= 0 || T_stride <= topk) return;
+  const int ws = (w_stride > 0) ? w_stride : Hi;
   const float w_scale = 1.0f / (sqrtf(128.0f) * sqrtf((float)Hi));
   if (dsa_fp8_tc_enabled() && Hi == 4 && q_fp8_ws && w_eff_ws) {
-    dsa_idx_quant_q_k<<<M * Hi, 128, 0, st>>>(q_idx, w_idx, M, Hi, w_scale, q_fp8_ws, w_eff_ws);
+    dsa_idx_quant_q_k<<<M * Hi, 128, 0, st>>>(q_idx, w_idx, ws, M, Hi, w_scale, q_fp8_ws, w_eff_ws);
     if (M <= 4) {
       dim3 g((T_stride + 511) / 512, 1);
       dsa_idx_scores_fp8_tc_small_k<false, false><<<g, 128, 0, st>>>(
@@ -1628,7 +1700,7 @@ void ml5_dsa_indexer_topk(const bf16* q_idx, const bf16* w_idx, const uint8_t* i
   } else {
     dim3 g((T_stride + 31) / 32, M);
     dsa_idx_scores_k<false><<<g, 128, 0, st>>>(
-        q_idx, w_idx, idx_k_cache, nullptr, pos0, pos0_d, Hi, T_stride, w_scale, score_scratch);
+        q_idx, w_idx, ws, idx_k_cache, nullptr, pos0, pos0_d, Hi, T_stride, w_scale, score_scratch);
   }
   if (dsa_topk_fast_enabled() && topk <= 2048 && T_stride <= 262144) {
     dsa_topk_fast_k<false><<<M, 512, 0, st>>>(score_scratch, T_stride, topk, pos0, pos0_d, topk_out);
@@ -1645,18 +1717,20 @@ void ml5_dsa_indexer_topk_batch(const bf16* q_idx, const bf16* w_idx,
                                 int B, int Hi, int T_max, int topk,
                                 float* score_scratch, int32_t* topk_out, cudaStream_t st,
                                 void* topk_ws, size_t topk_ws_bytes,
-                                uint8_t* q_fp8_ws, float* w_eff_ws) {
+                                uint8_t* q_fp8_ws, float* w_eff_ws,
+                                int w_stride) {
   if (B <= 0 || T_max <= topk) return;
+  const int ws = (w_stride > 0) ? w_stride : Hi;
   const float w_scale = 1.0f / (sqrtf(128.0f) * sqrtf((float)Hi));
   if (dsa_fp8_tc_enabled() && Hi == 4 && q_fp8_ws && w_eff_ws) {
-    dsa_idx_quant_q_k<<<B * Hi, 128, 0, st>>>(q_idx, w_idx, B, Hi, w_scale, q_fp8_ws, w_eff_ws);
+    dsa_idx_quant_q_k<<<B * Hi, 128, 0, st>>>(q_idx, w_idx, ws, B, Hi, w_scale, q_fp8_ws, w_eff_ws);
     dim3 g((T_max + 511) / 512, B);
     dsa_idx_scores_fp8_tc_small_k<true, false><<<g, 128, 0, st>>>(
         q_fp8_ws, w_eff_ws, nullptr, idx_k_ptrs, B, 0, pos_d, T_max, score_scratch);
   } else {
     dim3 g((T_max + 31) / 32, B);
     dsa_idx_scores_k<true><<<g, 128, 0, st>>>(
-        q_idx, w_idx, nullptr, idx_k_ptrs, 0, pos_d, Hi, T_max, w_scale, score_scratch);
+        q_idx, w_idx, ws, nullptr, idx_k_ptrs, 0, pos_d, Hi, T_max, w_scale, score_scratch);
   }
   if (dsa_topk_fast_enabled() && topk <= 2048 && T_max <= 262144) {
     dsa_topk_fast_k<true><<<B, 512, 0, st>>>(score_scratch, T_max, topk, 0, pos_d, topk_out);

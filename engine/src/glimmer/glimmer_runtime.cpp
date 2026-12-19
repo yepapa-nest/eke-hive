@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 
 #include "hive/clock.h"
 #include "hive/model_kernels.h"
@@ -46,7 +47,7 @@ void probs_to_logodds(std::vector<float>& c) {
 Model::Model(const std::string& ckpt, int, int64_t max_ctx) {
   const char* a = dflash2_dir();
   const int mb = std::max(1, env_int_or("HIVE_MAX_BATCH", 8));
-  const int mc = std::max(64, env_int_or("HIVE_MAX_CHUNK", 1024));
+  const int mc = std::clamp(env_int_or("HIVE_MAX_CHUNK", 4096), 64, 4096);
   e_ = std::make_unique<GlimmerEngine>(ckpt, a ? a : "", max_ctx, mb, mc);
   const GlimmerConfig& q = e_->cfg();
   cfg_.vocab = q.vocab;
@@ -60,6 +61,7 @@ Model::Model(const std::string& ckpt, int, int64_t max_ctx) {
 Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOptions& opt)
     : model_(model), store_(store), opt_(opt) {
   opt_.max_batch = std::clamp(opt_.max_batch, 1, 8);
+  opt_.max_chunk = std::clamp(opt_.max_chunk, 64, model_.eng().max_chunk());
   opt_.sampler_cands = std::max(1, env_int_or("HIVE_GLIMMER_CANDS", std::min(opt_.sampler_cands, 256)));
   mtp_batch_ = env_on_or("HIVE_MTP_BATCH", true) && model_.eng().mtp_on() && opt_.max_batch >= 2;
   tree_spec_on_ = env_on_or("HIVE_GLIMMER_TREE_SPEC", true) && model_.eng().mtp_on();
@@ -69,27 +71,31 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   mtp_batch_k_ = env_int_or("HIVE_GLIMMER_MTP_BATCH_K", 0);
 
   rows_cap_ = std::max(128, opt_.max_batch * 16);
-  const int NC = opt_.sampler_cands;
-  inv_temp_.assign(rows_cap_, 1.f);
-  cand_val_.resize((size_t)rows_cap_ * NC);
-  cand_idx_.resize((size_t)rows_cap_ * NC);
-  rmax_.resize(rows_cap_);
-  rsum_.resize(rows_cap_);
-  next_.resize(rows_cap_);
-
-  c_it_.alloc((size_t)rows_cap_ * sizeof(float));
-  c_idx_.alloc((size_t)rows_cap_ * NC * sizeof(int32_t));
-  c_val_.alloc((size_t)rows_cap_ * NC * sizeof(float));
-  c_max_.alloc((size_t)rows_cap_ * sizeof(float));
-  c_sum_.alloc((size_t)rows_cap_ * sizeof(float));
-  c_next_.alloc((size_t)rows_cap_ * sizeof(int32_t));
+  const int NC = std::max(1, opt_.sampler_cands);
+  const size_t cand_words = 3 * (size_t)rows_cap_ + 2 * (size_t)rows_cap_ * NC + 1;
+  CUDA_CHECK(cudaHostAlloc(&cand_it_h_, (size_t)rows_cap_ * sizeof(float), cudaHostAllocMapped));
+  CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&cand_it_d_), cand_it_h_, 0));
+  std::fill_n(cand_it_h_, rows_cap_, 1.f);
+  CUDA_CHECK(cudaHostAlloc(&next_h_, cand_words * sizeof(int32_t), cudaHostAllocDefault));
+  cand_max_h_ = reinterpret_cast<float*>(next_h_ + rows_cap_);
+  cand_sum_h_ = cand_max_h_ + rows_cap_;
+  cand_idx_h_ = next_h_ + 3 * rows_cap_;
+  cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + (size_t)rows_cap_ * NC);
+  cand_results_.alloc(cand_words * sizeof(int32_t));
+  cand_ws_.alloc(hive::k::sample_cands_ws_bytes(rows_cap_));
 
   for (int i = 0; i < 2; ++i) {
     CUDA_CHECK(cudaHostAlloc(&pin_buf_[i], kPinChunk, cudaHostAllocDefault));
     CUDA_CHECK(cudaEventCreateWithFlags(&pin_ev_[i], cudaEventDisableTiming));
   }
   if (ckpt_async_) {
-    CUDA_CHECK(cudaHostAlloc(&async_bounce_, kAsyncBounceBytes, cudaHostAllocDefault));
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long psize = sysconf(_SC_PAGE_SIZE);
+    const size_t phys_ram = (pages > 0 && psize > 0) ? (size_t)pages * (size_t)psize : 0;
+    const int def_mb = (phys_ram >= (64ull << 30)) ? 512 : 96;
+    const int bounce_mb = std::clamp(env_int_or("HIVE_GLIMMER_CKPT_BOUNCE_MB", def_mb), 16, 2048);
+    async_bounce_bytes_ = (size_t)bounce_mb << 20;
+    CUDA_CHECK(cudaHostAlloc(&async_bounce_, async_bounce_bytes_, cudaHostAllocDefault));
     CUDA_CHECK(cudaEventCreateWithFlags(&async_ev_, cudaEventDisableTiming));
     async_th_ = std::thread([this] {
       for (;;) {
@@ -141,6 +147,8 @@ Runtime::~Runtime() {
     if (pin_ev_[i]) cudaEventDestroy(pin_ev_[i]);
     if (pin_buf_[i]) cudaFreeHost(pin_buf_[i]);
   }
+  if (next_h_) cudaFreeHost(next_h_);
+  if (cand_it_h_) cudaFreeHost(cand_it_h_);
 }
 
 std::unique_ptr<Seq> Runtime::new_seq() const {
@@ -190,14 +198,25 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
     if (p.n > keeps[i] && p.dev) gpu_delta_total += (p.n - keeps[i]);
   }
 
-  // Fast async off-thread path: when GPU delta fits in the 96 MiB pinned bounce buffer (99% of incremental saves),
-  // enqueue GPU->pinned DMA on main stream, record async_ev_, and finish pinned->host memcpy on background worker!
-  if (ckpt_async_ && gpu_delta_total > 0 && gpu_delta_total <= kAsyncBounceBytes) {
+  // Fast async off-thread path: when GPU delta fits in the pinned bounce buffer (512 MiB on >=64 GiB hosts),
+  // coalesce contiguous slab pages into burst PCIe DMA transfers on main stream and finish memcpy on background worker.
+  if (ckpt_async_ && gpu_delta_total > 0 && gpu_delta_total <= async_bounce_bytes_) {
     auto fence = std::make_shared<SeqImage::ReadyFence>();
     fence->done = false;
     img.fence = fence;
     std::vector<AsyncCopy> copies;
+    copies.reserve(plan.size());
     size_t off = 0;
+    const uint8_t* run_dsrc = nullptr;
+    size_t run_boff = 0;
+    size_t run_len = 0;
+    auto flush_dma_run = [&]() {
+      if (run_len > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(async_bounce_ + run_boff, run_dsrc, run_len, cudaMemcpyDeviceToHost, st));
+        run_dsrc = nullptr;
+        run_len = 0;
+      }
+    };
     for (size_t i = 0; i < plan.size(); ++i) {
       const auto& p = plan[i];
       if (p.n <= keeps[i]) continue;
@@ -205,13 +224,21 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
       const size_t delta = p.n - keeps[i];
       if (p.dev) {
         const uint8_t* dsrc = static_cast<const uint8_t*>(p.dev) + keeps[i];
-        CUDA_CHECK(cudaMemcpyAsync(async_bounce_ + off, dsrc, delta, cudaMemcpyDeviceToHost, st));
+        if (run_len > 0 && dsrc == run_dsrc + run_len && off == run_boff + run_len) {
+          run_len += delta;
+        } else {
+          flush_dma_run();
+          run_dsrc = dsrc;
+          run_boff = off;
+          run_len = delta;
+        }
         copies.push_back({dst, off, delta});
         off += delta;
       } else {
         memcpy(dst, static_cast<const uint8_t*>(p.host) + keeps[i], delta);
       }
     }
+    flush_dma_run();
     CUDA_CHECK(cudaEventRecord(async_ev_, st));
     {
       std::lock_guard<std::mutex> lk(async_mu_);
@@ -376,26 +403,52 @@ void Runtime::apply_penalties_dev(int) {
 }
 
 void Runtime::cands(int M, bool argmax_only) {
+  HIVE_CHECK(M > 0 && M <= rows_cap_, "glimmer: candidate row count out of range");
   const int V = model_.eng().cfg().vocab;
-  const int NC = argmax_only ? 0 : opt_.sampler_cands;
+  const int NC = opt_.sampler_cands;
   cudaStream_t st = model_.eng().stream();
   const float* dl = model_.eng().logits_dev();
+  static const bool fast = env_on_or("HIVE_CANDS_FAST", true);
 
-  hive::k::argmax_rows(dl, M, V, c_next_.as<int32_t>(), st);
-  if (!argmax_only) {
-    CUDA_CHECK(cudaMemcpyAsync(c_it_.p, inv_temp_.data(), (size_t)M * sizeof(float), cudaMemcpyHostToDevice, st));
-    hive::k::row_max_sumexp(dl, M, V, c_it_.as<float>(), c_max_.as<float>(), c_sum_.as<float>(), st);
-    if (NC > 0) {
-      hive::k::topk_select_rows(dl, M, V, NC, V, c_idx_.as<int32_t>(), NC, st);
-      hive::k::gather_vals(dl, c_idx_.as<int32_t>(), M, NC, V, c_val_.as<float>(), st);
-      CUDA_CHECK(cudaMemcpyAsync(cand_idx_.data(), c_idx_.p, (size_t)M * NC * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-      CUDA_CHECK(cudaMemcpyAsync(cand_val_.data(), c_val_.p, (size_t)M * NC * sizeof(float), cudaMemcpyDeviceToHost, st));
+  const size_t count = (size_t)M * std::max(1, NC);
+  const bool full = (NC > 0) && !argmax_only;
+  int32_t* next = cand_results_.as<int32_t>();
+  float* mx = reinterpret_cast<float*>(next + M);
+  float* sum = mx + M;
+  int32_t* idx = next + 3 * M;
+  float* val = reinterpret_cast<float*>(idx + count);
+  int32_t* fallback = idx + 2 * count;
+
+  cand_max_h_ = reinterpret_cast<float*>(next_h_ + M);
+  cand_sum_h_ = cand_max_h_ + M;
+  cand_idx_h_ = next_h_ + 3 * M;
+  cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + count);
+
+  const size_t words = 3 * (size_t)M + 2 * count;
+  const bool fused = fast && V >= 4096 && NC <= 2048;
+
+  auto select = [&] {
+    hive::k::topk_select_rows(dl, M, V, NC, V, idx, NC, st);
+    hive::k::gather_vals(dl, idx, M, NC, V, val, st);
+  };
+  if (fused) {
+    hive::k::sample_cands_fast(dl, M, V, NC, cand_it_d_, argmax_only, cand_ws_.p, cand_ws_.n,
+                               next, mx, sum, idx, val, fallback, st);
+  } else {
+    hive::k::argmax_rows(dl, M, V, next, st);
+    if (full) {
+      hive::k::row_max_sumexp(dl, M, V, cand_it_d_, mx, sum, st);
+      select();
     }
-    CUDA_CHECK(cudaMemcpyAsync(rmax_.data(), c_max_.p, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost, st));
-    CUDA_CHECK(cudaMemcpyAsync(rsum_.data(), c_sum_.p, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost, st));
   }
-  CUDA_CHECK(cudaMemcpyAsync(next_.data(), c_next_.p, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+  const size_t copy_words = full ? (words + (size_t)fused) : (size_t)M;
+  CUDA_CHECK(cudaMemcpyAsync(next_h_, next, copy_words * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
   CUDA_CHECK(cudaStreamSynchronize(st));
+  if (fused && full && next_h_[words] != 0) {
+    select();
+    CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, idx, 2 * count * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+  }
 }
 
 int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images,
@@ -426,7 +479,7 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
     stats->row_dma.assign(1, 0);
     stats->ms_total += hive::mono_ms() - t0;
   }
-  return next_[0];
+  return next_h_[0];
 }
 
 void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::vector<int32_t>& next,
@@ -456,7 +509,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
     }
   }
   cands(M, logits_out == nullptr && !full_cands);
-  next.assign(next_.begin(), next_.begin() + M);
+  next.assign(next_h_, next_h_ + M);
   if (stats) {
     stats->row_hit.assign(M, 0);
     stats->row_cpu.assign(M, 0);

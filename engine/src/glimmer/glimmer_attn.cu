@@ -15,76 +15,113 @@ namespace hive::glimmer::k {
 namespace {
 
 // ---- Fused Q/K weightless RMSNorm + NeoX split-half RoPE + Paged BF16 KV write -----------------------------------------
-// Grid: (rows, H + Hkv), Block: 128 (= D)
-__global__ void qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_in, bf16* __restrict__ q_out,
-                                        const bf16* __restrict__ k_in, int ldk_in,
-                                        const bf16* __restrict__ v_in, int ldv_in,
-                                        int H, int Hkv, int D, float eps,
-                                        bool use_rope, const float* __restrict__ inv_freq,
-                                        const int32_t* __restrict__ seq_of, const int32_t* __restrict__ pos,
-                                        const int32_t* __restrict__ kv_pos,
-                                        const AttnSeq* __restrict__ seqs, KvLayout L, int type_layer) {
-  __shared__ float red[4];
-  __shared__ float buf[128];
+// Warp-per-head vectorized kernel: Grid (rows, ceil((H + Hkv) / 4)), Block 128 (4 warps = 4 heads/CTA, D=128).
+// Each lane t in 0..31 loads two bf16x2 pairs at (2*t) and (64 + 2*t), computes RMSNorm via warp butterfly with zero
+// shared memory and zero barriers, applies NeoX split-half RoPE in registers, and writes 32-bit bf16x2 vectors.
+__global__ void __launch_bounds__(128)
+qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_in, bf16* __restrict__ q_out,
+                        const bf16* __restrict__ k_in, int ldk_in,
+                        const bf16* __restrict__ v_in, int ldv_in,
+                        int H, int Hkv, float eps,
+                        bool use_rope, const float* __restrict__ inv_freq,
+                        const int32_t* __restrict__ seq_of, const int32_t* __restrict__ pos,
+                        const int32_t* __restrict__ kv_pos,
+                        const AttnSeq* __restrict__ seqs, KvLayout L, int type_layer) {
+  constexpr int D = 128;
+  constexpr int HALF = 64;
   const int r = blockIdx.x;
-  const int blk = blockIdx.y;
-  const int d = threadIdx.x;
-  if (d >= D) return;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int blk = (int)blockIdx.y * 4 + warp;
+  if (blk >= H + Hkv) return;
+
+  const int d0 = lane << 1;
+  const int d1 = d0 + HALF;
+
+  auto load_bf16x2 = [](const bf16* p) -> float2 {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+      return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p));
+    }
+    return make_float2(bf2f(p[0]), bf2f(p[1]));
+  };
+  auto store_bf16x2 = [](bf16* p, __nv_bfloat162 v) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+      *reinterpret_cast<__nv_bfloat162*>(p) = v;
+    } else {
+      const float2 f = __bfloat1622float2(v);
+      p[0] = f2bf(f.x);
+      p[1] = f2bf(f.y);
+    }
+  };
 
   if (blk < H) {
     const bf16* qsrc = q_in + (size_t)r * ldq_in + (size_t)blk * D;
     bf16* qdst = q_out + ((size_t)r * H + blk) * D;
-    const float v = bf2f(qsrc[d]);
-    const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
-    const float rs = rsqrtf(sum / (float)D + eps);
+    const float2 vlo = load_bf16x2(qsrc + d0);
+    const float2 vhi = load_bf16x2(qsrc + d1);
+    float sq = (vlo.x * vlo.x + vlo.y * vlo.y) + (vhi.x * vhi.x + vhi.y * vhi.y);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    const float rs = rsqrtf(sq * (1.f / 128.f) + eps);
     // Match PyTorch weightless RMSNorm -> bf16 before RoPE
-    buf[d] = bf2f(f2bf(v * rs));
-    __syncthreads();
+    const __nv_bfloat162 nlo_b = __floats2bfloat162_rn(vlo.x * rs, vlo.y * rs);
+    const __nv_bfloat162 nhi_b = __floats2bfloat162_rn(vhi.x * rs, vhi.y * rs);
     if (use_rope) {
-      if (d < D / 2) {
-        const int half = D / 2;
-        const float ang = (float)pos[r] * inv_freq[d];
-        float sn, cs;
-        __sincosf(ang, &sn, &cs);
-        const float x0 = buf[d], x1 = buf[d + half];
-        qdst[d] = f2bf(x0 * cs - x1 * sn);
-        qdst[d + half] = f2bf(x1 * cs + x0 * sn);
-      }
+      const float2 x0 = __bfloat1622float2(nlo_b);
+      const float2 x1 = __bfloat1622float2(nhi_b);
+      const float pf = (float)pos[r];
+      const float2 fr = *reinterpret_cast<const float2*>(inv_freq + d0);
+      float sn0, cs0, sn1, cs1;
+      __sincosf(pf * fr.x, &sn0, &cs0);
+      __sincosf(pf * fr.y, &sn1, &cs1);
+      store_bf16x2(qdst + d0, __floats2bfloat162_rn(x0.x * cs0 - x1.x * sn0, x0.y * cs1 - x1.y * sn1));
+      store_bf16x2(qdst + d1, __floats2bfloat162_rn(x1.x * cs0 + x0.x * sn0, x1.y * cs1 + x0.y * sn1));
     } else {
-      qdst[d] = f2bf(buf[d]);
+      store_bf16x2(qdst + d0, nlo_b);
+      store_bf16x2(qdst + d1, nhi_b);
     }
   } else {
     const int kh = blk - H;
     const int s = seq_of[r];
     const int p = pos[r];
     const int kp = kv_pos ? kv_pos[r] : p;
-    const int pg = kp / kPage;
-    const int slot = kp % kPage;
+    const int pg = kp >> 6;
+    const int slot = kp & 63;
     bf16* page_base = const_cast<bf16*>(seqs[s].pages[pg]);
     bf16* k_dst = page_base + L.k_off_elems(slot, type_layer) + (size_t)kh * D;
     bf16* v_dst = page_base + L.v_off_elems(slot, type_layer) + (size_t)kh * D;
 
     const bf16* kr = k_in + (size_t)r * ldk_in + (size_t)kh * D;
     const bf16* vr = v_in + (size_t)r * ldv_in + (size_t)kh * D;
-    v_dst[d] = vr[d];
-
-    const float v = bf2f(kr[d]);
-    const float sum = cu::block_allreduce<4>(v * v, red, 0.f);
-    const float rs = rsqrtf(sum / (float)D + eps);
-    buf[d] = bf2f(f2bf(v * rs));
-    __syncthreads();
-    if (use_rope) {
-      if (d < D / 2) {
-        const int half = D / 2;
-        const float ang = (float)p * inv_freq[d];
-        float sn, cs;
-        __sincosf(ang, &sn, &cs);
-        const float x0 = buf[d], x1 = buf[d + half];
-        k_dst[d] = f2bf(x0 * cs - x1 * sn);
-        k_dst[d + half] = f2bf(x1 * cs + x0 * sn);
-      }
+    if ((reinterpret_cast<uintptr_t>(vr) & 3u) == 0u) {
+      *reinterpret_cast<uint32_t*>(v_dst + d0) = *reinterpret_cast<const uint32_t*>(vr + d0);
+      *reinterpret_cast<uint32_t*>(v_dst + d1) = *reinterpret_cast<const uint32_t*>(vr + d1);
     } else {
-      k_dst[d] = f2bf(buf[d]);
+      v_dst[d0] = vr[d0]; v_dst[d0 + 1] = vr[d0 + 1];
+      v_dst[d1] = vr[d1]; v_dst[d1 + 1] = vr[d1 + 1];
+    }
+
+    const float2 vlo = load_bf16x2(kr + d0);
+    const float2 vhi = load_bf16x2(kr + d1);
+    float sq = (vlo.x * vlo.x + vlo.y * vlo.y) + (vhi.x * vhi.x + vhi.y * vhi.y);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    const float rs = rsqrtf(sq * (1.f / 128.f) + eps);
+    const __nv_bfloat162 nlo_b = __floats2bfloat162_rn(vlo.x * rs, vlo.y * rs);
+    const __nv_bfloat162 nhi_b = __floats2bfloat162_rn(vhi.x * rs, vhi.y * rs);
+    if (use_rope) {
+      const float2 x0 = __bfloat1622float2(nlo_b);
+      const float2 x1 = __bfloat1622float2(nhi_b);
+      const float pf = (float)p;
+      const float2 fr = *reinterpret_cast<const float2*>(inv_freq + d0);
+      float sn0, cs0, sn1, cs1;
+      __sincosf(pf * fr.x, &sn0, &cs0);
+      __sincosf(pf * fr.y, &sn1, &cs1);
+      store_bf16x2(k_dst + d0, __floats2bfloat162_rn(x0.x * cs0 - x1.x * sn0, x0.y * cs1 - x1.y * sn1));
+      store_bf16x2(k_dst + d1, __floats2bfloat162_rn(x1.x * cs0 + x0.x * sn0, x1.y * cs1 + x0.y * sn1));
+    } else {
+      store_bf16x2(k_dst + d0, nlo_b);
+      store_bf16x2(k_dst + d1, nhi_b);
     }
   }
 }
@@ -1448,8 +1485,8 @@ void qk_norm_rope_kv_write(const bf16* q_in, int ldq_in, bf16* q_out,
                            const int32_t* kv_pos) {
   if (rows <= 0) return;
   HIVE_CHECK(D == 128, "glimmer qk_norm_rope_kv_write expects D=128");
-  qk_norm_rope_kv_write_k<<<dim3(rows, H + Hkv), 128, 0, st>>>(
-      q_in, ldq_in, q_out, k_in, ldk_in, v_in, ldv_in, H, Hkv, D, eps, use_rope, inv_freq, seq_of, pos, kv_pos, seqs, L, type_layer);
+  qk_norm_rope_kv_write_k<<<dim3(rows, (H + Hkv + 3) / 4), 128, 0, st>>>(
+      q_in, ldq_in, q_out, k_in, ldk_in, v_in, ldv_in, H, Hkv, eps, use_rope, inv_freq, seq_of, pos, kv_pos, seqs, L, type_layer);
   CUDA_CHECK(cudaGetLastError());
 }
 

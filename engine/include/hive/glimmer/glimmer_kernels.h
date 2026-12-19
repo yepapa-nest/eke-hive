@@ -17,6 +17,7 @@ using bf16 = __nv_bfloat16;
 // scales_swz is optional (only allocated for W4A4 cuBLASLt prefill layers).
 // input_scale is calibrated amax/2688 (used when W4A4 is active: ga = 1 / input_scale, alpha = input_scale * scale2).
 struct Nvfp4Mat {
+  static constexpr int kMaxSegs = 12;
   const uint8_t* packed = nullptr;      // U8 [N, K/2]
   const uint8_t* scales = nullptr;      // F8_E4M3 [N, K/16] row-major
   const uint8_t* scales_swz = nullptr;  // F8_E4M3 cuBLASLt VEC16_UE4M3 swizzled (for W4A4 prefill)
@@ -25,8 +26,8 @@ struct Nvfp4Mat {
   float scale2 = 1.f;                   // weight_scale_2 (amax / 2688.0) when n_segs == 1
   float input_scale = 0.f;              // calibrated input_scale (amax / 2688.0); 0 for W4A16
   int n_segs = 1;                       // >1 for concatenated matrices with distinct weight_scale_2
-  int seg_end[4] = {0, 0, 0, 0};        // exclusive output row boundaries
-  float seg_s2[4] = {1.f, 1.f, 1.f, 1.f};
+  int seg_end[kMaxSegs] = {};           // exclusive output row boundaries
+  float seg_s2[kMaxSegs] = {1.f};
 };
 
 // Gather-dequantize NVFP4 token embeddings (optional weightless RMSNorm when normalize=true).
@@ -42,7 +43,7 @@ void nvfp4_w4a16_gemv(const Nvfp4Mat& W, const bf16* x, int ldx, int M, bf16* yb
 void nvfp4_w4a4_mma16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w, const uint8_t* ws,
                       int N, int K, float alpha, bf16* yb, float* yf, int ldy, cudaStream_t st);
 
-// High-bandwidth SM120 NVFP4 W4A4 GEMM for 1 <= M <= 16 (zero syncthreads in K-loop, 1,495-1,774 GB/s, STACK:0).
+// High-bandwidth SM120 NVFP4 W4A4 GEMM for 1 <= M <= 32 (zero syncthreads in K-loop, 1,495-1,774 GB/s, STACK:0).
 void nvfp4_w4a4_nostall(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w, const uint8_t* ws,
                         int N, int K, float alpha, bf16* yb, int ldy, cudaStream_t st);
 
@@ -67,6 +68,17 @@ void rmsnorm(const bf16* x, int ldx, const bf16* w, int M, int K, float eps, bf1
 //   if (next_out): next_out = bf16(rmsnorm(h, next_w, next_eps))
 void add_postnorm(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int K, float post_eps, cudaStream_t st,
                   const bf16* next_w = nullptr, float next_eps = 1e-5f, bf16* next_out = nullptr, int ldo = 0);
+
+// Fused residual + post-norm + next pre-norm + NVFP4 activation quantization (row-major or cuBLASLt swizzled):
+//   Updates h in place and directly quantizes bf16(rmsnorm(h, next_w, next_eps)) into (q, s), skipping hn_buf HBM write+read.
+void add_postnorm_quant_nvfp4(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int M_pad, int K,
+                              float post_eps, const bf16* next_w, float next_eps, float ga,
+                              uint8_t* q, uint8_t* s, bool swizzle, cudaStream_t st);
+
+// Fused residual + post-norm + next pre-norm + MXFP8 (VEC32_UE8M0 swizzled) activation quantization for M > 64 prefill.
+void add_postnorm_quant_mxfp8(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int M_pad, int K,
+                              float post_eps, const bf16* next_w, float next_eps,
+                              uint8_t* xq, uint8_t* xs_swz, cudaStream_t st);
 
 // SwiGLU activation: out[m, i] = bf16(silu(gate[m, i]) * up[m, i]).
 void silu_mul(const bf16* gate, int ldg, const bf16* up, int ldu, int M, int I, bf16* out, int ldo, cudaStream_t st);

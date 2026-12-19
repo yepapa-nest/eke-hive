@@ -552,8 +552,29 @@ void Ml5Model::load_dsa(const std::string& pfx, bool has_indexer, DsaLayerW& out
     out.idx.q_in_norm_w = upload_bf16_tensor(ip + ".q_input_norm.weight");
     out.idx.q_in_norm_b = upload_bf16_tensor(ip + ".q_input_norm.bias");
     out.idx.wq_b = upload_linear(ip + ".wq_b");
-    out.idx.wk = upload_linear(ip + ".wk");
-    out.idx.weights_proj = upload_linear(ip + ".weights_proj");
+    const TensorInfo& wkt = ckpt_.get(ip + ".wk.weight");
+    const TensorInfo& wpt = ckpt_.get(ip + ".weights_proj.weight");
+    const bool wk_has_qs = ckpt_.has(ip + ".wk.qscale_weight") || ckpt_.has(ip + ".wk.weight_scale");
+    const bool wp_has_qs = ckpt_.has(ip + ".weights_proj.qscale_weight") || ckpt_.has(ip + ".weights_proj.weight_scale");
+    if (!wk_has_qs && !wp_has_qs && wkt.shape.size() == 2 && wpt.shape.size() == 2 &&
+        wkt.shape[0] == 128 && wkt.shape[1] == wpt.shape[1] && (128 + (int)wpt.shape[0]) <= 256) {
+      std::vector<bf16> h_wk, h_wp;
+      tensor_to_bf16_host(wkt, h_wk);
+      tensor_to_bf16_host(wpt, h_wp);
+      const int K_idx = (int)wkt.shape[1];
+      const int N_stack = (128 + (int)wpt.shape[0] + 7) & ~7;  // 16-byte row alignment for cuBLAS BF16 TC
+      const size_t stack_elems = (size_t)N_stack * (size_t)K_idx;
+      bf16* base = static_cast<bf16*>(alloc_dev(stack_elems * sizeof(bf16)));
+      CUDA_CHECK(cudaMemset(base, 0, stack_elems * sizeof(bf16)));
+      CUDA_CHECK(cudaMemcpy(base, h_wk.data(), h_wk.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(base + h_wk.size(), h_wp.data(), h_wp.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+      out.idx.wk = {128, K_idx, false, base, nullptr, nullptr, nullptr};
+      out.idx.weights_proj = {(int)wpt.shape[0], K_idx, false, base + h_wk.size(), nullptr, nullptr, nullptr};
+      out.idx.wk_wproj = {N_stack, K_idx, false, base, nullptr, nullptr, nullptr};
+    } else {
+      out.idx.wk = upload_linear(ip + ".wk");
+      out.idx.weights_proj = upload_linear(ip + ".weights_proj");
+    }
     out.idx.k_norm_w = upload_bf16_tensor(ip + ".k_norm.weight");
     out.idx.k_norm_b = upload_bf16_tensor(ip + ".k_norm.bias");
   }
