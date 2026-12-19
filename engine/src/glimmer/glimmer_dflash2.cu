@@ -1073,7 +1073,7 @@ struct GlimmerDFlash2::Impl {
       CUDA_CHECK(cudaMemcpy(inv_freq_d.p, inv.data(), inv.size() * sizeof(float), cudaMemcpyHostToDevice));
     }
 
-    const int max_ctx = c.window;
+    const int max_ctx = (c.window + 15) & ~15;
     ctx_proj.alloc((size_t)max_ctx * c.hidden * sizeof(bf16));
     ctx_norm.alloc((size_t)max_ctx * c.hidden * sizeof(bf16));
     ctx_kv.alloc((size_t)max_ctx * 2 * c.kv_dim() * sizeof(bf16));

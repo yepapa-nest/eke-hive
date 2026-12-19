@@ -20,6 +20,8 @@
 
 namespace hive::glimmer {
 
+class GlimmerEngine;
+
 struct GlimmerSeq {
   int64_t pos = 0;
   std::vector<int32_t> tokens;
@@ -31,6 +33,15 @@ struct GlimmerSeq {
   size_t tb_s = 0, tb_f = 0;
   GlimmerDFlash2State df2;          // DFlash-2 ring KV state (allocated when DFlash-2 active)
   bool broken = false;
+  GlimmerEngine* owner = nullptr;
+  std::weak_ptr<bool> owner_alive;
+
+  GlimmerSeq() = default;
+  ~GlimmerSeq();
+  GlimmerSeq(const GlimmerSeq&) = delete;
+  GlimmerSeq& operator=(const GlimmerSeq&) = delete;
+  GlimmerSeq(GlimmerSeq&& o) noexcept;
+  GlimmerSeq& operator=(GlimmerSeq&& o) noexcept;
 
   struct Piece {
     const void* host;

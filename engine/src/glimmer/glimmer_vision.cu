@@ -628,6 +628,7 @@ struct GlimmerVision::Impl {
   DevBuf inv_freq_d;
   std::vector<VisLayer> L;
   bool use_mxfp8_tc = true;
+  std::function<bool()>* reclaim = nullptr;
 
   // Scratch (allocated lazily and reused across images)
   int max_p = 0;
@@ -637,7 +638,8 @@ struct GlimmerVision::Impl {
   DevBuf h_a, h_b, hn, q_buf, k_buf, v_buf, o_buf, mlp_buf, shuf_buf, ad1_buf, ad2_buf, out_buf;
   DevBuf win_idx_d, inv_idx_d, pos_wh_d, full_tiles_d, win_tiles_d;
 
-  Impl(const GlimmerConfig& cfg, Checkpoint& ckpt, Blas& b, cudaStream_t s) : c(cfg), blas(b), st(s) {
+  Impl(const GlimmerConfig& cfg, Checkpoint& ckpt, Blas& b, cudaStream_t s, std::function<bool()>* rec)
+      : c(cfg), blas(b), st(s), reclaim(rec) {
     const char* mv = getenv("HIVE_GLIMMER_VISION_MXFP8");
     use_mxfp8_tc = !(mv && *mv && std::atoi(mv) == 0);
     patch_w = upload_t(ckpt_find(ckpt, "model.vision_tower.patch_embedder.patch_embedding.weight"), "patch_embedding");
@@ -684,32 +686,46 @@ struct GlimmerVision::Impl {
     w_deq.alloc((size_t)c.v_inter * c.v_hidden * sizeof(bf16));
   }
 
+  void alloc_buf(DevBuf& buf, size_t bytes) {
+    buf.free();
+    while (true) {
+      try {
+        buf.alloc(bytes);
+        return;
+      } catch (const DeviceOutOfMemory&) {
+        if (reclaim && *reclaim && (*reclaim)()) continue;
+        throw;
+      }
+    }
+  }
+
   void ensure_scratch(int P) {
     const int P_pad = (P + 15) & ~15;
     if (P_pad <= max_p) return;
+    max_p = 0;
     const int cap = (std::max(P_pad, 4096) + 15) & ~15;
     const int S = cap / 4 + 16;
     const int Hv = c.v_hidden, Iv = c.v_inter;
     const int Kmax = std::max(Hv, Iv);
-    act_q_buf.alloc((size_t)cap * Kmax);
-    act_s_buf.alloc(k::mxfp8_swz_bytes(cap, Kmax));
-    h_a.alloc((size_t)cap * Hv * 2);
-    h_b.alloc((size_t)cap * Hv * 2);
-    hn.alloc((size_t)cap * Hv * 2);
-    q_buf.alloc((size_t)cap * Hv * 2);
-    k_buf.alloc((size_t)cap * Hv * 2);
-    v_buf.alloc((size_t)cap * Hv * 2);
-    o_buf.alloc((size_t)cap * Hv * 2);
-    mlp_buf.alloc((size_t)cap * Iv * 2);
-    shuf_buf.alloc((size_t)S * c.v_out_hidden * 2);
-    ad1_buf.alloc((size_t)S * c.v_proj_hidden * 2);
-    ad2_buf.alloc((size_t)S * c.v_proj_hidden * 2);
-    out_buf.alloc((size_t)S * c.hidden * 2);
-    win_idx_d.alloc((size_t)cap * sizeof(int32_t));
-    inv_idx_d.alloc((size_t)cap * sizeof(int32_t));
-    pos_wh_d.alloc((size_t)cap * 2 * sizeof(int32_t));
-    full_tiles_d.alloc((size_t)((cap + 63) / 64 + 4) * sizeof(VisTile));
-    win_tiles_d.alloc((size_t)((cap + 63) / 64 + 64) * sizeof(VisTile));
+    alloc_buf(act_q_buf, (size_t)cap * Kmax);
+    alloc_buf(act_s_buf, k::mxfp8_swz_bytes(cap, Kmax));
+    alloc_buf(h_a, (size_t)cap * Hv * 2);
+    alloc_buf(h_b, (size_t)cap * Hv * 2);
+    alloc_buf(hn, (size_t)cap * Hv * 2);
+    alloc_buf(q_buf, (size_t)cap * Hv * 2);
+    alloc_buf(k_buf, (size_t)cap * Hv * 2);
+    alloc_buf(v_buf, (size_t)cap * Hv * 2);
+    alloc_buf(o_buf, (size_t)cap * Hv * 2);
+    alloc_buf(mlp_buf, (size_t)cap * Iv * 2);
+    alloc_buf(shuf_buf, (size_t)S * c.v_out_hidden * 2);
+    alloc_buf(ad1_buf, (size_t)S * c.v_proj_hidden * 2);
+    alloc_buf(ad2_buf, (size_t)S * c.v_proj_hidden * 2);
+    alloc_buf(out_buf, (size_t)S * c.hidden * 2);
+    alloc_buf(win_idx_d, (size_t)cap * sizeof(int32_t));
+    alloc_buf(inv_idx_d, (size_t)cap * sizeof(int32_t));
+    alloc_buf(pos_wh_d, (size_t)cap * 2 * sizeof(int32_t));
+    alloc_buf(full_tiles_d, (size_t)((cap + 63) / 64 + 4) * sizeof(VisTile));
+    alloc_buf(win_tiles_d, (size_t)((cap + 63) / 64 + 64) * sizeof(VisTile));
     max_p = cap;
   }
 
@@ -766,8 +782,9 @@ struct GlimmerVision::Impl {
   }
 };
 
-GlimmerVision::GlimmerVision(const GlimmerConfig& cfg, Checkpoint& ckpt, Blas& blas, cudaStream_t st)
-    : p_(std::make_unique<Impl>(cfg, ckpt, blas, st)) {}
+GlimmerVision::GlimmerVision(const GlimmerConfig& cfg, Checkpoint& ckpt, Blas& blas, cudaStream_t st,
+                             std::function<bool()>* reclaim)
+    : p_(std::make_unique<Impl>(cfg, ckpt, blas, st, reclaim)) {}
 GlimmerVision::~GlimmerVision() = default;
 size_t GlimmerVision::weight_bytes() const { return p_->w_bytes; }
 

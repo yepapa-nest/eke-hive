@@ -228,7 +228,16 @@ void Ml5Engine::ensure_scratch(DevBuf& b, size_t need) {
       CUDA_CHECK(cudaStreamSynchronize(stream_));
       clear_decode_graphs();
     }
-    b.alloc(need);
+    b.free();
+    while (true) {
+      try {
+        b.alloc(need);
+        break;
+      } catch (const DeviceOutOfMemory&) {
+        if (kv_reclaim_ && kv_reclaim_()) continue;
+        throw;
+      }
+    }
   }
 }
 
@@ -543,7 +552,7 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
     const size_t need_elems = std::max((size_t)b.moe.down_proj.N * (size_t)b.moe.down_proj.K,
                                        (size_t)b.moe.up_proj.N * (size_t)b.moe.up_proj.K);
     if (side_linear_deq_elems_ < need_elems) {
-      side_linear_deq_d_.alloc(need_elems * sizeof(bf16));
+      ensure_scratch(side_linear_deq_d_, need_elems * sizeof(bf16));
       side_linear_deq_elems_ = need_elems;
     }
     side_deq = static_cast<bf16*>(side_linear_deq_d_.p);

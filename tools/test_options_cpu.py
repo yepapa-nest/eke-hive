@@ -181,6 +181,7 @@ def source_exprs(td):
         e, loc = expression('engine/src/kernels/decode_longctx.cu', r'static const bool on = (lctx_env_on\("' + name + r'"\));')
         exprs[name] = (e.replace('lctx_env_on', 'env_on'), loc)
     exprs['HIVE_DECODE_IDXSCORE_TC'] = expression('engine/src/kernels/decode_longctx.cu', r'static const bool on = (\[\] \{ const char\* v = getenv\("HIVE_DECODE_IDXSCORE_TC"\);.*?\}\(\));')
+    exprs['HIVE_BATCH_LAZY_ROWS'] = expression('engine/src/hived.cpp', r'static const bool batch_lazy_rows = (\[\] \{ const char\* v = getenv\("HIVE_BATCH_LAZY_ROWS"\);.*?\}\(\));')
     exprs['HIVE_DECODE_ENGRAM_PREFETCH'] = expression('engine/src/runtime.cpp', r'eg_pf_\.on = (\[\] \{ const char\* v = getenv\("HIVE_DECODE_ENGRAM_PREFETCH"\);.*?\}\(\));')
     exprs['HIVE_DECODE_IDXSCORE2_KPT'] = ('[] { const char* v = getenv("HIVE_DECODE_IDXSCORE2_KPT"); const int x = v && *v ? atoi(v) : 2; return (x == 1 || x == 2 || x == 4) ? x : 2; }()',
                                           expression('engine/src/kernels/decode_longctx.cu', r'(getenv\("HIVE_DECODE_IDXSCORE2_KPT"\))')[1])
@@ -301,6 +302,7 @@ def source_exprs(td):
         'HIVE_PREFILL_SHORT_ADAPT': {UNSET: 0, '': 0, '0': 0, '1': 4096, 'x': 4096, '-5': 4096, '256': 256},
         'HIVE_DECODE_TOPK2': SWITCH_NUM, 'HIVE_DECODE_IDXSCORE2': SWITCH_NUM,
         'HIVE_DECODE_IDXSCORE_TC': {UNSET: 1, '': 1, '0': 0, '1': 1, '2': 1},
+        'HIVE_BATCH_LAZY_ROWS': {UNSET: 1, '': 1, '0': 0, '1': 1, '2': 1},
         'HIVE_DECODE_ENGRAM_PREFETCH': {UNSET: 1, '': 1, '0': 0, '1': 1, '2': 1},
         'HIVE_DECODE_IDXSCORE2_KPT': {UNSET: 2, '': 2, '0': 2, '1': 1, '3': 2, '4': 4},
         'HIVE_DECODE_FUSED3': SWITCH_NUM, 'HIVE_DECODE_FUSED3_PACKED_SCALES': SWITCH_NUM,
@@ -520,7 +522,7 @@ def presence_audit():
 
 # Optional engine switches whose parsing and behaviour this test must observe (every one listed in docs/configuration.md).
 DOC_OPTIONS = (
-    'HIVE_BATCH_PREFILL', 'HIVE_BATCH_SJF', 'HIVE_BATCH_WINDOW', 'HIVE_BATCH_WINDOW_MS', 'HIVE_CACHE_ELASTIC',
+    'HIVE_BATCH_LAZY_ROWS', 'HIVE_BATCH_PREFILL', 'HIVE_BATCH_SJF', 'HIVE_BATCH_WINDOW', 'HIVE_BATCH_WINDOW_MS', 'HIVE_CACHE_ELASTIC',
     'HIVE_CACHE_EVENTS', 'HIVE_CACHE_FIT', 'HIVE_CACHE_POLICY', 'HIVE_CACHE_RESERVE_MB', 'HIVE_CACHE_REUSE_STAGE',
     'HIVE_CKPT_ASYNC', 'HIVE_CKPT_DELTA', 'HIVE_CKPT_HISTORY', 'HIVE_CKPT_PINNED_POOL_MB', 'HIVE_CPU_FINE',
     'HIVE_CPU_GEMV2', 'HIVE_CPU_MULTIROW2', 'HIVE_CPU_P2_PREFETCH', 'HIVE_CPU_SPLIT13', 'HIVE_CPU_UNPACK2',

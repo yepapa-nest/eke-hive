@@ -4802,8 +4802,9 @@ int main(int argc, char** argv) {
       const long cap_b = rt.graph_captures(), eag_b = rt.graph_eager_runs();  // HIVE_MTP_GATE3 · HIVE_MTP_BATCH (first uses as well)
       sh_f0 = tb;
       const bool dev_pen_d = rt_has_row_penalty(rt);
+      static const bool batch_lazy_rows = [] { const char* v = getenv("HIVE_BATCH_LAZY_ROWS"); return !(v && strcmp(v, "0") == 0); }();
       bool any_sampled_d = false;
-      bool can_lazy_batch = (!getenv("HIVE_BATCH_LAZY_ROWS") || strcmp(getenv("HIVE_BATCH_LAZY_ROWS"), "0") != 0) &&
+      bool can_lazy_batch = batch_lazy_rows &&
                             RtHasBatchLazyRows<Runtime> && !fake_head && rt.n_cands() > 0;
       for (Active* X : stepping) {
         const bool constrained = (!dev_pen_d && X->pres.active()) || X->tool.on || X->jmask.on;

@@ -3,6 +3,7 @@
 // ViT-G/14 50-layer perception vision encoder for Muse Glimmer 1.5 (MXFP8 + W4A16_NVFP4 + SM120 BF16 TC FlashAttention).
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -18,7 +19,8 @@ namespace hive::glimmer {
 
 class GlimmerVision {
  public:
-  GlimmerVision(const GlimmerConfig& cfg, Checkpoint& ckpt, Blas& blas, cudaStream_t st);
+  GlimmerVision(const GlimmerConfig& cfg, Checkpoint& ckpt, Blas& blas, cudaStream_t st,
+                std::function<bool()>* reclaim = nullptr);
   ~GlimmerVision();
 
   // Encode one image of grid (t=1, gh, gw) patches (patches_dev: bf16 [gh * gw, 1176])

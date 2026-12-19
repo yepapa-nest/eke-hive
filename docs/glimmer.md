@@ -87,7 +87,7 @@ Measured with `--effort low --seed 20261001` on 177 automated tasks (`350 W`), 1
 
 - **SM120 Kernels (all default `1`, set `0` for fallback)**: `HIVE_GLIMMER_FAST_W4A16`, `HIVE_GLIMMER_FAST_W4A4`, `HIVE_GLIMMER_PREFILL_MXFP8`, `HIVE_GLIMMER_VISION_MXFP8`, `HIVE_GLIMMER_GRAPH`.
 - **DFlash-2 & Tree Speculation**: `HIVE_GLIMMER_DFLASH2_DIR`, `HIVE_GLIMMER_DFLASH2_K` (`15`), `HIVE_GLIMMER_MTP_K` (`0` disables), `HIVE_GLIMMER_MTP_BATCH_K` (`0` adaptive `S=2:7 / S=3..4:4 / S>=5:3`), `HIVE_GLIMMER_TREE_SPEC` (`1`), `HIVE_GLIMMER_TREE_BUDGET` (`32`), `HIVE_GLIMMER_TREE_TEMP` / `_BRANCH` / `_MINP`.
-- **Checkpointing & Memory**: `HIVE_GLIMMER_CKPT_ASYNC` (`1`), `HIVE_GLIMMER_LOAD_INPLACE` (`1`), `HIVE_GLIMMER_SWA_KEEP` (`4`), `HIVE_GLIMMER_W4A4_MODE` (`2`), `HIVE_GLIMMER_MLP_W4A16` (`0`), `HIVE_GLIMMER_CANDS` (`256`).
+- **Checkpointing & Memory**: `HIVE_GLIMMER_CKPT_ASYNC` (`1`), `HIVE_GLIMMER_LOAD_INPLACE` (`1`), `HIVE_GLIMMER_SWA_KEEP` (`4`), `HIVE_GLIMMER_POOL_KEEP_MB` (`256` MiB warm free-page pool cap; excess freed KV pages are returned to CUDA via `cudaFree` for elastic multi-model co-residency), `HIVE_GLIMMER_W4A4_MODE` (`2`), `HIVE_GLIMMER_MLP_W4A16` (`0`), `HIVE_GLIMMER_CANDS` (`256`).
 
 ---
 

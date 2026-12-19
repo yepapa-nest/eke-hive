@@ -184,7 +184,8 @@ OwnedNvfp4 load_nvfp4_gu_merged(Checkpoint& ckpt, const std::string& g_pfx, cons
   return m;
 }
 
-// Simple page pool for BF16 KV pages (reuses freed pages; calls kv_reclaim on OOM).
+// Simple page pool for BF16 KV pages (reuses freed pages up to a warm reserve; calls kv_reclaim on OOM;
+// trims excess free pages back to CUDA so co-resident models share the 96 GB VRAM pool elastically).
 struct PagePool {
   size_t page_bytes = 0;
   std::vector<bf16*> free_list;
@@ -220,9 +221,82 @@ struct PagePool {
   void release(bf16* p) {
     if (p) free_list.push_back(p);
   }
+  size_t trim_free(size_t keep_bytes, cudaStream_t st, bool& synced) {
+    const size_t keep_pages = (page_bytes > 0) ? (keep_bytes / page_bytes) : 0;
+    if (free_list.size() <= keep_pages) return 0;
+    if (st && !synced) {
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      synced = true;
+    }
+    size_t freed = 0;
+    while (free_list.size() > keep_pages) {
+      bf16* p = free_list.back();
+      free_list.pop_back();
+      auto it = std::find(all_pages.begin(), all_pages.end(), p);
+      if (it != all_pages.end()) {
+        *it = all_pages.back();
+        all_pages.pop_back();
+      }
+      if (cudaFree(p) == cudaSuccess) freed += page_bytes;
+      else (void)cudaGetLastError();
+    }
+    return freed;
+  }
 };
 
 }  // namespace
+
+GlimmerSeq::~GlimmerSeq() {
+  if (owner && !owner_alive.expired() && (!pages_s.empty() || !pages_f.empty())) {
+    owner->release_kv(*this);
+  }
+}
+
+GlimmerSeq::GlimmerSeq(GlimmerSeq&& o) noexcept
+    : pos(o.pos),
+      tokens(std::move(o.tokens)),
+      swa_lo(o.swa_lo),
+      pages_s(std::move(o.pages_s)),
+      pages_f(std::move(o.pages_f)),
+      tab_s(std::move(o.tab_s)),
+      tab_f(std::move(o.tab_f)),
+      max_ctx(o.max_ctx),
+      tb_s(o.tb_s),
+      tb_f(o.tb_f),
+      df2(std::move(o.df2)),
+      broken(o.broken),
+      owner(o.owner),
+      owner_alive(std::move(o.owner_alive)) {
+  o.pos = 0;
+  o.swa_lo = 0;
+  o.owner = nullptr;
+}
+
+GlimmerSeq& GlimmerSeq::operator=(GlimmerSeq&& o) noexcept {
+  if (this != &o) {
+    if (owner && !owner_alive.expired() && (!pages_s.empty() || !pages_f.empty())) {
+      owner->release_kv(*this);
+    }
+    pos = o.pos;
+    tokens = std::move(o.tokens);
+    swa_lo = o.swa_lo;
+    pages_s = std::move(o.pages_s);
+    pages_f = std::move(o.pages_f);
+    tab_s = std::move(o.tab_s);
+    tab_f = std::move(o.tab_f);
+    max_ctx = o.max_ctx;
+    tb_s = o.tb_s;
+    tb_f = o.tb_f;
+    df2 = std::move(o.df2);
+    broken = o.broken;
+    owner = o.owner;
+    owner_alive = std::move(o.owner_alive);
+    o.pos = 0;
+    o.swa_lo = 0;
+    o.owner = nullptr;
+  }
+  return *this;
+}
 
 void GlimmerSeq::save_plan(std::vector<Piece>& out, std::vector<std::vector<uint8_t>>& hold) const {
   out.clear();
@@ -278,8 +352,10 @@ struct GlimmerEngine::Impl {
   int max_chunk = 1024;
   int swa_keep_pages = 4;  // keep 256 extra sliding tokens behind window for rewind
   int mtp_k_cap = 15;
+  size_t pool_keep_bytes = 256ull << 20;  // warm free-page cache cap before cudaFree trim
   size_t w_bytes = 0;
   long n_graph_captures = 0;
+  std::shared_ptr<bool> alive_tok = std::make_shared<bool>(true);
 
   struct GraphEntry {
     cudaGraph_t graph = nullptr;
@@ -332,6 +408,7 @@ struct GlimmerEngine::Impl {
   std::vector<int64_t> last_v_pos0;
 
   ~Impl() {
+    alive_tok.reset();
     for (auto& [k, g] : row_graphs) {
       if (g.exec) cudaGraphExecDestroy(g.exec);
       if (g.graph) cudaGraphDestroy(g.graph);
@@ -386,6 +463,14 @@ struct GlimmerEngine::Impl {
     if (dirty_s) {
       CUDA_CHECK(cudaMemcpyAsync(s.tab_s.p, s.pages_s.data(), s.pages_s.size() * sizeof(bf16*), cudaMemcpyHostToDevice, st));
     }
+  }
+
+  void trim_pools() {
+    const size_t keep_s = pool_keep_bytes / 4;
+    const size_t keep_f = pool_keep_bytes - keep_s;
+    bool synced = false;
+    pool_s.trim_free(keep_s, st, synced);
+    pool_f.trim_free(keep_f, st, synced);
   }
 
   void trim_old_swa(GlimmerSeq& s) {
@@ -544,7 +629,7 @@ struct GlimmerEngine::Impl {
       HIVE_CHECK(vision_on && c.has_vision, "glimmer: image input supplied with vision disabled");
       if (!vision) {
         HIVE_CHECK(ckpt_keep != nullptr, "glimmer: checkpoint released before vision init");
-        vision = std::make_unique<GlimmerVision>(c, *ckpt_keep, *blas, st);
+        vision = std::make_unique<GlimmerVision>(c, *ckpt_keep, *blas, st, &kv_reclaim_cb);
       }
       for (const auto& im : *images) {
         const int soft = (im.gh / 2) * (im.gw / 2);
@@ -866,6 +951,7 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   I.graph_on = env_on("HIVE_GLIMMER_GRAPH", true);
   I.w4a4_mode = std::clamp(env_int("HIVE_GLIMMER_W4A4_MODE", 2), 0, 2);
   I.swa_keep_pages = std::max(0, env_int("HIVE_GLIMMER_SWA_KEEP", 4));
+  I.pool_keep_bytes = (size_t)std::max(0, env_int("HIVE_GLIMMER_POOL_KEEP_MB", 256)) << 20;
   I.mtp_k_cap = dflash2_max_drafts();
 
   CUDA_CHECK(cudaStreamCreateWithFlags(&I.st, cudaStreamNonBlocking));
@@ -931,7 +1017,7 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   const bool vision_lazy = env_on("HIVE_VISION_LAZY", true);
   if (I.vision_on && I.c.has_vision && ckpt->has("model.vision_tower.patch_embedder.patch_embedding.weight")) {
     if (!vision_lazy) {
-      I.vision = std::make_unique<GlimmerVision>(I.c, *ckpt, *I.blas, I.st);
+      I.vision = std::make_unique<GlimmerVision>(I.c, *ckpt, *I.blas, I.st, &I.kv_reclaim_cb);
       I.w_bytes += I.vision->weight_bytes();
     } else {
       I.ckpt_keep = std::move(ckpt);
@@ -969,7 +1055,7 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
                                ? (size_t)(2 * I.c.inter) * I.c.hidden
                                : std::max((size_t)qkvg_dim * I.c.hidden, (size_t)I.c.hidden * I.c.q_dim());
   I.w_deq.alloc(deq_elems * sizeof(bf16));
-  I.x_f16.alloc((size_t)64 * std::max(I.c.inter, I.c.hidden) * sizeof(uint16_t));
+  I.x_f16.alloc((size_t)64 * std::max({I.c.inter, I.c.hidden, I.c.q_dim()}) * sizeof(uint16_t));
   I.ids_d.alloc((size_t)W_rows * sizeof(int32_t));
   I.seq_of_d.alloc((size_t)W_rows * sizeof(int32_t));
   I.pos_d.alloc((size_t)W_rows * sizeof(int32_t));
@@ -1086,7 +1172,8 @@ bool GlimmerEngine::vision_loaded() const { return p_->vision != nullptr; }
 int GlimmerEngine::vision_max_tokens() const { return has_vision() ? p_->c.v_max_tokens : 0; }
 void GlimmerEngine::ensure_vision() {
   if (!has_vision() || p_->vision) return;
-  p_->vision = std::make_unique<GlimmerVision>(p_->c, *p_->ckpt_keep, *p_->blas, p_->st);
+  p_->kv_reclaim_cb = kv_reclaim;
+  p_->vision = std::make_unique<GlimmerVision>(p_->c, *p_->ckpt_keep, *p_->blas, p_->st, &p_->kv_reclaim_cb);
   p_->w_bytes += p_->vision->weight_bytes();
   p_->ckpt_keep.reset();
 }
@@ -1095,6 +1182,8 @@ bool GlimmerEngine::mtp_on() const { return p_->df2 != nullptr && p_->mtp_k_cap 
 int GlimmerEngine::mtp_k() const { return mtp_on() ? p_->mtp_k_cap : 0; }
 
 void GlimmerEngine::init_seq(GlimmerSeq& s, int64_t cap) {
+  s.owner = this;
+  s.owner_alive = p_->alive_tok;
   s.pos = 0;
   s.swa_lo = 0;
   s.tokens.clear();
@@ -1108,14 +1197,40 @@ void GlimmerEngine::init_seq(GlimmerSeq& s, int64_t cap) {
 }
 
 void GlimmerEngine::reset_seq(GlimmerSeq& s) {
+  constexpr size_t kBaseKeepPages = 64;  // keep up to 4,096 tokens warm; release larger multi-GiB sessions
+  bool trimmed = false;
+  if (s.pages_f.size() > kBaseKeepPages) {
+    for (size_t i = kBaseKeepPages; i < s.pages_f.size(); ++i) {
+      p_->pool_f.release(s.pages_f[i]);
+    }
+    s.pages_f.resize(kBaseKeepPages);
+    if (!s.pages_f.empty() && s.tab_f.p) {
+      CUDA_CHECK(cudaMemcpyAsync(s.tab_f.p, s.pages_f.data(), s.pages_f.size() * sizeof(bf16*),
+                                 cudaMemcpyHostToDevice, p_->st));
+    }
+    trimmed = true;
+  }
+  if (s.pages_s.size() > kBaseKeepPages) {
+    for (size_t i = kBaseKeepPages; i < s.pages_s.size(); ++i) {
+      p_->pool_s.release(s.pages_s[i]);
+    }
+    s.pages_s.resize(kBaseKeepPages);
+    if (!s.pages_s.empty() && s.tab_s.p) {
+      CUDA_CHECK(cudaMemcpyAsync(s.tab_s.p, s.pages_s.data(), s.pages_s.size() * sizeof(bf16*),
+                                 cudaMemcpyHostToDevice, p_->st));
+    }
+    trimmed = true;
+  }
   s.pos = 0;
   s.swa_lo = 0;
   s.tokens.clear();
   s.broken = false;
   s.df2.reset();
+  if (trimmed) p_->trim_pools();
 }
 
 void GlimmerEngine::release_kv(GlimmerSeq& s) {
+  const bool had_pages = !s.pages_s.empty() || !s.pages_f.empty();
   for (bf16* p : s.pages_s) p_->pool_s.release(p);
   for (bf16* p : s.pages_f) p_->pool_f.release(p);
   s.pages_s.clear();
@@ -1124,6 +1239,7 @@ void GlimmerEngine::release_kv(GlimmerSeq& s) {
   s.swa_lo = 0;
   s.tokens.clear();
   s.df2.reset();
+  if (had_pages) p_->trim_pools();
 }
 
 bool GlimmerEngine::rewind(GlimmerSeq& s, int64_t n) {
@@ -1166,6 +1282,7 @@ void GlimmerEngine::load_image_pieces(GlimmerSeq& s, int64_t pos, int64_t swa_lo
     s.swa_lo = swa_lo;
     s.df2.reset();
     p_->ensure_pages(s, pos);
+    if (f_changed) p_->trim_pools();
   } else {
     release_kv(s);
     s.swa_lo = swa_lo;

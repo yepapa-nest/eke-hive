@@ -380,6 +380,18 @@ def test_ml5_sampling_defaults_and_tok_think():
                 assert ids_lit.count(4) == 1, f"expected single template [/INST] id 4, got {ids_lit}"
                 assert literal_msg in tok.decode(ids_lit, skip_special_tokens=True)
 
+                # 6. 2-generation BPE cache rollover preserves hot entries without full-flush spikes
+                tok._str_cache.clear()
+                tok._str_cache_prev.clear()
+                hot_ids = tok.encode("hello world")
+                assert "hello" in tok._str_cache
+                for k_i in range(131072):
+                    tok._str_cache[f"_fill_{k_i}"] = (1,)
+                tok.encode("unseen_trigger_token")  # cache miss at >=131072 rolls generation
+                assert tok.encode("hello world") == hot_ids
+                assert len(tok._str_cache) <= 6 and len(tok._str_cache_prev) >= 131072
+                assert "hello" in tok._str_cache  # promoted from _str_cache_prev on rollover lookup
+
             asyncio.run(_run())
         finally:
             (hive_server.TOK, hive_server.ENC, hive_server.FAMILY, hive_server.DAEMON,

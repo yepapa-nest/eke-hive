@@ -198,27 +198,36 @@ class TekkenTokenizer:
         self.unk_token: str = "<unk>"
         self.pad_token: str = "<pad>"
 
-        # Per-instance flat dict cache for byte/str piece BPE merges (avoids Python lru_cache call overhead)
+        # Per-instance 2-generation flat dict cache for byte/str piece BPE merges (avoids lru_cache call overhead
+        # and prevents latency spikes from abrupt full-cache clears at 262K unique pieces).
         self._bpe_cache: dict[bytes, tuple[int, ...]] = {}
+        self._bpe_cache_prev: dict[bytes, tuple[int, ...]] = {}
         self._str_cache: dict[str, tuple[int, ...]] = {}
+        self._str_cache_prev: dict[str, tuple[int, ...]] = {}
         self._bpe_piece_cached = self._bpe_piece_lookup
         self._str_piece_cached = self._encode_str_piece
 
     def _bpe_piece_lookup(self, piece: bytes) -> tuple[int, ...]:
         res = self._bpe_cache.get(piece)
         if res is None:
-            res = self._bpe_piece(piece)
-            if len(self._bpe_cache) >= 262144:
-                self._bpe_cache.clear()
+            res = self._bpe_cache_prev.get(piece)
+            if res is None:
+                res = self._bpe_piece(piece)
+            if len(self._bpe_cache) >= 131072:
+                self._bpe_cache_prev = self._bpe_cache
+                self._bpe_cache = {}
             self._bpe_cache[piece] = res
         return res
 
     def _encode_str_piece(self, piece: str) -> tuple[int, ...]:
         res = self._str_cache.get(piece)
         if res is None:
-            res = self._bpe_piece_lookup(piece.encode("utf-8"))
-            if len(self._str_cache) >= 262144:
-                self._str_cache.clear()
+            res = self._str_cache_prev.get(piece)
+            if res is None:
+                res = self._bpe_piece_lookup(piece.encode("utf-8"))
+            if len(self._str_cache) >= 131072:
+                self._str_cache_prev = self._str_cache
+                self._str_cache = {}
             self._str_cache[piece] = res
         return res
 
@@ -257,15 +266,22 @@ class TekkenTokenizer:
             return []
         out: list[int] = []
         cache = self._str_cache
+        prev = self._str_cache_prev
         cache_get = cache.get
+        prev_get = prev.get
         bpe_lookup = self._bpe_piece_lookup
         extend = out.extend
         for s in self._pat.findall(text):
             t = cache_get(s)
             if t is None:
-                t = bpe_lookup(s.encode("utf-8"))
-                if len(cache) >= 262144:
-                    cache.clear()
+                t = prev_get(s)
+                if t is None:
+                    t = bpe_lookup(s.encode("utf-8"))
+                if len(cache) >= 131072:
+                    self._str_cache_prev = prev = cache
+                    self._str_cache = cache = {}
+                    cache_get = cache.get
+                    prev_get = prev.get
                 cache[s] = t
             extend(t)
         return out
