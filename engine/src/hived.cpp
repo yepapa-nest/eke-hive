@@ -75,6 +75,7 @@
 #include "hive/spec_sample.h"  // HIVE_MTP_SAMPLE_DRAFTS — sampled drafts, min(1, p/q) acceptance, residual correction
 #include "hive/socket_writer.h"
 #include "hive/presence.h"
+#include "hive/session_evict.h"
 #include "hive/token_mask.h"
 #include "hive/json_mask.h"
 #include "hive/loop_guard.h"
@@ -423,6 +424,7 @@ struct Session {
   std::unique_ptr<Seq> seq;
   std::vector<int32_t> tokens;  // tokens processed by seq, in order
   double last_used = 0;
+  uint32_t turns = 0;  // requests admitted to this session (used by tiered eviction)
   // Conversation KV reuse. The reference encoder defaults to drop_thinking=True, which strips the previous answer's reasoning from the
   //   next turn's prompt, so the session tokens (prompt + generation) and the new request diverge at the start of the previous answer.
   //   Without a checkpoint that divergence forces a full re-prefill of the conversation; keeping the prompt-end (pre-generation) state
@@ -838,7 +840,7 @@ int main(int argc, char** argv) {
     if (after_weights <= 0) give_up(-after_weights, "the weights alone do not fit");
     if (kVramFamily != vram_limit::Family::None) {
       vram_limit::Knobs k;
-      k.max_chunk = max_chunk; k.prefill_tile = prefill_tile; k.max_ctx = max_ctx; k.max_sessions = max_sessions;
+      k.max_chunk = max_chunk; k.prefill_tile = prefill_tile; k.max_ctx = max_ctx; k.max_sessions = max_sessions > 0 ? max_sessions : std::max(max_batch_arg > 0 ? max_batch_arg : 8, 2);
       k.max_batch = max_batch_arg > 0 ? max_batch_arg : 8;
       // runtime batch caps: GLM 8 · Qwen FN 16 sequences (64 verify rows, 2026-10-10 batched decode) · DeepSeek uncapped here
       if (kVramFamily == vram_limit::Family::Glm) k.max_batch = std::min(k.max_batch, 8);
@@ -954,7 +956,12 @@ int main(int argc, char** argv) {
   if (max_batch_arg > 0) opt.max_batch = max_batch_arg;
   if (prefill_threshold > 0) opt.prefill_threshold = prefill_threshold;
   opt.mtp = !no_mtp;
+  const bool sessions_vram = (max_sessions <= 0) || env_on("HIVE_SESSIONS_VRAM");
+  const int pool_init = std::max(max_sessions > 0 ? max_sessions : opt.max_batch, opt.max_batch);
   max_sessions = std::max(max_sessions, opt.max_batch);
+  const int max_sessions_cap = std::max(pool_init, (getenv("HIVE_MAX_SESSIONS_CAP") && *getenv("HIVE_MAX_SESSIONS_CAP")) ? atoi(getenv("HIVE_MAX_SESSIONS_CAP")) : 256);
+  const size_t sessions_vram_headroom = std::max<size_t>(cache_reserve, [] { const char* v = getenv("HIVE_SESSIONS_VRAM_HEADROOM_MB"); return (v && *v) ? (size_t)std::max(0LL, atoll(v)) * (size_t)1048576u : ((size_t)2048u << 20); }());
+  const bool evict_smart = [] { const char* v = getenv("HIVE_EVICT_SMART"); return !(v && strcmp(v, "0") == 0); }();
   devmem::keep_begin();
   Runtime rt(model, store, have_eh ? &eh : nullptr, opt);
   devmem::keep_end();
@@ -1267,6 +1274,9 @@ int main(int argc, char** argv) {
   std::map<std::string, std::weak_ptr<std::atomic<bool>>> rid_flags;
   std::map<std::string, Session> sessions;
   std::map<std::string, Session> archived;  // sessions evicted from the pool (no seq, image in RAM only) — LRU within the host_session_mb budget
+  std::set<std::string> active_sids;
+  std::set<std::string> prefilling_sids;  // sessions in a batched prefill (not active yet) — excluded from LRU eviction
+  std::set<std::string> admitting_sids;   // sessions whose prefill runs now (excluded from the KV reclaim below)
   // HIVE_SESSION_STORE (hive/session_store.h): prompt checkpoints and boundary snapshots also on disk — set up once the session pool exists
   //   (store_init below), so conversations survive an engine restart or a model switch
   std::unique_ptr<hive::store::SessionStore<SeqImage>> sstore;
@@ -1322,18 +1332,25 @@ int main(int argc, char** argv) {
       rt.trim_snapshot_pool();
     }
   };
-  // Session pool: reserve max_sessions at startup — no cudaMalloc while running, so peak VRAM = right after startup (the "free" in the log
-    // below). Buffers of evicted sessions return to the pool.
+  // Session pool: reserve pool_init at startup (in VRAM-driven mode, grows on demand while free VRAM >= headroom).
   std::vector<std::unique_ptr<Seq>> seq_pool;
   size_t session_pool_bytes = 0;
+  size_t per_seq_bytes = 0;
   {
     size_t fr0 = 0, fr1 = 0, tot = 0;
     cudaMemGetInfo(&fr0, &tot);
-    for (int i = 0; i < (start_asleep ? 0 : max_sessions); ++i) seq_pool.push_back(rt.new_seq());  // started asleep: allocated at the first wake
+    for (int i = 0; i < (start_asleep ? 0 : pool_init); ++i) seq_pool.push_back(rt.new_seq());  // started asleep: allocated at the first wake
     cudaMemGetInfo(&fr1, &tot);
     session_pool_bytes = fr0 > fr1 ? fr0 - fr1 : 0;  // sleep VRAM table (session KV — kept while asleep)
-    fprintf(stderr, "[hived] session pool %d × %.0f MiB reserved · VRAM free %.0f MiB (= operating headroom: the only runtime allocation is the image patch buffer)\n", max_sessions,
-            max_sessions ? (double)(fr0 - fr1) / 1048576.0 / max_sessions : 0.0, fr1 / 1048576.0);
+    per_seq_bytes = pool_init ? (session_pool_bytes / (size_t)pool_init) : 0;
+    if (sessions_vram) {
+      fprintf(stderr, "[hived] session pool %d × %.0f MiB reserved (VRAM-driven up to %d · headroom %.0f MiB · smart evict %s) · VRAM free %.0f MiB\n",
+              pool_init, pool_init ? (double)session_pool_bytes / 1048576.0 / pool_init : 0.0, max_sessions_cap,
+              sessions_vram_headroom / 1048576.0, evict_smart ? "on" : "off", fr1 / 1048576.0);
+    } else {
+      fprintf(stderr, "[hived] session pool %d × %.0f MiB reserved · VRAM free %.0f MiB (= operating headroom: the only runtime allocation is the image patch buffer)\n", pool_init,
+              pool_init ? (double)session_pool_bytes / 1048576.0 / pool_init : 0.0, fr1 / 1048576.0);
+    }
   }
   // HIVE_SESSION_STORE=<dir> (unset or empty = off: nothing is written or read, responses and logs unchanged) · HIVE_SESSION_STORE_GB (default
   //   64) = disk budget, oldest entries dropped first. The layout key = this daemon + kStoreFormat + the checkpoint's config.json + the shape
@@ -1528,10 +1545,77 @@ int main(int argc, char** argv) {
   fprintf(stderr, "[hived] ready in %.1fs · layers %d · ctx %lld · chunk %d · dspark %s(block %d · conf ≥ %.2f · max %d)\n", (now_ms() - t_load) / 1000.0, nl,
           (long long)max_ctx, max_chunk, rt.mtp_enabled() ? "on" : "off", mtp_B, mtp_conf, mtp_max);
 
+  auto effective_free_vram = [&]() -> size_t {
+    size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
+    const size_t lim = rt_vram_budget<decltype(rt), Seq>(rt);
+    if (lim > 0) {
+      const size_t own = rt_own_vram_bytes<decltype(rt), Seq>(rt);
+      const size_t bfree = lim > own ? (lim - own) : 0;
+      if (bfree < fr) fr = bfree;
+    }
+    return fr;
+  };
+  auto return_seq = [&](std::unique_ptr<Seq> s, bool release_excess) {
+    if (!s) return;
+    if (release_excess && sessions_vram && (int)seq_pool.size() >= pool_init) {
+      s.reset();
+      return;
+    }
+    seq_pool.push_back(std::move(s));
+  };
+  auto pick_evict_victim = [&](bool require_reclaimable) {
+    auto victim = sessions.end();
+    int v_tier = 0;
+    for (auto jt = sessions.begin(); jt != sessions.end(); ++jt) {
+      if (active_sids.count(jt->first) || prefilling_sids.count(jt->first) || admitting_sids.count(jt->first)) continue;
+      if (require_reclaimable && (!jt->second.seq || !rt_kv_reclaimable(rt, *jt->second.seq))) continue;
+      const int tier = hive::session_evict::victim_tier(jt->second.tokens.size(), jt->second.turns, evict_smart);
+      if (victim == sessions.end() || hive::session_evict::better_victim(tier, jt->second.last_used, v_tier, victim->second.last_used)) {
+        victim = jt;
+        v_tier = tier;
+      }
+    }
+    return victim;
+  };
+  int dynamic_seq_peak = pool_init;
   auto take_seq = [&]() -> std::unique_ptr<Seq> {
     if (!seq_pool.empty()) { auto s = std::move(seq_pool.back()); seq_pool.pop_back(); rt.reset_seq(*s); return s; }
-    fprintf(stderr, "[hived] session pool empty — allocating (VRAM peak moves)\n");
-    return rt.new_seq();
+    if (!sessions_vram) {
+      fprintf(stderr, "[hived] session pool empty — allocating (VRAM peak moves)\n");
+      return rt.new_seq();
+    }
+    try {
+      auto s = rt.new_seq();
+      if ((int)sessions.size() > dynamic_seq_peak) {
+        dynamic_seq_peak = (int)sessions.size();
+        fprintf(stderr, "[hived] VRAM-driven session grown: %d live sessions (VRAM free %.0f MiB)\n",
+                dynamic_seq_peak, effective_free_vram() / 1048576.0);
+      }
+      return s;
+    } catch (const std::exception&) {
+      // Last-resort fallback: evict one idle session and reuse its sequence
+      std::lock_guard<std::mutex> lk(mu);
+      auto victim = pick_evict_victim(false);
+      if (victim != sessions.end() && victim->second.seq) {
+        Session& V = victim->second;
+        if (!V.tokens.empty() && !V.seq->broken && V.seq->pos == (int64_t)V.tokens.size()) {
+          V.live = std::make_shared<SeqImage>();
+          rt.save_image(*V.seq, *V.live, V.ckpt.get());
+          V.live_sig = V.img_sig;
+        }
+        if constexpr (RtHasTrimSeq<std::remove_reference_t<decltype(rt)>, Seq>) rt_trim_seq(rt, *V.seq);
+        auto reused = std::move(V.seq);
+        const std::string vid = victim->first;
+        archived[vid] = std::move(V);
+        sessions.erase(victim);
+        archive_trim("");
+        rt.reset_seq(*reused);
+        fprintf(stderr, "[hived] session alloc fallback: evicted %.16s to host RAM\n", vid.c_str());
+        return reused;
+      }
+      throw;
+    }
   };
 
   // Sleep/wake state — changed only by the engine thread (power is also read by the receiver thread). 0 ready · 1 draining (sleep requested:
@@ -1599,7 +1683,10 @@ int main(int argc, char** argv) {
     };
     for (const auto& [id, s] : sessions) {
       Loc L;
-      if (s.seq && !s.seq->broken && !s.tokens.empty() && s.seq->pos == (int64_t)s.tokens.size()) L.vram_tokens = (int64_t)s.tokens.size();
+      if (s.seq && !s.seq->broken) {
+        if (!s.tokens.empty() && s.seq->pos == (int64_t)s.tokens.size()) L.vram_tokens = (int64_t)s.tokens.size();
+        else if (prefilling_sids.count(id) || admitting_sids.count(id)) L.vram_tokens = std::max<int64_t>(0, s.seq->pos);
+      }
       ram_of(id, s, L);
       if (L.vram_tokens >= 0 || L.ram_tokens >= 0) m->emplace(id, L);
     }
@@ -1647,6 +1734,7 @@ int main(int argc, char** argv) {
               {"promotions", cs.promotions}, {"commits", cs.commits}, {"evictions", cs.evictions},
               {"duplicate_skips", cs.duplicate_skips}, {"h2d_records", cs.h2d_records}, {"d2d_records", cs.d2d_records},
               {"expert_record_bytes", store.layout().total}, {"sessions", sessions.size()}, {"archived", archived.size()},
+              {"sessions_mode", sessions_vram ? "vram" : "fixed"}, {"max_sessions", sessions_vram ? max_sessions_cap : max_sessions},
               {"decode_routed", tot_routed.load()}, {"decode_hit", tot_hit.load()}, {"decode_cpu", tot_cpu.load()},
               {"decode_streamed", tot_streamed.load()}, {"expert_uses", store.total_uses()},
               {"draft", {{"routed", draft_routed}, {"hit", draft_hit}, {"cpu", draft_cpu}, {"dma_rows", draft_dma_rows}, {"ms", draft_ms}}},
@@ -2153,7 +2241,7 @@ int main(int argc, char** argv) {
   };
   std::vector<std::unique_ptr<Active>> active;
   active.reserve(rt.max_batch()); // no allocation between active_sids insert and publishing Active
-  std::set<std::string> active_sids;
+  // active_sids hoisted next to sessions above
   auto fake_logits = [&](std::vector<float>& lg, uint64_t salt) {
     if (!fake_head) return;
     lg.assign(c.vocab, 0.f);
@@ -2372,8 +2460,7 @@ int main(int argc, char** argv) {
     const size_t rows = req.ids.size();
     return rows ? rows - std::min(rows, reuse_lower_bound(sid, req, rsig)) : 0;
   };
-  std::set<std::string> prefilling_sids;  // sessions in a batched prefill (not active yet) — excluded from LRU eviction
-  std::set<std::string> admitting_sids;   // sessions whose prefill runs now (excluded from the KV reclaim below)
+  // prefilling_sids and admitting_sids hoisted next to sessions above
   // KV growth under VRAM pressure (the Qwen family): before the expert cache lends slots to sequence KV, evict the least recently used IDLE
   //   session to a host image and trim its sequence — one per call; false when no idle session holds a sequence. Lending to idle sessions'
   //   KV evicted experts for good (a 600 W FN run, 2026-10-10: 24576 → 13415 resident slots, device routing off from then on).
@@ -2381,10 +2468,7 @@ int main(int argc, char** argv) {
     rt_set_kv_reclaim(rt, [&]() -> bool {
       std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
       if (!lk.owns_lock()) return false;
-      auto victim = sessions.end();
-      for (auto jt = sessions.begin(); jt != sessions.end(); ++jt)
-        if (jt->second.seq && !active_sids.count(jt->first) && !prefilling_sids.count(jt->first) && !admitting_sids.count(jt->first) &&
-            rt_kv_reclaimable(rt, *jt->second.seq) && (victim == sessions.end() || jt->second.last_used < victim->second.last_used)) victim = jt;
+      auto victim = pick_evict_victim(true);
       if (victim == sessions.end()) return false;
       Session& V = victim->second;
       if (!V.tokens.empty() && !V.seq->broken && V.seq->pos == (int64_t)V.tokens.size()) {
@@ -2393,7 +2477,7 @@ int main(int argc, char** argv) {
         V.live_sig = V.img_sig;
       }
       rt_trim_seq(rt, *V.seq);
-      seq_pool.push_back(std::move(V.seq));
+      return_seq(std::move(V.seq), true);
       const std::string id = victim->first;
       archived[id] = std::move(V);
       sessions.erase(victim);
@@ -2847,15 +2931,17 @@ int main(int argc, char** argv) {
       }
       if (cpos >= 0 && !deeper) disk_ckpt = sstore->load_ckpt(A->sid);
     }
+    const size_t free_vram_before = sessions_vram ? effective_free_vram() : 0;
     {
       std::lock_guard<std::mutex> lk(mu);
       auto it = sessions.find(A->sid);
       if (it == sessions.end()) {
         bool evicted = false;
-        if ((int)sessions.size() >= max_sessions) {  // LRU eviction (active excluded)
-          auto victim = sessions.end();
-          for (auto jt = sessions.begin(); jt != sessions.end(); ++jt)
-            if (!active_sids.count(jt->first) && !prefilling_sids.count(jt->first) && (victim == sessions.end() || jt->second.last_used < victim->second.last_used)) victim = jt;
+        const bool need_evict = hive::session_evict::need_admission_evict(
+            sessions_vram, (int)sessions.size(), max_sessions, max_sessions_cap, !seq_pool.empty(),
+            free_vram_before, sessions_vram_headroom, per_seq_bytes);
+        if (need_evict) {
+          auto victim = pick_evict_victim(false);
           if (victim != sessions.end()) {
             Session& V = victim->second;
             if (V.seq) {
@@ -2889,6 +2975,7 @@ int main(int argc, char** argv) {
         if (evicted) archive_trim(A->sid);
       }
       S = &it->second;
+      S->turns += 1;
     }
     if (disk_ckpt && S->ckpt == disk_ckpt->image)
       fprintf(stderr, "[hived] %s: checkpoint restored from the session store (pos %lld · %.2f GB in %.0f ms)\n", A->sid.c_str(),
@@ -3310,13 +3397,14 @@ int main(int argc, char** argv) {
     //   Measured 2026-11-16 (FN, after the model switch): 5 turns right after compaction shared 31,349-32,525 leading tokens with the
     //   conversation's previous request, but the only snapshots were at chunk ends (65,536 · the prompt end) — each re-read that block, ~5 s.
     //   A family that rewinds continues from its live state instead (no snapshot needed); a lead already saved is not cut again (hint_ok).
-    if constexpr (!RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>) {
-      if (prefix_share && !fake_head && (!has_images || image_ckpt) && q.contains("lead") && q["lead"].is_number_integer()) {
-        const int64_t ld = q["lead"].get<int64_t>();
-        if (ld > (int64_t)common && ld < (int64_t)ids.size() - 16 && ld >= (hint_min_tokens >= 0 ? hint_min_tokens : ckpt_min_tokens)) {
-          if (!std::binary_search(hints.begin(), hints.end(), (size_t)ld)) hints.insert(std::lower_bound(hints.begin(), hints.end(), (size_t)ld), (size_t)ld);
-          J.lead_at = J.lead_keep = (size_t)ld;
-        }
+    // Keep the one-time lead snapshot even for sliding-window rewinding families (e.g. Glimmer), because once a
+    // conversation grows past its sliding-window rewind horizon, live rewind can no longer reach back to lead on
+    // compaction or deep mid-prompt edits. hint_ok() ensures an already-saved lead is never re-cut on subsequent turns.
+    if (prefix_share && !fake_head && (!has_images || image_ckpt) && q.contains("lead") && q["lead"].is_number_integer()) {
+      const int64_t ld = q["lead"].get<int64_t>();
+      if (ld > (int64_t)common && ld < (int64_t)ids.size() - 16 && ld >= (hint_min_tokens >= 0 ? hint_min_tokens : ckpt_min_tokens)) {
+        if (!std::binary_search(hints.begin(), hints.end(), (size_t)ld)) hints.insert(std::lower_bound(hints.begin(), hints.end(), (size_t)ld), (size_t)ld);
+        J.lead_at = J.lead_keep = (size_t)ld;
       }
     }
     // HIVE_PREFIX_INTERVAL: the same requests that may take boundary snapshots (a rewinding family continues a changed history from its
@@ -5446,11 +5534,14 @@ int main(int argc, char** argv) {
         wake_why = "not enough free VRAM for the session pool + staging/prefill work region (free " + std::to_string((long long)(fr >> 20)) + " MiB, need " +
                    std::to_string((long long)(need >> 20)) + " MiB)";
       } else {
-        for (int i = 0; i < max_sessions; ++i) seq_pool.push_back(rt.new_seq());
+        for (int i = 0; i < pool_init; ++i) seq_pool.push_back(rt.new_seq());
         store_init();  // started asleep: the session store needs a sequence for its layout key
         size_t fr1 = 0;
         cudaMemGetInfo(&fr1, &tot);
-        if (session_pool_bytes == 0 && fr > fr1) session_pool_bytes = fr - fr1;  // started asleep: measured at the first wake
+        if (session_pool_bytes == 0 && fr > fr1) {
+          session_pool_bytes = fr - fr1;  // started asleep: measured at the first wake
+          per_seq_bytes = pool_init ? (session_pool_bytes / (size_t)pool_init) : 0;
+        }
       }
     }
     if (wake_why.empty()) {
@@ -5601,17 +5692,7 @@ int main(int argc, char** argv) {
               idle_kv_reclaim_ms / 1000.0, idle_kv_min_tok);
     }
   }
-  auto effective_free_vram = [&]() -> size_t {
-    size_t fr = 0, tot = 0;
-    cudaMemGetInfo(&fr, &tot);
-    const size_t lim = rt_vram_budget<decltype(rt), Seq>(rt);
-    if (lim > 0) {
-      const size_t own = rt_own_vram_bytes<decltype(rt), Seq>(rt);
-      const size_t bfree = lim > own ? (lim - own) : 0;
-      if (bfree < fr) fr = bfree;
-    }
-    return fr;
-  };
+  // effective_free_vram hoisted above take_seq / admission
   auto reclaim_stale_idle_kv = [&] {
     if constexpr (RtHasKvReclaim<std::remove_reference_t<decltype(rt)>>) {
       if (idle_kv_reclaim_ms <= 0.0 || !active.empty() || !sliced.empty()) return;
@@ -5642,7 +5723,7 @@ int main(int argc, char** argv) {
               V.live_sig = V.img_sig;
             }
             rt_trim_seq(rt, *V.seq);
-            seq_pool.push_back(std::move(V.seq));
+            return_seq(std::move(V.seq), true);
             const std::string id = victim->first;
             archived[id] = std::move(V);
             sessions.erase(victim);
