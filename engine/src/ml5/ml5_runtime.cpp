@@ -94,12 +94,16 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   }
 
   const int NC = std::max(1, opt_.sampler_cands);
-  cand_it_h_ = pinned_mapped<float>(rows_cap_, &cand_it_d_);
+  cand_it_h_ = pinned<float>(rows_cap_);
   for (int i = 0; i < rows_cap_; ++i) cand_it_h_[i] = 1.f;
+  cand_it_shadow_.assign(rows_cap_, 1.f);
+  cand_it_dev_.alloc((size_t)rows_cap_ * sizeof(float));
+  CUDA_CHECK(cudaMemcpy(cand_it_dev_.p, cand_it_h_, (size_t)rows_cap_ * sizeof(float), cudaMemcpyHostToDevice));
+  cand_it_d_ = cand_it_dev_.as<float>();
   const size_t words = (size_t)rows_cap_ * (3 + 2 * (size_t)NC) + 1;
   next_h_ = pinned<int32_t>(words);
   cand_results_.alloc(words * sizeof(int32_t));
-  cand_ws_.alloc(k::sample_cands_ws_bytes(rows_cap_));
+  cand_ws_.alloc(std::max(k::sample_cands_ws_bytes(rows_cap_), k::topk_select_ws_bytes(rows_cap_)));
   logits_pin_ = pinned<float>((size_t)rows_cap_ * model_.ml5().cfg().vocab_size);
 
   // Answer-span language-mixing filter (hive/token_mask.h; tools/build_cjk_mask.py --family ml5).
@@ -586,8 +590,13 @@ void Runtime::cands_dev(int M, bool argmax_only) {
   const size_t words = 3 * (size_t)M + 2 * count;
   const bool fused = fast && V >= 4096 && NC <= 2048;
 
+  if (full && std::memcmp(cand_it_shadow_.data(), cand_it_h_, (size_t)M * sizeof(float)) != 0) {
+    std::memcpy(cand_it_shadow_.data(), cand_it_h_, (size_t)M * sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(cand_it_dev_.p, cand_it_h_, (size_t)M * sizeof(float), cudaMemcpyHostToDevice, st));
+  }
+
   auto select = [&] {
-    k::topk_select_rows(lg, M, V, NC, V, idx, NC, st);
+    k::topk_select_rows_t_ws(lg, M, nullptr, V, NC, V, idx, NC, cand_ws_.p, cand_ws_.n, st);
     k::gather_vals(lg, idx, M, NC, V, val, st);
   };
   if (fused) {
@@ -665,7 +674,8 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
       }
     }
     eng_->forward(seq, ids + pos, m, sub_patches.empty() ? nullptr : &sub_patches,
-                  last_chunk && upper_needed, false, [this] { layer_yield_point(); });
+                  last_chunk && upper_needed, false, [this] { layer_yield_point(); },
+                  !(last_chunk && upper_needed));
   }
   seq.tokens.insert(seq.tokens.end(), ids, ids + M);
   seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
@@ -919,7 +929,7 @@ void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<fl
   verify_rows_ = M;
   eng_->save_gdp_snapshot(seq);
   seq.verify_ids.assign(ids, ids + M);
-  eng_->forward(seq, ids, M, nullptr, true, true);
+  eng_->forward(seq, ids, M, nullptr, true, true, {}, false);
   seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
   apply_token_mask_dev(M);
   if (verify_logits_) {

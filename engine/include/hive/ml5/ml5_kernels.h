@@ -113,6 +113,9 @@ void ml5_quant_fp4_head(const bf16* w, int N, int K, uint8_t* q, bf16* s, cudaSt
 void ml5_mask_logits(float* logits, int rows, int V, const float* pen, const int32_t* ids, int n, cudaStream_t st);
 void ml5_gemv_fp4_head(const uint8_t* q, const bf16* s, int N, int K,
                        const bf16* x, int M, float* out_f32, cudaStream_t st);
+// High-bandwidth SM120 INT8 (gs=128) lm_head GEMV/GEMM (M <= 3 512B-coalesced 1wpr SIMT; M = 4..64 cp.async BF16 TC).
+void ml5_gemv_int8_head(const uint8_t* q, const float* s, int N, int K,
+                        const bf16* x, int M, float* out_f32, cudaStream_t st);
 void ml5_scatter_rows_bf16(const bf16* src, bf16* const* dst_ptrs, int B, int D, cudaStream_t st);
 void ml5_scatter_indexed_rows_bf16(const bf16* src, const int32_t* src_rows, bf16* const* dst_ptrs,
                                    int B, int D, cudaStream_t st);

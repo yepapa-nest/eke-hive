@@ -344,6 +344,8 @@ class Runtime {
 
   float* cand_it_h_ = nullptr;
   float* cand_it_d_ = nullptr;
+  std::vector<float> cand_it_shadow_;
+  DevBuf cand_it_dev_;
   int32_t* next_h_ = nullptr;
   float* cand_max_h_ = nullptr;
   float* cand_sum_h_ = nullptr;

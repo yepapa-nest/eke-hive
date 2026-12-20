@@ -73,16 +73,21 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   rows_cap_ = std::max(128, opt_.max_batch * 16);
   const int NC = std::max(1, opt_.sampler_cands);
   const size_t cand_words = 3 * (size_t)rows_cap_ + 2 * (size_t)rows_cap_ * NC + 1;
-  CUDA_CHECK(cudaHostAlloc(&cand_it_h_, (size_t)rows_cap_ * sizeof(float), cudaHostAllocMapped));
-  CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&cand_it_d_), cand_it_h_, 0));
+  CUDA_CHECK(cudaHostAlloc(&cand_it_h_, (size_t)rows_cap_ * sizeof(float), cudaHostAllocDefault));
   std::fill_n(cand_it_h_, rows_cap_, 1.f);
+  cand_it_shadow_.assign(rows_cap_, 1.f);
+  cand_it_dev_.alloc((size_t)rows_cap_ * sizeof(float));
+  CUDA_CHECK(cudaMemcpy(cand_it_dev_.p, cand_it_h_, (size_t)rows_cap_ * sizeof(float), cudaMemcpyHostToDevice));
+  cand_it_d_ = cand_it_dev_.as<float>();
   CUDA_CHECK(cudaHostAlloc(&next_h_, cand_words * sizeof(int32_t), cudaHostAllocDefault));
   cand_max_h_ = reinterpret_cast<float*>(next_h_ + rows_cap_);
   cand_sum_h_ = cand_max_h_ + rows_cap_;
   cand_idx_h_ = next_h_ + 3 * rows_cap_;
   cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + (size_t)rows_cap_ * NC);
   cand_results_.alloc(cand_words * sizeof(int32_t));
-  cand_ws_.alloc(hive::k::sample_cands_ws_bytes(rows_cap_));
+  const size_t part_ws_b = (k::argmax_sumexp_part_floats(rows_cap_) * sizeof(float) + 255u) & ~size_t(255u);
+  cand_ws_.alloc(std::max(hive::k::sample_cands_ws_bytes(rows_cap_),
+                          part_ws_b + hive::k::topk_select_ws_bytes(rows_cap_)));
 
   for (int i = 0; i < 2; ++i) {
     CUDA_CHECK(cudaHostAlloc(&pin_buf_[i], kPinChunk, cudaHostAllocDefault));
@@ -92,7 +97,7 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
     const long pages = sysconf(_SC_PHYS_PAGES);
     const long psize = sysconf(_SC_PAGE_SIZE);
     const size_t phys_ram = (pages > 0 && psize > 0) ? (size_t)pages * (size_t)psize : 0;
-    const int def_mb = (phys_ram >= (64ull << 30)) ? 512 : 96;
+    const int def_mb = (phys_ram >= (256ull << 30)) ? 1536 : ((phys_ram >= (64ull << 30)) ? 512 : 96);
     const int bounce_mb = std::clamp(env_int_or("HIVE_GLIMMER_CKPT_BOUNCE_MB", def_mb), 16, 2048);
     async_bounce_bytes_ = (size_t)bounce_mb << 20;
     CUDA_CHECK(cudaHostAlloc(&async_bounce_, async_bounce_bytes_, cudaHostAllocDefault));
@@ -330,10 +335,38 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
       img.tokens.size() == (size_t)pos && s.tokens.size() >= img.tokens.size() &&
       std::equal(img.tokens.begin(), img.tokens.end(), s.tokens.begin());
 
-  // Double-buffered pinned H2D staging directly from HostImageBuffer segments (zero full-image CPU copy).
+  // Double-buffered pinned H2D staging directly from HostImageBuffer segments, coalescing contiguous slab pages
+  // into 64 MiB PCIe DMA bursts (reuses idle async_bounce_ after flush_async_ckpt() when available).
+  const bool use_big = (async_bounce_ != nullptr && async_bounce_bytes_ >= (128u << 20));
+  const size_t chunk_cap = use_big ? (64u << 20) : kPinChunk;
+  uint8_t* slot_buf[2] = {
+      use_big ? async_bounce_ : pin_buf_[0],
+      use_big ? (async_bounce_ + chunk_cap) : pin_buf_[1],
+  };
   int slot = 0;
   size_t used = 0;
   bool armed[2] = {false, false};
+  uint8_t* run_ddst = nullptr;
+  size_t run_poff = 0;
+  size_t run_len = 0;
+  auto flush_h2d_run = [&]() {
+    if (run_len > 0) {
+      CUDA_CHECK(cudaMemcpyAsync(run_ddst, slot_buf[slot] + run_poff, run_len, cudaMemcpyHostToDevice, st));
+      run_ddst = nullptr;
+      run_len = 0;
+    }
+  };
+  auto flip_slot = [&]() {
+    flush_h2d_run();
+    CUDA_CHECK(cudaEventRecord(pin_ev_[slot], st));
+    armed[slot] = true;
+    slot ^= 1;
+    used = 0;
+    if (armed[slot]) {
+      CUDA_CHECK(cudaEventSynchronize(pin_ev_[slot]));
+      armed[slot] = false;
+    }
+  };
   auto copy_piece = [&](int pi, void* dev_dst) {
     const auto& buf = img.bufs[pi];
     uint8_t* dst = static_cast<uint8_t*>(dev_dst);
@@ -341,19 +374,18 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
     for (const auto& seg : buf.segments) {
       size_t seg_off = 0;
       while (seg_off < seg.n) {
-        const size_t c = std::min(seg.n - seg_off, kPinChunk);
-        if (used + c > kPinChunk) {
-          CUDA_CHECK(cudaEventRecord(pin_ev_[slot], st));
-          armed[slot] = true;
-          slot ^= 1;
-          used = 0;
-          if (armed[slot]) {
-            CUDA_CHECK(cudaEventSynchronize(pin_ev_[slot]));
-            armed[slot] = false;
-          }
+        if (used == chunk_cap) flip_slot();
+        const size_t c = std::min(seg.n - seg_off, chunk_cap - used);
+        memcpy(slot_buf[slot] + used, seg.data.get() + seg_off, c);
+        uint8_t* cur_dst = dst + dst_off;
+        if (run_len > 0 && cur_dst == run_ddst + run_len && used == run_poff + run_len) {
+          run_len += c;
+        } else {
+          flush_h2d_run();
+          run_ddst = cur_dst;
+          run_poff = used;
+          run_len = c;
         }
-        memcpy(pin_buf_[slot] + used, seg.data.get() + seg_off, c);
-        CUDA_CHECK(cudaMemcpyAsync(dst + dst_off, pin_buf_[slot] + used, c, cudaMemcpyHostToDevice, st));
         used += c;
         dst_off += c;
         seg_off += c;
@@ -362,6 +394,7 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   };
 
   model_.eng().load_image_pieces(s, pos, swa_lo, df2_len, has_df2, same_lineage_inplace, copy_piece);
+  flush_h2d_run();
   CUDA_CHECK(cudaStreamSynchronize(st));
   s.generation = img.generation;
   s.tokens = img.tokens;
@@ -409,6 +442,7 @@ void Runtime::cands(int M, bool argmax_only) {
   cudaStream_t st = model_.eng().stream();
   const float* dl = model_.eng().logits_dev();
   static const bool fast = env_on_or("HIVE_CANDS_FAST", true);
+  const bool softcapped = model_.eng().cfg().softcap > 0.f;
 
   const size_t count = (size_t)M * std::max(1, NC);
   const bool full = (NC > 0) && !argmax_only;
@@ -424,22 +458,31 @@ void Runtime::cands(int M, bool argmax_only) {
   cand_idx_h_ = next_h_ + 3 * M;
   cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + count);
 
+  if (full && std::memcmp(cand_it_shadow_.data(), cand_it_h_, (size_t)M * sizeof(float)) != 0) {
+    std::memcpy(cand_it_shadow_.data(), cand_it_h_, (size_t)M * sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(cand_it_dev_.p, cand_it_h_, (size_t)M * sizeof(float), cudaMemcpyHostToDevice, st));
+  }
+
   const size_t words = 3 * (size_t)M + 2 * count;
-  const bool fused = fast && V >= 4096 && NC <= 2048;
+  const bool fused = fast && V >= 4096 && NC <= 2048 && (!full || !softcapped);
 
   auto select = [&] {
-    hive::k::topk_select_rows(dl, M, V, NC, V, idx, NC, st);
+    const size_t part_b = (k::argmax_sumexp_part_floats(rows_cap_) * sizeof(float) + 255u) & ~size_t(255u);
+    void* tk_ws = (cand_ws_.n > part_b) ? (cand_ws_.as<uint8_t>() + part_b) : nullptr;
+    const size_t tk_ws_b = (cand_ws_.n > part_b) ? (cand_ws_.n - part_b) : 0;
+    hive::k::topk_select_rows_t_ws(dl, M, nullptr, V, NC, V, idx, NC, tk_ws, tk_ws_b, st);
     hive::k::gather_vals(dl, idx, M, NC, V, val, st);
   };
   if (fused) {
     hive::k::sample_cands_fast(dl, M, V, NC, cand_it_d_, argmax_only, cand_ws_.p, cand_ws_.n,
                                next, mx, sum, idx, val, fallback, st);
+  } else if (full) {
+    // Softcapped logits (tanh at 30.0) saturate near the cap and overflow fixed-bin histogram top-K, causing a
+    // second synchronize + fallback pass. Run fused 1-pass float4 argmax+max+sumexp + CUB radix top-K directly.
+    k::argmax_sumexp(dl, M, V, cand_ws_.as<float>(), next, mx, sum, st, cand_it_d_);
+    select();
   } else {
     hive::k::argmax_rows(dl, M, V, next, st);
-    if (full) {
-      hive::k::row_max_sumexp(dl, M, V, cand_it_d_, mx, sum, st);
-      select();
-    }
   }
   const size_t copy_words = full ? (words + (size_t)fused) : (size_t)M;
   CUDA_CHECK(cudaMemcpyAsync(next_h_, next, copy_words * sizeof(int32_t), cudaMemcpyDeviceToHost, st));

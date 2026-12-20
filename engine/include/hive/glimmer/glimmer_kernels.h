@@ -33,11 +33,15 @@ struct Nvfp4Mat {
 // Gather-dequantize NVFP4 token embeddings (optional weightless RMSNorm when normalize=true).
 void embed_nvfp4(const Nvfp4Mat& E, const int32_t* ids, int M, bool normalize, float eps, bf16* out, int ldo, cudaStream_t st);
 
-// Vectorized SM120 NVFP4 W4A16 GEMV/GEMM for 1 <= M <= 32 (batch-invariant per-row fp32 accumulation).
+// Padded row count expected by SM120 cp.async FP16 W4A16 TensorCore kernels for 3 <= M <= 64.
+inline int w4a16_f16_mpad(int M) { return (M <= 16) ? 16 : ((M <= 32) ? 32 : 64); }
+
+// Vectorized SM120 NVFP4 W4A16 GEMV/GEMM for 1 <= M <= 64 (batch-invariant per-row fp32 accumulation).
 // Writes either bf16 to yb or fp32 to yf. When yf != nullptr and mult != 1 or softcap > 0, fuses output_multiplier + softcap.
-// When x_f16_scratch != nullptr (at least min(M, 16) * K half elements) and K % 512 == 0, uses FP16 TensorCore fast path.
+// When x_f16_ready is true, x_f16_scratch already contains padded FP16 activations [w4a16_f16_mpad(M), K], skipping bf16_to_f16_pad_k.
 void nvfp4_w4a16_gemv(const Nvfp4Mat& W, const bf16* x, int ldx, int M, bf16* yb, float* yf, int ldy,
-                      cudaStream_t st, float mult = 1.f, float softcap = 0.f, void* x_f16_scratch = nullptr);
+                      cudaStream_t st, float mult = 1.f, float softcap = 0.f, void* x_f16_scratch = nullptr,
+                      bool x_f16_ready = false);
 
 // SM120 W4A4 NVFP4 GEMM for 1 <= M <= 16 with low register pressure (high occupancy) and optional segmented scale.
 void nvfp4_w4a4_mma16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w, const uint8_t* ws,
@@ -61,13 +65,17 @@ void act_quant_mxfp8_swz(const bf16* x, int M, int M_pad, int K, uint8_t* xq, ui
 void swizzle_mxfp8_scales(const uint8_t* sc_rm, int N, int K, uint8_t* sc_swz, cudaStream_t st);
 
 // Row-wise RMSNorm: out = bf16(x * rsqrt(mean(x^2) + eps) * (w ? w : 1)).
-void rmsnorm(const bf16* x, int ldx, const bf16* w, int M, int K, float eps, bf16* out, int ldo, cudaStream_t st);
+// When f16_out != nullptr (m_pad_f16 >= M), also writes clamped FP16 rows [0, M) and zeroes [M, m_pad_f16).
+// out may be nullptr when f16_out != nullptr.
+void rmsnorm(const bf16* x, int ldx, const bf16* w, int M, int K, float eps, bf16* out, int ldo, cudaStream_t st,
+             void* f16_out = nullptr, int m_pad_f16 = 0);
 
 // Fused residual + post-norm + optional next pre-norm:
 //   h = bf16(h + bf16(rmsnorm(y, post_w, post_eps)))
-//   if (next_out): next_out = bf16(rmsnorm(h, next_w, next_eps))
+//   if (next_out || next_f16_out): next = bf16(rmsnorm(h, next_w, next_eps))
 void add_postnorm(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int K, float post_eps, cudaStream_t st,
-                  const bf16* next_w = nullptr, float next_eps = 1e-5f, bf16* next_out = nullptr, int ldo = 0);
+                  const bf16* next_w = nullptr, float next_eps = 1e-5f, bf16* next_out = nullptr, int ldo = 0,
+                  void* next_f16_out = nullptr, int m_pad_f16 = 0);
 
 // Fused residual + post-norm + next pre-norm + NVFP4 activation quantization (row-major or cuBLASLt swizzled):
 //   Updates h in place and directly quantizes bf16(rmsnorm(h, next_w, next_eps)) into (q, s), skipping hn_buf HBM write+read.
@@ -90,7 +98,8 @@ void silu_mul_quant_nvfp4_rm(const bf16* gate, const bf16* up, int M, int I, flo
 void silu_mul_quant_nvfp4_swz(const bf16* gate, const bf16* up, int M, int I, float ga, uint8_t* q, uint8_t* s_swz, cudaStream_t st);
 
 // Strided variants for merged gate+up output [M, 2*I] (gate at col 0..I-1, up at col I..2*I-1).
-void silu_mul_gu(const bf16* gu, int M, int I, bf16* out, cudaStream_t st);
+// When f16_out != nullptr (m_pad_f16 >= M), writes clamped FP16 rows [0, M) and zeroes [M, m_pad_f16); out may be nullptr.
+void silu_mul_gu(const bf16* gu, int M, int I, bf16* out, cudaStream_t st, void* f16_out = nullptr, int m_pad_f16 = 0);
 void silu_mul_gu_quant_nvfp4_rm(const bf16* gu, int M, int I, float ga, uint8_t* q, uint8_t* s, cudaStream_t st);
 void silu_mul_gu_quant_nvfp4_swz(const bf16* gu, int M, int I, float ga, uint8_t* q, uint8_t* s_swz, cudaStream_t st, int M_pad = 0);
 
@@ -99,15 +108,19 @@ void silu_mul_gu_quant_nvfp4_swz(const bf16* gu, int M, int I, float ga, uint8_t
 void quant_nvfp4_swz_fast(const bf16* x, int ldx, int M, int M_pad, int K, float ga, uint8_t* q, uint8_t* s_swz, cudaStream_t st);
 
 // In-place gated attention output: attn_out[m, c] = bf16(attn_out[m, c] * sigmoid(gate[m * ldg + c])).
+// When f16_out != nullptr (m_pad_f16 >= rows), writes clamped FP16 rows [0, rows) and zeroes [rows, m_pad_f16)
+// directly to f16_out (skipping attn_out global-memory writeback when write_bf16 == false).
 void mul_sigmoid_gate(bf16* attn_out, const bf16* gate, size_t n, cudaStream_t st);
-void mul_sigmoid_gate_strided(bf16* attn_out, const bf16* gate, int rows, int cols, int ldg, cudaStream_t st);
+void mul_sigmoid_gate_strided(bf16* attn_out, const bf16* gate, int rows, int cols, int ldg, cudaStream_t st,
+                              void* f16_out = nullptr, int m_pad_f16 = 0, bool write_bf16 = true);
 
 // In-place logits scaling and softcapping: l = cap * tanh((l * mult) / cap).
 void scale_softcap_f32(float* logits, size_t n, float mult, float cap, cudaStream_t st);
 
-// Per-row argmax + max + sumexp over [M, V] fp32 logits.
+// Per-row argmax + max + temperature-scaled sumexp over [M, V] fp32 logits.
 inline size_t argmax_sumexp_part_floats(int M) { return (size_t)M * 64 * 3; }
-void argmax_sumexp(const float* logits, int M, int V, float* part, int32_t* arg, float* rmax, float* rsum, cudaStream_t st);
+void argmax_sumexp(const float* logits, int M, int V, float* part, int32_t* arg, float* rmax, float* rsum,
+                   cudaStream_t st, const float* inv_temp = nullptr);
 
 // Apply GPU-side presence/frequency penalties (hive::presence::GpuBatch) in place on fp32 logits [M, V].
 void apply_seq_penalties_f32(float* logits, int V, int row_begin, int row_end,

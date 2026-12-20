@@ -667,6 +667,30 @@ int main() {
     EXPECT(reprobes > 0, "the stale-slot cases must exercise choose_k's re-measurement");
     fprintf(stderr, "[R6 staged drafts] same k %ld of %ld (re-measurements %ld) · drafts made %ld of %ld\n", same, total, reprobes, made, block);
   }
+  // (R7) 16-row Tensor Core MMA tile boundary: a discrete jump at 16 -> 17 rows (13.1 -> 15.1 ms) must not extrapolate
+  //   +2.0 ms/row across rows 18..32 inside the second 16-row tile (which would inflate cost(28) to 37.1 ms and lock S=8
+  //   at rows <= 16), while an exact linear cost table across 16 -> 17 remains unchanged.
+  {
+    Gate gt;
+    gt.observe_step(8, 12.6);
+    gt.observe_step(16, 13.1);
+    gt.observe_step(17, 15.1);
+    const double s_in = (13.1 - 12.6) / 8.0;
+    EXPECT(near(gt.cost(28), 15.1 + s_in * 11.0, 1e-9), "tiled within-tile extrapolation %.3f", gt.cost(28));
+    EXPECT(gt.cost(28) < 16.0, "cost(28) %.3f must not extrapolate 16->17 jump per row", gt.cost(28));
+    bool smp8[8] = {};
+    const float hi3[3] = {7.5f, 7.5f, 7.5f};
+    const float* cp8[8] = {hi3, hi3, hi3, hi3, hi3, hi3, hi3, hi3};
+    int nd8[8] = {3, 3, 3, 3, 3, 3, 3, 3}, rem8[8] = {99, 99, 99, 99, 99, 99, 99, 99};
+    const BatchChoice ch8 = choose_batch(gt, 8, smp8, cp8, nd8, 3, -1.f, rem8, 32);
+    EXPECT(8 + ch8.K >= 24, "S=8 must explore second 16-row tile (got rows %d)", 8 + ch8.K);
+
+    Gate gl;
+    gl.observe_step(13, 37.0);
+    gl.observe_step(15, 41.0);
+    gl.observe_step(17, 45.0);
+    EXPECT(near(gl.cost(25), 61.0, 1e-9) && near(gl.cost(35), 81.0, 1e-9), "linear cost across 16->17 exact (%.3f, %.3f)", gl.cost(25), gl.cost(35));
+  }
   if (fails) { fprintf(stderr, "test_mtp_gate_cpu: %d FAILED\n", fails); return 1; }
   fprintf(stderr, "test_mtp_gate_cpu: all passed\n");
   return 0;

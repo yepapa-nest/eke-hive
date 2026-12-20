@@ -1497,8 +1497,13 @@ size_t attn_split_bytes(int max_rows, int H, int D, int max_splits) {
 int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf, int n_seqs) {
   if (!has_split_buf || max_q_per_seq > 16) return 1;
   const int eff_k = (window > 0) ? std::min(max_k_len, window) : max_k_len;
-  if (eff_k <= 256) return 1;
-  if (eff_k <= 512) return (n_seqs <= 2) ? 4 : 1;
+  if (max_q_per_seq == 1) {
+    if (eff_k <= 256) return (n_seqs <= 2 && eff_k > 64) ? 2 : 1;
+    if (eff_k <= 512) return (n_seqs <= 2) ? 4 : 1;
+  } else {
+    if (eff_k <= 256) return 1;
+    if (eff_k <= 512) return (n_seqs == 1) ? 4 : ((n_seqs == 2) ? 2 : 1);
+  }
   if (window > 0) return (n_seqs == 1) ? 8 : 4;
   if (eff_k <= 2048) return (n_seqs == 1) ? 8 : 4;
   if (eff_k <= 16384) return 16;

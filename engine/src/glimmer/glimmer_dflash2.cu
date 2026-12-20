@@ -176,11 +176,21 @@ __device__ __forceinline__ uint32_t df_pack_bf16x2(float a, float b) {
 
 // ---- DFlash-2 CUDA kernels ---------------------------------------------------------------------------------------------
 __global__ void capture_slot_k(const bf16* __restrict__ h, bf16* __restrict__ dst, int rows, int H, int slot) {
-  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t tot = (size_t)rows * H;
-  if (i >= tot) return;
-  const int r = (int)(i / H), d = (int)(i % H);
-  dst[((size_t)r * 5 + slot) * H + d] = h[i];
+  if ((H & 7) == 0) {
+    const int h8 = H >> 3;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)rows * h8) return;
+    const int r = (int)(idx / h8);
+    const int c = (int)(idx - (size_t)r * h8) << 3;
+    *reinterpret_cast<uint4*>(dst + ((size_t)r * 5 + slot) * H + c) =
+        __ldg(reinterpret_cast<const uint4*>(h + (size_t)r * H + c));
+  } else {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t tot = (size_t)rows * H;
+    if (i >= tot) return;
+    const int r = (int)(i / H), d = (int)(i % H);
+    dst[((size_t)r * 5 + slot) * H + d] = h[i];
+  }
 }
 
 // Gather accepted tree capture rows [n_keep, cols] on GPU (replaces n_keep separate D2D cudaMemcpyAsync calls).
@@ -679,14 +689,25 @@ df_block_attn_tc_k(const bf16* __restrict__ q, const bf16* __restrict__ k_blk, c
   }
 }
 
+__device__ __forceinline__ __half2 df_bf162_to_h2(__nv_bfloat162 b) {
+  const float2 f = __bfloat1622float2(b);
+  return __floats2half2_rn(fminf(fmaxf(f.x, -65504.f), 65504.f),
+                           fminf(fmaxf(f.y, -65504.f), 65504.f));
+}
+
 __global__ void __launch_bounds__(128)
-df_attn_reduce_k(const float* __restrict__ split_buf, bf16* __restrict__ out, int rows, int H, int n_splits) {
+df_attn_reduce_k(const float* __restrict__ split_buf, bf16* __restrict__ out, __half* __restrict__ f16_out,
+                 int rows, int rows_pad, int H, int n_splits) {
   constexpr int D = 128;
   constexpr int stride_sp = D + 2;
   const int r = blockIdx.x;
   const int h = blockIdx.y;
   const int d = threadIdx.x;
-  if (r >= rows || h >= H || d >= D) return;
+  if (h >= H || d >= D) return;
+  if (r >= rows) {
+    if (f16_out && r < rows_pad) f16_out[((size_t)r * H + h) * D + d] = __float2half(0.f);
+    return;
+  }
   const float* base = split_buf + ((size_t)r * H + h) * n_splits * stride_sp;
   float m_max = -INFINITY;
   for (int s = 0; s < n_splits; ++s) m_max = fmaxf(m_max, base[s * stride_sp]);
@@ -701,19 +722,58 @@ df_attn_reduce_k(const float* __restrict__ split_buf, bf16* __restrict__ out, in
     }
   }
   const float inv = (l_tot > 0.f) ? (1.f / l_tot) : 0.f;
-  out[((size_t)r * H + h) * D + d] = f2bf(v_tot * inv);
+  const bf16 ob = f2bf(v_tot * inv);
+  if (out) out[((size_t)r * H + h) * D + d] = ob;
+  if (f16_out) {
+    const float fv = bf2f(ob);
+    f16_out[((size_t)r * H + h) * D + d] = __float2half_rn(fminf(fmaxf(fv, -65504.f), 65504.f));
+  }
 }
 
-// Gather proposal rows [1..k] from each sequence's [k+1] block into contiguous [S*k, H].
-__global__ void df_gather_prop_k(const bf16* __restrict__ src, bf16* __restrict__ dst, int S, int k, int blk_rows, int H) {
-  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t tot = (size_t)S * k * H;
-  if (i >= tot) return;
-  const int r = (int)(i / H);
-  const int d = (int)(i % H);
-  const int s = r / k;
-  const int e = r % k;
-  dst[i] = src[(size_t)(s * blk_rows + 1 + e) * H + d];
+// Gather proposal rows [1..k] from each sequence's [k+1] block into contiguous [S*k, H] (and optional padded FP16).
+__global__ void df_gather_prop_k(const bf16* __restrict__ src, bf16* __restrict__ dst, __half* __restrict__ f16_out,
+                                 int S, int k, int rows_pad, int blk_rows, int H) {
+  const int prop_rows = S * k;
+  const int tot_rows = (f16_out && rows_pad > prop_rows) ? rows_pad : prop_rows;
+  if ((H & 7) == 0) {
+    const int h8 = H >> 3;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)tot_rows * h8) return;
+    const int r = (int)(idx / h8);
+    const int d = (int)(idx - (size_t)r * h8) << 3;
+    if (r >= prop_rows) {
+      if (f16_out) *reinterpret_cast<uint4*>(f16_out + (size_t)r * H + d) = make_uint4(0u, 0u, 0u, 0u);
+      return;
+    }
+    const int s = r / k;
+    const int e = r % k;
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(src + (size_t)(s * blk_rows + 1 + e) * H + d));
+    *reinterpret_cast<uint4*>(dst + (size_t)r * H + d) = v;
+    if (f16_out) {
+      const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&v);
+      __half2 hp[4] = {df_bf162_to_h2(bp[0]), df_bf162_to_h2(bp[1]),
+                       df_bf162_to_h2(bp[2]), df_bf162_to_h2(bp[3])};
+      *reinterpret_cast<uint4*>(f16_out + (size_t)r * H + d) = *reinterpret_cast<const uint4*>(hp);
+    }
+  } else {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t tot = (size_t)tot_rows * H;
+    if (i >= tot) return;
+    const int r = (int)(i / H);
+    const int d = (int)(i % H);
+    if (r >= prop_rows) {
+      if (f16_out) f16_out[i] = __float2half(0.f);
+      return;
+    }
+    const int s = r / k;
+    const int e = r % k;
+    const bf16 b = src[(size_t)(s * blk_rows + 1 + e) * H + d];
+    dst[i] = b;
+    if (f16_out) {
+      const float fv = bf2f(b);
+      f16_out[i] = __float2half_rn(fminf(fmaxf(fv, -65504.f), 65504.f));
+    }
+  }
 }
 
 // Fused output conv (phase=1) + residual add into `h` + next RMSNorm into `next_out` (1 kernel instead of 3!).
@@ -799,15 +859,20 @@ __global__ void df_conv_finish_add_rmsnorm_k(bf16* __restrict__ h, const bf16* _
   }
 }
 
-// Vectorized 8-bf16 grouped 2-tap dynamic depthwise convolution (phase 0 = input, STACK:0).
+// Vectorized 8-bf16 grouped 2-tap dynamic depthwise convolution (phase 0 = input, optional direct padded FP16 output, STACK:0).
 __global__ void df_grouped_conv_vec_k(const bf16* __restrict__ x, const bf16* __restrict__ delta,
-                                      const bf16* __restrict__ base, bf16* __restrict__ y,
-                                      int rows, int H, int block_rows, int group_size) {
+                                      const bf16* __restrict__ base, bf16* __restrict__ y, __half* __restrict__ f16_out,
+                                      int rows, int rows_pad, int H, int block_rows, int group_size) {
   const int h8 = H >> 3;
+  const int tot_rows = (f16_out && rows_pad > rows) ? rows_pad : rows;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= (size_t)rows * h8) return;
+  if (idx >= (size_t)tot_rows * h8) return;
   const int row = (int)(idx / h8);
   const int d = (int)(idx % h8) << 3;
+  if (row >= rows) {
+    if (f16_out) *reinterpret_cast<uint4*>(f16_out + (size_t)row * H + d) = make_uint4(0u, 0u, 0u, 0u);
+    return;
+  }
   const int num_groups = H / group_size;
   const int grp = d / group_size;
   const int r_in_blk = row % block_rows;
@@ -829,7 +894,7 @@ __global__ void df_grouped_conv_vec_k(const bf16* __restrict__ x, const bf16* __
     xpa[0] = xpv.x; xpa[1] = xpv.y; xpa[2] = xpv.z; xpa[3] = xpv.w;
     b1a[0] = b1v.x; b1a[1] = b1v.y; b1a[2] = b1v.z; b1a[3] = b1v.w;
   }
-  uint32_t ya[4];
+  __nv_bfloat162 yb[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const float2 fx = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xa[j]));
@@ -842,83 +907,113 @@ __global__ void df_grouped_conv_vec_k(const bf16* __restrict__ x, const bf16* __
       o0 += (fb1.x + k1) * fxp.x;
       o1 += (fb1.y + k1) * fxp.y;
     }
-    const __nv_bfloat162 y2 = __floats2bfloat162_rn(o0, o1);
-    ya[j] = *reinterpret_cast<const uint32_t*>(&y2);
+    yb[j] = __floats2bfloat162_rn(o0, o1);
   }
-  *reinterpret_cast<uint4*>(y + (size_t)row * H + d) = make_uint4(ya[0], ya[1], ya[2], ya[3]);
+  if (y) *reinterpret_cast<uint4*>(y + (size_t)row * H + d) = *reinterpret_cast<const uint4*>(yb);
+  if (f16_out) {
+    __half2 hp[4] = {df_bf162_to_h2(yb[0]), df_bf162_to_h2(yb[1]),
+                     df_bf162_to_h2(yb[2]), df_bf162_to_h2(yb[3])};
+    *reinterpret_cast<uint4*>(f16_out + (size_t)row * H + d) = *reinterpret_cast<const uint4*>(hp);
+  }
 }
 
-// Per-row Top-16 over [M, V] fp32 logits (2-stage: 64 chunks per row -> merge 64*16 -> top-16).
-__global__ void df_topk16_stage1_k(const float* __restrict__ logits, int V,
-                                   int32_t* __restrict__ part_ids, float* __restrict__ part_vals) {
+// Per-row Top-16 over [M, V] fp32 logits (float4 vectorized + warp-shuffle 2-stage: 32 barriers vs 144/160!).
+__global__ void __launch_bounds__(128)
+df_topk16_stage1_k(const float* __restrict__ logits, int V,
+                   int32_t* __restrict__ part_ids, float* __restrict__ part_vals) {
   constexpr int K = 16;
   const int m = blockIdx.y;
   const int ch = blockIdx.x;
   const float* row = logits + (size_t)m * V;
-  const int chunk_sz = (V + 63) / 64;
+  const int chunk_sz = (((V + 63) / 64) + 3) & ~3;
   const int lo = ch * chunk_sz;
   const int hi = min(V, lo + chunk_sz);
 
-  __shared__ float s_vals[256];
-  __shared__ int32_t s_ids[256];
+  __shared__ float s_vals[4];
+  __shared__ int32_t s_ids[4];
 
   float tv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
   int32_t ti[4] = {0, 0, 0, 0};
-  for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
-    const float v = row[i];
+  auto push_cand = [&](float v, int32_t i) {
     if (v > tv[3]) {
       tv[3] = v; ti[3] = i;
       if (tv[3] > tv[2]) { float fv = tv[2]; int32_t fi = ti[2]; tv[2] = tv[3]; ti[2] = ti[3]; tv[3] = fv; ti[3] = fi; }
       if (tv[2] > tv[1]) { float fv = tv[1]; int32_t fi = ti[1]; tv[1] = tv[2]; ti[1] = ti[2]; tv[2] = fv; ti[2] = fi; }
       if (tv[1] > tv[0]) { float fv = tv[0]; int32_t fi = ti[0]; tv[0] = tv[1]; ti[0] = ti[1]; tv[1] = fv; ti[1] = fi; }
     }
+  };
+
+  if (lo < hi && ((lo & 3) == 0) && ((hi & 3) == 0)) {
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    const int lo4 = lo >> 2, hi4 = hi >> 2;
+    for (int i4 = lo4 + threadIdx.x; i4 < hi4; i4 += blockDim.x) {
+      const float4 v4 = __ldg(row4 + i4);
+      const int base = i4 << 2;
+      push_cand(v4.x, base);
+      push_cand(v4.y, base + 1);
+      push_cand(v4.z, base + 2);
+      push_cand(v4.w, base + 3);
+    }
+  } else {
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+      push_cand(row[i], i);
+    }
   }
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
   int cur = 0;
   for (int k = 0; k < K; ++k) {
-    const float v = (cur < 4) ? tv[cur] : -INFINITY;
-    const int32_t id = (cur < 4) ? ti[cur] : -1;
-    s_vals[threadIdx.x] = v;
-    s_ids[threadIdx.x] = id;
-    __syncthreads();
-    for (int stride = 64; stride > 0; stride >>= 1) {
-      if (threadIdx.x < stride) {
-        const float ov = s_vals[threadIdx.x + stride];
-        const int32_t oi = s_ids[threadIdx.x + stride];
-        if (ov > s_vals[threadIdx.x] || (ov == s_vals[threadIdx.x] && oi < s_ids[threadIdx.x])) {
-          s_vals[threadIdx.x] = ov;
-          s_ids[threadIdx.x] = oi;
-        }
-      }
-      __syncthreads();
+    float v = (cur < 4) ? tv[cur] : -INFINITY;
+    int32_t id = (cur < 4) ? ti[cur] : -1;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, v, off);
+      const int32_t oi = __shfl_xor_sync(0xffffffffu, id, off);
+      if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
     }
-    const int32_t win_id = s_ids[0];
+    if (lane == 0) {
+      s_vals[warp] = v;
+      s_ids[warp] = id;
+    }
+    __syncthreads();
     if (threadIdx.x == 0) {
-      part_ids[((size_t)m * 64 + ch) * K + k] = win_id;
-      part_vals[((size_t)m * 64 + ch) * K + k] = s_vals[0];
+      float bv = s_vals[0];
+      int32_t bi = s_ids[0];
+#pragma unroll
+      for (int w = 1; w < 4; ++w) {
+        const float ov = s_vals[w];
+        const int32_t oi = s_ids[w];
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+      }
+      s_ids[0] = bi;
+      part_ids[((size_t)m * 64 + ch) * K + k] = bi;
+      part_vals[((size_t)m * 64 + ch) * K + k] = bv;
     }
-    if (cur < 4 && ti[cur] == win_id) ++cur;
     __syncthreads();
+    const int32_t win_id = s_ids[0];
+    if (cur < 4 && ti[cur] == win_id) ++cur;
   }
 }
 
-__global__ void df_topk16_stage2_k(const int32_t* __restrict__ part_ids, const float* __restrict__ part_vals,
-                                   int M, int32_t* __restrict__ out_ids, float* __restrict__ out_vals) {
+__global__ void __launch_bounds__(256)
+df_topk16_stage2_k(const int32_t* __restrict__ part_ids, const float* __restrict__ part_vals,
+                   int M, int32_t* __restrict__ out_ids, float* __restrict__ out_vals) {
   constexpr int K = 16;
   constexpr int N = 64 * K;
-  __shared__ float sv[256];
-  __shared__ int32_t si[256];
+  __shared__ float sv[8];
+  __shared__ int32_t si[8];
   const int m = blockIdx.x;
   if (m >= M) return;
   const int32_t* pids = part_ids + (size_t)m * N;
   const float* pvals = part_vals + (size_t)m * N;
-  float lv[4];
-  int32_t li[4];
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const int idx = threadIdx.x * 4 + j;
-    lv[j] = pvals[idx];
-    li[j] = pids[idx];
-  }
+  const float4 lv4 = __ldg(reinterpret_cast<const float4*>(pvals) + threadIdx.x);
+  const int4 li4 = __ldg(reinterpret_cast<const int4*>(pids) + threadIdx.x);
+  float lv[4] = {lv4.x, lv4.y, lv4.z, lv4.w};
+  int32_t li[4] = {li4.x, li4.y, li4.z, li4.w};
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
   for (int k = 0; k < K; ++k) {
     float bv = -INFINITY;
     int32_t bi = -1;
@@ -927,27 +1022,35 @@ __global__ void df_topk16_stage2_k(const int32_t* __restrict__ part_ids, const f
     for (int j = 0; j < 4; ++j) {
       if (lv[j] > bv || (lv[j] == bv && li[j] < bi)) { bv = lv[j]; bi = li[j]; bj = j; }
     }
-    sv[threadIdx.x] = bv;
-    si[threadIdx.x] = bi;
-    __syncthreads();
-    for (int stride = 128; stride > 0; stride >>= 1) {
-      if (threadIdx.x < stride) {
-        const float ov = sv[threadIdx.x + stride];
-        const int32_t oi = si[threadIdx.x + stride];
-        if (ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) {
-          sv[threadIdx.x] = ov;
-          si[threadIdx.x] = oi;
-        }
-      }
-      __syncthreads();
+    float wv = bv;
+    int32_t wi = bi;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+      const int32_t oi = __shfl_xor_sync(0xffffffffu, wi, off);
+      if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
     }
-    const int32_t win = si[0];
+    if (lane == 0) {
+      sv[warp] = wv;
+      si[warp] = wi;
+    }
+    __syncthreads();
     if (threadIdx.x == 0) {
-      out_ids[(size_t)m * K + k] = win;
-      out_vals[(size_t)m * K + k] = sv[0];
+      float gv = sv[0];
+      int32_t gi = si[0];
+#pragma unroll
+      for (int w = 1; w < 8; ++w) {
+        const float ov = sv[w];
+        const int32_t oi = si[w];
+        if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
+      }
+      si[0] = gi;
+      out_ids[(size_t)m * K + k] = gi;
+      out_vals[(size_t)m * K + k] = gv;
     }
-    if (bj >= 0 && li[bj] == win) lv[bj] = -INFINITY;
     __syncthreads();
+    const int32_t win = si[0];
+    if (bj >= 0 && li[bj] == win) lv[bj] = -INFINITY;
   }
 }
 
@@ -1260,10 +1363,10 @@ struct GlimmerDFlash2::Impl {
     }
   }
 
-  void matmul_nvfp4_mat(const k::Nvfp4Mat& W, const bf16* x, int M, bf16* y) {
+  void matmul_nvfp4_mat(const k::Nvfp4Mat& W, const bf16* x, int M, bf16* y, bool x_f16_ready = false) {
     // Direct SM120 NVFP4 W4A16 TensorCore GEMV reads 0.5625 B/param (eliminates 6,951x dequant + BF16 GEMM on batched drafts!)
     if (M <= 64) {
-      k::nvfp4_w4a16_gemv(W, x, W.K, M, y, nullptr, W.N, st, 1.f, 0.f, x_f16.p);
+      k::nvfp4_w4a16_gemv(W, x, W.K, M, y, nullptr, W.N, st, 1.f, 0.f, x_f16.p, x_f16_ready);
       return;
     }
     // Prefill append (M > 64): convert NVFP4 -> MXFP8 once and run SM120 cuBLASLt MXFP8 (chunked along M inside w_deq).
@@ -1331,8 +1434,8 @@ struct GlimmerDFlash2::Impl {
     }
   }
 
-  void matmul_nvfp4(const DfNvfp4& W, const bf16* x, int M, bf16* y) {
-    matmul_nvfp4_mat(W.view(), x, M, y);
+  void matmul_nvfp4(const DfNvfp4& W, const bf16* x, int M, bf16* y, bool x_f16_ready = false) {
+    matmul_nvfp4_mat(W.view(), x, M, y, x_f16_ready);
   }
 
   void run_propose_gpu(int S, int k, int ring_cap) {
@@ -1341,7 +1444,9 @@ struct GlimmerDFlash2::Impl {
     const int prop_rows = S * k;
     const int ld_qkv = c.q_dim() + 2 * c.kv_dim();
     const float scale_log2e = (1.f / sqrtf((float)c.head_dim)) * 1.4426950408889634f;
-    const size_t tot_h8 = (size_t)tot_rows * (c.hidden >> 3);
+    const bool use_f16 = (tot_rows >= 3 && tot_rows <= 64 && (c.hidden % 256) == 0);
+    const int tot_pad_f16 = use_f16 ? k::w4a16_f16_mpad(tot_rows) : tot_rows;
+    const size_t tot_h8 = (size_t)tot_pad_f16 * (c.hidden >> 3);
 
     k::embed_nvfp4(target_embed, ids_d.as<int32_t>(), tot_rows, false, tc.eps, h_blk.as<bf16>(), c.hidden, st);
     // Initial layer 0 input_layernorm (subsequent layers fuse conv_finish + add_res + next_rmsnorm!)
@@ -1352,11 +1457,12 @@ struct GlimmerDFlash2::Impl {
 
       blas.gemm_bf16(h_norm.as<bf16>(), ly.attn_conv.proj.as<bf16>(), conv_delta.as<bf16>(), tot_rows, ly.attn_conv.proj_dim, c.hidden);
       df_grouped_conv_vec_k<<<(unsigned)((tot_h8 + 255) / 256), 256, 0, st>>>(
-          h_norm.as<bf16>(), conv_delta.as<bf16>(), ly.attn_conv.base.as<bf16>(), h_conv.as<bf16>(),
-          tot_rows, c.hidden, blk_rows, c.conv_group_size);
+          h_norm.as<bf16>(), conv_delta.as<bf16>(), ly.attn_conv.base.as<bf16>(),
+          use_f16 ? nullptr : h_conv.as<bf16>(), use_f16 ? x_f16.as<__half>() : nullptr,
+          tot_rows, tot_pad_f16, c.hidden, blk_rows, c.conv_group_size);
 
       // Merged QKV projection + warp-per-head barrier-free QK norm/RoPE/split
-      matmul_nvfp4(ly.qkv, h_conv.as<bf16>(), tot_rows, qkv_blk.as<bf16>());
+      matmul_nvfp4(ly.qkv, h_conv.as<bf16>(), tot_rows, qkv_blk.as<bf16>(), use_f16);
       df_qk_norm_rope_split_k<<<dim3(tot_rows, (c.heads + c.kv_heads + 3) / 4), 128, 0, st>>>(
           qkv_blk.as<bf16>(), ld_qkv, q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
           ly.q_norm.as<bf16>(), ly.k_norm.as<bf16>(),
@@ -1364,17 +1470,20 @@ struct GlimmerDFlash2::Impl {
 
       // Shared-KV Split-K TensorCore ring + bidirectional block attention (64 CTAs across S=1..8!)
       const int n_splits = (S == 1) ? 8 : ((S == 2) ? 4 : ((S <= 4) ? 2 : 1));
+      const bool o_f16 = use_f16 && (n_splits > 1) && ((c.q_dim() % 256) == 0);
       df_block_attn_tc_k<<<dim3(S, c.kv_heads, n_splits), 128, 0, st>>>(
           q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
           ring_k_ptrs_d.as<const bf16*>() + l * S, ring_v_ptrs_d.as<const bf16*>() + l * S,
           base_pos_d.as<int64_t>(), ring_cap, c.window,
           S, blk_rows, c.heads, c.kv_heads, scale_log2e, n_splits, df_split_buf.as<float>(), o_blk.as<bf16>());
       if (n_splits > 1) {
-        df_attn_reduce_k<<<dim3(tot_rows, c.heads), 128, 0, st>>>(
-            df_split_buf.as<float>(), o_blk.as<bf16>(), tot_rows, c.heads, n_splits);
+        const int r_rows = o_f16 ? tot_pad_f16 : tot_rows;
+        df_attn_reduce_k<<<dim3(r_rows, c.heads), 128, 0, st>>>(
+            df_split_buf.as<float>(), o_f16 ? nullptr : o_blk.as<bf16>(),
+            o_f16 ? x_f16.as<__half>() : nullptr, tot_rows, tot_pad_f16, c.heads, n_splits);
       }
 
-      matmul_nvfp4(ly.o, o_blk.as<bf16>(), tot_rows, y_blk.as<bf16>());
+      matmul_nvfp4(ly.o, o_blk.as<bf16>(), tot_rows, y_blk.as<bf16>(), o_f16);
       // Fused attn_conv.finish + residual add + post_attention_layernorm (1 kernel instead of 3!)
       df_conv_finish_add_rmsnorm_k<<<tot_rows, 256, 0, st>>>(
           h_blk.as<bf16>(), y_blk.as<bf16>(), conv_delta.as<bf16>(), ly.attn_conv.base.as<bf16>(),
@@ -1382,13 +1491,16 @@ struct GlimmerDFlash2::Impl {
 
       blas.gemm_bf16(h_norm.as<bf16>(), ly.mlp_conv.proj.as<bf16>(), conv_delta.as<bf16>(), tot_rows, ly.mlp_conv.proj_dim, c.hidden);
       df_grouped_conv_vec_k<<<(unsigned)((tot_h8 + 255) / 256), 256, 0, st>>>(
-          h_norm.as<bf16>(), conv_delta.as<bf16>(), ly.mlp_conv.base.as<bf16>(), h_conv.as<bf16>(),
-          tot_rows, c.hidden, blk_rows, c.conv_group_size);
+          h_norm.as<bf16>(), conv_delta.as<bf16>(), ly.mlp_conv.base.as<bf16>(),
+          use_f16 ? nullptr : h_conv.as<bf16>(), use_f16 ? x_f16.as<__half>() : nullptr,
+          tot_rows, tot_pad_f16, c.hidden, blk_rows, c.conv_group_size);
 
       // Merged gate+up projection + SwiGLU + down
-      matmul_nvfp4(ly.gu, h_conv.as<bf16>(), tot_rows, gu_blk.as<bf16>());
-      k::silu_mul_gu(gu_blk.as<bf16>(), tot_rows, c.inter, act_blk.as<bf16>(), st);
-      matmul_nvfp4(ly.down, act_blk.as<bf16>(), tot_rows, y_blk.as<bf16>());
+      matmul_nvfp4(ly.gu, h_conv.as<bf16>(), tot_rows, gu_blk.as<bf16>(), use_f16);
+      const bool down_f16 = (tot_rows >= 3 && tot_rows <= 64 && (c.inter % 256) == 0);
+      k::silu_mul_gu(gu_blk.as<bf16>(), tot_rows, c.inter, down_f16 ? nullptr : act_blk.as<bf16>(), st,
+                     down_f16 ? x_f16.p : nullptr, down_f16 ? k::w4a16_f16_mpad(tot_rows) : 0);
+      matmul_nvfp4(ly.down, act_blk.as<bf16>(), tot_rows, y_blk.as<bf16>(), down_f16);
 
       // Fused mlp_conv.finish + residual add + next layer input_layernorm (or final_norm)!
       const bf16* next_w = (l + 1 < 5) ? L[l + 1].in_norm.as<bf16>() : final_norm.as<bf16>();
@@ -1397,13 +1509,17 @@ struct GlimmerDFlash2::Impl {
           next_w, h_norm.as<bf16>(), c.hidden, blk_rows, c.conv_group_size, c.eps);
     }
 
-    const size_t prop_tot = (size_t)prop_rows * c.hidden;
-    df_gather_prop_k<<<(unsigned)((prop_tot + 255) / 256), 256, 0, st>>>(
-        h_norm.as<bf16>(), prop_h.as<bf16>(), S, k, blk_rows, c.hidden);
+    const bool prop_f16 = (prop_rows >= 3 && prop_rows <= 64 && (c.hidden % 256) == 0);
+    const int prop_pad = prop_f16 ? k::w4a16_f16_mpad(prop_rows) : prop_rows;
+    const size_t prop_elems = ((c.hidden & 7) == 0) ? ((size_t)prop_pad * (c.hidden >> 3)) : ((size_t)prop_pad * c.hidden);
+    df_gather_prop_k<<<(unsigned)((prop_elems + 255) / 256), 256, 0, st>>>(
+        h_norm.as<bf16>(), prop_h.as<bf16>(), prop_f16 ? x_f16.as<__half>() : nullptr,
+        S, k, prop_pad, blk_rows, c.hidden);
 
     // Target lm_head with draft_config unary transform (output_multiplier=1.0, softcap=0.0 for Muse Glimmer 1.5!)
     k::nvfp4_w4a16_gemv(target_lm_head, prop_h.as<bf16>(), c.hidden, prop_rows,
-                        nullptr, logits_d.as<float>(), c.vocab, st, c.output_multiplier, c.softcap, x_f16.p);
+                        nullptr, logits_d.as<float>(), c.vocab, st, c.output_multiplier, c.softcap,
+                        x_f16.p, prop_f16);
     df_topk16_stage1_k<<<dim3(64, prop_rows), 128, 0, st>>>(
         logits_d.as<float>(), c.vocab, part_ids_d.as<int32_t>(), part_vals_d.as<float>());
     df_topk16_stage2_k<<<prop_rows, 256, 0, st>>>(
@@ -1438,8 +1554,9 @@ int GlimmerDFlash2::capture_slot(int target_layer) const {
 
 void GlimmerDFlash2::capture_layer(bf16* capture_buf, int slot, const bf16* h, int rows) {
   if (rows <= 0 || slot < 0) return;
-  const size_t tot = (size_t)rows * p_->c.hidden;
-  capture_slot_k<<<(unsigned)((tot + 255) / 256), 256, 0, p_->st>>>(h, capture_buf, rows, p_->c.hidden, slot);
+  const int H = p_->c.hidden;
+  const size_t tot = ((H & 7) == 0) ? ((size_t)rows * (H >> 3)) : ((size_t)rows * H);
+  capture_slot_k<<<(unsigned)((tot + 255) / 256), 256, 0, p_->st>>>(h, capture_buf, rows, H, slot);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1459,9 +1576,11 @@ void GlimmerDFlash2::append(GlimmerDFlash2State& state, int64_t start, const bf1
   CUDA_CHECK(cudaMemcpyAsync(I.app_ring_v_ptrs_d.p, I.h_stage->app_ring_v, 5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
   I.matmul_nvfp4(I.fc, src, keep, I.ctx_proj.as<bf16>());
+  const bool kv_f16 = (keep >= 3 && keep <= 64 && (I.c.hidden % 256) == 0);
   k::rmsnorm(I.ctx_proj.as<bf16>(), I.c.hidden, I.hidden_norm.as<bf16>(), keep, I.c.hidden, I.c.eps,
-             I.ctx_norm.as<bf16>(), I.c.hidden, I.st);
-  I.matmul_nvfp4(I.ctx_kv_all, I.ctx_norm.as<bf16>(), keep, I.ctx_kv.as<bf16>());
+             kv_f16 ? nullptr : I.ctx_norm.as<bf16>(), I.c.hidden, I.st,
+             kv_f16 ? I.x_f16.p : nullptr, kv_f16 ? k::w4a16_f16_mpad(keep) : 0);
+  I.matmul_nvfp4(I.ctx_kv_all, I.ctx_norm.as<bf16>(), keep, I.ctx_kv.as<bf16>(), kv_f16);
   df_head_norm_rope_ring_all5_k<<<dim3(keep, (5 * I.c.kv_heads + 3) / 4), 128, 0, I.st>>>(
       I.ctx_kv.as<bf16>(), I.k_norms_all.as<bf16>(),
       I.app_ring_k_ptrs_d.as<bf16*>(), I.app_ring_v_ptrs_d.as<bf16*>(),
@@ -1507,9 +1626,11 @@ void GlimmerDFlash2::append_batch_gpu(const bf16* capture_buf, int tot_rows, int
   if (tot_rows <= 0) return;
   Impl& I = *p_;
   I.matmul_nvfp4(I.fc, capture_buf, tot_rows, I.ctx_proj.as<bf16>());
+  const bool kv_f16 = (tot_rows >= 3 && tot_rows <= 64 && (I.c.hidden % 256) == 0);
   k::rmsnorm(I.ctx_proj.as<bf16>(), I.c.hidden, I.hidden_norm.as<bf16>(), tot_rows, I.c.hidden, I.c.eps,
-             I.ctx_norm.as<bf16>(), I.c.hidden, I.st);
-  I.matmul_nvfp4(I.ctx_kv_all, I.ctx_norm.as<bf16>(), tot_rows, I.ctx_kv.as<bf16>());
+             kv_f16 ? nullptr : I.ctx_norm.as<bf16>(), I.c.hidden, I.st,
+             kv_f16 ? I.x_f16.p : nullptr, kv_f16 ? k::w4a16_f16_mpad(tot_rows) : 0);
+  I.matmul_nvfp4(I.ctx_kv_all, I.ctx_norm.as<bf16>(), tot_rows, I.ctx_kv.as<bf16>(), kv_f16);
   df_head_norm_rope_ring_batch_all5_k<<<dim3(tot_rows, (5 * I.c.kv_heads + 3) / 4), 128, 0, I.st>>>(
       I.ctx_kv.as<bf16>(), I.k_norms_all.as<bf16>(),
       I.app_ring_k_ptrs_d.as<bf16*>(), I.app_ring_v_ptrs_d.as<bf16*>(),
@@ -1545,9 +1666,11 @@ void GlimmerDFlash2::append_tree_gpu(const bf16* capture_buf, int B, int ring_ca
   if (B <= 0) return;
   Impl& I = *p_;
   I.matmul_nvfp4(I.fc, capture_buf, B, I.ctx_proj.as<bf16>());
+  const bool kv_f16 = (B >= 3 && B <= 64 && (I.c.hidden % 256) == 0);
   k::rmsnorm(I.ctx_proj.as<bf16>(), I.c.hidden, I.hidden_norm.as<bf16>(), B, I.c.hidden, I.c.eps,
-             I.ctx_norm.as<bf16>(), I.c.hidden, I.st);
-  I.matmul_nvfp4(I.ctx_kv_all, I.ctx_norm.as<bf16>(), B, I.ctx_kv.as<bf16>());
+             kv_f16 ? nullptr : I.ctx_norm.as<bf16>(), I.c.hidden, I.st,
+             kv_f16 ? I.x_f16.p : nullptr, kv_f16 ? k::w4a16_f16_mpad(B) : 0);
+  I.matmul_nvfp4(I.ctx_kv_all, I.ctx_norm.as<bf16>(), B, I.ctx_kv.as<bf16>(), kv_f16);
   df_head_norm_rope_ring_batch_all5_k<<<dim3(B, (5 * I.c.kv_heads + 3) / 4), 128, 0, I.st>>>(
       I.ctx_kv.as<bf16>(), I.k_norms_all.as<bf16>(),
       I.app_ring_k_ptrs_d.as<bf16*>(), I.app_ring_v_ptrs_d.as<bf16*>(),

@@ -103,6 +103,22 @@ struct Gate {
     auto prior_slope = [&](int m0) { return kPriorSlope * t[m0] / (1.0 + kPriorSlope * (m0 - 1)); };
     if (lo > 0) {
       const double s = lo2 > 0 ? std::max(0.0, (t[lo] - t[lo2]) / (lo - lo2)) : prior_slope(lo);
+      if (lo2 > 0 && (lo - 1) / 16 != (lo2 - 1) / 16) {
+        // Tensor Core MMA tiles step in multiples of 16 rows (1..16, 17..32, ...): when lo is the first measured point
+        // in a new 16-row tile and lo2 sits in a lower tile, t[lo] - t[lo2] includes the discrete tile step already paid
+        // at lo. Separate the within-tile slope (from lo2's tile) from the per-tile step so rows inside lo's tile do not
+        // extrapolate a 1-row boundary jump across 15 rows, while exact linear costs (tile_step == 0) remain unchanged.
+        const int t_lo = (lo - 1) / 16, t_lo2 = (lo2 - 1) / 16, t_m = (M - 1) / 16;
+        int lo3 = -1, lo3_le = -1;
+        for (int m = lo2 - 1; m >= 1 && (m - 1) / 16 == t_lo2; --m) {
+          if (ok(m)) { lo3 = m; if (t[m] <= t[lo2]) lo3_le = m; }
+        }
+        if (lo3_le > 0) lo3 = lo3_le;
+        const double s_in = lo3 > 0 ? std::max(0.0, (t[lo2] - t[lo3]) / (lo2 - lo3))
+                                    : ((lo - lo2 >= 4) ? s : std::min(s, prior_slope(lo)));
+        const double tile_step = std::max(0.0, ((t[lo] - t[lo2]) - s_in * (lo - lo2)) / (t_lo - t_lo2));
+        return t[lo] + s_in * (M - lo) + tile_step * (t_m - t_lo);
+      }
       return t[lo] + s * (M - lo);
     }
     if (hi > 0) {
@@ -132,6 +148,18 @@ struct Gate {
     auto prior_slope = [&](int m0) { return kPriorSlope * t[m0] / (1.0 + kPriorSlope * (m0 - 1)); };  // same prior slope as cost() (when one slot is measured)
     if (lo > 0) {
       const double s = lo2 > 0 ? std::max(0.0, (t[lo] - t[lo2]) / (lo - lo2)) : prior_slope(lo);
+      if (lo2 > 0 && (lo - 1) / 16 != (lo2 - 1) / 16) {
+        const int t_lo = (lo - 1) / 16, t_lo2 = (lo2 - 1) / 16, t_m = (M - 1) / 16;
+        int lo3 = -1, lo3_le = -1;
+        for (int m = lo2 - 1; m >= 2 && (m - 1) / 16 == t_lo2; --m) {
+          if (ok(m)) { lo3 = m; if (t[m] <= t[lo2]) lo3_le = m; }
+        }
+        if (lo3_le > 0) lo3 = lo3_le;
+        const double s_in = lo3 > 0 ? std::max(0.0, (t[lo2] - t[lo3]) / (lo2 - lo3))
+                                    : ((lo - lo2 >= 4) ? s : std::min(s, prior_slope(lo)));
+        const double tile_step = std::max(0.0, ((t[lo] - t[lo2]) - s_in * (lo - lo2)) / (t_lo - t_lo2));
+        return t[lo] + s_in * (M - lo) + tile_step * (t_m - t_lo);
+      }
       return t[lo] + s * (M - lo);
     }
     if (hi > 0) {

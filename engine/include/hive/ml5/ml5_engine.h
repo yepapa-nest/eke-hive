@@ -99,11 +99,12 @@ class Ml5Engine {
                   bool h_valid, int64_t mtp_pos, int64_t keep_kv = 0, int64_t keep_mtp = 0) const;
 
   // Single-sequence prefill or decode forward. Writes last-row logits (or all rows if all_logits) to logits_dev_.
-  // Returns argmax token id of the last row if compute_logits is true, else -1.
+  // Returns argmax token id of the last row if (compute_logits && sync_argmax) is true, else -1.
   int32_t forward(Ml5Seq& seq, const int32_t* ids_host, int M,
                   const std::vector<Ml5ImagePatch>* images,
                   bool compute_logits, bool all_logits,
-                  const std::function<void()>& layer_yield = {});
+                  const std::function<void()>& layer_yield = {},
+                  bool sync_argmax = true);
 
   // Batched 1-token decode across B sequences. Writes [B, vocab] logits to logits_dev_.
   void forward_batch(std::vector<Ml5Seq*>& seqs, const int32_t* ids_host);
@@ -200,6 +201,7 @@ class Ml5Engine {
     bool compute_logits = false;
     bool all_logits = false;
     bool record_snaps = false;
+    bool sync_argmax = true;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
   };

@@ -425,6 +425,8 @@ class Runtime {
   bool argmax_only_ = false;
   float* cand_it_h_ = nullptr;
   float* cand_it_d_ = nullptr;
+  std::vector<float> cand_it_shadow_;
+  DevBuf cand_it_dev_;
   int32_t* cand_idx_h_ = nullptr;
   float* cand_val_h_ = nullptr;
   float* cand_max_h_ = nullptr;
