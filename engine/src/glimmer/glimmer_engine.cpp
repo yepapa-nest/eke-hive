@@ -229,12 +229,25 @@ struct PagePool {
       throw std::runtime_error("glimmer: CUDA OOM allocating KV page (" + std::to_string(page_bytes >> 10) + " KiB)");
     }
     bf16* base = static_cast<bf16*>(p);
-    slabs.push_back({base, n_alloc});
+    auto ins = std::lower_bound(slabs.begin(), slabs.end(), base,
+                                [](const Slab& s, const bf16* val) { return s.base < val; });
+    slabs.insert(ins, {base, n_alloc});
     const size_t step = page_bytes / sizeof(bf16);
     for (int i = n_alloc - 1; i >= 1; --i) {
       free_list.push_back(base + (size_t)i * step);
     }
     return base;
+  }
+  const void* slab_of(const void* ptr) const {
+    if (!ptr || slabs.empty() || page_bytes == 0) return nullptr;
+    const bf16* p = static_cast<const bf16*>(ptr);
+    const size_t step = page_bytes / sizeof(bf16);
+    auto it = std::upper_bound(slabs.begin(), slabs.end(), p,
+                               [](const bf16* val, const Slab& s) { return val < s.base; });
+    if (it == slabs.begin()) return nullptr;
+    --it;
+    if (p >= it->base && p < it->base + (size_t)it->count * step) return it->base;
+    return nullptr;
   }
   void release(bf16* p) {
     if (p) free_list.push_back(p);
@@ -1518,6 +1531,13 @@ void GlimmerEngine::load_image_pieces(GlimmerSeq& s, int64_t pos, int64_t swa_lo
     s.df2.length = df2_len;
   }
   s.pos = pos;
+}
+
+const void* GlimmerEngine::kv_alloc_base(const void* dev_ptr) const {
+  if (!dev_ptr) return nullptr;
+  if (const void* b = p_->pool_f.slab_of(dev_ptr)) return b;
+  if (const void* b = p_->pool_s.slab_of(dev_ptr)) return b;
+  return dev_ptr;
 }
 
 void GlimmerEngine::load_views(GlimmerSeq& s, const std::vector<std::pair<const uint8_t*, size_t>>& views,

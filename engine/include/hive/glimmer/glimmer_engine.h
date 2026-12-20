@@ -75,6 +75,7 @@ class GlimmerEngine {
   void load_image_pieces(GlimmerSeq& s, int64_t pos, int64_t swa_lo, int64_t df2_len,
                          bool has_df2, bool reuse_full_pages,
                          const std::function<void(int piece_idx, void* dev_dst)>& copy_piece);
+  const void* kv_alloc_base(const void* dev_ptr) const;
 
   std::function<bool()> kv_reclaim;
   std::function<void(int layer)> layer_boundary;

@@ -212,12 +212,14 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
     std::vector<AsyncCopy> copies;
     copies.reserve(plan.size());
     size_t off = 0;
+    const void* run_alloc = nullptr;
     const uint8_t* run_dsrc = nullptr;
     size_t run_boff = 0;
     size_t run_len = 0;
     auto flush_dma_run = [&]() {
       if (run_len > 0) {
         CUDA_CHECK(cudaMemcpyAsync(async_bounce_ + run_boff, run_dsrc, run_len, cudaMemcpyDeviceToHost, st));
+        run_alloc = nullptr;
         run_dsrc = nullptr;
         run_len = 0;
       }
@@ -228,11 +230,13 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
       uint8_t* dst = img.bufs[i].segments.back().data.get();
       const size_t delta = p.n - keeps[i];
       if (p.dev) {
+        const void* cur_alloc = model_.eng().kv_alloc_base(p.dev);
         const uint8_t* dsrc = static_cast<const uint8_t*>(p.dev) + keeps[i];
-        if (run_len > 0 && dsrc == run_dsrc + run_len && off == run_boff + run_len) {
+        if (run_len > 0 && cur_alloc == run_alloc && dsrc == run_dsrc + run_len && off == run_boff + run_len) {
           run_len += delta;
         } else {
           flush_dma_run();
+          run_alloc = cur_alloc;
           run_dsrc = dsrc;
           run_boff = off;
           run_len = delta;
@@ -346,12 +350,14 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   int slot = 0;
   size_t used = 0;
   bool armed[2] = {false, false};
+  const void* run_alloc = nullptr;
   uint8_t* run_ddst = nullptr;
   size_t run_poff = 0;
   size_t run_len = 0;
   auto flush_h2d_run = [&]() {
     if (run_len > 0) {
       CUDA_CHECK(cudaMemcpyAsync(run_ddst, slot_buf[slot] + run_poff, run_len, cudaMemcpyHostToDevice, st));
+      run_alloc = nullptr;
       run_ddst = nullptr;
       run_len = 0;
     }
@@ -369,6 +375,7 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   };
   auto copy_piece = [&](int pi, void* dev_dst) {
     const auto& buf = img.bufs[pi];
+    const void* cur_alloc = model_.eng().kv_alloc_base(dev_dst);
     uint8_t* dst = static_cast<uint8_t*>(dev_dst);
     size_t dst_off = 0;
     for (const auto& seg : buf.segments) {
@@ -378,10 +385,11 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
         const size_t c = std::min(seg.n - seg_off, chunk_cap - used);
         memcpy(slot_buf[slot] + used, seg.data.get() + seg_off, c);
         uint8_t* cur_dst = dst + dst_off;
-        if (run_len > 0 && cur_dst == run_ddst + run_len && used == run_poff + run_len) {
+        if (run_len > 0 && cur_alloc == run_alloc && cur_dst == run_ddst + run_len && used == run_poff + run_len) {
           run_len += c;
         } else {
           flush_h2d_run();
+          run_alloc = cur_alloc;
           run_ddst = cur_dst;
           run_poff = used;
           run_len = c;
