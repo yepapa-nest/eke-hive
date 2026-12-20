@@ -28,7 +28,7 @@ HOOK_DECL = ('namespace hive { void fake_kv_reclaim_set(std::function<bool()> f)
 PROBE = 'template <class R> concept RtHasKvReclaim = requires(R& r, std::function<bool()> f) { r.set_kv_reclaim(f); };'
 SETTER = 'template <class R> void rt_set_kv_reclaim(R& r, std::function<bool()> f) { if constexpr (RtHasKvReclaim<R>) r.set_kv_reclaim(std::move(f)); }'
 FILTER = 'template <class R, class S> bool rt_kv_reclaimable(const R& r, const S& q) { if constexpr (RtHasKvReclaimable<R, S>) return r.kv_reclaimable(q); else return true; }'
-ADMIT = '!admitting_sids.count(jt->first) &&\n            rt_kv_reclaimable(rt, *jt->second.seq)'
+ADMIT = ' || admitting_sids.count(jt->first)'
 FWD_ANCHOR = '  HIVE_CHECK(seq.pos + M <= seq.cap, "context overflow");\n'
 FWD_HOOK = FWD_ANCHOR + '''  for (int m = 0; m < M; ++m)
     if (ids[m] == fake_env("FAKE_RECLAIM_TRIGGER", -1)) {
@@ -57,7 +57,7 @@ def hived_text(filter_on=True, admit_on=True):
     src = src.replace(FILTER, 'template <class R, class S> bool rt_kv_reclaimable(const R&, const S& q) { return '
                       + ('hive::fake_kv_reclaimable(q.pos)' if filter_on else 'true') + '; }')
     if not admit_on:
-        src = src.replace(ADMIT, 'rt_kv_reclaimable(rt, *jt->second.seq)')
+        src = src.replace(ADMIT, '')
     return src
 
 
