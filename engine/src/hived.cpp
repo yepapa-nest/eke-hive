@@ -22,6 +22,9 @@
 //   {"op":"set","block_verify":1|0|-1} / {"op":"set","suffix_sampled":1|0|-1} — the same for HIVE_MTP_BLOCK_VERIFY and HIVE_SUFFIX_DRAFT_SAMPLED
 //   {"op":"flush"} — drop every reusable prompt state (session tokens/checkpoints/history, archived sessions, shared boundary snapshots)
 //     when no request is decoding; replies {"ok":true,...} or {"error":"not idle",...}. The expert VRAM cache (weights) is kept.
+//   {"op":"drop","session":"s1"} / {"op":"drop","sessions":["s1",...][,"disk":true]} — drop specific idle session(s) from VRAM, RAM, and
+//     (when disk is true, default) the session store. Active/prefilling sessions are marked to drop immediately upon completion ("deferred").
+//   (optional) generate's "ephemeral":true — one-shot request: skip prompt checkpoints and drop the session immediately on completion.
 //   {"op":"where","sessions":["s1",...]} -> {"ok":true,"sessions":{"s1":{"where":"vram|ram|ssd|none","tokens":N,"bytes":B,"tiers":{...}[,"loading":true]}}}
 //     where a session's reusable state is, fastest tier first (answered on the receiver thread from a snapshot the engine thread publishes —
 //     never waits for a request; "tokens" / "bytes" / the tiers are defined at the "where / load" block below and in docs/architecture.md)
@@ -425,6 +428,7 @@ struct Session {
   std::vector<int32_t> tokens;  // tokens processed by seq, in order
   double last_used = 0;
   uint32_t turns = 0;  // requests admitted to this session (used by tiered eviction)
+  bool drop_after_finish = false;  // set by {"op":"drop"} when the session is active/prefilling; dropped immediately on completion
   // Conversation KV reuse. The reference encoder defaults to drop_thinking=True, which strips the previous answer's reasoning from the
   //   next turn's prompt, so the session tokens (prompt + generation) and the new request diverge at the start of the previous answer.
   //   Without a checkpoint that divergence forces a full re-prefill of the conversation; keeping the prompt-end (pre-generation) state
@@ -1255,6 +1259,8 @@ int main(int argc, char** argv) {
   struct Ctl { int fd; int kind; double deadline; int level; size_t limit_bytes = 0; size_t reserve_bytes = 0; };
   std::deque<Ctl> ctl_q;
   std::vector<int> flush_q;  // {"op":"flush"} connections waiting for the engine thread (handled at the top of the loop, never mid-request)
+  struct DropReq { int fd; std::vector<std::string> sids; bool disk = true; };
+  std::deque<DropReq> drop_q;  // {"op":"drop"} connections waiting for the engine thread (runs even while other sessions decode)
   // {"op":"load"} (the "where / load" block below): connections queued for the loader thread · images it read, waiting for the engine thread
   //   to attach them (top of the loop, like flush) · sessions being loaded -> every connection waiting for that load (all under mu)
   std::deque<std::pair<int, std::string>> load_q;
@@ -2013,6 +2019,22 @@ int main(int argc, char** argv) {
         cv.notify_all();
         continue;
       }
+      if (op == "drop") {  // {"session":sid} or {"sessions":[sid,...]} [, "disk":true|false]
+        std::vector<std::string> ids;
+        if (j.contains("sessions") && j["sessions"].is_array())
+          for (const auto& v : j["sessions"]) if (v.is_string() && !v.get<std::string>().empty() && ids.size() < 4096) ids.push_back(v.get<std::string>());
+        if (j.contains("session") && j["session"].is_string() && !j["session"].get<std::string>().empty()) ids.push_back(j["session"].get<std::string>());
+        const bool disk = !(j.contains("disk") && j["disk"].is_boolean() && !j["disk"].get<bool>());
+        if (ids.empty()) {
+          send_json(fd, {{"ok", true}, {"dropped", 0}, {"vram", 0}, {"ram", 0}, {"disk", 0}, {"deferred", 0}});
+          finish_socket(fd); incoming.erase(fd);
+          continue;
+        }
+        { std::lock_guard<std::mutex> lk(mu); drop_q.push_back({fd, std::move(ids), disk}); }
+        incoming.erase(fd);
+        cv.notify_all();
+        continue;
+      }
       if (stop_state.load() != 0) {  // draining for graceful shutdown: no new generate (cancel and stats are still accepted)
         send_json(fd, {{"error", "daemon shutting down"}});
         finish_socket(fd); incoming.erase(fd);
@@ -2233,6 +2255,7 @@ int main(int argc, char** argv) {
     std::string finish = "length";
     bool client_ok = true;
     bool stages = false;  // the request asked for stage lines ("stages": true) — also gets read progress inside a forward (pg_targets)
+    bool ephemeral = false;  // one-shot request ("ephemeral": true): skip checkpoints and drop the session immediately on completion
     bool defer_ckpt = false, defer_warm = false;  // HIVE_DEFER_CKPT: prompt checkpoint and warm_after_prefill deferred until after the first token is sent
     double t0 = 0, t1 = 0;
     double restore_ms = 0;  // host image restores of this request (load_image of a checkpoint / archived / parent / shared snapshot, plus session-store reads) — part of prefill_ms
@@ -2367,6 +2390,37 @@ int main(int argc, char** argv) {
         done["tail"] = {{"window", (int)w}, {"distinct", (int)distinct}, {"period", period}};
       }
     }
+    active_sids.erase(A.sid);
+    {  // Ephemeral one-shot requests and sessions marked by {"op":"drop"} while active are released before replying "done",
+       // so callers checking /v1/hive/cache or stats right after completion observe the freed VRAM immediately.
+      bool should_drop = A.ephemeral;
+      std::unique_ptr<Seq> released_seq;
+      bool dropped_any = false;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        auto sit = sessions.find(A.sid);
+        if (sit != sessions.end() && sit->second.drop_after_finish) should_drop = true;
+        if (should_drop) {
+          if (sit != sessions.end()) {
+            released_seq = std::move(sit->second.seq);
+            sessions.erase(sit);
+            dropped_any = true;
+          }
+          if (archived.erase(A.sid) > 0) dropped_any = true;
+        }
+      }
+      if (released_seq) {
+        if constexpr (RtHasTrimSeq<std::remove_reference_t<decltype(rt)>, Seq>) rt_trim_seq(rt, *released_seq);
+        return_seq(std::move(released_seq), /*release_excess=*/true);
+      }
+      if (should_drop) {
+        if (sstore && sstore->drop_ckpt(A.sid)) dropped_any = true;
+        if (dropped_any) {
+          rt.trim_snapshot_pool();
+          host_total();
+        }
+      }
+    }
     publish_stats(true);  // done — publish before sending, so a client asking for stats right after done already sees this request
     // a request cancelled because the graceful-stop deadline passed: report a shutdown error so a truncated answer does not look like a normal finish
         // (the server turns the error into 502 / a stream error)
@@ -2382,7 +2436,6 @@ int main(int argc, char** argv) {
             A.sid.c_str(), A.prompt_len - A.common, A.t1 - A.t0, A.n, t2 - A.t1, A.n > 1 ? (A.n - 1) * 1000.0 / (t2 - A.t1) : 0.0, active.size(),
             A.ds.n_hit, A.ds.n_cpu, store.n_resident(), store.n_slots(), A.mtp_accepted, A.mtp_drafted, A.mtp_steps, A.finish.c_str(),
             A.t0 + wall_off, A.t1 + wall_off, t2 + wall_off, A.r.t_recv > 0 ? std::max(0.0, A.t0 - A.r.t_recv) : 0.0, A.restore_ms, rid_s.empty() ? "-" : rid_s.c_str());
-    active_sids.erase(A.sid);
     {  // if this was the session's last request, remove its flag entry too (otherwise the map grew per session)
       std::lock_guard<std::mutex> lk(mu);
       auto it = cancel_flags.find(A.sid);
@@ -3344,6 +3397,8 @@ int main(int argc, char** argv) {
     // "stages": true (the API server's HIVE_STAGE_STATUS — the engine status of a request): one line once the reuse is decided, before the
     //   prefill — how much of the prompt is reused and how much will be read. Requests without it get no new line.
     A->stages = q.contains("stages") && q["stages"].is_boolean() && q["stages"].get<bool>();
+    A->ephemeral = q.contains("ephemeral") && q["ephemeral"].is_boolean() && q["ephemeral"].get<bool>();
+    if (A->ephemeral && A->S) A->S->drop_after_finish = true;
     if (A->stages && !send_json(A->r.fd, {{"admitted", true}, {"cached", (int)common}, {"total", (int)ids.size()}}))
       A->client_ok = false;
     // Boundaries supplied by the server (the request's "boundaries") — integers only, inside (0, length), sorted and deduplicated. Unknown formats are dropped (absorbed).
@@ -3568,7 +3623,7 @@ int main(int argc, char** argv) {
     //   the scratch slot did not fit under the VRAM limit the copy ran on the engine thread — the first token of a 60-turn conversation grew
     //   from 56 to ~230 ms; one-token turn judgments over 256 tokens checkpointed too and stalled the engine 2.4 s.
     constexpr bool kRewinds = RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>;
-    if (!kRewinds && prefill_complete && !reused_exact && (all_images.empty() || image_ckpt) && (int)ids.size() >= ckpt_min_tokens && !fake_head) {
+    if (!A->ephemeral && !kRewinds && prefill_complete && !reused_exact && (all_images.empty() || image_ckpt) && (int)ids.size() >= ckpt_min_tokens && !fake_head) {
       if (J.last_boundary_full) {
         A->ckpt_base = J.last_boundary;  // a snapshot with skipped upper layers holds unfinished rows — never a base
         if (J.last_boundary && ids.size() > (size_t)J.last_boundary->pos && ids.size() - (size_t)J.last_boundary->pos <= 16) {
@@ -3601,10 +3656,33 @@ int main(int argc, char** argv) {
   auto admit_epilogue = [&](const std::shared_ptr<std::atomic<bool>>& flag, const std::string& sid) {
     const bool admitted=std::any_of(active.begin(),active.end(),[&](const auto& a){return a->r.cancel==flag;});
     if(!admitted) {
-      std::lock_guard<std::mutex> lock(mu);
-      auto it=cancel_flags.find(sid);
-      if(it!=cancel_flags.end() && it->second==flag) cancel_flags.erase(it);
-      for(const auto& a:active) if(a->sid==sid && !cancel_flags.count(sid)) cancel_flags[sid]=a->r.cancel;
+      std::unique_ptr<Seq> released_seq;
+      bool dropped_eph = false;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it=cancel_flags.find(sid);
+        if(it!=cancel_flags.end() && it->second==flag) cancel_flags.erase(it);
+        for(const auto& a:active) if(a->sid==sid && !cancel_flags.count(sid)) cancel_flags[sid]=a->r.cancel;
+        if (!active_sids.count(sid) && !prefilling_sids.count(sid) && !admitting_sids.count(sid)) {
+          auto sit = sessions.find(sid);
+          if (sit != sessions.end() && sit->second.drop_after_finish) {
+            released_seq = std::move(sit->second.seq);
+            sessions.erase(sit);
+            archived.erase(sid);
+            dropped_eph = true;
+          }
+        }
+      }
+      if (released_seq) {
+        if constexpr (RtHasTrimSeq<std::remove_reference_t<decltype(rt)>, Seq>) rt_trim_seq(rt, *released_seq);
+        return_seq(std::move(released_seq), /*release_excess=*/true);
+      }
+      if (dropped_eph) {
+        if (sstore) sstore->drop_ckpt(sid);
+        rt.trim_snapshot_pool();
+        host_total();
+        publish_stats(true);
+      }
     }
   };
   // HIVE_PREFILL_YIELD yielding between chunks/rounds of a long prefill. It calls admit below, so only declared here (defined after admit).
@@ -5780,6 +5858,56 @@ int main(int argc, char** argv) {
     for (int fd : fds) ctl_reply(fd, fr);
     publish_stats(true);
   };
+  // {"op":"drop"}: release specific session(s) from VRAM, host RAM, and optionally the session store.
+  // Unlike flush, drop runs even while other sessions are decoding; any requested session currently active/prefilling
+  // is marked drop_after_finish so it is released immediately when its turn ends.
+  auto handle_drop = [&] {
+    std::deque<DropReq> todo;
+    { std::lock_guard<std::mutex> lk(mu); todo.swap(drop_q); }
+    if (todo.empty()) return;
+    bool any_changed = false;
+    for (auto& dr : todo) {
+      size_t n_vram = 0, n_ram = 0, n_disk = 0, n_deferred = 0;
+      std::set<std::string> seen;
+      for (const auto& sid : dr.sids) {
+        if (sid.empty() || !seen.insert(sid).second) continue;
+        const bool busy = active_sids.count(sid) || prefilling_sids.count(sid) || admitting_sids.count(sid);
+        if (busy) {
+          std::lock_guard<std::mutex> lk(mu);
+          if (auto it = sessions.find(sid); it != sessions.end()) it->second.drop_after_finish = true;
+          ++n_deferred;
+          continue;
+        }
+        std::unique_ptr<Seq> released_seq;
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          if (auto it = sessions.find(sid); it != sessions.end()) {
+            released_seq = std::move(it->second.seq);
+            sessions.erase(it);
+            ++n_vram;
+          }
+          if (archived.erase(sid) > 0) ++n_ram;
+        }
+        if (released_seq) {
+          if constexpr (RtHasTrimSeq<std::remove_reference_t<decltype(rt)>, Seq>) rt_trim_seq(rt, *released_seq);
+          return_seq(std::move(released_seq), /*release_excess=*/true);
+        }
+        if (dr.disk && sstore && sstore->drop_ckpt(sid)) ++n_disk;
+      }
+      const size_t dropped = n_vram + n_ram + n_disk;
+      if (dropped > 0) {
+        any_changed = true;
+        fprintf(stderr, "[hived] drop: released %zu vram · %zu ram · %zu disk · %zu deferred (requested %zu)\n",
+                n_vram, n_ram, n_disk, n_deferred, seen.size());
+      }
+      ctl_reply(dr.fd, {{"ok", true}, {"dropped", dropped}, {"vram", n_vram}, {"ram", n_ram}, {"disk", n_disk}, {"deferred", n_deferred}});
+    }
+    if (any_changed) {
+      rt.trim_snapshot_pool();
+      host_total();
+      publish_stats(true);
+    }
+  };
   // {"op":"load"}: attach the images the loader thread read (rules at the loader). Host-side only, so it runs in every power state.
   auto handle_attach = [&] {
     std::deque<LoadDone> todo;
@@ -5921,6 +6049,9 @@ int main(int argc, char** argv) {
         std::vector<int> fl;
         { std::lock_guard<std::mutex> lk(mu); fl.swap(flush_q); }
         for (int fd : fl) ctl_reply(fd, {{"error", "daemon shutting down"}});
+        std::deque<DropReq> drq;
+        { std::lock_guard<std::mutex> lk(mu); drq.swap(drop_q); }
+        for (auto& dr : drq) ctl_reply(dr.fd, {{"error", "daemon shutting down"}});
         std::vector<int> lw;  // loads read but not attached: their waiters are told (the loader answers the jobs still queued)
         {
           std::lock_guard<std::mutex> lk(mu);
@@ -5942,6 +6073,7 @@ int main(int argc, char** argv) {
     // sleep/wake (without control requests power is always ready — the two branches below are never taken)
     handle_ctl();
     handle_flush();  // {"op":"flush"}: refused while a request decodes; while asleep it clears host-side state only
+    handle_drop();   // {"op":"drop"}: release specific idle session(s) from VRAM/RAM/disk (active ones marked drop_after_finish)
     handle_attach();  // {"op":"load"}: images the loader thread read — attached in every power state (host memory only)
     if (power.load() == kPowerDraining) {
       const double tn = now_ms();
@@ -5978,7 +6110,7 @@ int main(int argc, char** argv) {
     if (power.load() == kPowerSleeping) {
       sweep_cancelled_queue();
       std::unique_lock<std::mutex> lk(mu);
-      cv.wait_for(lk, std::chrono::seconds(1), [&] { return !ctl_q.empty() || !flush_q.empty() || !attach_q.empty() || stop_state.load() != 0; });  // sweep cancelled queued requests every second
+      cv.wait_for(lk, std::chrono::seconds(1), [&] { return !ctl_q.empty() || !flush_q.empty() || !drop_q.empty() || !attach_q.empty() || stop_state.load() != 0; });  // sweep cancelled queued requests every second
       continue;
     }
     // 1) take a new request: wait if active is empty, otherwise take one and prefill it only if a seat (max_batch) is free
@@ -5988,7 +6120,7 @@ int main(int argc, char** argv) {
       bool got = false;
       int cont = -1;  // HIVE_LAYER_YIELD_SLICE: the sliced prefill to continue as the main prefill
       std::unique_lock<std::mutex> lk(mu);
-      if (active.empty() && sliced.empty()) cv.wait_for(lk, std::chrono::seconds(30), [&] { return !queue.empty() || stop_state.load() != 0 || !ctl_q.empty() || !flush_q.empty() || !attach_q.empty(); });  // wake every 30 s for idle cleanup (vision encoder release)
+      if (active.empty() && sliced.empty()) cv.wait_for(lk, std::chrono::seconds(30), [&] { return !queue.empty() || stop_state.load() != 0 || !ctl_q.empty() || !flush_q.empty() || !drop_q.empty() || !attach_q.empty(); });  // wake every 30 s for idle cleanup (vision encoder release)
       // Priority: the best-priority queued request first (FIFO among equals), and none below a running request's priority — its
       //   prefill would interrupt that request's decode (the decode_step rule holds it anyway). Without the field everything is 0: FIFO as before.
       //   Priorities compare by class (HIVE_PRIORITY_SHARED). A sliced prefill of the best class (FIFO) goes on before a queued request of the

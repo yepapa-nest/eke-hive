@@ -12,6 +12,7 @@ trap 'rm -rf "$HIVE_TEST_BUILD_DIR"' EXIT
 python3 tools/test_cache_cpu.py
 python3 tools/test_cache_replay_cpu.py
 python3 tools/test_session_evict_cpu.py
+python3 tools/test_session_drop_cpu.py
 python3 tools/test_host_cpu.py
 T=$(mktemp -d)/host_ledger; g++ -std=c++20 -O1 -Iengine/include engine/tests/test_host_ledger_cpu.cpp -o "$T" && "$T"  # hived host_total ledger == full deduplicating walk (shared prefixes, repeats, drops, address reuse), no image kept alive, pass cost
 T=$(mktemp -d)/store_index; g++ -std=c++20 -O1 -pthread -Iengine/include -Iengine/third_party engine/tests/test_session_store_index_cpu.cpp -o "$T" && "$T" > /dev/null  # session store index: bounded by the live segments under random writes/releases, live entries never dropped

@@ -166,6 +166,7 @@ int main(int argc,char** argv){
  // Z1 sleep/wake/vram control ops (hived {"op":"sleep"/"wake"/"vram"}): queued for the engine thread — none in this fixture
  enum{kCtlWake=0,kCtlSleep=1,kCtlVram=2};struct Ctl{int fd;int kind;double deadline;int level;size_t limit_bytes=0;size_t reserve_bytes=0;};std::deque<Ctl> ctl_q;std::atomic<bool> sleep_asked{false};
  std::vector<int> flush_q;  // {"op":"flush"} connections (hived) — none are drained in this fixture
+ struct DropReq{int fd;std::vector<std::string> sids;bool disk=true;};std::deque<DropReq> drop_q;  // {"op":"drop"} connections (hived) — none are drained in this fixture
  std::atomic<int> g_mtp_batch_override{-1};  // {"op":"set","mtp_batch":...} run-time override (hived global — the engine thread is not part of this fixture)
  std::atomic<int> g_sample_drafts_override{-1};  // {"op":"set","sample_drafts":...} run-time override (hived global, same)
  std::atomic<int> g_block_verify_override{-1};  // {"op":"set","block_verify":...} run-time override (hived global, same)

@@ -331,6 +331,42 @@ class SessionStore {
     gc_packs();  // rebuilds pack_refs_ (the canary's packs stay unless it was dropped above)
     return n;
   }
+  // Drop a single session's stored checkpoint (pending write queue + on-disk meta + unreferenced packs).
+  // Returns true when a queued or stored checkpoint was removed.
+  bool drop_ckpt(const std::string& sid) {
+    if (sid.empty()) return false;
+    bool removed_q = false;
+    {
+      std::unique_lock<std::mutex> lk(qm_);
+      for (auto it = q_.begin(); it != q_.end();) {
+        if (it->kind == "ckpt" && it->name == sid) {
+          it = q_.erase(it);
+          --queued_;
+          removed_q = true;
+        } else {
+          ++it;
+        }
+      }
+      // If the writer thread is currently writing this exact session's checkpoint, wait for that single write to land before unlinking.
+      idle_cv_.wait(lk, [&] { return !busy_ || busy_ckpt_ != sid; });
+    }
+    std::string meta_file;
+    std::vector<std::string> dead;
+    bool removed_idx = false;
+    {
+      std::lock_guard<std::mutex> lk(im_);
+      auto it = ckpt_.find(sid);
+      if (it != ckpt_.end()) {
+        meta_file = std::move(it->second.file);
+        unref_packs(it->second, dead);
+        ckpt_.erase(it);
+        removed_idx = true;
+      }
+    }
+    if (!meta_file.empty()) ::unlink(meta_file.c_str());
+    for (const auto& p : dead) ::unlink(p.c_str());
+    return removed_q || removed_idx;
+  }
 
  private:
   struct Job { std::string kind, name; uint64_t key = 0; std::shared_ptr<Image> image; std::vector<float> logits; std::vector<Sig> sig; bool upper_skipped = false; uint32_t hits0 = 0; };
@@ -341,7 +377,7 @@ class SessionStore {
   size_t budget_;
   size_t min_free_ = 0;
   std::thread th_;
-  std::mutex qm_; std::condition_variable qcv_, idle_cv_; std::deque<Job> q_; bool stop_ = false, busy_ = false;
+  std::mutex qm_; std::condition_variable qcv_, idle_cv_; std::deque<Job> q_; bool stop_ = false, busy_ = false; std::string busy_ckpt_;
   std::atomic<long> queued_{0};
   std::mutex im_;  // index + stats + known
   std::map<std::string, Meta> ckpt_;            // session id -> its latest checkpoint
@@ -485,10 +521,11 @@ class SessionStore {
         qcv_.wait(lk, [&] { return stop_ || !q_.empty(); });
         if (q_.empty()) return;  // stop with nothing queued
         j = std::move(q_.front()); q_.pop_front(); --queued_; busy_ = true;
+        busy_ckpt_ = (j.kind == "ckpt") ? j.name : std::string();
       }
       try { write(j); } catch (...) { std::lock_guard<std::mutex> lk(im_); ++st_.write_fail; }
       j.image.reset();
-      { std::lock_guard<std::mutex> lk(qm_); busy_ = false; }
+      { std::lock_guard<std::mutex> lk(qm_); busy_ = false; busy_ckpt_.clear(); }
       idle_cv_.notify_all();
     }
   }

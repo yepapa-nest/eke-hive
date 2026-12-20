@@ -3225,7 +3225,31 @@ def conversation_key(body: dict, request=None) -> str:
         if isinstance(v, str) and v.strip():
             return v.strip()[:256]
     v = body.get("user")
-    return str(v).strip()[:256] if isinstance(v, (str, int)) and str(v).strip() else ""
+    if isinstance(v, str):
+        s = v.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    u_sid = parsed.get("session_id")
+                    if isinstance(u_sid, str) and u_sid.strip():
+                        return u_sid.strip()[:256]
+            except Exception:  # noqa: BLE001
+                pass
+        return s[:256] if s else ""
+    return str(v).strip()[:256] if isinstance(v, int) and str(v).strip() else ""
+
+
+def is_ephemeral_request(body: dict, request=None) -> bool:
+    """True when the caller opts out of session retention (`store: false` or `X-Hive-Ephemeral: 1`)."""
+    if body.get("store") is False:
+        return True
+    headers = getattr(request, "headers", None)
+    if headers is not None:
+        v = headers.get("x-hive-ephemeral")
+        if isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
 
 
 def session_head(messages: list[dict]) -> str:
@@ -4163,6 +4187,31 @@ class ConvSessions:
             e = self.entries.get(self._h(key))
         return e[0] if e else None
 
+    def pop_key(self, key: str) -> str | None:
+        if not key:
+            return None
+        hk = self._h(key)
+        with self.lock:
+            e = self.entries.pop(hk, None)
+            if e is not None and self.path and self.timer is None:
+                self.timer = threading.Timer(self.SAVE_DELAY_S, self.save)
+                self.timer.daemon = True
+                self.timer.start()
+        return e[0] if e else None
+
+    def pop_sid(self, sid: str) -> int:
+        if not sid:
+            return 0
+        with self.lock:
+            dead = [hk for hk, (s, _ts) in self.entries.items() if s == sid]
+            for hk in dead:
+                self.entries.pop(hk, None)
+            if dead and self.path and self.timer is None:
+                self.timer = threading.Timer(self.SAVE_DELAY_S, self.save)
+                self.timer.daemon = True
+                self.timer.start()
+        return len(dead)
+
     def save(self) -> None:
         with self.lock:
             self.timer = None
@@ -4229,6 +4278,85 @@ async def cache_load(request: Request):
         return JSONResponse({"ok": False, "key": key, "session": sid, "error": err}, status_code=503 if "shutting down" in str(err) else 500)
     res.pop("ok", None)
     return {"key": key, **res}
+
+
+_HEX_SID_RE = re.compile(r"^[0-9a-fA-F]{16,32}$")
+
+
+def _cleanup_server_session_state(sids: list[str]) -> None:
+    if not sids:
+        return
+    with TOKCACHE.lock:
+        for sid in sids:
+            old = TOKCACHE.entries.pop(sid, None)
+            if old is not None:
+                TOKCACHE.kept_tokens = max(0, TOKCACHE.kept_tokens - len(old[1]))
+            TOKCACHE.sent_len.pop(sid, None)
+            TOKCACHE.last_diverge.pop(sid, None)
+    with MSGTRAIL.lock:
+        sid_set = set(sids)
+        for sid in sids:
+            MSGTRAIL.entries.pop(sid, None)
+        dead_convs = [c for c, s in MSGTRAIL.by_conv.items() if s in sid_set]
+        for c in dead_convs:
+            MSGTRAIL.by_conv.pop(c, None)
+
+
+async def _drop_sessions(keys: list[str], sessions: list[str], *, disk: bool = True) -> JSONResponse | dict:
+    sids: set[str] = set()
+    for k in keys:
+        if not isinstance(k, str) or not k.strip():
+            continue
+        k = k.strip()
+        mapped = CONV_SESSIONS.pop_key(k)
+        if mapped:
+            sids.add(mapped)
+        elif _HEX_SID_RE.fullmatch(k):
+            sids.add(k)
+            CONV_SESSIONS.pop_sid(k)
+    for s in sessions:
+        if isinstance(s, str) and s.strip():
+            sid = s.strip()
+            sids.add(sid)
+            CONV_SESSIONS.pop_sid(sid)
+    sid_list = sorted(sids)
+    _cleanup_server_session_state(sid_list)
+    if not sid_list:
+        return {"ok": True, "dropped": 0, "vram": 0, "ram": 0, "disk": 0, "deferred": 0, "sessions": []}
+    try:
+        res = await asyncio.wait_for(DAEMON.control("drop", sessions=sid_list, disk=disk), timeout=30.0)
+    except (FileNotFoundError, ConnectionRefusedError, asyncio.TimeoutError, OSError) as e:
+        return JSONResponse({"ok": False, "state": "loading", "error": f"daemon not ready: {e}"}, status_code=503)
+    if not isinstance(res, dict) or res.get("error"):
+        err = res.get("error") if isinstance(res, dict) else "bad daemon reply"
+        return JSONResponse({"ok": False, "error": err}, status_code=503 if "shutting down" in str(err) else 500)
+    return {**res, "sessions": sid_list}
+
+
+@app.post("/v1/hive/cache/drop")
+async def cache_drop(request: Request):
+    body, bad = await read_body(request)
+    if bad is not None:
+        return bad
+    keys: list[str] = []
+    if isinstance(body.get("key"), str):
+        keys.append(body["key"])
+    if isinstance(body.get("keys"), list):
+        keys.extend(k for k in body["keys"][:4096] if isinstance(k, str))
+    sessions: list[str] = []
+    if isinstance(body.get("session"), str):
+        sessions.append(body["session"])
+    if isinstance(body.get("sessions"), list):
+        sessions.extend(s for s in body["sessions"][:4096] if isinstance(s, str))
+    disk = body.get("disk") is not False
+    return await _drop_sessions(keys, sessions, disk=disk)
+
+
+@app.delete("/v1/sessions/{session_id}")
+async def delete_session(session_id: str, request: Request):
+    disk_q = (request.query_params.get("disk") or "").strip().lower()
+    disk = disk_q not in ("0", "false", "no")
+    return await _drop_sessions([session_id], [], disk=disk)
 
 
 # HIVE_TURN_PRERENDER (default off): when a turn ends with a final answer, read the conversation ahead in the form its next request
@@ -4473,8 +4601,10 @@ async def chat(request: Request):
     thinking_mode, effort = effort_from_request(body)
     try:
         prep_ms = {}  # request record "prep_ms": where the server's time before the engine goes (lock wait, chat template, tokenizer, boundary hints)
-        conv_key = conversation_key(body, request)
-        session = (hashlib.sha256(str(body['hive_session_id']).encode()).hexdigest()[:32]
+        ephemeral = is_ephemeral_request(body, request)
+        conv_key = "" if ephemeral else conversation_key(body, request)
+        session = ("eph-" + uuid.uuid4().hex[:12] if ephemeral
+                   else hashlib.sha256(str(body['hive_session_id']).encode()).hexdigest()[:32]
                    if body.get('hive_session_id') else session_id_for(messages, conv_key))
         has_turns = any(m.get("role") == "assistant" for m in messages)
         # conversation identity for the record (MessageTrail): the client's conversation key hashed, so requests of one conversation can be
@@ -4609,7 +4739,7 @@ async def chat(request: Request):
             if not first_tail:
                 hints = [h for h in hints if h <= seen_at or len(ids) - h <= GEN_TAIL_MAX]
     prefix_extra = prefix_extra or first_tail
-    if conv_key:  # session cache location: the conversation's session (the base one — the "~k" split below is per request, not the conversation's)
+    if conv_key and not ephemeral:  # session cache location: the conversation's session (the base one — the "~k" split below is per request, not the conversation's)
         CONV_SESSIONS.note(conv_key, session)
     if INFLIGHT.get(session, 0) > 0:  # concurrent request in the same conversation (regenerate, two tabs, parallel bench) — separate session
         # B8: a per-request "~<uuid>" session would fill the daemon session pool and archived budget with single-use
@@ -4643,6 +4773,7 @@ async def chat(request: Request):
         **({"history": True} if hints and has_turns else {}),
         # HIVE_PREFIX_LEAD: the end of the fixed leading block (HintList.lead) — hived saves a kept snapshot there when this read passes it
         **({"lead": lead_at} if hints and lead_at and env_on("HIVE_PREFIX_LEAD") else {}),
+        **({"ephemeral": True} if ephemeral else {}),
         **({"priority": prio} if (prio := request_priority(body)) else {}),
     }
     think_cap = think_cap_from_request(body) if thinking_mode == "thinking" else None
@@ -4702,6 +4833,8 @@ async def chat(request: Request):
             remaining = INFLIGHT.get(session, 1) - 1
             if remaining: INFLIGHT[session] = remaining
             else: INFLIGHT.pop(session, None)
+            if ephemeral:
+                _cleanup_server_session_state([session])
     # D5: on a non-terminal end (disconnect, exception), releasing the reservation before sending cancel opens a gap in
     #   which a new request of the same conversation takes the same session and the late cancel kills it (the daemon
     #   cancel flags the session's latest request — hived.cpp op=="cancel"; reproduced with a fake daemon).
@@ -5052,7 +5185,7 @@ async def chat(request: Request):
                         parsed = {**parsed, "content": text[base:p].rstrip("\n"), "tool_calls": calls}
         message = {"role": "assistant", "content": parsed.get("content") or ""}
         note_cut_leak(message["content"], bool(parsed.get("tool_calls")))
-        if done.get("finish") == "stop" and not parsed.get("tool_calls"):
+        if not ephemeral and done.get("finish") == "stop" and not parsed.get("tool_calls"):
             schedule_prerender(messages, tools, thinking_mode, effort, session, text, prerender_client(request))  # HIVE_TURN_PRERENDER (off = nothing)
         if parsed.get("reasoning_content"):
             message["reasoning_content"] = parsed["reasoning_content"]
@@ -5323,7 +5456,7 @@ async def chat(request: Request):
         if bad:
             req_rec["tool_args_invalid"] = bad
         note_cut_leak(content_before_tools(gen_text, thinking_mode), bool(sent))
-        if finish == "stop" and not tool_buf:
+        if not ephemeral and finish == "stop" and not tool_buf:
             schedule_prerender(messages, tools, thinking_mode, effort, session, strip_eos(gen_text), prerender_client(request))  # HIVE_TURN_PRERENDER (off = nothing)
         last = {'index': 0, 'delta': {}, 'finish_reason': finish, **({'stop_reason': done['stop_sequence']} if done.get('stop_sequence') and finish == 'stop' else {})}  # D11
         yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [last], 'usage': openai_usage(len(ids), done), **({'hanja_filter_served': bool(done.get('token_mask'))} if hanja_mode[0] == 'on' else {})})}\n\n"
@@ -5470,6 +5603,7 @@ async def anthropic_messages(request: Request):
         if body.get(_k) is not None:
             oa[_k] = body[_k]
     if body.get('hive_session_id'): oa['hive_session_id'] = body['hive_session_id']
+    if body.get('store') is False: oa['store'] = False
     th = body.get("thinking")
     if isinstance(th, dict):
         if th.get("type") == "disabled":
