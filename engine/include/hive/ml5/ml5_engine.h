@@ -151,8 +151,10 @@ class Ml5Engine {
   void clear_decode_graphs();
 
   std::function<bool()> kv_reclaim_;
+  bool try_reclaim_kv() const { return kv_reclaim_ ? kv_reclaim_() : false; }
 
  private:
+  size_t vram_reserve_ = 0;
   static constexpr int64_t kKvBaseCap = 2048;
   static constexpr int64_t kKvStep = 2048;
 

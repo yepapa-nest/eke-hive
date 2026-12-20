@@ -481,8 +481,9 @@ void* Ml5Vision::alloc_dev(size_t bytes) {
   const size_t aligned = (bytes + 255u) & ~size_t(255u);
   constexpr size_t kSlab = 256ull << 20;
   if (slabs_.empty() || slab_pos_ + aligned > slabs_.back().n) {
-    slabs_.emplace_back();
-    slabs_.back().alloc(std::max(kSlab, aligned));
+    DevBuf slab;
+    slab.alloc(std::max(kSlab, aligned));
+    slabs_.push_back(std::move(slab));
     slab_pos_ = 0;
   }
   uint8_t* p = static_cast<uint8_t*>(slabs_.back().p) + slab_pos_;
@@ -553,7 +554,8 @@ Ml5Vision::Ml5Vision(Ml5Model& model) : model_(model) {
 
 Ml5Vision::~Ml5Vision() = default;
 
-void Ml5Vision::encode(const bf16* patches_dev, int gh, int gw, bf16* out_dev, cudaStream_t st) {
+void Ml5Vision::encode(const bf16* patches_dev, int gh, int gw, bf16* out_dev, cudaStream_t st,
+                       const std::function<bool()>& kv_reclaim) {
   const int N = gh * gw;
   const int M_merged = (gh / merge_) * (gw / merge_);
   HIVE_CHECK(gh % merge_ == 0 && gw % merge_ == 0 && N > 0, "Pixtral grid must be divisible by spatial_merge_size");
@@ -566,7 +568,19 @@ void Ml5Vision::encode(const bf16* patches_dev, int gh, int gw, bf16* out_dev, c
   const size_t s_mh = up((size_t)M_merged * H_);
   const size_t s_md = up((size_t)M_merged * text_dim_);
   const size_t total_elems = s_nh * 6 + s_ni * 2 + s_m4 + s_mh + s_md;
-  if (scratch_.n < total_elems * sizeof(bf16)) scratch_.alloc(total_elems * sizeof(bf16));
+  const size_t need_bytes = total_elems * sizeof(bf16);
+  if (scratch_.n < need_bytes) {
+    scratch_.free();
+    while (true) {
+      try {
+        scratch_.alloc(need_bytes);
+        break;
+      } catch (const DeviceOutOfMemory&) {
+        if (kv_reclaim && kv_reclaim()) continue;
+        throw;
+      }
+    }
+  }
 
   bf16* p = static_cast<bf16*>(scratch_.p);
   bf16* x = p; p += s_nh;

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "hive/cache_reserve.h"
 #include "hive/cublas_ops.h"
 #include "hive/image_reaper.h"
 #include "hive/kernels.h"
@@ -118,6 +119,7 @@ Ml5Engine::Ml5Engine(Ml5Model& model, Ml5Experts& experts, int64_t max_ctx,
     const size_t score_elems = std::max<size_t>((size_t)std::min(Mmax, 4096) * 4096, (size_t)512 * max_t);
     idx_scores_d_.alloc(score_elems * sizeof(float));
   }
+  vram_reserve_ = hive::cache_reserve_bytes();
   if (cfg_.n_gdp > 0) {
     ml5_gdp_prealloc_ws(Mmax, cfg_.gdp_n_v_heads, cfg_.gdp_conv_dim(), cfg_.gdp_num_householder);
   }
@@ -369,6 +371,13 @@ void Ml5Engine::ensure_kv_cap(Ml5Seq& s, int64_t need_pos) const {
     }
     return true;
   };
+  if (vram_reserve_ > 0 && kv_reclaim_) {
+    const size_t delta = (size_t)(next_cap - s.kv_cap) * (size_t)cfg_.n_dsa * (kMl5KvRowBytes + kMl5IdxRowBytes);
+    size_t free_b = 0, total_b = 0;
+    while (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < vram_reserve_ + delta) {
+      if (!kv_reclaim_()) break;
+    }
+  }
   while (!try_grow()) {
     if (kv_reclaim_ && kv_reclaim_()) continue;
     throw std::runtime_error("Out of VRAM expanding ML5 DSA KV cache");
@@ -538,7 +547,7 @@ void Ml5Engine::run_block_single(Ml5Seq& seq, const Ml5BlockW& b, int M, int64_t
     return !(v && *v && atoi(v) == 0);
   }();
   const bool need_sparse_blk = (b.spec.mixer == MixerKind::DSA) && (T_stride > cfg_.dsa_topk);
-  const int idx_tile_m = (M > 512 && T_stride >= 8192) ? 512 : M;
+  const int idx_tile_m = (M > 512 && T_stride > 4096) ? 512 : M;
   if (b.spec.mixer == MixerKind::DSA && b.dsa.has_indexer && need_sparse_blk && !pos0_d) {
     ensure_scratch(idx_scores_d_, (size_t)idx_tile_m * (size_t)T_stride * sizeof(float));
   }

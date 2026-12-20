@@ -4,6 +4,7 @@
 // 2D RoPE theta=10000, SwiGLU FFN, pre_mm_projector_norm, PatchMerger unfold order, GELU-tanh adapter).
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "hive/common.h"
@@ -35,7 +36,8 @@ class Ml5Vision {
   // Encode one image of grid (gh x gw) patches (gh, gw even; patches_dev is [gh*gw, 588] BF16).
   // Output: out_dev [(gh/2)*(gw/2), text_dim] BF16 (merged tokens in row-major order;
   // caller scatters them across [IMG] positions while keeping [IMG_BREAK]/[IMG_END] text embeddings).
-  void encode(const bf16* patches_dev, int gh, int gw, bf16* out_dev, cudaStream_t st);
+  void encode(const bf16* patches_dev, int gh, int gw, bf16* out_dev, cudaStream_t st,
+              const std::function<bool()>& kv_reclaim = {});
 
   int hidden_size() const { return H_; }
   int text_dim() const { return text_dim_; }

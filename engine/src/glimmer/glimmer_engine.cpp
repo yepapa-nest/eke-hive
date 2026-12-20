@@ -14,6 +14,7 @@
 #include <tuple>
 #include <vector>
 
+#include "hive/cache_reserve.h"
 #include "hive/common.h"
 #include "hive/cublas_ops.h"
 #include "hive/devbuf.h"
@@ -193,6 +194,7 @@ struct PagePool {
     int count = 0;
   };
   size_t page_bytes = 0;
+  size_t vram_reserve = 0;
   std::vector<bf16*> free_list;
   std::vector<Slab> slabs;
   std::function<bool()>* reclaim = nullptr;
@@ -209,6 +211,23 @@ struct PagePool {
       return p;
     }
     int n_alloc = kSlabPages;
+    if (vram_reserve > 0 && reclaim && *reclaim) {
+      size_t free_b = 0, total_b = 0;
+      if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        while (free_b < vram_reserve + page_bytes * (size_t)n_alloc) {
+          if (!(*reclaim)()) break;
+          if (!free_list.empty()) {
+            bf16* q = free_list.back();
+            free_list.pop_back();
+            return q;
+          }
+          if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) break;
+        }
+        if (free_b < vram_reserve + page_bytes * (size_t)n_alloc) {
+          n_alloc = 1;
+        }
+      }
+    }
     void* p = nullptr;
     cudaError_t e = cudaMalloc(&p, page_bytes * (size_t)n_alloc);
     if (e != cudaSuccess) {
@@ -424,6 +443,7 @@ struct GlimmerEngine::Impl {
   int swa_keep_pages = 4;  // keep 256 extra sliding tokens behind window for rewind
   int mtp_k_cap = 15;
   size_t pool_keep_bytes = 256ull << 20;  // warm free-page cache cap before cudaFree trim
+  size_t vram_reserve_bytes = 0;          // optional HIVE_CACHE_RESERVE_MB headroom kept free for sibling co-resident engines
   size_t w_bytes = 0;
   long n_graph_captures = 0;
   std::shared_ptr<bool> alive_tok = std::make_shared<bool>(true);
@@ -537,8 +557,15 @@ struct GlimmerEngine::Impl {
   }
 
   void trim_pools() {
-    const size_t keep_s = pool_keep_bytes / 4;
-    const size_t keep_f = pool_keep_bytes - keep_s;
+    size_t keep_total = pool_keep_bytes;
+    if (vram_reserve_bytes > 0) {
+      size_t free_b = 0, total_b = 0;
+      if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < vram_reserve_bytes) {
+        keep_total = 0;
+      }
+    }
+    const size_t keep_s = keep_total / 4;
+    const size_t keep_f = keep_total - keep_s;
     bool synced = false;
     pool_s.trim_free(keep_s, st, synced);
     pool_f.trim_free(keep_f, st, synced);
@@ -1107,6 +1134,7 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   I.nostall_max_m = std::clamp(env_int("HIVE_GLIMMER_NOSTALL_MAX_M", 16), 0, 32);
   I.swa_keep_pages = std::max(0, env_int("HIVE_GLIMMER_SWA_KEEP", 4));
   I.pool_keep_bytes = (size_t)std::max(0, env_int("HIVE_GLIMMER_POOL_KEEP_MB", 256)) << 20;
+  I.vram_reserve_bytes = hive::cache_reserve_bytes();
   I.mtp_k_cap = dflash2_max_drafts();
 
   CUDA_CHECK(cudaStreamCreateWithFlags(&I.st, cudaStreamNonBlocking));
@@ -1117,6 +1145,8 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   I.lay_f = {I.c.n_full, I.c.kv_heads, I.c.head_dim};
   I.pool_s.page_bytes = I.lay_s.page_bytes();
   I.pool_f.page_bytes = I.lay_f.page_bytes();
+  I.pool_s.vram_reserve = I.vram_reserve_bytes;
+  I.pool_f.vram_reserve = I.vram_reserve_bytes;
   I.pool_s.reclaim = &I.kv_reclaim_cb;
   I.pool_f.reclaim = &I.kv_reclaim_cb;
 

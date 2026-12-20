@@ -184,6 +184,10 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
     }
   }
 
+  const char* vl_env = getenv("HIVE_VISION_LAZY");
+  const bool vision_eager = !opt_.vision_lazy || (vl_env && *vl_env && atoi(vl_env) == 0);
+  if (vision_eager && has_vision()) ensure_vision();
+
   fprintf(stderr, "[ml5] runtime: family %s | dim %d | blocks %d (%d GDP, %d DSA, %d MoE) | ctx %lld | mtp %s (k=%d, batch_k=%d, batch_rows=%d)\n",
           kFamily, model_.ml5().cfg().dim, (int)model_.ml5().blocks().size(),
           model_.ml5().cfg().n_gdp, model_.ml5().cfg().n_dsa, model_.ml5().cfg().n_moe,
@@ -357,7 +361,15 @@ void Runtime::quiesce_after_host_error() {
 void Runtime::ensure_vision() {
   if (!vision_ && has_vision()) {
     const double t0 = hive::mono_ms();
-    vision_ = std::make_unique<Ml5Vision>(model_.ml5());
+    while (true) {
+      try {
+        vision_ = std::make_unique<Ml5Vision>(model_.ml5());
+        break;
+      } catch (const DeviceOutOfMemory&) {
+        if (eng_ && eng_->try_reclaim_kv()) continue;
+        throw;
+      }
+    }
     fprintf(stderr, "[ml5] vision encoder loaded in %.0f ms\n", hive::mono_ms() - t0);
   }
 }
@@ -651,13 +663,25 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
                       (size_t)(im.n_vit_w / model_.ml5().cfg().vis_spatial_merge_size);
     }
     const size_t need = total_merged * (size_t)model_.ml5().cfg().dim * sizeof(bf16);
-    if (vis_emb_d_.n < need) vis_emb_d_.alloc(need);
+    if (vis_emb_d_.n < need) {
+      vis_emb_d_.free();
+      while (true) {
+        try {
+          vis_emb_d_.alloc(need);
+          break;
+        } catch (const DeviceOutOfMemory&) {
+          if (eng_ && eng_->try_reclaim_kv()) continue;
+          throw;
+        }
+      }
+    }
     size_t off = 0;
+    auto reclaim_cb = [this]() { return eng_ ? eng_->try_reclaim_kv() : false; };
     for (const auto& im : *images) {
       const size_t nm = (size_t)(im.n_vit_h / model_.ml5().cfg().vis_spatial_merge_size) *
                         (size_t)(im.n_vit_w / model_.ml5().cfg().vis_spatial_merge_size);
       bf16* dst = vis_emb_d_.as<bf16>() + off * (size_t)model_.ml5().cfg().dim;
-      vision_->encode(im.patches_dev, im.n_vit_h, im.n_vit_w, dst, eng_->stream());
+      vision_->encode(im.patches_dev, im.n_vit_h, im.n_vit_w, dst, eng_->stream(), reclaim_cb);
       patches.push_back({im.start, im.n_vit_h, im.n_vit_w, dst});
       off += nm;
     }
