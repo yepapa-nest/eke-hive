@@ -19,9 +19,15 @@ On a single **RTX PRO 6000 Blackwell (96 GB)**, the entire model, DFlash-2 draft
 
 ---
 
-## Key SM120 Lossless Optimizations (R1 -> R6)
+## Key SM120 Lossless Optimizations (R1 -> R7)
 
-All optimizations below are verified lossless (`quality_eval` 177Q `--effort low`: **`176 / 177 = 99.4%`**, `RULER 35/35` with `0/35` output differences, `QA 80/80`, `Tool 22/22`, `Ops 20/20`, all 5 suites `McNemar p = 1.0000`, plus bitwise unit tests in `glimmer_check --unit`) and verified with `cuobjdump -res-usage` at **`STACK:0 LOCAL:0`** (zero register spills across all Glimmer kernels):
+All optimizations below are verified lossless (`quality_eval` 177Q `--effort low`: **`177 / 177 = 100.0%`**, `RULER 35/35` with `0/35` output differences, `QA 80/80`, `Code 20/20`, `Tool 22/22` TTFT `142 -> 48 ms`, `Ops 20/20`, all 5 suites `McNemar p = 1.0000`, `269.4 s`, plus bitwise unit tests in `glimmer_check --unit`) and verified with `ptxas -v` at **`STACK:0 LOCAL:0`** (zero register spills across all Glimmer kernels):
+
+0. **R7 Zero-Copy Live Rewind, GPU Shared-Prefix D2D Cache, Double-Buffered/Split-K Prefill, Long-Context GQA-16 Tree Verify & MXFP8 Prefill Cache**:
+   - **Zero-Copy Live VRAM Rewind (`Runtime::rewind`, `RtHasRewind = true`)**: preserves turn-generation SWA pages until the next turn's `prefill()`, expands DFlash-2 ring headroom to `kRingExtra = 2048` (`capacity = 4096`) with `valid_lo` safe fallback for arbitrarily long answers, drops useless first-turn generation-suffix hints (`<= 16` tokens before end), and adds a `512`-token floor to `archived_rw` — cutting real multi-turn follow-up TTFT **`3.41x`** (`224.2 -> 65.7 ms`, 1 chunk) and eliminating 94.6% small-incremental chunk splitting.
+   - **GPU-Resident LRU Shared-Prefix Cache (`HIVE_GLIMMER_VRAM_PREFIX_CACHE_MB=2048`) & No-Stall Slab Reuse**: restores hot shared prefixes (`>= 1024` tokens) via coalesced `cudaMemcpyDeviceToDevice` in **`~3 ms`** (vs `24-94 ms` host H2D), automatically evicted first inside `kv_reclaim`, cutting shared-prefix TTFT **`3.49x`** (`183.7 -> 52.7 ms`).
+   - **2-Stage Double-Buffered `96 KiB` Prefill, Split-K Incremental Prefill & Long-Context (`>32K`) GQA-16 Tree Verify (`glimmer_attn.cu`, all `STACK:0 LOCAL:0`)**: cuts prefill barriers in half with `sK[2]+sV[2]` prefetch overlap and bit-exact `x > m_prev` rescale skip; launches `attn_prefill_tc_k<true>` Split-K when `n_seqs * max_mt * Hkv < 188` to saturate 188 SMs on `17..1024`-token incremental prefills (`100K` `+574 tok` **`414 -> 138 ms`**, `257K` `+599 tok` **`759 -> 276 ms`**); switches `attn_verify_tree_paged_bf16` to 16-head/CTA `attn_verify_tree_tc_splitk_k` for `>32K` contexts (`4x` less HBM KV reads).
+   - **Pre-Swizzled MXFP8 `qkvg`/`o` Weight Cache (`HIVE_GLIMMER_PREFILL_MXFP8_CACHE`, auto ON when >= 24 GiB free)** & **Clamped SWA `save_plan` + `2.5 GiB` 8-Thread Async Checkpoint**: eliminates per-chunk `qkvg`/`o` dequant launches, trims `144 MiB` of unused SWA from snapshots, and accelerates large eviction copies `8x` (`Greedy c8` **`876.2 tok/s @ 450 W`**, **`745.9 tok/s @ 350 W`**).
 
 1. **R4-R6 SM120 NVFP4 W4A16 `u4_vec`, Cold-L2 128B-Coalesced `cp.async` & Fused Padded-FP16 Epilogues (`HIVE_GLIMMER_FAST_W4A16=1`)**:
    - `M <= 2`: vectorized `nvfp4_w4a16_u4_vec_k<1/2>` reaches **`1,849 GB/s`** (`2.1-2.6x` faster).
@@ -43,54 +49,51 @@ All optimizations below are verified lossless (`quality_eval` 177Q `--effort low
 
 ---
 
-## Measured Benchmarks (Single RTX PRO 6000 Blackwell 96 GB, 350 W & 450 W)
+## Measured Benchmarks (Single RTX PRO 6000 Blackwell 96 GB, 350 W & 450 W — R7 vs R6 Same-Watt)
 
 Measured with `tools/bench_chat.py` (12-16 mixed chat prompts, up to 600 tokens, `max_batch=8`, `--max-sessions 16`) on RTX PRO 6000 Blackwell (96 GB), exclusive GPU:
 
-| Metric | R3 Baseline (350 W) | R5 Extreme (450 W) | R6 Extreme (350 W) | R6 Extreme (450 W) | R6 450 W vs R3 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Greedy `c1` (total · per-stream · TTFT) | `130.0` (`131.2` · `0.06 s`) | `193.8` (`205.4` · `0.04 s`) | **`172.6`** (`174.9` · `0.05 s`) | **`198.4`** (`201.3` · `0.04 s`) | **+52.6%** |
-| Greedy `c1` (KO / EN / Code / Creative) | `101.6 / 149.2 / 201.5 / 161.2` | `153.8 / 230.8 / 294.6 / 218.3` | **`136.4 / 196.1 / 273.4 / 196.6`** | **`156.7 / 225.5 / 314.0 / 226.0`** | **+54.2% KO / +55.8% Code** |
-| Greedy `c2` (total · per-stream) | `168.6` (`85.7`/req) | `289.6` (`147.3`/req) | **`249.3`** (`135.8`/req) | **`295.8`** (`150.8`/req) | **+75.4%** |
-| Greedy `c4` (total · per-stream) | `274.7` (`80.0`/req) | `499.3` (`141.9`/req) | **`431.8`** (`127.8`/req) | **`507.6`** (`147.8`/req) | **+84.8%** |
-| Greedy `c8` (total · per-stream) | `380.8` (`50.4`/req) | `839.4` (`116.3`/req) | **`726.7`** (`106.6`/req) | **`842.5`** (`119.0`/req) | **+121.2% (2.21x)** |
-| Think `high` (`T=1.0`) `c1` | `125.7` (`183.2` code) | `188.9` (`258.7` code) | **`173.3`** (`257.8` code) | **`192.1`** (`285.4` code) | **+52.8%** |
-| Think `high` (`T=1.0`) `c2` | `186.9` (`95.8`/req) | `280.2` (`140.6`/req) | **`251.2`** (`130.0`/req) | **`291.2`** (`150.4`/req) | **+55.8%** |
-| Think `high` (`T=1.0`) `c4` | `301.9` (`77.1`/req) | `487.7` (`129.0`/req) | **`428.6`** (`113.6`/req) | **`516.1`** (`134.5`/req) | **+71.0%** |
-| Think `high` (`T=1.0`) `c8` | `432.3` (`61.2`/req) | `815.2` (`109.6`/req) | **`734.8`** (`98.8`/req) | **`845.7`** (`114.8`/req) | **+95.6% (1.96x)** |
-| 32-node tree draft / verify (Greedy) | `4.3 / 21.0 ms` (`25.3`) | `2.5 / 14.3 ms` (`16.8`) | **`2.90 / 16.20 ms`** (`19.1`) | **`2.40 / 14.20 ms`** (`16.6`) | **-34.4% (202.9 tok/s GPU)** |
-| Short `2.5K` / `4.8K` / `9.3K` TTFT | `482.8 / 742.9 / 1,266.8 ms` | `306.7 / 472.6 / 848.5 ms` | **`344.8 / 563.1 / 1,047.9 ms`** | **`303.6 / 468.9 / 847.9 ms`** | **-33.1% to -37.1% (11.0K/s)** |
-| Warm `4K` (`4,850 tok`) TTFT | `720.8 ms` (`6.7K/s`) | `481.0 ms` (`10.1K/s`) | **`563.5 ms`** (`8.61K/s`) | **`470.0 ms`** (`10.32K/s`) | **-34.8%** |
-| Vision `896x896` (`1,197 tok`) TTFT | `355.1 ms` (ViT `233 ms`) | `240.6 ms` (ViT `132 ms`) | **`288.0-290.1 ms`** | **`239.1 ms`** | **-32.7%** |
-| Cold `4K` / `16K` / `32K` TTFT | `0.64 / 2.15 / 4.56 s` | `0.42 / 1.54 / 3.15 s` | **`0.49 / 1.83 / 3.78 s`** | **`0.41 / 1.53 / 3.13-3.15 s`** | **-30.9% to -35.9%** |
-| Long `64K`* / `100K`* TTFT (dec) | `8.20 / 7.73 s` (`160 / 123`) | `6.17 / 6.34-6.42 s` (`186 / 184`) | **`7.23 / 7.40 s`** (`166 / 189`) | **`6.02 / 5.98 s`** (`200 / 203`) | **-26.6% / -22.6% (17.2K/s)** |
-| Power / Temp / SM Clock / VRAM | `350 W · 61.0 C · 2,242 MHz` | `450 W · 70.9 C · 2,400 MHz` | `350 W · 65.2 C · 1,815 MHz` | `450 W · 70.8 C · 2,392 MHz` | `23.39-23.57 GiB VRAM` |
-
-\* `4K / 16K / 32K` are 100% cold (`0` cached tokens); in the sequential `bench_chat.py` run `64K` reused `15,360` prefix tokens and `100K` reused `65,024` prefix tokens across all compared builds.
+| Metric | R6 (350 W) | R7 (350 W) | 350 W R7 vs R6 | R6 (450 W) | R7 (450 W) | 450 W R7 vs R6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Greedy `c1` (total · per-stream) | `172.6` (`174.9`) | **`172.7`** (`174.9`) | `+0.1%` | `198.4` (`201.3`) | **`198.1`** (`200.7`) | `-0.2%` |
+| Greedy `c2` (total · per-stream) | `249.3` (`135.8`) | **`257.4`** (`139.2`) | **+3.2%** | `295.8` (`150.8`) | `285.5` (`142.4`) | `-3.5%` |
+| Greedy `c4` (total · per-stream) | `431.8` (`127.8`) | **`451.2`** (`127.9`) | **+4.5%** | `507.6` (`147.8`) | **`509.6`** (`147.2`) | **+0.4%** |
+| Greedy `c8` (total · per-stream) | `726.7` (`106.6`) | **`745.9`** (`109.9`) | **+2.6%** | `842.5` (`119.0`) | **`876.2`** (`127.1`) | **+4.0%** |
+| Think `high` (`T=1.0`) `c1` (code) | `173.3` (`257.8`) | `161.2` (`265.0`) | `+2.8%` code | `192.1` (`285.4`) | **`193.1`** (`319.1`) | **+0.5% (+11.8% code)** |
+| Think `high` (`T=1.0`) `c4` / `c8` | `428.6` / `734.8` | **`440.3`** / `698.6` | **+2.7% c4** | `516.1` / `845.7` | `501.0` / `805.1` | `TTFT 0.04/0.07 s` |
+| Short `2.5K` / `4.8K` / `9.3K` TTFT | `344.8 / 563.1 / 1,047.9 ms` | **`238.2 / 456.9 / 892.1 ms`** | **-30.9% / -18.9% / -14.9%** | `303.6 / 468.9 / 847.9 ms` | **`198.7 / 355.9 / 692.0 ms`** | **-34.6% / -24.1% / -18.4%** |
+| Warm `4K` (`4,849 tok`) TTFT | `563.5 ms` (`8.6K/s`) | **`460.4 ms`** (`10.5K/s`) | **-18.3%** | `470.0 ms` (`10.3K/s`) | **`363.8 ms`** (`13.3K/s`) | **-22.6%** |
+| Vision `896x896` (`1,196 tok`) TTFT | `288.0 ms` | **`226.6 ms`** | **-21.3%** | `239.1 ms` | **`177.0 ms`** | **-26.0%** |
+| Cold `4K` / `16K` / `32K` TTFT | `0.49 / 1.83 / 3.78 s` | **`0.36 / 1.56 / 3.45 s`** | **-26.5% / -14.8% / -8.7%** | `0.41 / 1.53 / 3.13 s` | **`0.29 / 1.27 / 2.81 s`** | **-29.3% / -17.0% / -10.2%** |
+| Cold `64K` / `100K` TTFT (100% cold) | — | **`8.04 / 14.00 s`** (`8.3/7.3K/s`) | — | `11.43 s` (102K) | **`6.59 / 11.50 s`** (`10.1/8.9K/s`) | **+8.2% cold 102K** |
+| Real-world Shared-Prefix (`13.5K + 235`) | — | — | — | `183.7 ms` | **`52.7 ms`** (`3 ms` D2D) | **-71.3% (3.49x)** |
+| Real-world Multi-Turn (`15-17K + 374`) | — | — | — | `224.2 ms` | **`65.7 ms`** (live rewind) | **-70.7% (3.41x)** |
+| Real-world `100K` / `257K` Inc (`+580`) | — | — | — | `414.0 / 759.3 ms` | **`138.1 / 276.5 ms`** | **-66.6% / -63.6% (3.0x)** |
+| Quality `177Q` (`--effort low`, 350 W) | `176 / 177` (`295.2 s`) | **`177 / 177 (100.0%)`** (`269.4 s`) | **McNemar `p=1.0000`, -8.7% wall** | — | Tool TTFT `142 -> 48 ms` | **-66.2% (2.96x)** |
 
 ---
 
 ## Quality Verification (`tools/quality_eval.py`)
 
-Measured with `--effort low --seed 20261001` on 177 automated tasks (`350 W`), 1:1 R3 Baseline vs R6 Extreme (`quality_compare.py`):
+Measured with `--effort low --seed 20261001` on 177 automated tasks (`350 W`), 1:1 **R6 vs R7** (`quality_compare.py`):
 
-| Suite | R3 Baseline | R6 Extreme | McNemar `p` | Median Latency (R3 -> R6) | Notes |
+| Suite | R6 (350 W) | R7 (350 W) | McNemar `p` | Median Latency (R6 -> R7) | Notes |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **Total (`177Q`)** | **176 / 177 (99.4%)** | **176 / 177 (99.4%)** | **`1.0000` all** | `349.5 -> 295.2 s` (**-15.5%**) | **Exact parity (`176/177`)**, faster than R5 (`300.0 s`) |
-| RULER (`4K-100K`, `35Q`) | **35 / 35 (100.0%)** | **35 / 35 (100.0%)** | `1.0000` | `4.486 -> 3.806 s` (**-15.2%**) | **`0/35` differing outputs** (`1.48M` prompt tokens) |
-| QA (`80Q`, KO/EN) | **79 / 80 (98.8%)** | **80 / 80 (100.0%)** | `1.0000` | `0.483 -> 0.316 s` (**-34.6%**) | **`100%` pass (`+1` vs R3)** |
-| Code (`20Q`, Python) | **20 / 20 (100.0%)** | **19 / 20 (95.0%)** | `1.0000` | `0.468 -> 0.397 s` (**-15.2%**) | `p = 1.0000` (1 `T>0` thinking roll) |
-| Tool calling (`22Q`) | **22 / 22 (100.0%)** | **22 / 22 (100.0%)** | `1.0000` | `0.350 -> 0.302 s` (**-13.7%**) | **`100%` pass** |
-| Ops (`20Q`, conc8/multi-turn) | **20 / 20 (100.0%)** | **20 / 20 (100.0%)** | `1.0000` | `1.022 -> 0.920 s` (**-10.0%**) | **`100%` pass**, `0.00%` language mixing |
-| Vision (`896x896` 3-case A/B) | 3 / 3 accurate | **3 / 3 accurate** | — | **-22.9% to -74.4%** | OpenAI 4-quadrant `1.362 -> 0.348 s` (**3.91x**), Anthropic `0.467 -> 0.360 s` byte-identical |
+| **Total (`177Q`)** | `176 / 177 (99.4%)` | **`177 / 177 (100.0%)`** | **`1.0000` all** | `295.2 -> 269.4 s` (**-8.7%**) | **`0` pass->fail**, `1` fail->pass (`code.rotate_matrix`) |
+| RULER (`4K-100K`, `35Q`) | `35 / 35 (100.0%)` | **`35 / 35 (100.0%)`** | `1.0000` | `3.806 -> 3.383 s` (**-11.1%**) | **`0/35` differing outputs**, TTFT `3.687 -> 3.247 s` (**-11.9%**) |
+| QA (`80Q`, KO/EN) | `80 / 80 (100.0%)` | **`80 / 80 (100.0%)`** | `1.0000` | `0.316 -> 0.341 s` | **`100%` pass**, TTFT `0.054 -> 0.053 s` |
+| Code (`20Q`, Python) | `19 / 20 (95.0%)` | **`20 / 20 (100.0%)`** | `1.0000` | `0.397 -> 0.321 s` (**-19.1%**) | **`100%` pass (`+1` vs R6)** |
+| Tool calling (`22Q`) | `22 / 22 (100.0%)` | **`22 / 22 (100.0%)`** | `1.0000` | `0.302 -> 0.237 s` (**-21.5%**) | **TTFT `142 -> 48 ms` (`-66.2%`, `2.96x`)** |
+| Ops (`20Q`, conc8/multi-turn) | `20 / 20 (100.0%)` | **`20 / 20 (100.0%)`** | `1.0000` | `0.920 -> 0.772 s` (**-16.1%**) | **TTFT `251 -> 185 ms` (`-26.3%`)**, `0.00%` language mixing |
+| Vision (`896x896` 3-case, 450 W) | `3 / 3` accurate | **`3 / 3` accurate** | — | **`0.232-0.745 s`** (`quad 0.258 s`) | `solid_red`, `quad_4color`, `vsplit_bw` 100% PASS |
 
 ---
 
 ## Key Environment Switches
 
-- **SM120 Kernels (all default `1`, set `0` for fallback)**: `HIVE_GLIMMER_FAST_W4A16`, `HIVE_GLIMMER_FAST_W4A4`, `HIVE_GLIMMER_PREFILL_MXFP8`, `HIVE_GLIMMER_VISION_MXFP8`, `HIVE_GLIMMER_GRAPH`, `HIVE_WARMUP`.
+- **SM120 Kernels (all default `1`, set `0` for fallback)**: `HIVE_GLIMMER_FAST_W4A16`, `HIVE_GLIMMER_FAST_W4A4`, `HIVE_GLIMMER_PREFILL_MXFP8`, `HIVE_GLIMMER_PREFILL_MXFP8_CACHE` (`-1` auto ON when free VRAM >= 24 GiB), `HIVE_GLIMMER_VISION_MXFP8`, `HIVE_GLIMMER_GRAPH`, `HIVE_WARMUP`.
 - **DFlash-2 & Tree Speculation**: `HIVE_GLIMMER_DFLASH2_DIR`, `HIVE_GLIMMER_DFLASH2_K` (`15`), `HIVE_GLIMMER_MTP_K` (`0` disables), `HIVE_GLIMMER_MTP_BATCH_K` (`0` adaptive `S=2:7 / S=3..4:4 / S>=5:3`), `HIVE_GLIMMER_TREE_SPEC` (`1`), `HIVE_GLIMMER_TREE_BUDGET` (`32`), `HIVE_GLIMMER_TREE_TEMP` / `_BRANCH` / `_MINP`.
-- **Checkpointing & Memory**: `HIVE_GLIMMER_CKPT_ASYNC` (`1`), `HIVE_GLIMMER_CKPT_BOUNCE_MB` (`1536` on >=256 GiB RAM hosts / `512` on >=64 GiB / `96` otherwise), `HIVE_GLIMMER_LOAD_INPLACE` (`1`), `HIVE_GLIMMER_SWA_KEEP` (`4`), `HIVE_GLIMMER_POOL_KEEP_MB` (`256` MiB warm free-slab pool cap; excess 16-page slabs are returned to CUDA via `cudaFree` for elastic multi-model co-residency), `HIVE_GLIMMER_W4A4_MODE` (`2`), `HIVE_GLIMMER_NOSTALL_MAX_M` (`16`), `HIVE_GLIMMER_W4A16_M32_MODE` (`0`), `HIVE_GLIMMER_W4A16_M64_MODE` (`0`), `HIVE_GLIMMER_MLP_W4A16` (`0`), `HIVE_GLIMMER_CANDS` (`256`).
+- **Checkpointing & Memory**: `HIVE_GLIMMER_VRAM_PREFIX_CACHE_MB` (`2048` MiB GPU-resident LRU shared-prefix D2D cache, evicted first inside `kv_reclaim`), `HIVE_GLIMMER_CKPT_ASYNC` (`1`), `HIVE_GLIMMER_CKPT_BOUNCE_MB` (`2560` on >=512 GiB RAM hosts / `1536` on >=256 GiB / `512` on >=64 GiB / `96` otherwise, 8-thread parallel copy), `HIVE_GLIMMER_LOAD_INPLACE` (`1`), `HIVE_GLIMMER_SWA_KEEP` (`64`, 4,096-token live rewind headroom, clamped on `save_plan`), `HIVE_GLIMMER_POOL_KEEP_MB` (`256` MiB warm free-slab pool cap; excess 16-page slabs are returned to CUDA via `cudaFree`), `HIVE_GLIMMER_W4A4_MODE` (`2`), `HIVE_GLIMMER_NOSTALL_MAX_M` (`16`), `HIVE_GLIMMER_W4A16_M32_MODE` (`0`), `HIVE_GLIMMER_W4A16_M64_MODE` (`0`), `HIVE_GLIMMER_MLP_W4A16` (`0`), `HIVE_GLIMMER_CANDS` (`256`).
 
 ---
 

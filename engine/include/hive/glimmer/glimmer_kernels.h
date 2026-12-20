@@ -172,10 +172,12 @@ void qk_norm_rope_kv_write(const bf16* q_in, int ldq_in, bf16* q_out,
 // window > 0 enforces sliding window [q_pos - (window - 1), q_pos]; window == 0 is full causal [0, q_pos].
 // split_buf is temporary fp32 scratch for decode Split-K (size from attn_split_bytes()).
 size_t attn_split_bytes(int max_rows, int H, int D, int max_splits = 96);
-int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf, int n_seqs = 1);
+int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf,
+                       int n_seqs = 1, int total_rows = 0, int split_cap_entries = 0);
 void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& L, int type_layer,
                      const AttnSeq* seqs, int n_seqs, int max_q_per_seq, int max_k_len,
-                     float scale, int window, float* split_buf, cudaStream_t st, int force_splits = 0);
+                     float scale, int window, float* split_buf, cudaStream_t st, int force_splits = 0,
+                     int split_cap_entries = 0);
 
 // Single-sequence SM120 BF16 TensorCore paged tree verification attention (B <= 64 tree nodes).
 // Query i attends to prefix KV slots [max(0, pos0 + depth[i] - (window-1)), pos0) and tree slots pos0 + k

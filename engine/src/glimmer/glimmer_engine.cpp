@@ -40,6 +40,8 @@ struct OwnedNvfp4 {
   DevBuf packed;
   DevBuf scales;
   DevBuf scales_swz;  // populated only for W4A4 prefill layers
+  DevBuf mxfp8_q;     // optional pre-converted MXFP8 weight cache for M > 64 prefill (HIVE_GLIMMER_PREFILL_MXFP8_CACHE)
+  DevBuf mxfp8_s;     // optional pre-swizzled VEC32_UE8M0 scales for mxfp8_q
   int N = 0, K = 0;
   float scale2 = 1.f;
   float input_scale = 0.f;
@@ -398,7 +400,10 @@ void GlimmerSeq::save_plan(std::vector<Piece>& out, std::vector<std::vector<uint
       out.push_back({nullptr, pages_f[p], (size_t)rows * tb_f, true});
     }
   }
-  const int64_t p_lo = swa_lo / k::kPage;
+  const int64_t win = owner ? owner->cfg().window : 2048;
+  const int64_t save_swa_lo =
+      std::max(swa_lo, (std::max<int64_t>(0, pos - win - 8 * k::kPage) / k::kPage) * k::kPage);
+  const int64_t p_lo = save_swa_lo / k::kPage;
   const int64_t n_s = (pos + k::kPage - 1) / k::kPage;
   for (int64_t p = p_lo; p < n_s; ++p) {
     const int64_t rows = std::min<int64_t>(k::kPage, pos - p * k::kPage);
@@ -406,9 +411,9 @@ void GlimmerSeq::save_plan(std::vector<Piece>& out, std::vector<std::vector<uint
       out.push_back({nullptr, pages_s[p], (size_t)rows * tb_s, false});
     }
   }
-  // Small metadata piece: [pos, swa_lo, df2.length]
+  // Small metadata piece: [pos, save_swa_lo, df2.length]
   hold.emplace_back(24);
-  int64_t meta[3] = {pos, swa_lo, df2.length};
+  int64_t meta[3] = {pos, save_swa_lo, df2.length};
   memcpy(hold.back().data(), meta, 24);
   out.push_back({hold.back().data(), nullptr, 24, false});
   // If DFlash-2 ring KV is active, also save valid ring slice
@@ -432,6 +437,7 @@ struct GlimmerEngine::Impl {
 
   bool mlp_w4a16 = false;
   bool prefill_mxfp8 = true;
+  bool prefill_mxfp8_cache = false;
   bool fast_w4a4 = true;
   bool vision_on = true;
   bool host_logits = true;
@@ -440,7 +446,8 @@ struct GlimmerEngine::Impl {
   int nostall_max_m = 16;  // nostall16 wins for M <= 16; cuBLASLt wins for M >= 17 (0.132 ms vs 0.187 ms at M=32)
   int max_batch = 8;
   int max_chunk = 1024;
-  int swa_keep_pages = 4;  // keep 256 extra sliding tokens behind window for rewind
+  int split_cap_entries = 0;
+  int swa_keep_pages = 64;  // keep 4,096 extra sliding tokens behind window for live rewind
   int mtp_k_cap = 15;
   size_t pool_keep_bytes = 256ull << 20;  // warm free-page cache cap before cudaFree trim
   size_t vram_reserve_bytes = 0;          // optional HIVE_CACHE_RESERVE_MB headroom kept free for sibling co-resident engines
@@ -595,12 +602,20 @@ struct GlimmerEngine::Impl {
     if (!prefill_mxfp8 || M <= 64 || (W.K % 128) != 0 || (W.N % 16) != 0) return false;
     M_pad = ((M + 15) / 16) * 16;
     auto a256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
-    const size_t wq_b = a256((size_t)W.N * W.K);
-    const size_t ws_b = a256(k::mxfp8_swz_bytes(W.N, W.K));
     const size_t xq_b = a256((size_t)M_pad * W.K);
     const size_t xs_b = a256(k::mxfp8_swz_bytes(M_pad, W.K));
-    if (wq_b + ws_b + xq_b + xs_b > w_deq.n) return false;
     uint8_t* base = const_cast<uint8_t*>(w_deq.as<uint8_t>());
+    if (W.mxfp8_q.p != nullptr && W.mxfp8_s.p != nullptr) {
+      if (xq_b + xs_b > w_deq.n) return false;
+      wq = const_cast<uint8_t*>(W.mxfp8_q.as<uint8_t>());
+      ws = const_cast<uint8_t*>(W.mxfp8_s.as<uint8_t>());
+      xq = base;
+      xs = xq + xq_b;
+      return true;
+    }
+    const size_t wq_b = a256((size_t)W.N * W.K);
+    const size_t ws_b = a256(k::mxfp8_swz_bytes(W.N, W.K));
+    if (wq_b + ws_b + xq_b + xs_b > w_deq.n) return false;
     wq = base;
     ws = wq + wq_b;
     xq = ws + ws_b;
@@ -619,7 +634,9 @@ struct GlimmerEngine::Impl {
     int M_pad = ((M + 15) / 16) * 16;
     uint8_t *wq = nullptr, *ws = nullptr, *xq = nullptr, *xs = nullptr;
     if ((allow_pad || M == M_pad) && mxfp8_ws_ptrs(W, M, M_pad, wq, ws, xq, xs)) {
-      k::nvfp4_to_mxfp8_swz(W.view(), wq, ws, st);
+      if (W.mxfp8_q.p == nullptr) {
+        k::nvfp4_to_mxfp8_swz(W.view(), wq, ws, st);
+      }
       if (!x_prequant) {
         k::act_quant_mxfp8_swz(x, M, M_pad, W.K, xq, xs, st);
       }
@@ -819,7 +836,8 @@ struct GlimmerEngine::Impl {
 
       k::attn_paged_bf16(q_buf.as<bf16>(), attn_out_buf.as<bf16>(), tot_rows, c.heads, kv_lay, tl,
                          sq_d, S, max_q, max_k, attn_scale, is_swa ? c.window : 0,
-                         attn_split_buf.as<float>(), st, is_swa ? n_splits_swa : n_splits_full);
+                         attn_split_buf.as<float>(), st, is_swa ? n_splits_swa : n_splits_full,
+                         split_cap_entries);
 
       if (c.use_attn_output_gate) {
         const bf16* g_in = v_in + c.kv_dim();
@@ -878,7 +896,8 @@ struct GlimmerEngine::Impl {
   // If `last_only` is true (prefill), computes logits only for the final row (tot_rows - 1).
   void run_rows(GlimmerSeq* const* seqs, const int* n_q_arr, int S, const int32_t* ids_host,
                 const std::vector<GlimmerImage>* images, bool compute_logits, bool last_only,
-                float* logits_out, const std::function<void(int)>* layer_cb, bool skip_df2_append = false) {
+                float* logits_out, const std::function<void(int)>* layer_cb,
+                bool skip_df2_append = false, bool do_trim_swa = false) {
     int tot_rows = 0, max_q = 0, max_k = 0;
     for (int s = 0; s < S; ++s) {
       tot_rows += n_q_arr[s];
@@ -920,8 +939,8 @@ struct GlimmerEngine::Impl {
       df2->prepare_append_batch(df_states, df_starts, n_q_arr, S);
     }
 
-    const int n_splits_swa = k::attn_choose_splits(max_q, max_k, c.window, true, S);
-    const int n_splits_full = k::attn_choose_splits(max_q, max_k, 0, true, S);
+    const int n_splits_swa = k::attn_choose_splits(max_q, max_k, c.window, true, S, tot_rows, split_cap_entries);
+    const int n_splits_full = k::attn_choose_splits(max_q, max_k, 0, true, S, tot_rows, split_cap_entries);
     const bool can_graph = graph_on && !last_only && (tot_rows <= 128) && (max_q <= 16) && (!images || images->empty()) && !layer_cb;
 
     if (can_graph) {
@@ -968,7 +987,7 @@ struct GlimmerEngine::Impl {
 
     for (int s = 0; s < S; ++s) {
       seqs[s]->pos += n_q_arr[s];
-      trim_old_swa(*seqs[s]);
+      if (do_trim_swa) trim_old_swa(*seqs[s]);
     }
 
     if (compute_logits && logits_out && host_logits) {
@@ -1132,7 +1151,7 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   I.graph_on = env_on("HIVE_GLIMMER_GRAPH", true);
   I.w4a4_mode = std::clamp(env_int("HIVE_GLIMMER_W4A4_MODE", 2), 0, 2);
   I.nostall_max_m = std::clamp(env_int("HIVE_GLIMMER_NOSTALL_MAX_M", 16), 0, 32);
-  I.swa_keep_pages = std::max(0, env_int("HIVE_GLIMMER_SWA_KEEP", 4));
+  I.swa_keep_pages = std::max(0, env_int("HIVE_GLIMMER_SWA_KEEP", 64));
   I.pool_keep_bytes = (size_t)std::max(0, env_int("HIVE_GLIMMER_POOL_KEEP_MB", 256)) << 20;
   I.vram_reserve_bytes = hive::cache_reserve_bytes();
   I.mtp_k_cap = dflash2_max_drafts();
@@ -1314,7 +1333,39 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
       CUDA_CHECK(cudaStreamSynchronize(I.st));
     }
   }
-  I.attn_split_buf.alloc(k::attn_split_bytes(std::max(128, I.max_batch * 16), I.c.heads, I.c.head_dim, 96));
+  const int split_max_rows = std::max(128, I.max_batch * 16);
+  I.split_cap_entries = split_max_rows * 96;
+  I.attn_split_buf.alloc(k::attn_split_bytes(split_max_rows, I.c.heads, I.c.head_dim, 96));
+
+  // Optional persistent MXFP8 prefill weight cache for qkvg/o (eliminates 104 dequant launches per prefill chunk).
+  // Default: auto-enable when prefill_mxfp8 is active and free VRAM >= 24 GiB (solo GPU headroom).
+  {
+    const int cache_env = env_int("HIVE_GLIMMER_PREFILL_MXFP8_CACHE", -1);
+    size_t free_b = 0, total_b = 0;
+    const bool ok_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+    I.prefill_mxfp8_cache =
+        I.prefill_mxfp8 && (cache_env == 1 || (cache_env < 0 && ok_mem && free_b >= (24ull << 30)));
+    if (I.prefill_mxfp8_cache) {
+      size_t cache_b = 0;
+      auto cache_mat = [&](OwnedNvfp4& W) {
+        if ((W.K % 128) != 0 || (W.N % 16) != 0) return;
+        const size_t q_b = (size_t)W.N * W.K;
+        const size_t s_b = k::mxfp8_swz_bytes(W.N, W.K);
+        W.mxfp8_q.alloc(q_b);
+        W.mxfp8_s.alloc(s_b);
+        k::nvfp4_to_mxfp8_swz(W.view(), W.mxfp8_q.as<uint8_t>(), W.mxfp8_s.as<uint8_t>(), I.st);
+        cache_b += q_b + s_b;
+      };
+      for (auto& ly : I.L) {
+        cache_mat(ly.qkvg);
+        cache_mat(ly.o);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(I.st));
+      I.w_bytes += cache_b;
+      fprintf(stderr, "glimmer: cached MXFP8 prefill weights for %dL qkvg+o (%.1f MiB)\n",
+              I.c.n_layers, cache_b / 1048576.0);
+    }
+  }
   if (I.df2) {
     I.df2_cap_buf.alloc((size_t)W_rows * 5 * I.c.hidden * sizeof(bf16));
     I.df2_cap_acc.alloc((size_t)hive::tree::kMaxTreeNodes * 5 * I.c.hidden * sizeof(bf16));
@@ -1495,16 +1546,162 @@ void GlimmerEngine::release_kv(GlimmerSeq& s) {
 }
 
 bool GlimmerEngine::rewind(GlimmerSeq& s, int64_t n) {
-  if (n <= 0 || n >= s.pos) return false;
+  if (n <= 0 || n >= s.pos || s.broken) return false;
   // Require sliding pages covering [max(0, n - window), n) still resident
   const int64_t need_lo = std::max<int64_t>(0, n - p_->c.window);
   if (need_lo < s.swa_lo) return false;
-  // Also require DFlash-2 ring headroom if active
-  if (p_->df2 && (s.df2.length - n > GlimmerDFlash2State::kRingExtra)) return false;
+  const size_t keep = (size_t)((n + k::kPage - 1) / k::kPage);
+  bool released = false;
+  if (s.pages_f.size() > keep) {
+    for (size_t i = keep; i < s.pages_f.size(); ++i) {
+      if (s.pages_f[i]) p_->pool_f.release(s.pages_f[i]);
+    }
+    s.pages_f.resize(keep);
+    if (!s.pages_f.empty() && s.tab_f.p) {
+      CUDA_CHECK(cudaMemcpyAsync(s.tab_f.p, s.pages_f.data(), s.pages_f.size() * sizeof(bf16*),
+                                 cudaMemcpyHostToDevice, p_->st));
+    }
+    released = true;
+  }
+  if (s.pages_s.size() > keep) {
+    for (size_t i = keep; i < s.pages_s.size(); ++i) {
+      if (s.pages_s[i]) p_->pool_s.release(s.pages_s[i]);
+    }
+    s.pages_s.resize(keep);
+    if (!s.pages_s.empty() && s.tab_s.p) {
+      CUDA_CHECK(cudaMemcpyAsync(s.tab_s.p, s.pages_s.data(), s.pages_s.size() * sizeof(bf16*),
+                                 cudaMemcpyHostToDevice, p_->st));
+    }
+    released = true;
+  }
   s.pos = n;
   if ((int64_t)s.tokens.size() > n) s.tokens.resize((size_t)n);
-  if (p_->df2) s.df2.truncate(n);
+  if (p_->df2) s.df2.rewind_to(n);
+  if (released) p_->trim_pools();
   return true;
+}
+
+bool GlimmerEngine::capture_vram_prefix(const GlimmerSeq& s, VramPrefixBlob& out, size_t max_entry_bytes) {
+  if (s.pos <= 0 || s.broken) return false;
+  const int64_t n_f = (s.pos + k::kPage - 1) / k::kPage;
+  const int64_t save_swa_lo =
+      std::max(s.swa_lo, (std::max<int64_t>(0, s.pos - p_->c.window) / k::kPage) * k::kPage);
+  const int64_t p_lo = save_swa_lo / k::kPage;
+  const int64_t n_s = n_f;
+  const size_t pf_b = p_->pool_f.page_bytes;
+  const size_t ps_b = p_->pool_s.page_bytes;
+  const bool has_df2 = (p_->df2 != nullptr && s.df2.capacity > 0);
+  size_t tot = (size_t)n_f * pf_b + (size_t)std::max<int64_t>(0, n_s - p_lo) * ps_b;
+  if (has_df2) {
+    for (int l = 0; l < GlimmerDFlash2State::kLayers; ++l) tot += s.df2.key[l].n + s.df2.value[l].n;
+  }
+  if (tot == 0 || tot > max_entry_bytes) return false;
+  size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+  if (free_b < p_->vram_reserve_bytes + tot + (4ull << 30)) return false;
+
+  out.pos = s.pos;
+  out.swa_lo = save_swa_lo;
+  out.df2_len = s.df2.length;
+  out.df2_valid_lo = s.df2.valid_lo;
+  out.has_df2 = has_df2;
+  out.data.alloc(tot);
+
+  uint8_t* dst = out.data.as<uint8_t>();
+  size_t off = 0;
+  auto copy_pages_d2d = [&](const std::vector<bf16*>& pages, int64_t lo, int64_t hi, size_t pbytes) {
+    const void* run_alloc = nullptr;
+    const uint8_t* run_src = nullptr;
+    size_t run_off = 0, run_len = 0;
+    auto flush = [&]() {
+      if (run_len > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(dst + run_off, run_src, run_len, cudaMemcpyDeviceToDevice, p_->st));
+        run_alloc = nullptr; run_src = nullptr; run_len = 0;
+      }
+    };
+    for (int64_t i = lo; i < hi; ++i) {
+      const uint8_t* cur = reinterpret_cast<const uint8_t*>(pages[i]);
+      const void* cur_alloc = kv_alloc_base(cur);
+      if (run_len > 0 && cur_alloc == run_alloc && cur == run_src + run_len) {
+        run_len += pbytes;
+      } else {
+        flush();
+        run_alloc = cur_alloc; run_src = cur; run_off = off; run_len = pbytes;
+      }
+      off += pbytes;
+    }
+    flush();
+  };
+  copy_pages_d2d(s.pages_f, 0, n_f, pf_b);
+  copy_pages_d2d(s.pages_s, p_lo, n_s, ps_b);
+  if (has_df2) {
+    for (int l = 0; l < GlimmerDFlash2State::kLayers; ++l) {
+      CUDA_CHECK(cudaMemcpyAsync(dst + off, s.df2.key[l].p, s.df2.key[l].n, cudaMemcpyDeviceToDevice, p_->st));
+      off += s.df2.key[l].n;
+      CUDA_CHECK(cudaMemcpyAsync(dst + off, s.df2.value[l].p, s.df2.value[l].n, cudaMemcpyDeviceToDevice, p_->st));
+      off += s.df2.value[l].n;
+    }
+  }
+  return true;
+}
+
+void GlimmerEngine::restore_vram_prefix(GlimmerSeq& s, const VramPrefixBlob& blob) {
+  const int64_t n_f = (blob.pos + k::kPage - 1) / k::kPage;
+  const int64_t p_lo = blob.swa_lo / k::kPage;
+  const int64_t n_s = n_f;
+  const size_t pf_b = p_->pool_f.page_bytes;
+  const size_t ps_b = p_->pool_s.page_bytes;
+  p_->kv_reclaim_cb = kv_reclaim;
+
+  // Release existing pages to free_list without cudaFree so ensure_pages reuses hot slabs with zero driver stall.
+  for (bf16* pg : s.pages_s) p_->pool_s.release(pg);
+  for (bf16* pg : s.pages_f) p_->pool_f.release(pg);
+  s.pages_s.clear();
+  s.pages_f.clear();
+  s.pos = 0;
+  s.swa_lo = blob.swa_lo;
+  s.df2.reset();
+  p_->ensure_pages(s, blob.pos);
+
+  const uint8_t* src = blob.data.as<uint8_t>();
+  size_t off = 0;
+  auto restore_pages_d2d = [&](const std::vector<bf16*>& pages, int64_t lo, int64_t hi, size_t pbytes) {
+    const void* run_alloc = nullptr;
+    uint8_t* run_dst = nullptr;
+    size_t run_off = 0, run_len = 0;
+    auto flush = [&]() {
+      if (run_len > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(run_dst, src + run_off, run_len, cudaMemcpyDeviceToDevice, p_->st));
+        run_alloc = nullptr; run_dst = nullptr; run_len = 0;
+      }
+    };
+    for (int64_t i = lo; i < hi; ++i) {
+      uint8_t* cur = reinterpret_cast<uint8_t*>(pages[i]);
+      const void* cur_alloc = kv_alloc_base(cur);
+      if (run_len > 0 && cur_alloc == run_alloc && cur == run_dst + run_len) {
+        run_len += pbytes;
+      } else {
+        flush();
+        run_alloc = cur_alloc; run_dst = cur; run_off = off; run_len = pbytes;
+      }
+      off += pbytes;
+    }
+    flush();
+  };
+  restore_pages_d2d(s.pages_f, 0, n_f, pf_b);
+  restore_pages_d2d(s.pages_s, p_lo, n_s, ps_b);
+  if (p_->df2 && blob.has_df2) {
+    for (int l = 0; l < GlimmerDFlash2State::kLayers; ++l) {
+      CUDA_CHECK(cudaMemcpyAsync(s.df2.key[l].p, src + off, s.df2.key[l].n, cudaMemcpyDeviceToDevice, p_->st));
+      off += s.df2.key[l].n;
+      CUDA_CHECK(cudaMemcpyAsync(s.df2.value[l].p, src + off, s.df2.value[l].n, cudaMemcpyDeviceToDevice, p_->st));
+      off += s.df2.value[l].n;
+    }
+    s.df2.length = blob.df2_len;
+    s.df2.valid_lo = blob.df2_valid_lo;
+  }
+  s.pos = blob.pos;
+  p_->trim_pools();
 }
 
 void GlimmerEngine::load_image_pieces(GlimmerSeq& s, int64_t pos, int64_t swa_lo, int64_t df2_len,
@@ -1536,9 +1733,16 @@ void GlimmerEngine::load_image_pieces(GlimmerSeq& s, int64_t pos, int64_t swa_lo
     p_->ensure_pages(s, pos);
     if (f_changed) p_->trim_pools();
   } else {
-    release_kv(s);
+    // Release pages back to pool free_list without cudaFree first so ensure_pages reuses hot slabs with zero driver stall.
+    for (bf16* pg : s.pages_s) p_->pool_s.release(pg);
+    for (bf16* pg : s.pages_f) p_->pool_f.release(pg);
+    s.pages_s.clear();
+    s.pages_f.clear();
+    s.pos = 0;
     s.swa_lo = swa_lo;
+    s.df2.reset();
     p_->ensure_pages(s, pos);
+    p_->trim_pools();
   }
 
   int idx = 0;
@@ -1618,7 +1822,7 @@ void GlimmerEngine::prefill(GlimmerSeq& s, const int32_t* ids, int T, float* log
     GlimmerSeq* sp[1] = {&s};
     p_->run_rows(sp, &n, 1, ids + off, chunk_imgs.empty() ? nullptr : &chunk_imgs,
                  is_last, true, is_last ? logits_host : nullptr,
-                 layer_boundary ? &layer_boundary : nullptr, skip_df2);
+                 layer_boundary ? &layer_boundary : nullptr, skip_df2, /*do_trim_swa=*/true);
     off += n;
   }
 }
@@ -1683,7 +1887,6 @@ void GlimmerEngine::commit_tree(GlimmerSeq& s, const hive::tree::DraftTree&, con
                                 I.acc_nodes_d.as<int16_t>(), n_keep, need_compact, I.df2_cap_acc.as<bf16>());
   }
   s.pos = pos0 + n_keep;
-  I.trim_old_swa(s);
 }
 
 int GlimmerEngine::mtp_draft(GlimmerSeq& s, int32_t tok, int k, std::vector<int32_t>& drafts, std::vector<float>& conf,

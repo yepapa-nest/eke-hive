@@ -29,16 +29,18 @@ std::string dflash2_cache_identity();
 
 struct GlimmerDFlash2State {
   static constexpr int kLayers = 5;
-  static constexpr int kRingExtra = 64;  // headroom for up to 64 tree verify rollback rows
-  std::array<DevBuf, kLayers> key;       // bf16 [capacity, kv_dim=1024]
-  std::array<DevBuf, kLayers> value;     // bf16 [capacity, kv_dim=1024]
+  static constexpr int kRingExtra = 2048;  // headroom for live turn rewind + tree verify rollback (power-of-2 capacity=4096)
+  std::array<DevBuf, kLayers> key;         // bf16 [capacity, kv_dim=1024]
+  std::array<DevBuf, kLayers> value;       // bf16 [capacity, kv_dim=1024]
   int capacity = 0;
   int kv_dim = 1024;
   int64_t length = 0;
+  int64_t valid_lo = 0;  // earliest valid position in ring buffer (0 normally; set on deep rewind > kRingExtra)
 
   void alloc(int window, int kvd);
-  void reset() { length = 0; }
+  void reset() { length = 0; valid_lo = 0; }
   void truncate(int64_t committed);
+  void rewind_to(int64_t target);
   size_t vram_bytes() const {
     size_t n = 0;
     for (int l = 0; l < kLayers; ++l) n += key[l].n + value[l].n;

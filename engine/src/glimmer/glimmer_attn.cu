@@ -333,11 +333,17 @@ __device__ __forceinline__ uint32_t gl_pack_bf16x2(float a, float b) {
 }
 
 // ---- SM120 BF16 Tensor Core GQA-16x Shared-KV Paged FlashAttention for Prefill (HD=128, MQ=16, KT=32, 16 warps) --------
-// Grid: (n_seqs * max_mt, Hkv), Block: 512 (16 warps = all 16 Q heads sharing 1 KV head per CTA), 80 KiB XOR-swizzled smem.
-// KT=32 eliminates the 56B register spill (STACK:0!) and reverse causal tile scheduling prevents tail-wave SM idling.
+// Grid: (n_seqs * max_mt, Hkv[, n_splits]), Block: 512 (16 warps = all 16 Q heads sharing 1 KV head per CTA),
+// 96 KiB XOR-swizzled smem (64 KiB sQ + 2-stage double-buffered 16 KiB sK[2] + 16 KiB sV[2]):
+//   - Single __syncthreads() per K/V tile (halves barriers vs single-buffered K/V)
+//   - Overlaps K[t+2]+V[t+2] HBM prefetch behind the full QK + softmax + PV compute of tile t+1
+//   - Bit-exact rescale skip whenever x <= m_prev (avoids 64 fp32 muls + 2 exp2f on ~95% of long-context tiles)
+//   - SPLIT_K=true saturates all 188 SMs for incremental cache-hit prefills (17 <= M <= 1024 on long contexts).
+template <bool SPLIT_K>
 __global__ void __launch_bounds__(512, 1)
-attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvLayout L, int type_layer,
-                  const AttnSeq* __restrict__ seqs, int n_seqs, int max_mt, float scale_log2e, int window) {
+attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, float* __restrict__ split_buf,
+                  int H, KvLayout L, int type_layer, const AttnSeq* __restrict__ seqs,
+                  int n_seqs, int max_mt, float scale_log2e, int window, int n_splits) {
   constexpr int HD = 128;
   constexpr int GQA = 16;
   constexpr int MQ = 16;
@@ -345,16 +351,18 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
   constexpr int NQ = KT / 8;    // 4
   constexpr int NO = HD / 8;    // 16
   constexpr int kVec = HD / 8;  // 16
+  constexpr int kStageElems = KT * HD;  // 4096 bf16 = 8 KiB
 
   extern __shared__ __align__(128) bf16 smem[];
-  bf16* sQ = smem;                     // 16 * 16 * 128 = 64 KiB
-  bf16* sK = sQ + GQA * MQ * HD;       // 32 * 128      =  8 KiB
-  bf16* sV = sK + KT * HD;             // 32 * 128      =  8 KiB -> 80 KiB total
+  bf16* sQ = smem;                               // 16 * 16 * 128 = 64 KiB
+  bf16* sK_base = sQ + GQA * MQ * HD;            // 2 * 32 * 128  = 16 KiB
+  bf16* sV_base = sK_base + 2 * kStageElems;     // 2 * 32 * 128  = 16 KiB -> 96 KiB total
 
   const int seq_i = blockIdx.x / max_mt;
   // Reverse causal schedule: longest query tiles (highest mt) launch first to eliminate tail-wave load imbalance
   const int mt = max_mt - 1 - (blockIdx.x % max_mt);
   const int kv_h = blockIdx.y;
+  const int sp = SPLIT_K ? (int)blockIdx.z : 0;
   if (seq_i >= n_seqs) return;
 
   const AttnSeq sq = seqs[seq_i];
@@ -374,6 +382,39 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
   const size_t kv_head_off = (size_t)kv_h * HD;
   const size_t v_delta = (size_t)L.Hkv * L.D;
 
+  const int q_pos_min = sq.q_pos0 + r0;
+  const int q_pos_max = sq.q_pos0 + min(sq.n_q - 1, r0 + MQ - 1);
+  const int j_min = (window > 0) ? max(0, q_pos_min - (window - 1)) : 0;
+  const int j_max_excl = q_pos_max + 1;
+  const int t_all_start = j_min / KT;
+  const int t_all_end = (j_max_excl + KT - 1) / KT;
+  int t_start = t_all_start;
+  int t_end = t_all_end;
+  if constexpr (SPLIT_K) {
+    const int n_tot = t_all_end - t_all_start;
+    const int per_sp = (n_tot + n_splits - 1) / n_splits;
+    t_start = t_all_start + sp * per_sp;
+    t_end = min(t_all_end, t_start + per_sp);
+    if (t_start >= t_end) {
+      if (qh < H) {
+        constexpr size_t stride_sp = HD + 2;
+        if (r0 + rowA < sq.n_q) {
+          float* dst = split_buf + (((size_t)(sq.q_row0 + r0 + rowA) * H + qh) * n_splits + sp) * stride_sp;
+          if (c == 0) { dst[0] = -INFINITY; dst[1] = 0.f; }
+#pragma unroll
+          for (int no = 0; no < NO; ++no) { dst[2 + no * 8 + 2 * c] = 0.f; dst[2 + no * 8 + 2 * c + 1] = 0.f; }
+        }
+        if (r0 + rowB < sq.n_q) {
+          float* dst = split_buf + (((size_t)(sq.q_row0 + r0 + rowB) * H + qh) * n_splits + sp) * stride_sp;
+          if (c == 0) { dst[0] = -INFINITY; dst[1] = 0.f; }
+#pragma unroll
+          for (int no = 0; no < NO; ++no) { dst[2 + no * 8 + 2 * c] = 0.f; dst[2 + no * 8 + 2 * c + 1] = 0.f; }
+        }
+      }
+      return;
+    }
+  }
+
   for (int x = tid; x < GQA * MQ * kVec; x += 512) {
     const int w = x >> 8;
     const int rr = (x >> 4) & 15;
@@ -388,32 +429,39 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
   }
   gl_cp_async_commit();
 
-  const int q_pos_min = sq.q_pos0 + r0;
-  const int q_pos_max = sq.q_pos0 + min(sq.n_q - 1, r0 + MQ - 1);
-  const int j_min = (window > 0) ? max(0, q_pos_min - (window - 1)) : 0;
-  const int j_max_excl = q_pos_max + 1;
-  const int t_start = j_min / KT;
-  const int t_end = (j_max_excl + KT - 1) / KT;
-  const int kk = tid >> 4;   // 0..31 (512 threads = 32 rows x 16 uint4 vectors in 1 shot!)
+  const int kk = tid >> 4;   // 0..31 (512 threads = 32 rows x 16 uint4 vectors in 1 shot)
   const int cv_tid = tid & 15;
+  const size_t k_extra = kv_head_off + cv_tid * 8;
+  const size_t v_extra = v_delta + k_extra;
+  const int swz_kv = gl_swz128(kk, cv_tid * 8);
 
-  auto load_kv = [&](int t, bool is_v) {
+  auto load_kv_pair = [&](int t, int stage) {
     const int j0 = t * KT;
-    bf16* base_s = is_v ? sV : sK;
-    const bf16* pg = sq.pages[j0 >> 6];
-    const int slot = (j0 & 63) + kk;
-    const size_t extra = (is_v ? v_delta : 0) + kv_head_off + cv_tid * 8;
-    bf16* dst = base_s + gl_swz128(kk, cv_tid * 8);
+    bf16* dst_k = sK_base + stage * kStageElems + swz_kv;
+    bf16* dst_v = sV_base + stage * kStageElems + swz_kv;
     const int j = j0 + kk;
     if (j < j_max_excl && j >= j_min) {
-      gl_cp_async16(dst, pg + L.k_off_elems(slot, type_layer) + extra);
+      const bf16* pg = sq.pages[j0 >> 6];
+      const size_t off = L.k_off_elems((j0 & 63) + kk, type_layer);
+      gl_cp_async16(dst_k, pg + off + k_extra);
+      gl_cp_async16(dst_v, pg + off + v_extra);
     } else {
-      *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(dst_k) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(dst_v) = make_uint4(0u, 0u, 0u, 0u);
     }
     gl_cp_async_commit();
   };
 
-  if (t_start < t_end) load_kv(t_start, false);
+  if (t_start < t_end) {
+    load_kv_pair(t_start, 0);
+    if (t_start + 1 < t_end) {
+      load_kv_pair(t_start + 1, 1);
+      gl_cp_async_wait<1>();
+    } else {
+      gl_cp_async_wait<0>();
+    }
+    __syncthreads();
+  }
 
   float mA = -INFINITY, mB = -INFINITY;
   float lA = 0.f, lB = 0.f;
@@ -432,12 +480,13 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
   const int posB = sq.q_pos0 + r0 + rowB;
   const int loA = (window > 0) ? (posA - (window - 1)) : 0;
   const int loB = (window > 0) ? (posB - (window - 1)) : 0;
+  const int vis_lo_all = (window > 0) ? (q_pos_max - (window - 1)) : 0;
 
   for (int t = t_start; t < t_end; ++t) {
+    const int cur = (t - t_start) & 1;
+    const bf16* sK = sK_base + cur * kStageElems;
+    const bf16* sV = sV_base + cur * kStageElems;
     const int j0 = t * KT;
-    gl_cp_async_wait<0>();
-    __syncthreads();
-    load_kv(t, true);
 
     float s[NQ][4];
 #pragma unroll
@@ -455,7 +504,7 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
       }
     }
 
-    const bool full_vis = (j0 >= (window > 0 ? (q_pos_max - (window - 1)) : 0)) && (j0 + KT <= q_pos_min + 1);
+    const bool full_vis = (j0 >= vis_lo_all) && (j0 + KT <= q_pos_min + 1);
     float xA = -INFINITY, xB = -INFINITY;
     if (full_vis) {
 #pragma unroll
@@ -486,21 +535,23 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
 
-    const float nA = fmaxf(mA, xA);
-    const float nB = fmaxf(mB, xB);
-    const float scA = (mA == -INFINITY) ? 0.f : gl_exp2f(mA - nA);
-    const float scB = (mB == -INFINITY) ? 0.f : gl_exp2f(mB - nB);
-    mA = nA;
-    mB = nB;
-
-    if (t > t_start) {
-      lA *= scA;
-      lB *= scB;
+    if (xA > mA) {
+      if (t > t_start && mA != -INFINITY) {
+        const float scA = gl_exp2f(mA - xA);
+        lA *= scA;
 #pragma unroll
-      for (int no = 0; no < NO; ++no) {
-        acc[no][0] *= scA; acc[no][1] *= scA;
-        acc[no][2] *= scB; acc[no][3] *= scB;
+        for (int no = 0; no < NO; ++no) { acc[no][0] *= scA; acc[no][1] *= scA; }
       }
+      mA = xA;
+    }
+    if (xB > mB) {
+      if (t > t_start && mB != -INFINITY) {
+        const float scB = gl_exp2f(mB - xB);
+        lB *= scB;
+#pragma unroll
+        for (int no = 0; no < NO; ++no) { acc[no][2] *= scB; acc[no][3] *= scB; }
+      }
+      mB = xB;
     }
 
     uint32_t pA[2][4];
@@ -549,10 +600,6 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
     lA += sumA;
     lB += sumB;
 
-    gl_cp_async_wait<0>();
-    __syncthreads();
-    if (t + 1 < t_end) load_kv(t + 1, false);
-
 #pragma unroll
     for (int kh = 0; kh < 2; ++kh) {
       const int k_base = kh * 16;
@@ -564,26 +611,61 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, int H, KvL
         gl_mma_bf16(acc[np + 1], pA[kh][0], pA[kh][1], pA[kh][2], pA[kh][3], vb[2], vb[3]);
       }
     }
+
+    if (t + 1 < t_end) {
+      gl_cp_async_wait<0>();
+      __syncthreads();
+      if (t + 2 < t_end) load_kv_pair(t + 2, cur);
+    }
   }
 
   if (qh >= H) return;
-  const float invA = (lA > 0.f) ? (1.f / lA) : 0.f;
-  const float invB = (lB > 0.f) ? (1.f / lB) : 0.f;
-  bf16* O_base = out + (size_t)sq.q_row0 * q_stride + (size_t)qh * HD;
-  if (r0 + rowA < sq.n_q) {
-    bf16* oa = O_base + (size_t)(r0 + rowA) * q_stride;
+  if constexpr (!SPLIT_K) {
+    const float invA = (lA > 0.f) ? (1.f / lA) : 0.f;
+    const float invB = (lB > 0.f) ? (1.f / lB) : 0.f;
+    bf16* O_base = out + (size_t)sq.q_row0 * q_stride + (size_t)qh * HD;
+    if (r0 + rowA < sq.n_q) {
+      bf16* oa = O_base + (size_t)(r0 + rowA) * q_stride;
 #pragma unroll
-    for (int no = 0; no < NO; ++no) {
-      oa[no * 8 + 2 * c] = f2bf(acc[no][0] * invA);
-      oa[no * 8 + 2 * c + 1] = f2bf(acc[no][1] * invA);
+      for (int no = 0; no < NO; ++no) {
+        oa[no * 8 + 2 * c] = f2bf(acc[no][0] * invA);
+        oa[no * 8 + 2 * c + 1] = f2bf(acc[no][1] * invA);
+      }
     }
-  }
-  if (r0 + rowB < sq.n_q) {
-    bf16* ob = O_base + (size_t)(r0 + rowB) * q_stride;
+    if (r0 + rowB < sq.n_q) {
+      bf16* ob = O_base + (size_t)(r0 + rowB) * q_stride;
 #pragma unroll
-    for (int no = 0; no < NO; ++no) {
-      ob[no * 8 + 2 * c] = f2bf(acc[no][2] * invB);
-      ob[no * 8 + 2 * c + 1] = f2bf(acc[no][3] * invB);
+      for (int no = 0; no < NO; ++no) {
+        ob[no * 8 + 2 * c] = f2bf(acc[no][2] * invB);
+        ob[no * 8 + 2 * c + 1] = f2bf(acc[no][3] * invB);
+      }
+    }
+  } else {
+    constexpr float kLn2 = 0.6931471805599453f;
+    constexpr size_t stride_sp = HD + 2;
+    if (r0 + rowA < sq.n_q) {
+      float* dst = split_buf + (((size_t)(sq.q_row0 + r0 + rowA) * H + qh) * n_splits + sp) * stride_sp;
+      if (c == 0) {
+        dst[0] = (mA == -INFINITY) ? -INFINITY : (mA * kLn2);
+        dst[1] = lA;
+      }
+#pragma unroll
+      for (int no = 0; no < NO; ++no) {
+        dst[2 + no * 8 + 2 * c] = acc[no][0];
+        dst[2 + no * 8 + 2 * c + 1] = acc[no][1];
+      }
+    }
+    if (r0 + rowB < sq.n_q) {
+      float* dst = split_buf + (((size_t)(sq.q_row0 + r0 + rowB) * H + qh) * n_splits + sp) * stride_sp;
+      if (c == 0) {
+        dst[0] = (mB == -INFINITY) ? -INFINITY : (mB * kLn2);
+        dst[1] = lB;
+      }
+#pragma unroll
+      for (int no = 0; no < NO; ++no) {
+        dst[2 + no * 8 + 2 * c] = acc[no][2];
+        dst[2 + no * 8 + 2 * c + 1] = acc[no][3];
+      }
     }
   }
 }
@@ -1453,6 +1535,331 @@ attn_verify_tree_gqa4_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__
   }
 }
 
+// ---- SM120 BF16 TensorCore Tree Verification Paged Attention (B <= 64, GQA=16/CTA, Split-K, long context >32K) --------
+// Grid: (q_tiles, Hkv, n_splits), Block: 512 (16 warps = all 16 Q heads sharing 1 KV head per CTA), 96 KiB double-buffered smem.
+// Eliminates 4x redundant HBM KV reads vs GQA=4 on long global contexts (>32K tokens).
+__global__ void __launch_bounds__(512, 1)
+attn_verify_tree_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out, float* __restrict__ split_buf,
+                             int H, KvLayout L, int type_layer, const AttnSeq* __restrict__ seqs,
+                             int B, const uint64_t* __restrict__ anc_mask, const int16_t* __restrict__ depth,
+                             float scale_log2e, int window, int n_splits) {
+  constexpr int HD = 128;
+  constexpr int GQA = 16;
+  constexpr int MQ = 16;
+  constexpr int KT = 32;
+  constexpr int NQ = KT / 8;    // 4
+  constexpr int NO = HD / 8;    // 16
+  constexpr int kVec = HD / 8;  // 16
+  constexpr int kStageElems = KT * HD;  // 8 KiB
+
+  extern __shared__ __align__(128) bf16 smem[];
+  bf16* sQ = smem;                               // 64 KiB
+  bf16* sK_base = sQ + GQA * MQ * HD;            // 16 KiB (2 stages)
+  bf16* sV_base = sK_base + 2 * kStageElems;     // 16 KiB (2 stages) -> 96 KiB total
+
+  const int qt = blockIdx.x;
+  const int kv_h = blockIdx.y;
+  const int sp = blockIdx.z;
+  const AttnSeq sq = seqs[0];
+  const int q_base = qt * MQ;
+  if (q_base >= B) return;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gq = lane >> 2;
+  const int c = lane & 3;
+  const int rowA = q_base + gq;
+  const int rowB = q_base + gq + 8;
+  const int qh = kv_h * GQA + warp;
+
+  const size_t q_stride = (size_t)H * HD;
+  const size_t kv_head_off = (size_t)kv_h * HD;
+  const size_t v_delta = (size_t)L.Hkv * HD;
+
+  const int pos0 = sq.q_pos0;
+  const int j_min = (window > 0) ? max(0, pos0 - (window - 1)) : 0;
+  const int j_max_excl = pos0 + B;
+  const int n_tiles = (j_max_excl - j_min + KT - 1) / KT;
+  const int tiles_per_sp = (n_tiles + n_splits - 1) / n_splits;
+  const int t_start = sp * tiles_per_sp;
+  const int t_end = min(n_tiles, t_start + tiles_per_sp);
+  if (t_start >= t_end) {
+    if (qh < H && n_splits > 1) {
+      constexpr size_t stride_sp = HD + 2;
+      if (rowA < B) {
+        float* dst = split_buf + (((size_t)rowA * H + qh) * n_splits + sp) * stride_sp;
+        if (c == 0) { dst[0] = -INFINITY; dst[1] = 0.f; }
+#pragma unroll
+        for (int no = 0; no < NO; ++no) { dst[2 + no * 8 + 2 * c] = 0.f; dst[2 + no * 8 + 2 * c + 1] = 0.f; }
+      }
+      if (rowB < B) {
+        float* dst = split_buf + (((size_t)rowB * H + qh) * n_splits + sp) * stride_sp;
+        if (c == 0) { dst[0] = -INFINITY; dst[1] = 0.f; }
+#pragma unroll
+        for (int no = 0; no < NO; ++no) { dst[2 + no * 8 + 2 * c] = 0.f; dst[2 + no * 8 + 2 * c + 1] = 0.f; }
+      }
+    }
+    return;
+  }
+
+  for (int x = tid; x < GQA * MQ * kVec; x += 512) {
+    const int w = x >> 8;
+    const int rr = (x >> 4) & 15;
+    const int cv = x & 15;
+    const int qi = q_base + rr;
+    bf16* dst = sQ + gl_swz128(w * MQ + rr, cv * 8);
+    if (qi < B && (kv_h * GQA + w) < H) {
+      gl_cp_async16(dst, q + (size_t)qi * q_stride + (size_t)(kv_h * GQA + w) * HD + cv * 8);
+    } else {
+      *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+  gl_cp_async_commit();
+
+  const int kk = tid >> 4;
+  const int cv_tid = tid & 15;
+  const size_t k_extra = kv_head_off + cv_tid * 8;
+  const size_t v_extra = v_delta + k_extra;
+  const int swz_kv = gl_swz128(kk, cv_tid * 8);
+
+  auto load_kv_pair = [&](int t, int stage) {
+    const int j0 = j_min + t * KT;
+    bf16* dst_k = sK_base + stage * kStageElems + swz_kv;
+    bf16* dst_v = sV_base + stage * kStageElems + swz_kv;
+    const int j = j0 + kk;
+    if (j < j_max_excl) {
+      const bf16* pg = sq.pages[j >> 6];
+      const size_t off = L.k_off_elems(j & 63, type_layer);
+      gl_cp_async16(dst_k, pg + off + k_extra);
+      gl_cp_async16(dst_v, pg + off + v_extra);
+    } else {
+      *reinterpret_cast<uint4*>(dst_k) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(dst_v) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    gl_cp_async_commit();
+  };
+
+  load_kv_pair(t_start, 0);
+  if (t_start + 1 < t_end) {
+    load_kv_pair(t_start + 1, 1);
+    gl_cp_async_wait<1>();
+  } else {
+    gl_cp_async_wait<0>();
+  }
+  __syncthreads();
+
+  float mA = -INFINITY, mB = -INFINITY;
+  float lA = 0.f, lB = 0.f;
+  float acc[NO][4];
+#pragma unroll
+  for (int no = 0; no < NO; ++no) acc[no][0] = acc[no][1] = acc[no][2] = acc[no][3] = 0.f;
+
+  const int q_ld_row = warp * MQ + (lane & 15);
+  const int q_ld_col = (lane >> 4) * 8;
+  const int k_ld_row = lane & 7;
+  const int k_ld_col = ((lane >> 3) & 1) * 8;
+  const int v_ld_row = lane & 15;
+  const int v_ld_col = (lane >> 4) * 8;
+
+  const int depA = (rowA < B) ? (int)depth[rowA] : 0;
+  const int depB = (rowB < B) ? (int)depth[rowB] : 0;
+  const uint64_t ancA = (rowA < B) ? anc_mask[rowA] : 0ULL;
+  const uint64_t ancB = (rowB < B) ? anc_mask[rowB] : 0ULL;
+  const int loA = (window > 0) ? (pos0 + depA - (window - 1)) : 0;
+  const int loB = (window > 0) ? (pos0 + depB - (window - 1)) : 0;
+  const int swa_safe_lo = (window > 0) ? (pos0 + B - 1 - (window - 1)) : 0;
+
+  for (int t = t_start; t < t_end; ++t) {
+    const int cur = (t - t_start) & 1;
+    const bf16* sK = sK_base + cur * kStageElems;
+    const bf16* sV = sV_base + cur * kStageElems;
+    const int j0 = j_min + t * KT;
+
+    float s[NQ][4];
+#pragma unroll
+    for (int nt = 0; nt < NQ; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+
+#pragma unroll
+    for (int d0 = 0; d0 < HD; d0 += 16) {
+      uint32_t qa[4];
+      gl_ldmatrix_x4(qa, sQ + gl_swz128(q_ld_row, d0 + q_ld_col));
+#pragma unroll
+      for (int nt = 0; nt < NQ; ++nt) {
+        uint32_t kb[2];
+        gl_ldmatrix_x2(kb, sK + gl_swz128(nt * 8 + k_ld_row, d0 + k_ld_col));
+        gl_mma_bf16(s[nt], qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+      }
+    }
+
+    const bool full_vis = (j0 >= swa_safe_lo) && (j0 + KT <= pos0);
+    float xA = -INFINITY, xB = -INFINITY;
+    if (full_vis) {
+#pragma unroll
+      for (int nt = 0; nt < NQ; ++nt) {
+        s[nt][0] *= scale_log2e; s[nt][1] *= scale_log2e;
+        s[nt][2] *= scale_log2e; s[nt][3] *= scale_log2e;
+        xA = fmaxf(xA, fmaxf(s[nt][0], s[nt][1]));
+        xB = fmaxf(xB, fmaxf(s[nt][2], s[nt][3]));
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < NQ; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int j = j0 + nt * 8 + 2 * c + (e & 1);
+          const int p_lo = (e < 2) ? loA : loB;
+          const uint64_t p_anc = (e < 2) ? ancA : ancB;
+          bool ok = false;
+          if (j < pos0) ok = (j >= p_lo);
+          else if (j < pos0 + B) ok = ((p_anc >> (j - pos0)) & 1ULL) != 0ULL;
+          const float val = ok ? (s[nt][e] * scale_log2e) : -INFINITY;
+          s[nt][e] = val;
+          if (e < 2) xA = fmaxf(xA, val);
+          else xB = fmaxf(xB, val);
+        }
+      }
+    }
+    xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 1));
+    xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 2));
+    xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
+    xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
+
+    if (xA > mA) {
+      if (t > t_start && mA != -INFINITY) {
+        const float scA = gl_exp2f(mA - xA);
+        lA *= scA;
+#pragma unroll
+        for (int no = 0; no < NO; ++no) { acc[no][0] *= scA; acc[no][1] *= scA; }
+      }
+      mA = xA;
+    }
+    if (xB > mB) {
+      if (t > t_start && mB != -INFINITY) {
+        const float scB = gl_exp2f(mB - xB);
+        lB *= scB;
+#pragma unroll
+        for (int no = 0; no < NO; ++no) { acc[no][2] *= scB; acc[no][3] *= scB; }
+      }
+      mB = xB;
+    }
+
+    uint32_t pA[2][4];
+    float sumA = 0.f, sumB = 0.f;
+    if (full_vis) {
+#pragma unroll
+      for (int nt = 0; nt < NQ; ++nt) {
+        const float p0 = gl_exp2f(s[nt][0] - mA);
+        const float p1 = gl_exp2f(s[nt][1] - mA);
+        const float p2 = gl_exp2f(s[nt][2] - mB);
+        const float p3 = gl_exp2f(s[nt][3] - mB);
+        sumA += p0 + p1;
+        sumB += p2 + p3;
+        const int k_half = nt >> 1;
+        if ((nt & 1) == 0) {
+          pA[k_half][0] = gl_pack_bf16x2(p0, p1);
+          pA[k_half][1] = gl_pack_bf16x2(p2, p3);
+        } else {
+          pA[k_half][2] = gl_pack_bf16x2(p0, p1);
+          pA[k_half][3] = gl_pack_bf16x2(p2, p3);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < NQ; ++nt) {
+        const float p0 = (s[nt][0] == -INFINITY) ? 0.f : gl_exp2f(s[nt][0] - mA);
+        const float p1 = (s[nt][1] == -INFINITY) ? 0.f : gl_exp2f(s[nt][1] - mA);
+        const float p2 = (s[nt][2] == -INFINITY) ? 0.f : gl_exp2f(s[nt][2] - mB);
+        const float p3 = (s[nt][3] == -INFINITY) ? 0.f : gl_exp2f(s[nt][3] - mB);
+        sumA += p0 + p1;
+        sumB += p2 + p3;
+        const int k_half = nt >> 1;
+        if ((nt & 1) == 0) {
+          pA[k_half][0] = gl_pack_bf16x2(p0, p1);
+          pA[k_half][1] = gl_pack_bf16x2(p2, p3);
+        } else {
+          pA[k_half][2] = gl_pack_bf16x2(p0, p1);
+          pA[k_half][3] = gl_pack_bf16x2(p2, p3);
+        }
+      }
+    }
+    sumA += __shfl_xor_sync(0xffffffffu, sumA, 1);
+    sumA += __shfl_xor_sync(0xffffffffu, sumA, 2);
+    sumB += __shfl_xor_sync(0xffffffffu, sumB, 1);
+    sumB += __shfl_xor_sync(0xffffffffu, sumB, 2);
+    lA += sumA;
+    lB += sumB;
+
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+      const int k_base = kh * 16;
+#pragma unroll
+      for (int np = 0; np < NO; np += 2) {
+        uint32_t vb[4];
+        gl_ldmatrix_x4_trans(vb, sV + gl_swz128(k_base + v_ld_row, np * 8 + v_ld_col));
+        gl_mma_bf16(acc[np], pA[kh][0], pA[kh][1], pA[kh][2], pA[kh][3], vb[0], vb[1]);
+        gl_mma_bf16(acc[np + 1], pA[kh][0], pA[kh][1], pA[kh][2], pA[kh][3], vb[2], vb[3]);
+      }
+    }
+
+    if (t + 1 < t_end) {
+      gl_cp_async_wait<0>();
+      __syncthreads();
+      if (t + 2 < t_end) load_kv_pair(t + 2, cur);
+    }
+  }
+
+  if (qh >= H) return;
+  if (n_splits == 1) {
+    const float invA = (lA > 0.f) ? (1.f / lA) : 0.f;
+    const float invB = (lB > 0.f) ? (1.f / lB) : 0.f;
+    bf16* O_base = out + (size_t)qh * HD;
+    if (rowA < B) {
+      bf16* oa = O_base + (size_t)rowA * q_stride;
+#pragma unroll
+      for (int no = 0; no < NO; ++no) {
+        oa[no * 8 + 2 * c] = f2bf(acc[no][0] * invA);
+        oa[no * 8 + 2 * c + 1] = f2bf(acc[no][1] * invA);
+      }
+    }
+    if (rowB < B) {
+      bf16* ob = O_base + (size_t)rowB * q_stride;
+#pragma unroll
+      for (int no = 0; no < NO; ++no) {
+        ob[no * 8 + 2 * c] = f2bf(acc[no][2] * invB);
+        ob[no * 8 + 2 * c + 1] = f2bf(acc[no][3] * invB);
+      }
+    }
+  } else {
+    constexpr float kLn2 = 0.6931471805599453f;
+    constexpr size_t stride_sp = HD + 2;
+    if (rowA < B) {
+      float* dst = split_buf + (((size_t)rowA * H + qh) * n_splits + sp) * stride_sp;
+      if (c == 0) {
+        dst[0] = (mA == -INFINITY) ? -INFINITY : (mA * kLn2);
+        dst[1] = lA;
+      }
+#pragma unroll
+      for (int no = 0; no < NO; ++no) {
+        dst[2 + no * 8 + 2 * c] = acc[no][0];
+        dst[2 + no * 8 + 2 * c + 1] = acc[no][1];
+      }
+    }
+    if (rowB < B) {
+      float* dst = split_buf + (((size_t)rowB * H + qh) * n_splits + sp) * stride_sp;
+      if (c == 0) {
+        dst[0] = (mB == -INFINITY) ? -INFINITY : (mB * kLn2);
+        dst[1] = lB;
+      }
+#pragma unroll
+      for (int no = 0; no < NO; ++no) {
+        dst[2 + no * 8 + 2 * c] = acc[no][2];
+        dst[2 + no * 8 + 2 * c + 1] = acc[no][3];
+      }
+    }
+  }
+}
+
 // In-place sequential KV compaction across all layers of one KvLayout (1 CTA per layer, 64 threads = 1024 B/token).
 __global__ void compact_tree_kv_k(const bf16* const* __restrict__ pages, KvLayout L, int pos0,
                                   const int16_t* __restrict__ acc_nodes, int n_keep) {
@@ -1494,9 +1901,22 @@ size_t attn_split_bytes(int max_rows, int H, int D, int max_splits) {
   return (size_t)max_rows * H * max_splits * (D + 2) * sizeof(float);
 }
 
-int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf, int n_seqs) {
-  if (!has_split_buf || max_q_per_seq > 16) return 1;
+int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf,
+                       int n_seqs, int total_rows, int split_cap_entries) {
+  if (!has_split_buf) return 1;
   const int eff_k = (window > 0) ? std::min(max_k_len, window) : max_k_len;
+  if (max_q_per_seq > 16) {
+    if (split_cap_entries <= 0 || total_rows <= 0 || eff_k < 2048) return 1;
+    const int max_mt = (max_q_per_seq + 15) / 16;
+    const int base_ctas = n_seqs * max_mt * 2;  // Hkv=2
+    if (base_ctas >= 188) return 1;
+    const int target_ctas = (eff_k >= 16384) ? 376 : 188;
+    const int want_sp = (target_ctas + base_ctas - 1) / base_ctas;
+    const int max_sp_buf = split_cap_entries / total_rows;
+    const int max_sp_work = std::max(1, eff_k / 1024);
+    const int sp = std::min({want_sp, max_sp_buf, max_sp_work, 94});
+    return std::max(1, sp);
+  }
   if (max_q_per_seq == 1) {
     if (eff_k <= 256) return (n_seqs <= 2 && eff_k > 64) ? 2 : 1;
     if (eff_k <= 512) return (n_seqs <= 2) ? 4 : 1;
@@ -1514,13 +1934,16 @@ int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_sp
 
 void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& L, int type_layer,
                      const AttnSeq* seqs, int n_seqs, int max_q_per_seq, int max_k_len,
-                     float scale, int window, float* split_buf, cudaStream_t st, int force_splits) {
+                     float scale, int window, float* split_buf, cudaStream_t st, int force_splits,
+                     int split_cap_entries) {
   if (rows <= 0 || n_seqs <= 0) return;
   HIVE_CHECK(L.D == 128 && H == L.Hkv * 16, "glimmer attn_paged_bf16 expects D=128, GQA=16");
   static bool smem_configured = false;
   if (!smem_configured) {
-    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 81920));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
     CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tc_splitk_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tree_tc_splitk_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
     smem_configured = true;
   }
   const float scale_log2e = scale * 1.4426950408889634f;
@@ -1547,8 +1970,18 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
     }
   } else {
     const int max_mt = (max_q_per_seq + 15) / 16;
-    attn_prefill_tc_k<<<dim3(n_seqs * max_mt, L.Hkv), 512, 81920, st>>>(
-        q, out, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window);
+    const int n_splits = (force_splits > 0)
+                             ? force_splits
+                             : attn_choose_splits(max_q_per_seq, max_k_len, window, split_buf != nullptr,
+                                                  n_seqs, rows, split_cap_entries);
+    if (n_splits > 1 && split_buf != nullptr) {
+      attn_prefill_tc_k<true><<<dim3(n_seqs * max_mt, L.Hkv, n_splits), 512, 98304, st>>>(
+          q, out, split_buf, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window, n_splits);
+      attn_decode_reduce_k<<<dim3(rows, H), 128, 0, st>>>(split_buf, out, rows, H, n_splits);
+    } else {
+      attn_prefill_tc_k<false><<<dim3(n_seqs * max_mt, L.Hkv), 512, 98304, st>>>(
+          q, out, nullptr, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window, 1);
+    }
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1559,11 +1992,21 @@ void attn_verify_tree_paged_bf16(const bf16* q, bf16* out, int B, int H, const K
                                  cudaStream_t st, int force_splits) {
   if (B <= 0) return;
   HIVE_CHECK(B <= 64 && L.D == 128 && H == L.Hkv * 16, "glimmer attn_verify_tree_paged_bf16 expects B<=64, D=128, GQA=16");
+  static bool tree_smem_cfg = false;
+  if (!tree_smem_cfg) {
+    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tree_tc_splitk_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    tree_smem_cfg = true;
+  }
   const float scale_log2e = scale * 1.4426950408889634f;
   const int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(16, max_k_len, window, split_buf != nullptr);
   const int q_tiles = (B + 15) / 16;
-  attn_verify_tree_gqa4_tc_splitk_k<<<dim3(q_tiles * 4, L.Hkv, n_splits), 128, 0, st>>>(
-      q, out, split_buf, H, L, type_layer, seq_d, B, anc_mask_d, depth_d, scale_log2e, window, n_splits);
+  if (n_splits > 32) {
+    attn_verify_tree_tc_splitk_k<<<dim3(q_tiles, L.Hkv, n_splits), 512, 98304, st>>>(
+        q, out, split_buf, H, L, type_layer, seq_d, B, anc_mask_d, depth_d, scale_log2e, window, n_splits);
+  } else {
+    attn_verify_tree_gqa4_tc_splitk_k<<<dim3(q_tiles * 4, L.Hkv, n_splits), 128, 0, st>>>(
+        q, out, split_buf, H, L, type_layer, seq_d, B, anc_mask_d, depth_d, scale_log2e, window, n_splits);
+  }
   if (n_splits > 1) {
     attn_decode_reduce_k<<<dim3(B, H), 128, 0, st>>>(split_buf, out, B, H, n_splits);
   }

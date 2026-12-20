@@ -201,8 +201,9 @@ class Runtime {
 
   std::unique_ptr<Seq> new_seq() const;
   void reset_seq(Seq& s) const;
+  bool rewind(Seq& s, size_t n) const;
   void trim_seq(Seq& s) const { reset_seq(s); model_.eng().release_kv(s); }
-  void set_kv_reclaim(std::function<bool()> f) { model_.eng().kv_reclaim = std::move(f); }
+  void set_kv_reclaim(std::function<bool()> f);
   bool kv_reclaimable(const Seq& s) const { return !s.pages_f.empty() || !s.pages_s.empty(); }
   void save_image(const Seq& s, SeqImage& img, const SeqImage* base = nullptr) const;
   void load_image(Seq& s, const SeqImage& img) const;
@@ -380,6 +381,23 @@ class Runtime {
   mutable bool async_busy_ = false;
   mutable AsyncJob async_job_;
   mutable std::thread async_th_;
+
+  // GPU-resident LRU shared-prefix cache (HIVE_GLIMMER_VRAM_PREFIX_CACHE_MB, default 2048 MiB):
+  // restores hot shared prefixes via D2D cudaMemcpyAsync (~0.2 ms) instead of host H2D (24-94 ms).
+  // Automatically evicted first inside kv_reclaim before any live session is touched.
+  struct VramPrefixEntry {
+    uint32_t generation = 0;
+    int64_t pos = 0;
+    std::vector<int32_t> tokens;
+    VramPrefixBlob blob;
+    uint64_t lru_tick = 0;
+  };
+  bool evict_one_vram_prefix() const;
+  size_t vram_prefix_budget_bytes_ = 0;
+  size_t vram_prefix_entry_cap_bytes_ = 512u << 20;
+  mutable size_t vram_prefix_used_bytes_ = 0;
+  mutable uint64_t vram_prefix_tick_ = 0;
+  mutable std::vector<VramPrefixEntry> vram_prefix_cache_;
 };
 
 }  // namespace hive::glimmer::fam

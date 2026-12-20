@@ -59,6 +59,15 @@ struct GlimmerImage {
   const bf16* patches = nullptr;  // device bf16 [gh * gw, 1176]
 };
 
+struct VramPrefixBlob {
+  int64_t pos = 0;
+  int64_t swa_lo = 0;
+  int64_t df2_len = 0;
+  int64_t df2_valid_lo = 0;
+  bool has_df2 = false;
+  DevBuf data;
+};
+
 class GlimmerEngine {
  public:
   GlimmerEngine(const std::string& ckpt_dir, const std::string& assistant_dir, int64_t max_ctx, int max_batch, int max_chunk = 1024);
@@ -70,6 +79,8 @@ class GlimmerEngine {
   void reset_seq(GlimmerSeq& s);
   void release_kv(GlimmerSeq& s);
   bool rewind(GlimmerSeq& s, int64_t n);
+  bool capture_vram_prefix(const GlimmerSeq& s, VramPrefixBlob& out, size_t max_entry_bytes);
+  void restore_vram_prefix(GlimmerSeq& s, const VramPrefixBlob& blob);
   void load_views(GlimmerSeq& s, const std::vector<std::pair<const uint8_t*, size_t>>& views,
                   const std::function<void(void*, const uint8_t*, size_t)>& h2d);
   void load_image_pieces(GlimmerSeq& s, int64_t pos, int64_t swa_lo, int64_t df2_len,

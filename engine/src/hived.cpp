@@ -2976,7 +2976,8 @@ int main(int argc, char** argv) {
     if constexpr (RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>) {
       if (pick == 0 && (!has_images || image_ckpt) && S->live && !ids.empty()) {
         const size_t k = std::min(lcp(S->live->tokens), ids.size() - 1);
-        if (k > common && k < (size_t)S->live->pos && images_match(S->live_sig, k)) { common = k; pick = 3; archived_rw = k; }
+        const size_t min_rw = (size_t)std::max(512, ckpt_min_tokens);
+        if (k > common && k >= min_rw && k < (size_t)S->live->pos && images_match(S->live_sig, k)) { common = k; pick = 3; archived_rw = k; }
       }
     }
     // An auxiliary session of a conversation ("<sid>~next" = the server's read-ahead of the next turn, "<sid>~k" = a concurrent request slot)
@@ -3287,7 +3288,16 @@ int main(int argc, char** argv) {
     // A family that rewinds resumes a changed tail from its live state: per-turn boundary snapshots of a conversation would only cost copies
     //   (the first turn's head snapshot, shared by new conversations, is unaffected).
     //   That includes the generation-suffix cut (its point is the next turn re-rendering this prompt's end, which a rewind absorbs).
-    if constexpr (RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>) if (history) { J.extra_left = 0; hints.clear(); }
+    if constexpr (RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>) {
+      if (history) {
+        J.extra_left = 0;
+        hints.clear();
+      } else {
+        // Keep shared-head boundaries (>16 tokens before end) on first turns, but drop the generation-suffix cut
+        // (<=16 tokens before end) which a rewinding family absorbs via zero-copy live rewind on the next turn.
+        std::erase_if(hints, [&](size_t h) { return ids.size() - h <= 16; });
+      }
+    }
     // HIVE_PREFIX_LEARN: shared by other conversations, so kept whatever this one's history (like the first turn's head snapshot)
     if (learned_at && !fake_head && learned_at > common && !std::binary_search(hints.begin(), hints.end(), learned_at)) {
       hints.insert(std::lower_bound(hints.begin(), hints.end(), learned_at), learned_at);

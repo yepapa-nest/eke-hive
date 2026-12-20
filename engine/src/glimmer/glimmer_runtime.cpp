@@ -69,6 +69,10 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   ckpt_async_ = env_on_or("HIVE_GLIMMER_CKPT_ASYNC", true);
   draft_limit_ = model_.eng().mtp_k();
   mtp_batch_k_ = env_int_or("HIVE_GLIMMER_MTP_BATCH_K", 0);
+  {
+    const int pfx_mb = std::max(0, env_int_or("HIVE_GLIMMER_VRAM_PREFIX_CACHE_MB", 2048));
+    vram_prefix_budget_bytes_ = (size_t)pfx_mb << 20;
+  }
 
   rows_cap_ = std::max(128, opt_.max_batch * 16);
   const int NC = std::max(1, opt_.sampler_cands);
@@ -97,8 +101,8 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
     const long pages = sysconf(_SC_PHYS_PAGES);
     const long psize = sysconf(_SC_PAGE_SIZE);
     const size_t phys_ram = (pages > 0 && psize > 0) ? (size_t)pages * (size_t)psize : 0;
-    const int def_mb = (phys_ram >= (256ull << 30)) ? 1536 : ((phys_ram >= (64ull << 30)) ? 512 : 96);
-    const int bounce_mb = std::clamp(env_int_or("HIVE_GLIMMER_CKPT_BOUNCE_MB", def_mb), 16, 2048);
+    const int def_mb = (phys_ram >= (512ull << 30)) ? 2560 : ((phys_ram >= (256ull << 30)) ? 1536 : ((phys_ram >= (64ull << 30)) ? 512 : 96));
+    const int bounce_mb = std::clamp(env_int_or("HIVE_GLIMMER_CKPT_BOUNCE_MB", def_mb), 16, 4096);
     async_bounce_bytes_ = (size_t)bounce_mb << 20;
     CUDA_CHECK(cudaHostAlloc(&async_bounce_, async_bounce_bytes_, cudaHostAllocDefault));
     CUDA_CHECK(cudaEventCreateWithFlags(&async_ev_, cudaEventDisableTiming));
@@ -112,7 +116,26 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
           job = std::move(async_job_);
         }
         if (job.ev) cudaEventSynchronize(job.ev);
-        for (const auto& c : job.copies) memcpy(c.dst, async_bounce_ + c.off, c.n);
+        size_t total_b = 0;
+        for (const auto& c : job.copies) total_b += c.n;
+        if (total_b >= (16u << 20) && job.copies.size() >= 8) {
+          const size_t n_th = std::min<size_t>(8, job.copies.size());
+          std::vector<std::thread> workers;
+          workers.reserve(n_th);
+          for (size_t t = 0; t < n_th; ++t) {
+            const size_t i0 = (job.copies.size() * t) / n_th;
+            const size_t i1 = (job.copies.size() * (t + 1)) / n_th;
+            workers.emplace_back([this, &job, i0, i1] {
+              for (size_t i = i0; i < i1; ++i) {
+                const auto& c = job.copies[i];
+                memcpy(c.dst, async_bounce_ + c.off, c.n);
+              }
+            });
+          }
+          for (auto& w : workers) w.join();
+        } else {
+          for (const auto& c : job.copies) memcpy(c.dst, async_bounce_ + c.off, c.n);
+        }
         if (job.fence) job.fence->signal();
         {
           std::lock_guard<std::mutex> lk(async_mu_);
@@ -167,6 +190,31 @@ void Runtime::reset_seq(Seq& s) const {
   s.generation = Seq::next_uid();
   s.engram_history.clear();
   s.mtp_hidden_valid = false;
+}
+
+bool Runtime::rewind(Seq& s, size_t n) const {
+  if (!model_.eng().rewind(s, (int64_t)n)) return false;
+  s.generation = Seq::next_uid();
+  s.mtp_hidden_valid = false;
+  return true;
+}
+
+bool Runtime::evict_one_vram_prefix() const {
+  if (vram_prefix_cache_.empty()) return false;
+  auto victim = std::min_element(vram_prefix_cache_.begin(), vram_prefix_cache_.end(),
+                                 [](const VramPrefixEntry& a, const VramPrefixEntry& b) {
+                                   return a.lru_tick < b.lru_tick;
+                                 });
+  vram_prefix_used_bytes_ -= std::min(vram_prefix_used_bytes_, victim->blob.data.n);
+  vram_prefix_cache_.erase(victim);
+  return true;
+}
+
+void Runtime::set_kv_reclaim(std::function<bool()> f) {
+  model_.eng().kv_reclaim = [this, upstream = std::move(f)]() -> bool {
+    if (evict_one_vram_prefix()) return true;
+    return upstream ? upstream() : false;
+  };
 }
 
 void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) const {
@@ -312,8 +360,25 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
 
 void Runtime::load_image(Seq& s, const SeqImage& img) const {
   img.wait_ready();
-  flush_async_ckpt();
   cudaStream_t st = model_.eng().stream();
+
+  // Ultra-fast D2D hit in GPU-resident shared-prefix cache (~0.2 ms vs 24-94 ms host H2D).
+  if (vram_prefix_budget_bytes_ > 0 && img.generation != 0 && img.pos > 0) {
+    for (auto& e : vram_prefix_cache_) {
+      if (e.generation == img.generation && e.pos == img.pos && e.tokens == img.tokens) {
+        e.lru_tick = ++vram_prefix_tick_;
+        model_.eng().restore_vram_prefix(s, e.blob);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        s.generation = img.generation;
+        s.tokens = img.tokens;
+        s.engram_history = img.engram_history;
+        s.mtp_hidden_valid = img.mtp_hidden_valid;
+        return;
+      }
+    }
+  }
+
+  flush_async_ckpt();
   const int df2_pieces = model_.eng().mtp_on() ? (GlimmerDFlash2State::kLayers * 2) : 0;
   const bool has_df2 = (df2_pieces > 0 && img.bufs.size() > (size_t)df2_pieces &&
                         img.bufs[img.bufs.size() - 1 - df2_pieces].size() == 24);
@@ -408,6 +473,21 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   s.tokens = img.tokens;
   s.engram_history = img.engram_history;
   s.mtp_hidden_valid = img.mtp_hidden_valid;
+
+  // Populate GPU-resident shared-prefix cache for hot non-inplace loads (>=1024 tokens) so future shared-prefix hits take <0.5 ms D2D.
+  if (!same_lineage_inplace && vram_prefix_budget_bytes_ > 0 && img.generation != 0 && pos >= 1024) {
+    VramPrefixBlob blob;
+    const size_t cap = std::min(vram_prefix_entry_cap_bytes_, vram_prefix_budget_bytes_);
+    if (model_.eng().capture_vram_prefix(s, blob, cap)) {
+      while (vram_prefix_used_bytes_ + blob.data.n > vram_prefix_budget_bytes_ && evict_one_vram_prefix()) {}
+      if (vram_prefix_used_bytes_ + blob.data.n <= vram_prefix_budget_bytes_) {
+        vram_prefix_used_bytes_ += blob.data.n;
+        vram_prefix_cache_.push_back(VramPrefixEntry{
+            img.generation, pos, img.tokens, std::move(blob), ++vram_prefix_tick_,
+        });
+      }
+    }
+  }
 }
 
 void Runtime::apply_penalties_dev(int) {
