@@ -242,8 +242,11 @@ class Runtime {
   ~Runtime();
   std::unique_ptr<Seq> new_seq() const;
   void reset_seq(Seq& s) const;
-  // a sequence whose contents are no longer needed (its session evicted to a host image or flushed): reset and KV back to the base size
-  void trim_seq(Seq& s) const { reset_seq(s); }
+  // a sequence whose contents are no longer needed (its session evicted to a host image or flushed): reset and release all KV VRAM back to CUDA
+  void trim_seq(Seq& s) const { reset_seq(s); eng_->release_kv(s); }
+  bool kv_reclaimable(const Seq& s) const { return eng_->kv_above_base(s); }
+  // RtHasBatchLazyRows: compute full candidate lists in forward_batch without copying full B x V logits to host
+  void set_batch_full_cands(bool on) { batch_full_cands_ = on; }
   // false: forward_verify(_batch) skip the full-logit copy (rows × vocab floats to the host) and return logits_rows empty — for steps whose
   //   rows are all greedy (hived samples them from the device candidates' argmax)
   void set_verify_logits(bool on) { verify_logits_ = on; verify_full_cands_ = on; }
@@ -270,6 +273,7 @@ class Runtime {
   void set_row_penalties(hive::presence::GpuBatch b) { pen_batch_ = std::move(b); pen_armed_ = !pen_batch_.empty(); }
  private:
   bool verify_logits_ = true, verify_full_cands_ = true;
+  bool batch_full_cands_ = false;
   int verify_rows_ = 0;                    // rows of the last verify call (verify_row)
   std::vector<float> row_mask_, row_ctx_[hive::tmask::kCtxLists];
   hive::presence::GpuBatch pen_batch_;
@@ -307,8 +311,8 @@ class Runtime {
   void stage_h2d_end() const;
   void stage_h2d(void* dst, const void* src, size_t n) const;
  public:
-  // hived's idle-session reclaim (one session per call, false when none): run before KV growth lends expert-cache slots
-  void set_kv_reclaim(std::function<bool()> f) { eng_->kv_reclaim_ = std::move(f); }
+  // hived's idle-session reclaim (one session per call, false when none): evict GPU prefix cache first before touching live sessions or expert slots
+  void set_kv_reclaim(std::function<bool()> f);
   void save_image(const Seq& s, SeqImage& img, const SeqImage* base = nullptr) const;
   void load_image(Seq& s, const SeqImage& img) const;
   void quiesce_after_host_error();
@@ -352,7 +356,7 @@ class Runtime {
   //   sessions, scratch, cuBLAS workspace, all allocated through hive/devmem.h when HIVE_SLEEP_VMM=1): the expert slots and the staging ring
   //   are freed; wake re-allocates them (reserve > 0 = HIVE_CACHE_FIT: as many slots as the free VRAM minus reserve holds, else the count
   //   before the sleep) and wake_warm refills them from the resident list hived saved before the sleep.
-  size_t sleep_release() { vision_.reset(); return store_.sleep_release(); }
+  size_t sleep_release() { clear_vram_prefix_cache(); vision_.reset(); return store_.sleep_release(); }
   int wake_restore(size_t reserve, std::string* why);  // qwen_runtime.cpp (slot count clamped like at startup)
   // Runtime dynamic VRAM budget control (FP8 or NVFP4 VMM): trims idle KV, resizes expert cache and updates engine budget in place.
   bool supports_vram_resize() const {
@@ -486,12 +490,35 @@ class Runtime {
   bool mtp_batch_seen_ = false, mtp_batch_start_ = false;  // set_mtp_batch: the startup value (captured on the first call, after the constructor)
   std::vector<QwenSeq*> vb_seqs_;          // parts of the last forward_verify_batch (for rollback_batch)
   float* cand_it_h_ = nullptr; float* cand_it_d_ = nullptr;
+  std::vector<float> cand_it_shadow_;
+  DevBuf cand_it_dev_;
   int32_t* cand_idx_h_ = nullptr; float* cand_val_h_ = nullptr; float* cand_max_h_ = nullptr; float* cand_sum_h_ = nullptr;
   int32_t* next_h_ = nullptr;
   DevBuf cand_results_, cand_ws_;
   // logits of the last decode / verify step, pinned: a copy into pageable memory that hived had just allocated took ~4.5 ms per verify step
   //   (CUPTI timeline, real chat c1: 66 gaps of 4.47 ms in 3 s between the head GEMM and the candidate kernels — ~10 % of the step time)
   float* logits_pin_ = nullptr;
+  // GPU-resident LRU shared-prefix D2D cache (HIVE_QWEN_VRAM_PREFIX_CACHE_MB, default 2048 MiB):
+  // restores cross-session shared prefixes via GPU D2D (<0.5 ms) instead of host PCIe H2D (20-50 ms).
+  // Evicted first inside kv_reclaim before any live session or expert-cache slots.
+  struct VramPrefixEntry {
+    uint32_t generation = 0;
+    int64_t pos = 0;
+    int64_t rope_delta = 0;
+    int64_t mtp_written = 0;
+    bool h_last_valid = false;
+    bool kv_fp8 = false;
+    std::vector<int32_t> tokens;
+    DevBuf blob;
+    uint64_t lru_tick = 0;
+  };
+  mutable std::vector<VramPrefixEntry> vram_prefix_cache_;
+  mutable size_t vram_prefix_used_bytes_ = 0;
+  size_t vram_prefix_budget_bytes_ = 0;
+  size_t vram_prefix_entry_cap_bytes_ = 512ull << 20;
+  mutable uint64_t vram_prefix_tick_ = 0;
+  bool evict_one_vram_prefix() const;
+  void clear_vram_prefix_cache() const;
 };
 
 }  // namespace hive::qwen::fam

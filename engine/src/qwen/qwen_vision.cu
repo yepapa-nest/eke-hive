@@ -20,9 +20,105 @@ __global__ void add_bias_k(bf16* x, const bf16* b, int M, int N) {
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
     x[i] = __float2bfloat16(__bfloat162float(x[i]) + __bfloat162float(b[i % N]));
 }
+__global__ void add_bias_vec8_k(bf16* __restrict__ x, const bf16* __restrict__ b, int M, int N8) {
+  const size_t total = (size_t)M * N8;
+  uint4* xv = reinterpret_cast<uint4*>(x);
+  const uint4* bv = reinterpret_cast<const uint4*>(b);
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+    uint4 a = xv[i];
+    const uint4 c = __ldg(bv + (i % (size_t)N8));
+    bf16* ap = reinterpret_cast<bf16*>(&a);
+    const bf16* cp = reinterpret_cast<const bf16*>(&c);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) ap[j] = __float2bfloat16(__bfloat162float(ap[j]) + __bfloat162float(cp[j]));
+    xv[i] = a;
+  }
+}
 void add_bias(bf16* x, const bf16* b, int M, int N, cudaStream_t st) {
+  if (N % 8 == 0 && ((uintptr_t)x & 15) == 0 && ((uintptr_t)b & 15) == 0) {
+    const int N8 = N >> 3;
+    const size_t total = (size_t)M * N8;
+    add_bias_vec8_k<<<(unsigned)std::min<size_t>((total + 255) / 256, 65535), 256, 0, st>>>(x, b, M, N8);
+    return;
+  }
   const size_t total = (size_t)M * N;
   add_bias_k<<<(unsigned)std::min<size_t>((total + 255) / 256, 65535), 256, 0, st>>>(x, b, M, N);
+}
+
+// Fused in-place bias add on X + LayerNorm into XN (single-pass uint4 register-resident for D <= 2048, D % 8 == 0).
+// Eliminates separate add_bias + layernorm HBM round-trips across all 27 ViT blocks (-54 launches/image).
+__global__ void __launch_bounds__(256)
+add_bias_layernorm_vec8_k(bf16* __restrict__ x, const bf16* __restrict__ bias,
+                          const bf16* __restrict__ nw, const bf16* __restrict__ nb,
+                          float eps, int D, bf16* __restrict__ xn) {
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int D8 = D >> 3;
+  uint4* xr = reinterpret_cast<uint4*>(x + (size_t)r * D);
+  uint4* xnr = reinterpret_cast<uint4*>(xn + (size_t)r * D);
+  const uint4* br = reinterpret_cast<const uint4*>(bias);
+  const uint4* nwr = reinterpret_cast<const uint4*>(nw);
+  const uint4* nbr = reinterpret_cast<const uint4*>(nb);
+  __shared__ float sm_sum[8];
+  __shared__ float sm_sq[8];
+
+  float vals[8];
+  float s = 0.f, sq = 0.f;
+  const bool active = tid < D8;
+  if (active) {
+    uint4 xv = xr[tid];
+    const uint4 bv = __ldg(br + tid);
+    bf16* xp = reinterpret_cast<bf16*>(&xv);
+    const bf16* bp = reinterpret_cast<const bf16*>(&bv);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const bf16 sum_bf = __float2bfloat16(__bfloat162float(xp[j]) + __bfloat162float(bp[j]));
+      xp[j] = sum_bf;
+      const float vf = __bfloat162float(sum_bf);
+      vals[j] = vf;
+      s += vf;
+      sq = fmaf(vf, vf, sq);
+    }
+    xr[tid] = xv;
+  }
+  // Warp + block reduction (8 warps = 256 threads)
+  for (int o = 16; o > 0; o >>= 1) {
+    s += __shfl_xor_sync(0xffffffffu, s, o);
+    sq += __shfl_xor_sync(0xffffffffu, sq, o);
+  }
+  const int warp = tid >> 5, lane = tid & 31;
+  if (lane == 0) { sm_sum[warp] = s; sm_sq[warp] = sq; }
+  __syncthreads();
+  float ts = 0.f, tsq = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) { ts += sm_sum[w]; tsq += sm_sq[w]; }
+  const float mean = ts / (float)D;
+  const float var = fmaxf(0.f, tsq / (float)D - mean * mean);
+  const float inv = rsqrtf(var + eps);
+  if (active) {
+    const uint4 wv = __ldg(nwr + tid);
+    const uint4 bv2 = __ldg(nbr + tid);
+    const bf16* wp = reinterpret_cast<const bf16*>(&wv);
+    const bf16* bp2 = reinterpret_cast<const bf16*>(&bv2);
+    uint4 ov;
+    bf16* op = reinterpret_cast<bf16*>(&ov);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      op[j] = __float2bfloat16((vals[j] - mean) * inv * __bfloat162float(wp[j]) + __bfloat162float(bp2[j]));
+    }
+    xnr[tid] = ov;
+  }
+}
+
+void add_bias_layernorm(bf16* x, const bf16* bias, const bf16* nw, const bf16* nb,
+                        float eps, int N, int D, bf16* xn, cudaStream_t st) {
+  if (D % 8 == 0 && (D >> 3) <= 256 && ((uintptr_t)x & 15) == 0 && ((uintptr_t)xn & 15) == 0 &&
+      ((uintptr_t)bias & 15) == 0 && ((uintptr_t)nw & 15) == 0 && ((uintptr_t)nb & 15) == 0) {
+    add_bias_layernorm_vec8_k<<<N, 256, 0, st>>>(x, bias, nw, nb, eps, D, xn);
+    return;
+  }
+  add_bias(x, bias, N, D, st);
+  glm::layernorm(x, nw, nb, eps, N, D, xn, st);
 }
 
 // x[r, :] = bf16(x[r, :] + bf16(Σ_i w[r, i] · pos[idx[r, i], :]))  — the bilinear position embedding of patch row r (4 corners)
@@ -134,7 +230,33 @@ __global__ void gelu_k(bf16* x, const bf16* bias, int width, size_t n, bool tanh
     x[i] = __float2bfloat16(y);
   }
 }
+__global__ void gelu_vec8_k(bf16* __restrict__ x, const bf16* __restrict__ bias, int w8, size_t n8, bool tanh_form) {
+  uint4* xv = reinterpret_cast<uint4*>(x);
+  const uint4* bv = reinterpret_cast<const uint4*>(bias);
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n8; i += (size_t)gridDim.x * blockDim.x) {
+    uint4 a = xv[i];
+    const uint4 b = __ldg(bv + (i % (size_t)w8));
+    bf16* ap = reinterpret_cast<bf16*>(&a);
+    const bf16* bp = reinterpret_cast<const bf16*>(&b);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const bf16 biased = __float2bfloat16(__bfloat162float(ap[j]) + __bfloat162float(bp[j]));
+      const float v = __bfloat162float(biased);
+      float y;
+      if (tanh_form) y = 0.5f * v * (1.f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+      else y = 0.5f * v * (1.f + erff(v * 0.70710678118654752f));
+      ap[j] = __float2bfloat16(y);
+    }
+    xv[i] = a;
+  }
+}
 void bias_gelu(bf16* x, const bf16* bias, int rows, int width, bool tanh_form, cudaStream_t st) {
+  if (width % 8 == 0 && ((uintptr_t)x & 15) == 0 && ((uintptr_t)bias & 15) == 0) {
+    const int w8 = width >> 3;
+    const size_t n8 = size_t(rows) * w8;
+    gelu_vec8_k<<<(unsigned)std::min<size_t>((n8 + 255) / 256, 65535), 256, 0, st>>>(x, bias, w8, n8, tanh_form);
+    return;
+  }
   const size_t n = size_t(rows) * width;
   gelu_k<<<(unsigned)std::min<size_t>((n + 255) / 256, 65535), 256, 0, st>>>(x, bias, width, n, tanh_form);
 }
@@ -596,8 +718,11 @@ void QwenVision::encode(const bf16* patches, int gh, int gw, bf16* out, cudaStre
     const float scale = 1.f / std::sqrt((float)HD);
     const float scale_log2e = scale * 1.4426950408889634f;
     const bool use_fa = vision_fa_enabled();
-    for (const Block& B : blocks_) {
-      glm::layernorm(X, B.n1w.as<bf16>(), B.n1b.as<bf16>(), eps_, N, D, XN, st);
+    if (!blocks_.empty()) {
+      glm::layernorm(X, blocks_[0].n1w.as<bf16>(), blocks_[0].n1b.as<bf16>(), eps_, N, D, XN, st);
+    }
+    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+      const Block& B = blocks_[bi];
       blas_.gemm_bf16(XN, B.qkv_w.as<bf16>(), QKV, N, 3 * D, D);
       add_bias(QKV, B.qkv_b.as<bf16>(), N, 3 * D, st);
       qk_rope_k<<<dim3(N, heads_, 2), HD, 0, st>>>(QKV, heads_, posd.as<int32_t>(), inv_freq_.as<float>());
@@ -618,15 +743,21 @@ void QwenVision::encode(const bf16* patches, int gh, int gw, bf16* out, cudaStre
         }
       }
       blas_.gemm_bf16_acc(ATT, B.proj_w.as<bf16>(), X, N, D, D);  // x += proj(att)
-      add_bias(X, B.proj_b.as<bf16>(), N, D, st);
-      glm::layernorm(X, B.n2w.as<bf16>(), B.n2b.as<bf16>(), eps_, N, D, XN, st);
+      add_bias_layernorm(X, B.proj_b.as<bf16>(), B.n2w.as<bf16>(), B.n2b.as<bf16>(), eps_, N, D, XN, st);
       blas_.gemm_bf16(XN, B.fc1_w.as<bf16>(), f1.as<bf16>(), N, inter_, D);
       bias_gelu(f1.as<bf16>(), B.fc1_b.as<bf16>(), N, inter_, true, st);
       blas_.gemm_bf16_acc(f1.as<bf16>(), B.fc2_w.as<bf16>(), X, N, D, inter_);  // x += fc2(…)
-      add_bias(X, B.fc2_b.as<bf16>(), N, D, st);
+      if (bi + 1 < blocks_.size()) {
+        const Block& BN = blocks_[bi + 1];
+        add_bias_layernorm(X, B.fc2_b.as<bf16>(), BN.n1w.as<bf16>(), BN.n1b.as<bf16>(), eps_, N, D, XN, st);
+      } else {
+        add_bias_layernorm(X, B.fc2_b.as<bf16>(), mn_w_.as<bf16>(), mn_b_.as<bf16>(), eps_, N, D, XN, st);
+      }
     }
-    // merger: LayerNorm per patch, then each group of 4 consecutive rows (one merge block) is one [4·D] row
-    glm::layernorm(X, mn_w_.as<bf16>(), mn_b_.as<bf16>(), eps_, N, D, XN, st);
+    if (blocks_.empty()) {
+      glm::layernorm(X, mn_w_.as<bf16>(), mn_b_.as<bf16>(), eps_, N, D, XN, st);
+    }
+    // merger: LayerNorm already computed into XN above, then each group of 4 consecutive rows (one merge block) is one [4·D] row
     const int MD = 4 * D;
     blas_.gemm_bf16(XN, m1_w_.as<bf16>(), mh.as<bf16>(), NB, MD, MD);
     bias_gelu(mh.as<bf16>(), m1_b_.as<bf16>(), NB, MD, false, st);

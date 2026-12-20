@@ -37,6 +37,16 @@ void fn_quant8(const __nv_bfloat16* w, int N, int K, int fmt, int gs, uint8_t* q
 void fn_gemv8(const uint8_t* W, const float* S, int fmt, int gs, int N, int K, const __nv_bfloat16* x, int ldx, int M, __nv_bfloat16* y, int ldy,
               cudaStream_t st, float* yf = nullptr);
 
+// SM120 specialized INT8 (gs=128) lm_head GEMV: 1wpr 512B-coalesced for M <= 3, fn_gemv8 for M = 4..11,
+// cp.async + ldmatrix BF16 TC for M = 12..64 (requires K % 256 == 0, 16B-aligned W/x).
+void fn_gemv8_head(const uint8_t* W, const float* S, int N, int K, const __nv_bfloat16* x, int M, float* yf, cudaStream_t st);
+
+// SM120 4-bit E2M1 + continuous BF16 scale (gs=32) draft-head quantization & 1wpr HW-FP4 GEMV (K % 256 == 0).
+// Writes bf16 into y when yf == nullptr, or fp32 into yf when yf != nullptr.
+void fn_quant_fp4_head(const __nv_bfloat16* w, int N, int K, uint8_t* q, __nv_bfloat16* s, cudaStream_t st);
+void fn_gemv_fp4_head(const uint8_t* q, const __nv_bfloat16* s, int N, int K, const __nv_bfloat16* x, int M,
+                      __nv_bfloat16* y, float* yf, cudaStream_t st);
+
 // bf16 [N, K] = q · s (the inverse of fn_quant8 up to its rounding) — prefill operand when the bf16 original was dropped
 void fn_dequant8(const uint8_t* q, const float* s, int fmt, int gs, int N, int K, __nv_bfloat16* w, cudaStream_t st);
 

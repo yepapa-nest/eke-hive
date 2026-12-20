@@ -4,6 +4,8 @@
 #include "hive/qwen/qwen_kernels.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 #include "hive/common.h"
 #include "hive/qwen/fn_pdl.h"
@@ -45,6 +47,36 @@ __global__ void gemma_rmsnorm_kernel(const bf16* __restrict__ x, int ldx, const 
   const WT* wg = w + (size_t)g * group;
   for (int i = threadIdx.x; i < group; i += blockDim.x)
     o[i] = __float2bfloat16(__bfloat162float(xr[i]) * r * (1.f + wf(wg[i])));
+}
+
+// 1-pass vectorized uint4 RMSNorm for group == 2048 (256 threads x 8 bf16 = 2048): eliminates second HBM read of x.
+template <typename WT>
+__global__ void __launch_bounds__(256)
+gemma_rmsnorm_2048_vec8_kernel(const bf16* __restrict__ x, int ldx, const WT* __restrict__ w, float eps, bf16* __restrict__ out, int ldo) {
+  pdl_trigger();
+  pdl_wait();
+  __shared__ float red[8];
+  const int m = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
+  const int off = tid * 8;
+  const bf16* xr = x + (size_t)m * ldx + (size_t)g * 2048 + off;
+  const uint4 xv = *reinterpret_cast<const uint4*>(xr);
+  const uint32_t u[4] = {xv.x, xv.y, xv.z, xv.w};
+  float xf[8];
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    xf[2 * j] = __uint_as_float(u[j] << 16);
+    xf[2 * j + 1] = __uint_as_float(u[j] & 0xFFFF0000u);
+    ss = fmaf(xf[2 * j], xf[2 * j], ss);
+    ss = fmaf(xf[2 * j + 1], xf[2 * j + 1], ss);
+  }
+  const float r = rsqrtf(block_sum(ss, red) / 2048.f + eps);
+  const WT* wg = w + (size_t)g * 2048 + off;
+  uint4 ov;
+  bf16* oe = reinterpret_cast<bf16*>(&ov);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) oe[j] = __float2bfloat16(xf[j] * r * (1.f + wf(wg[j])));
+  *reinterpret_cast<uint4*>(out + (size_t)m * ldo + (size_t)g * 2048 + off) = ov;
 }
 
 __global__ void hc_mix_act_kernel(const bf16* __restrict__ dl, int ld, int M, int rank, float inv_hc, bf16* __restrict__ s) {
@@ -151,42 +183,86 @@ __global__ void hc_combine_norm_kernel(bf16* __restrict__ h, const bf16* __restr
   for (int i = threadIdx.x; i < dim; i += blockDim.x) o[i] = __float2bfloat16(__bfloat162float(hr[i]) * r * (1.f + wf(wg[i])));
 }
 
-// Vectorized 1-pass (uint2, 4 bf16/thread, 512 threads = 2048 dims): eliminates second HBM read of h while matching 512-thread reduction
+// Vectorized 1-pass (uint4, 8 bf16/thread, 256 threads = 2048 dims) for decode/verify (M <= 32): grid=(M, hc) maximizes SM occupancy.
 template <typename WT>
-__global__ void __launch_bounds__(512) hc_combine_norm4_2048_kernel(bf16* __restrict__ h, const bf16* __restrict__ y, int ldy,
-                                                                    const bf16* __restrict__ dl, int ld, int rank, int hc, float inv_hc,
-                                                                    const WT* __restrict__ w, float eps, bf16* __restrict__ hn) {
+__global__ void __launch_bounds__(256, 4) hc_combine_norm_dec2048_kernel(bf16* __restrict__ h, const bf16* __restrict__ y, int ldy,
+                                                                         const bf16* __restrict__ dl, int ld, int rank, int hc, float inv_hc,
+                                                                         const WT* __restrict__ w, float eps, bf16* __restrict__ hn) {
   pdl_trigger();
   pdl_wait();
-  __shared__ float red[16];
+  __shared__ float red[8];
   const int m = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
   const float g = rbf(__bfloat162float(dl[(size_t)m * ld + rank + c]) * inv_hc);
   const float s2 = 2.f * rbf(sigm(g));
-  const int off = tid * 4;
+  const int off = tid * 8;
   bf16* hr = h + ((size_t)m * hc + c) * 2048 + off;
-  const bf16* yr = y + (size_t)m * ldy + off;
-  uint2 hv = *reinterpret_cast<const uint2*>(hr);
-  const uint2 yv = *reinterpret_cast<const uint2*>(yr);
+  uint4 hv = *reinterpret_cast<const uint4*>(hr);
+  const uint4 yv = *reinterpret_cast<const uint4*>(y + (size_t)m * ldy + off);
   bf16* he = reinterpret_cast<bf16*>(&hv);
   const bf16* ye = reinterpret_cast<const bf16*>(&yv);
-  float nv_f[4];
+  float nv_f[8];
   float ss = 0.f;
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
+  for (int j = 0; j < 8; ++j) {
     const bf16 nv = __float2bfloat16(__bfloat162float(he[j]) + rbf(__bfloat162float(ye[j]) * s2));
     he[j] = nv;
     const float v = __bfloat162float(nv);
     nv_f[j] = v;
     ss = fmaf(v, v, ss);
   }
-  *reinterpret_cast<uint2*>(hr) = hv;
+  *reinterpret_cast<uint4*>(hr) = hv;
   const float r = rsqrtf(block_sum(ss, red) / 2048.f + eps);
   const WT* wg = w + (size_t)c * 2048 + off;
-  uint2 ov;
+  uint4 ov;
   bf16* oe = reinterpret_cast<bf16*>(&ov);
 #pragma unroll
-  for (int j = 0; j < 4; ++j) oe[j] = __float2bfloat16(nv_f[j] * r * (1.f + wf(wg[j])));
-  *reinterpret_cast<uint2*>(hn + ((size_t)m * hc + c) * 2048 + off) = ov;
+  for (int j = 0; j < 8; ++j) oe[j] = __float2bfloat16(nv_f[j] * r * (1.f + wf(wg[j])));
+  *reinterpret_cast<uint4*>(hn + ((size_t)m * hc + c) * 2048 + off) = ov;
+}
+
+// Vectorized 1-pass prefill kernel (M > 32, dim=2048, hc=4): grid=(M), 256 threads (uint4 = 8 bf16/thread).
+// Loads y[m, :] ONCE into registers and processes all 4 hyper-connection copies in a single CTA (4x less y HBM read).
+template <typename WT>
+__global__ void __launch_bounds__(256, 4) hc_combine_norm_pf2048_kernel(bf16* __restrict__ h, const bf16* __restrict__ y, int ldy,
+                                                                        const bf16* __restrict__ dl, int ld, int rank, float inv_hc,
+                                                                        const WT* __restrict__ w, float eps, bf16* __restrict__ hn) {
+  pdl_trigger();
+  pdl_wait();
+  __shared__ float red[8];
+  const int m = blockIdx.x, tid = threadIdx.x;
+  const int off = tid * 8;
+  const uint4 yv = *reinterpret_cast<const uint4*>(y + (size_t)m * ldy + off);
+  const bf16* ye = reinterpret_cast<const bf16*>(&yv);
+  float yf[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) yf[j] = __bfloat162float(ye[j]);
+  const bf16* dlr = dl + (size_t)m * ld + rank;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const float g = rbf(__bfloat162float(dlr[c]) * inv_hc);
+    const float s2 = 2.f * rbf(sigm(g));
+    bf16* hr = h + ((size_t)m * 4 + c) * 2048 + off;
+    uint4 hv = *reinterpret_cast<const uint4*>(hr);
+    bf16* he = reinterpret_cast<bf16*>(&hv);
+    float nv_f[8];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const bf16 nv = __float2bfloat16(__bfloat162float(he[j]) + rbf(yf[j] * s2));
+      he[j] = nv;
+      const float v = __bfloat162float(nv);
+      nv_f[j] = v;
+      ss = fmaf(v, v, ss);
+    }
+    *reinterpret_cast<uint4*>(hr) = hv;
+    const float r = rsqrtf(block_sum(ss, red) / 2048.f + eps);
+    const WT* wg = w + (size_t)c * 2048 + off;
+    uint4 ov;
+    bf16* oe = reinterpret_cast<bf16*>(&ov);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) oe[j] = __float2bfloat16(nv_f[j] * r * (1.f + wf(wg[j])));
+    *reinterpret_cast<uint4*>(hn + ((size_t)m * 4 + c) * 2048 + off) = ov;
+  }
 }
 
 __global__ void hc_expand_kernel(const bf16* __restrict__ x, int M, int hc, int dim, bf16* __restrict__ h) {
@@ -319,12 +395,26 @@ static_assert(sizeof(MoePairDev) == sizeof(glm::MoePair) && alignof(MoePairDev) 
 void gemma_rmsnorm(const bf16* x, int ldx, const bf16* w, int M, int K, int group, float eps, bf16* out, int ldo, cudaStream_t st) {
   if (M <= 0) return;
   HIVE_CHECK(group > 0 && K % group == 0, "gemma_rmsnorm: group must divide K");
+  static const bool vec_on = !(getenv("HIVE_QWEN_RMSNORM_VEC") && strcmp(getenv("HIVE_QWEN_RMSNORM_VEC"), "0") == 0);
+  if (vec_on && group == 2048 && (ldx & 7) == 0 && (ldo & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(x) & 15u) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0)) {
+    launch_pdl(gemma_rmsnorm_2048_vec8_kernel<bf16>, dim3(M, K / 2048), dim3(256), 0, st, x, ldx, w, eps, out, ldo);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   launch_pdl(gemma_rmsnorm_kernel<bf16>, dim3(M, K / group), dim3(group >= 1024 ? 512 : 256), 0, st, x, ldx, w, group, eps, out, ldo);
   CUDA_CHECK(cudaGetLastError());
 }
 void gemma_rmsnorm(const bf16* x, int ldx, const float* w, int M, int K, int group, float eps, bf16* out, int ldo, cudaStream_t st) {
   if (M <= 0) return;
   HIVE_CHECK(group > 0 && K % group == 0, "gemma_rmsnorm: group must divide K");
+  static const bool vec_on = !(getenv("HIVE_QWEN_RMSNORM_VEC") && strcmp(getenv("HIVE_QWEN_RMSNORM_VEC"), "0") == 0);
+  if (vec_on && group == 2048 && (ldx & 7) == 0 && (ldo & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(x) & 15u) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0)) {
+    launch_pdl(gemma_rmsnorm_2048_vec8_kernel<float>, dim3(M, K / 2048), dim3(256), 0, st, x, ldx, w, eps, out, ldo);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   launch_pdl(gemma_rmsnorm_kernel<float>, dim3(M, K / group), dim3(group >= 1024 ? 512 : 256), 0, st, x, ldx, w, group, eps, out, ldo);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -358,34 +448,47 @@ void hc_combine(bf16* h, const bf16* y, int ldy, const bf16* dl, int ld, int ran
 void hc_combine_norm(bf16* h, const bf16* y, int ldy, const bf16* dl, int ld, int rank, int M, int hc, int dim, const bf16* w, float eps, bf16* hn,
                      cudaStream_t st) {
   if (M <= 0) return;
-  if (M >= 64 && dim == 2048 && ldy % 8 == 0 && ((uintptr_t)h & 15) == 0 && ((uintptr_t)y & 15) == 0 && ((uintptr_t)hn & 15) == 0)
-    launch_pdl(hc_combine_norm4_2048_kernel<bf16>, dim3(M, hc), dim3(512), 0, st, h, y, ldy, dl, ld, rank, hc, 1.f / hc, w, eps, hn);
-  else
+  if (dim == 2048 && ldy % 8 == 0 && ((uintptr_t)h & 15) == 0 && ((uintptr_t)y & 15) == 0 && ((uintptr_t)hn & 15) == 0) {
+    if (M > 32 && hc == 4)
+      launch_pdl(hc_combine_norm_pf2048_kernel<bf16>, dim3(M), dim3(256), 0, st, h, y, ldy, dl, ld, rank, 0.25f, w, eps, hn);
+    else
+      launch_pdl(hc_combine_norm_dec2048_kernel<bf16>, dim3(M, hc), dim3(256), 0, st, h, y, ldy, dl, ld, rank, hc, 1.f / hc, w, eps, hn);
+  } else {
     launch_pdl(hc_combine_norm_kernel<bf16>, dim3(M, hc), dim3(dim >= 1024 ? 512 : 256), 0, st, h, y, ldy, dl, ld, rank, hc, dim, 1.f / hc, w, eps, hn);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 void hc_combine_norm(bf16* h, const bf16* y, int ldy, const bf16* dl, int ld, int rank, int M, int hc, int dim, const NormW& w, float eps, bf16* hn,
                      cudaStream_t st) {
   if (!w.f32) { hc_combine_norm(h, y, ldy, dl, ld, rank, M, hc, dim, w.buf.as<bf16>(), eps, hn, st); return; }
   if (M <= 0) return;
-  if (M >= 64 && dim == 2048 && ldy % 8 == 0 && ((uintptr_t)h & 15) == 0 && ((uintptr_t)y & 15) == 0 && ((uintptr_t)hn & 15) == 0)
-    launch_pdl(hc_combine_norm4_2048_kernel<float>, dim3(M, hc), dim3(512), 0, st, h, y, ldy, dl, ld, rank, hc, 1.f / hc, w.buf.as<float>(), eps, hn);
-  else
+  if (dim == 2048 && ldy % 8 == 0 && ((uintptr_t)h & 15) == 0 && ((uintptr_t)y & 15) == 0 && ((uintptr_t)hn & 15) == 0) {
+    if (M > 32 && hc == 4)
+      launch_pdl(hc_combine_norm_pf2048_kernel<float>, dim3(M), dim3(256), 0, st, h, y, ldy, dl, ld, rank, 0.25f, w.buf.as<float>(), eps, hn);
+    else
+      launch_pdl(hc_combine_norm_dec2048_kernel<float>, dim3(M, hc), dim3(256), 0, st, h, y, ldy, dl, ld, rank, hc, 1.f / hc, w.buf.as<float>(), eps, hn);
+  } else {
     launch_pdl(hc_combine_norm_kernel<float>, dim3(M, hc), dim3(dim >= 1024 ? 512 : 256), 0, st, h, y, ldy, dl, ld, rank, hc, dim, 1.f / hc,
                w.buf.as<float>(), eps, hn);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void mask_logits_kernel(float* __restrict__ lg, int V, const float* __restrict__ pen, const int32_t* __restrict__ ids, int n) {
-  const int r = blockIdx.y;
-  const float p = pen[r];
-  if (p == 0.f) return;
+__global__ void mask_logits_kernel(float* __restrict__ lg, int rows, int V, const float* __restrict__ pen, const int32_t* __restrict__ ids, int n) {
   const int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j < n) { float* x = lg + (size_t)r * V + ids[j]; *x = isinf(p) ? -INFINITY : *x - p; }
+  if (j >= n) return;
+  const int32_t id = ids[j];
+  for (int r = 0; r < rows; ++r) {
+    const float p = pen[r];
+    if (p != 0.f) {
+      float* x = lg + (size_t)r * V + id;
+      *x = isinf(p) ? -INFINITY : *x - p;
+    }
+  }
 }
 void mask_logits(float* logits, int rows, int V, const float* pen, const int32_t* ids, int n, cudaStream_t st) {
   if (rows <= 0 || n <= 0) return;
-  mask_logits_kernel<<<dim3((unsigned)((n + 255) / 256), rows), 256, 0, st>>>(logits, V, pen, ids, n);
+  mask_logits_kernel<<<dim3((unsigned)((n + 255) / 256)), 256, 0, st>>>(logits, rows, V, pen, ids, n);
   CUDA_CHECK(cudaGetLastError());
 }
 

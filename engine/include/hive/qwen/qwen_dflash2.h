@@ -295,6 +295,9 @@ void sample_t1_sparse(const float* logits, const int32_t* candidates, const int3
 void sample_t1_sparse_batch(const float* logits, const int32_t* candidates, const int32_t* vocab_map, int rows, int vocab_stride,
                             const Df2StepParams* sample_params, int32_t* ids_out, float* conf_out,
                             int32_t* q_ids_out, float* q_probs_out, cudaStream_t stream, int u_idx = 0);
+void sample_sparse_1cta(const float* logits, int rows, int vocab, const int32_t* vocab_map,
+                        const Df2StepParams* sample_params, int32_t* ids_out, float* conf_out,
+                        int32_t* q_ids_out, float* q_probs_out, cudaStream_t stream, int u_idx = 0);
 void raw_confidence(const float* logits, const int32_t* ids, int rows, int vocab, float* confidence, cudaStream_t stream);
 }  // namespace df2
 }  // namespace hive::qwen

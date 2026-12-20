@@ -942,6 +942,16 @@ __global__ void __launch_bounds__(128) qsa_attn_tc_kernel(const QsaRow* __restri
   const bf16* vb = fp8 ? nullptr : row.c.v + (size_t)g * D;
   const uint8_t* kb8 = fp8 ? row.c.k_fp8 + (size_t)g * kQsaFp8HeadBytes : nullptr;
   const uint8_t* vb8 = fp8 ? row.c.v_fp8 + (size_t)g * kQsaFp8HeadBytes : nullptr;
+  const int eff_sel = min(kQsaSel, (int)row.pos + 1);
+  const int ntiles_all = (eff_sel + kTT - 1) / kTT;
+  // split-KV (decode / verify rows: few blocks otherwise): block z takes tiles [t_lo, t_hi) and writes partial (m, l, o) for the combine
+  const int t_lo = (int)((long)blockIdx.z * ntiles_all / splits), t_hi = (int)((long)(blockIdx.z + 1) * ntiles_all / splits);
+  const int ntiles = t_hi - t_lo;
+  if (ntiles <= 0 && splits > 1) {
+    float* pp = part + (((size_t)r * kQsaKvHeads + g) * splits + blockIdx.z) * (32 + 16 * D);
+    if (tid < 16) { pp[tid] = -INFINITY; pp[16 + tid] = 0.f; }
+    return;
+  }
   // Q: HPK heads × 256 (rows HPK..15 zero)
   for (int i = tid; i < 16 * (D / 8); i += 128) {
     const int hr = i / (D / 8), c = (i % (D / 8)) * 8;
@@ -950,10 +960,6 @@ __global__ void __launch_bounds__(128) qsa_attn_tc_kernel(const QsaRow* __restri
     *reinterpret_cast<uint4*>(S.q + hr * kQS + c) = v;
   }
   if (tid < 16) { S.m[tid] = -INFINITY; S.l[tid] = 0.f; }
-  const int ntiles_all = (kQsaSel + kTT - 1) / kTT;
-  // split-KV (decode / verify rows: few blocks otherwise): block z takes tiles [t_lo, t_hi) and writes partial (m, l, o) for the combine
-  const int t_lo = (int)((long)blockIdx.z * ntiles_all / splits), t_hi = (int)((long)(blockIdx.z + 1) * ntiles_all / splits);
-  const int ntiles = t_hi - t_lo;
   // tile loader: 32 tokens × (K, V) × 32 chunks of 16 B = 2048 chunks, 16 per thread
   auto issue = [&](int t, int buf) {
     const int t0 = t * kTT;
@@ -1083,7 +1089,7 @@ __global__ void __launch_bounds__(128) qsa_attn_tc_kernel(const QsaRow* __restri
       const int d = warp * 64 + nt * 8 + q2;
       const float a0 = rb(o[nt][hh * 2] * inv), a1 = rb(o[nt][hh * 2 + 1] * inv);
       const float g0 = __bfloat162float(gate[d]), g1 = __bfloat162float(gate[d + 1]);
-      *reinterpret_cast<__nv_bfloat162*>(dst + d) = __floats2bfloat162_rn(a0 * (1.0f / (1.0f + expf(-g0))), a1 * (1.0f / (1.0f + expf(-g1))));
+      *reinterpret_cast<__nv_bfloat162*>(dst + d) = __floats2bfloat162_rn(a0 * (1.0f / (1.0f + __expf(-g0))), a1 * (1.0f / (1.0f + __expf(-g1))));
     }
   }
 }
@@ -1333,35 +1339,63 @@ __global__ void __launch_bounds__(MrCfg<QH>::Threads, 1) qsa_attn_mr_kernel(cons
       const int d = dh * 128 + nt * 8 + tq * 2;
       const float a0 = rb(o[nt][hh * 2] * inv), a1 = rb(o[nt][hh * 2 + 1] * inv);
       const float g0 = __bfloat162float(gate[d]), g1 = __bfloat162float(gate[d + 1]);
-      *reinterpret_cast<__nv_bfloat162*>(dst + d) = __floats2bfloat162_rn(a0 * (1.0f / (1.0f + expf(-g0))), a1 * (1.0f / (1.0f + expf(-g1))));
+      *reinterpret_cast<__nv_bfloat162*>(dst + d) = __floats2bfloat162_rn(a0 * (1.0f / (1.0f + __expf(-g0))), a1 * (1.0f / (1.0f + __expf(-g1))));
     }
   }
 }
 
-// combine of the split-KV partials, splits in order: block = (row, head), thread = 2 dims
+// combine of the split-KV partials, splits in order: block = (row, head), 128 threads x float2 (256 dims), shared active-split compaction (STACK:0).
 template <int QH>
-__global__ void qsa_attn_combine_kernel(const float* __restrict__ part, int splits, const bf16* __restrict__ proj, int ld, bf16* __restrict__ out) {
+__global__ void __launch_bounds__(128, 6) qsa_attn_combine_kernel(const float* __restrict__ part, int splits, const bf16* __restrict__ proj, int ld, bf16* __restrict__ out) {
   pdl_trigger();
   pdl_wait();
   constexpr int HPK = QH / kQsaKvHeads;
+  constexpr size_t kStride = 32 + 16 * D;
   const int r = blockIdx.x, h = blockIdx.y, g = h / HPK, hr = h % HPK;
-  const float* base = part + ((size_t)r * kQsaKvHeads + g) * splits * (32 + 16 * D);
-  float M = -INFINITY;
-  for (int s2 = 0; s2 < splits; ++s2) M = fmaxf(M, base[(size_t)s2 * (32 + 16 * D) + hr]);
-  float L = 0.f, w[32];
-  for (int s2 = 0; s2 < splits && s2 < 32; ++s2) {
-    const float* p = base + (size_t)s2 * (32 + 16 * D);
-    w[s2] = p[hr] == -INFINITY ? 0.f : __expf(p[hr] - M);
-    L += p[16 + hr] * w[s2];
+  const float* base = part + ((size_t)r * kQsaKvHeads + g) * splits * kStride;
+  __shared__ int s_act[32];
+  __shared__ float s_mv[32];
+  __shared__ float s_w[32];
+  __shared__ int s_nact;
+  __shared__ float s_inv;
+  if (threadIdx.x == 0) {
+    float M = -INFINITY;
+    int n_act = 0;
+    const int nsp = min(splits, 32);
+    for (int s2 = 0; s2 < nsp; ++s2) {
+      const float mv = base[(size_t)s2 * kStride + hr];
+      if (mv != -INFINITY) {
+        s_act[n_act] = s2;
+        s_mv[n_act] = mv;
+        ++n_act;
+        M = fmaxf(M, mv);
+      }
+    }
+    float L = 0.f;
+    for (int i = 0; i < n_act; ++i) {
+      const int s2 = s_act[i];
+      const float wi = __expf(s_mv[i] - M);
+      s_w[i] = wi;
+      L += base[(size_t)s2 * kStride + 16 + hr] * wi;
+    }
+    s_nact = n_act;
+    s_inv = L > 0.f ? 1.0f / L : 0.f;
   }
-  const float inv = L > 0.f ? 1.0f / L : 0.f;
-  const bf16* gate = proj + (size_t)r * ld + (size_t)h * 2 * D + D;
-  for (int d = threadIdx.x; d < D; d += blockDim.x) {
-    float o = 0.f;
-    for (int s2 = 0; s2 < splits; ++s2) if (w[s2] != 0.f) o += base[(size_t)s2 * (32 + 16 * D) + 32 + (size_t)hr * D + d] * w[s2];
-    const float a = rb(o * inv), gt = __bfloat162float(gate[d]);
-    out[((size_t)r * QH + h) * D + d] = __float2bfloat16(a * (1.0f / (1.0f + expf(-gt))));
+  __syncthreads();
+  const int n_act = s_nact;
+  const float inv = s_inv;
+  const int d = threadIdx.x * 2;
+  float o0 = 0.f, o1 = 0.f;
+  for (int i = 0; i < n_act; ++i) {
+    const float2 fv = *reinterpret_cast<const float2*>(base + (size_t)s_act[i] * kStride + 32 + (size_t)hr * D + d);
+    const float wi = s_w[i];
+    o0 = fmaf(fv.x, wi, o0);
+    o1 = fmaf(fv.y, wi, o1);
   }
+  const float2 gt = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(proj + (size_t)r * ld + (size_t)h * 2 * D + D + d));
+  const float a0 = rb(o0 * inv), a1 = rb(o1 * inv);
+  *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)r * QH + h) * D + d) =
+      __floats2bfloat162_rn(a0 * (1.0f / (1.0f + __expf(-gt.x))), a1 * (1.0f / (1.0f + __expf(-gt.y))));
 }
 
 }  // namespace

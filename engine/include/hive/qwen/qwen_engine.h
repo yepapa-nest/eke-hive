@@ -127,7 +127,9 @@ class QwenEngine {
   size_t vram_budget() const { return budget_; }
   void set_vram_budget(size_t bytes) { budget_ = bytes; }
   void set_own_kv_fn(std::function<size_t()> fn) { own_kv_fn_ = std::move(fn); }
-  void prefill(QwenSeq& s, const int32_t* ids, int T, float* logits_last);
+  bool kv_above_base(const QwenSeq& s) const { return s.kv_tokens > 0; }
+  void release_kv(QwenSeq& s) { kv_trim(s, 0); }
+  void prefill(QwenSeq& s, const int32_t* ids, int T, float* logits_last, bool compute_head = true);
   void decode(QwenSeq* const* seqs, const int32_t* ids, int M, float* logits);
   // MTP / DFlash2 (hived contract, as GlmEngine)
   bool mtp_on() const { return mtp_k_ > 0 && (dflash2_ != nullptr || m_.mtp() != nullptr); }
@@ -221,7 +223,7 @@ class QwenEngine {
  private:
   // rows = consecutive tokens of one sequence (prefill / verify part) or one token per sequence (decode)
   struct RowInfo { QwenSeq* s; int64_t pos; };
-  void forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill, float* logits_host, bool all_logits);
+  void forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill, float* logits_host, bool all_logits, bool compute_head = true);
   void prefill_layer_major(QwenSeq& s, const int32_t* ids, int T, float* logits_last);
   // the layer up to the MoE input: PLE (its layer), attention-side mix → linear / full attention → combine, MLP-side mix → x_ (dl_ keeps
   //   the MLP side's inject logits for the combine after the MoE)

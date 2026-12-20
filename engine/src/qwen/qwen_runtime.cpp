@@ -224,6 +224,7 @@ int Runtime::resize_vram_budget(size_t limit_bytes, size_t reserve_bytes, std::s
     return -1;
   }
   vision_.reset();
+  clear_vram_prefix_cache();
   CUDA_CHECK(cudaDeviceSynchronize());
   const int cap_slots = ex->asleep() ? ex->n_keys() : std::min(ex->n_keys(), ex->max_slots());
   const size_t rec = ex->layout().total;
@@ -284,14 +285,18 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
     if (mtp_batch_) { eng_->enable_batch_verify(opt_.max_batch); rows_cap_ = std::max(rows_cap_, std::min(kDecRows, opt_.max_batch * (eng_->mtp_k() + 1))); }
   }
   const int NC = std::max(1, opt_.sampler_cands);
-  cand_it_h_ = pinned_mapped<float>(rows_cap_, &cand_it_d_);
+  cand_it_h_ = pinned<float>(rows_cap_);
   for (int i = 0; i < rows_cap_; ++i) cand_it_h_[i] = 1.f;
+  cand_it_shadow_.assign(rows_cap_, 1.f);
+  cand_it_dev_.alloc((size_t)rows_cap_ * sizeof(float));
+  CUDA_CHECK(cudaMemcpy(cand_it_dev_.p, cand_it_h_, (size_t)rows_cap_ * sizeof(float), cudaMemcpyHostToDevice));
+  cand_it_d_ = cand_it_dev_.as<float>();
   // The result layout is compacted for the actual row count by cands_dev.
   const size_t words = (size_t)rows_cap_ * (3 + 2 * size_t(NC)) + 1;
   next_h_ = pinned<int32_t>(words);
   cand_results_.alloc(words * sizeof(int32_t));
   logits_pin_ = pinned<float>((size_t)rows_cap_ * model_.qm().cfg().vocab);
-  cand_ws_.alloc(k::sample_cands_ws_bytes(rows_cap_));
+  cand_ws_.alloc(std::max(k::sample_cands_ws_bytes(rows_cap_), k::topk_select_ws_bytes(rows_cap_)));
   // HIVE_LAYER_YIELD: hc-stream rows for the forwards run inside a yield while a chunked prefill keeps its rows in h_ — the largest of them
   //   is a short request hived admits there (below prefill_threshold rows) or a decode / verify step
   if (ly::parse_period(getenv("HIVE_LAYER_YIELD")) > 0) {
@@ -299,8 +304,36 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
     const char* v = getenv("HIVE_LAYER_YIELD_SMALL");
     ly_small_ = v && *v && strcmp(v, "0") != 0;
   }
+  {
+    const char* pfx = getenv("HIVE_QWEN_VRAM_PREFIX_CACHE_MB");
+    const int pfx_mb = (pfx && *pfx) ? std::max(0, atoi(pfx)) : 2048;
+    vram_prefix_budget_bytes_ = (size_t)pfx_mb << 20;
+  }
+  eng_->kv_reclaim_ = [this]() -> bool { return evict_one_vram_prefix(); };
   fprintf(stderr, "[qwen] runtime: family %s · max batch %d · chunk %d · context %lld · sampler candidates %d\n", kFamily, opt_.max_batch,
           std::max(opt_.max_chunk, 64), (long long)opt_.max_ctx, opt_.sampler_cands);
+}
+
+bool Runtime::evict_one_vram_prefix() const {
+  if (vram_prefix_cache_.empty()) return false;
+  CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
+  auto victim = std::min_element(vram_prefix_cache_.begin(), vram_prefix_cache_.end(),
+                                 [](const VramPrefixEntry& a, const VramPrefixEntry& b) { return a.lru_tick < b.lru_tick; });
+  vram_prefix_used_bytes_ -= std::min(vram_prefix_used_bytes_, victim->blob.n);
+  vram_prefix_cache_.erase(victim);
+  return true;
+}
+
+void Runtime::clear_vram_prefix_cache() const {
+  vram_prefix_cache_.clear();
+  vram_prefix_used_bytes_ = 0;
+}
+
+void Runtime::set_kv_reclaim(std::function<bool()> f) {
+  eng_->kv_reclaim_ = [this, upstream = std::move(f)]() -> bool {
+    if (evict_one_vram_prefix()) return true;
+    return upstream ? upstream() : false;
+  };
 }
 
 Runtime::~Runtime() {
@@ -708,6 +741,65 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
     ckpt_cv_.notify_all();
   }
   img = std::move(out);
+  // Pre-populate GPU-resident shared-prefix cache on fresh prefix snapshots (>=512 tokens) so even the very first cross-session reuse hits D2D (<0.5 ms).
+  if (!base && vram_prefix_budget_bytes_ > 0 && s.generation != 0 && s.pos >= 512 && !s.tail && !s.dflash2) {
+    bool exists = false;
+    for (auto& e : vram_prefix_cache_) {
+      if (e.generation == s.generation && e.pos == s.pos && e.kv_fp8 == s.kv_fp8 && e.tokens == s.tokens) {
+        e.lru_tick = ++vram_prefix_tick_;
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) {
+      const size_t n_pos = (size_t)s.pos, n_grp = n_pos / R;
+      const size_t n_mtp = (size_t)std::max<int64_t>(0, std::min<int64_t>(s.mtp_written, s.pos));
+      const size_t n_mgrp = n_mtp / R;
+      size_t need = 0;
+      for (size_t i = 0; i < s.conv.size(); ++i) need += s.conv[i].n + s.state[i].n;
+      if (s.ple_state.p) need += s.ple_state.n;
+      need += n_pos * 12;
+      need += s.attn.size() * (n_pos * row_kv * 2 + n_pos * row_i + n_grp * row_i);
+      if (s.h_last.p) {
+        need += n_mtp * row_kv * 2 + n_mtp * row_i + n_mgrp * row_i;
+        if (s.h_last_valid) need += s.h_last.n;
+      }
+      const size_t cap = std::min(vram_prefix_entry_cap_bytes_, vram_prefix_budget_bytes_);
+      if (need > 0 && need <= cap) {
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > need + (3ull << 30)) {
+          while (vram_prefix_used_bytes_ + need > vram_prefix_budget_bytes_ && evict_one_vram_prefix()) {}
+          if (vram_prefix_used_bytes_ + need <= vram_prefix_budget_bytes_) {
+            DevBuf blob;
+            blob.alloc(need);
+            cudaStream_t st = eng_->stream();
+            uint8_t* dst = blob.as<uint8_t>();
+            size_t off = 0;
+            auto d2d_get = [&](const void* src, size_t n) {
+              if (n > 0) CUDA_CHECK(cudaMemcpyAsync(dst + off, src, n, cudaMemcpyDeviceToDevice, st));
+              off += n;
+            };
+            for (size_t i = 0; i < s.conv.size(); ++i) { d2d_get(s.conv[i].p, s.conv[i].n); d2d_get(s.state[i].p, s.state[i].n); }
+            if (s.ple_state.p) d2d_get(s.ple_state.p, s.ple_state.n);
+            d2d_get(s.rope.p, n_pos * 12);
+            for (const AttnCache& a : s.attn) {
+              d2d_get(a.k.p, n_pos * row_kv); d2d_get(a.v.p, n_pos * row_kv);
+              d2d_get(a.ik.p, n_pos * row_i); d2d_get(a.gk.p, n_grp * row_i);
+            }
+            if (s.h_last.p) {
+              d2d_get(s.mtp.k.p, n_mtp * row_kv); d2d_get(s.mtp.v.p, n_mtp * row_kv);
+              d2d_get(s.mtp.ik.p, n_mtp * row_i); d2d_get(s.mtp.gk.p, n_mgrp * row_i);
+              if (s.h_last_valid) d2d_get(s.h_last.p, s.h_last.n);
+            }
+            vram_prefix_used_bytes_ += need;
+            vram_prefix_cache_.push_back(VramPrefixEntry{
+                s.generation, s.pos, s.rope_delta, s.mtp_written, s.h_last_valid, s.kv_fp8, s.tokens, std::move(blob), ++vram_prefix_tick_,
+            });
+          }
+        }
+      }
+    }
+  }
   static const bool trace = getenv("HIVE_PROFILE") && atoi(getenv("HIVE_PROFILE")) > 0;
   if (trace)
     fprintf(stderr, "[qwen-ckpt] pos %lld base %lld · copied %.1f of %.1f MB · %.1f ms\n", (long long)s.pos, base ? (long long)base->pos : -1LL, copied / 1e6,
@@ -719,11 +811,51 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   struct T { double t0; ~T() { if (trace_host()) fprintf(stderr, "[qwen-host] load_image %.2f ms\n", hive::mono_ms() - t0); } } tr{t0};
   if (fp8_image(img) != s.kv_fp8) throw std::runtime_error("qwen image KV format mismatch (HIVE_QWEN_KV_FP8)");
   HIVE_CHECK(img.pos <= s.cap, "qwen image longer than the sequence capacity");
+  const QwenConfig& c = model_.qm().cfg();
+  const size_t row_kv = qsa_kv_row_bytes(s.kv_fp8), row_i = (size_t)c.idx_dim * 2, R = (size_t)c.idx_ratio;
+
+  // Fast D2D hit in GPU-resident shared-prefix cache (<0.5 ms vs 20-50 ms PCIe H2D).
+  if (vram_prefix_budget_bytes_ > 0 && img.generation != 0 && img.pos > 0 && !s.tail && !s.dflash2) {
+    for (auto& e : vram_prefix_cache_) {
+      if (e.generation == img.generation && e.pos == img.pos && e.kv_fp8 == s.kv_fp8 && e.tokens == img.tokens) {
+        s.ckpt_fence->wait();
+        eng_->kv_reserve(s, std::min<int64_t>(s.cap, img.pos + QwenEngine::kKvSlack));
+        cudaStream_t st = eng_->stream();
+        const uint8_t* src = e.blob.as<uint8_t>();
+        size_t off = 0;
+        auto d2d_put = [&](void* dst, size_t n) {
+          if (n > 0) CUDA_CHECK(cudaMemcpyAsync(dst, src + off, n, cudaMemcpyDeviceToDevice, st));
+          off += n;
+        };
+        const size_t n_pos = (size_t)e.pos;
+        const size_t n_grp = n_pos / R;
+        const size_t n_mtp = (size_t)std::max<int64_t>(0, std::min<int64_t>(e.mtp_written, e.pos));
+        const size_t n_mgrp = n_mtp / R;
+        for (size_t i = 0; i < s.conv.size(); ++i) { d2d_put(s.conv[i].p, s.conv[i].n); d2d_put(s.state[i].p, s.state[i].n); }
+        if (s.ple_state.p) d2d_put(s.ple_state.p, s.ple_state.n);
+        d2d_put(s.rope.p, n_pos * 12);
+        for (AttnCache& a : s.attn) {
+          d2d_put(a.k.p, n_pos * row_kv); d2d_put(a.v.p, n_pos * row_kv);
+          d2d_put(a.ik.p, n_pos * row_i); d2d_put(a.gk.p, n_grp * row_i);
+        }
+        if (s.h_last.p) {
+          d2d_put(s.mtp.k.p, n_mtp * row_kv); d2d_put(s.mtp.v.p, n_mtp * row_kv);
+          d2d_put(s.mtp.ik.p, n_mtp * row_i); d2d_put(s.mtp.gk.p, n_mgrp * row_i);
+          if (e.h_last_valid) d2d_put(s.h_last.p, s.h_last.n);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        e.lru_tick = ++vram_prefix_tick_;
+        s.pos = e.pos; s.tokens = e.tokens; s.generation = e.generation; s.broken = false; s.rope_delta = e.rope_delta;
+        s.engram_history.clear();
+        s.h_last_valid = e.h_last_valid && s.h_last.p; s.mtp_written = e.mtp_written; s.mtp_hidden_valid = eng_->draft_ready(s);
+        return;
+      }
+    }
+  }
+
   if (img.fence) img.fence->wait();   // its copies finished
   s.ckpt_fence->wait();               // no copy still reads this sequence's rows (they are rewritten below)
   eng_->kv_reserve(s, std::min<int64_t>(s.cap, img.pos + QwenEngine::kKvSlack));
-  const QwenConfig& c = model_.qm().cfg();
-  const size_t row_kv = qsa_kv_row_bytes(s.kv_fp8), row_i = (size_t)c.idx_dim * 2, R = (size_t)c.idx_ratio;
   // HIVE_QWEN_LOAD_INPLACE (default on): when restoring an image from the same sequence lineage (same generation,
   //   not broken, matching prefix tokens), the append-only GPU KV/RoPE/MTP rows below the common prefix are already
   //   exact in VRAM and need not be re-uploaded from host memory. Only the mutable per-step states (conv, recurrent,
@@ -789,6 +921,58 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   s.pos = img.pos; s.tokens = img.tokens; s.generation = img.generation; s.broken = false; s.rope_delta = img.rope_delta;
   s.engram_history.clear();
   s.h_last_valid = img.h_last_valid && s.h_last.p; s.mtp_written = img.mtp_written; s.mtp_hidden_valid = eng_->draft_ready(s);
+
+  // Populate GPU-resident shared-prefix cache for hot non-inplace loads (>=512 tokens) when physical VRAM has comfortable headroom.
+  if (keep_pos == 0 && vram_prefix_budget_bytes_ > 0 && img.generation != 0 && img.pos >= 512 && !s.tail && !s.dflash2) {
+    const size_t n_pos = (size_t)s.pos;
+    const size_t n_grp = n_pos / R;
+    const size_t n_mtp = (size_t)std::max<int64_t>(0, std::min<int64_t>(s.mtp_written, s.pos));
+    const size_t n_mgrp = n_mtp / R;
+    size_t need = 0;
+    for (size_t i = 0; i < s.conv.size(); ++i) need += s.conv[i].n + s.state[i].n;
+    if (s.ple_state.p) need += s.ple_state.n;
+    need += n_pos * 12;
+    need += s.attn.size() * (n_pos * row_kv * 2 + n_pos * row_i + n_grp * row_i);
+    if (s.h_last.p) {
+      need += n_mtp * row_kv * 2 + n_mtp * row_i + n_mgrp * row_i;
+      if (s.h_last_valid) need += s.h_last.n;
+    }
+    const size_t cap = std::min(vram_prefix_entry_cap_bytes_, vram_prefix_budget_bytes_);
+    if (need > 0 && need <= cap) {
+      size_t fr = 0, tot = 0;
+      if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > need + (3ull << 30)) {
+        while (vram_prefix_used_bytes_ + need > vram_prefix_budget_bytes_ && evict_one_vram_prefix()) {}
+        if (vram_prefix_used_bytes_ + need <= vram_prefix_budget_bytes_) {
+          DevBuf blob;
+          blob.alloc(need);
+          cudaStream_t st = eng_->stream();
+          uint8_t* dst = blob.as<uint8_t>();
+          size_t off = 0;
+          auto d2d_get = [&](const void* src, size_t n) {
+            if (n > 0) CUDA_CHECK(cudaMemcpyAsync(dst + off, src, n, cudaMemcpyDeviceToDevice, st));
+            off += n;
+          };
+          for (size_t i = 0; i < s.conv.size(); ++i) { d2d_get(s.conv[i].p, s.conv[i].n); d2d_get(s.state[i].p, s.state[i].n); }
+          if (s.ple_state.p) d2d_get(s.ple_state.p, s.ple_state.n);
+          d2d_get(s.rope.p, n_pos * 12);
+          for (const AttnCache& a : s.attn) {
+            d2d_get(a.k.p, n_pos * row_kv); d2d_get(a.v.p, n_pos * row_kv);
+            d2d_get(a.ik.p, n_pos * row_i); d2d_get(a.gk.p, n_grp * row_i);
+          }
+          if (s.h_last.p) {
+            d2d_get(s.mtp.k.p, n_mtp * row_kv); d2d_get(s.mtp.v.p, n_mtp * row_kv);
+            d2d_get(s.mtp.ik.p, n_mtp * row_i); d2d_get(s.mtp.gk.p, n_mgrp * row_i);
+            if (s.h_last_valid) d2d_get(s.h_last.p, s.h_last.n);
+          }
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          vram_prefix_used_bytes_ += need;
+          vram_prefix_cache_.push_back(VramPrefixEntry{
+              s.generation, s.pos, s.rope_delta, s.mtp_written, s.h_last_valid, s.kv_fp8, s.tokens, std::move(blob), ++vram_prefix_tick_,
+          });
+        }
+      }
+    }
+  }
   static const bool trace = getenv("HIVE_PROFILE") && atoi(getenv("HIVE_PROFILE")) > 0;
   if (trace)
     fprintf(stderr, "[qwen-ckpt] load pos %lld keep %zu (mtp %zu) · copied %.1f of %.1f MB · %.1f ms\n", (long long)img.pos, keep_pos, keep_mtp,
@@ -986,8 +1170,12 @@ void Runtime::cands_dev(int M, bool argmax_only) {
   cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + count);
   const size_t words = 3 * M + 2 * count;
   const bool fused = fast && V >= 4096 && NC <= 2048;
+  if (full && std::memcmp(cand_it_shadow_.data(), cand_it_h_, (size_t)M * sizeof(float)) != 0) {
+    std::memcpy(cand_it_shadow_.data(), cand_it_h_, (size_t)M * sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(cand_it_dev_.p, cand_it_h_, (size_t)M * sizeof(float), cudaMemcpyHostToDevice, st));
+  }
   auto select = [&] {
-    k::topk_select_rows(lg, M, V, NC, V, idx, NC, st);
+    k::topk_select_rows_t_ws(lg, M, nullptr, V, NC, V, idx, NC, cand_ws_.p, cand_ws_.n, st);
     k::gather_vals(lg, idx, M, NC, V, val, st);
   };
   if (fused) {
@@ -1011,7 +1199,7 @@ void Runtime::cands_dev(int M, bool argmax_only) {
 }
 
 int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images, std::vector<float>* logits_out,
-                         ForwardStats* stats, bool) {
+                         ForwardStats* stats, bool upper_needed) {
   HIVE_CHECK(M >= 1, "qwen forward: no tokens");
   verify_rows_ = 0;
   fill_cache();
@@ -1072,9 +1260,10 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
     eng_->yield_due = [this] { return ly_.on() && ly_.depth < std::max(1, ly_.h.max_depth) && hive::mono_ms() - ly_.last >= ly_.h.period_ms && ly_.h.want() > 0; };
     eng_->layer_boundary = [this, ly_ok, pg_ok](int l) { ly_progress_ = eng_->boundary_base + eng_->boundary_span * (l + 1.0) / std::max(1, model_.qm().cfg().n_layers); if (pg_ok && ly_.depth == 0) { pg_marks_.mark(eng_->stream(), ly_progress_); progress_point_gpu(); } if (ly_ok && !eng_->pre_normed()) layer_yield_point(); };
   }
+  const bool need_logits = upper_needed || logits_out != nullptr;
   try {
-    prefill_logits_.resize(c.vocab);
-    eng_->prefill(seq, ids, M, prefill_logits_.data());
+    if (need_logits) prefill_logits_.resize(c.vocab);
+    eng_->prefill(seq, ids, M, need_logits ? prefill_logits_.data() : nullptr, need_logits);
   } catch (...) { seq.broken = true; throw; }
   if (has_images) {  // the encoder outputs are no longer needed: free them and let the expert cache take that memory back
     eng_->set_embed_override({});
@@ -1082,20 +1271,26 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
     eng_->give_back_room();
   }
   since_prefill_ = 0;
-  cand_it_h_[0] = 1.f;
-  cands_dev(1);
-  if (logits_out) *logits_out = prefill_logits_;
+  int32_t next_id = 0;
+  if (need_logits) {
+    cand_it_h_[0] = 1.f;
+    cands_dev(1);
+    if (logits_out) *logits_out = prefill_logits_;
+    next_id = next_h_[0];
+  }
   seq.mtp_hidden_valid = eng_->draft_ready(seq);
   stats_delta(stats, before);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
-  return next_h_[0];
+  return next_id;
 }
 
 void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::vector<int32_t>& next, std::vector<std::vector<float>>* logits_out,
                             ForwardStats* stats) {
   const int M = (int)seqs.size();
   HIVE_CHECK(M >= 1 && M <= rows_cap_, "qwen decode batch size");
-  verify_rows_ = 0;
+  const bool full_cands = batch_full_cands_;
+  batch_full_cands_ = false;
+  verify_rows_ = M;
   fill_cache();
   const int V = model_.qm().cfg().vocab;
   const GlmCacheStats before = store_.stats();
@@ -1116,7 +1311,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   if (prof_on()) prof_add("decode M=" + std::to_string(M), t_eng - t0, e0, eng_->stats(), before, store_.stats());
   if (since_prefill_ < (1 << 30)) ++since_prefill_;
   const double t_c0 = hive::mono_ms();
-  cands_dev(M, logits_out == nullptr);
+  cands_dev(M, logits_out == nullptr && !full_cands);
   const double t_c1 = hive::mono_ms();
   for (Seq* q : seqs) q->mtp_hidden_valid = eng_->draft_ready(*q);
   next.assign(next_h_, next_h_ + M);
@@ -1381,7 +1576,7 @@ void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<fl
     apply_penalties_dev(M);
     if (defer_copy) {
       CUDA_CHECK(cudaMemcpyAsync(logits_pin_, eng_->logits_dev(), (size_t)M * V * 4, cudaMemcpyDeviceToHost, eng_->stream()));
-      CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
+      if (!verify_view_) CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
     }
   } catch (...) { eng_->disarm_mask(); pen_armed_ = false; seq.broken = true; throw; }
   const double t_eng = hive::mono_ms();
@@ -1428,7 +1623,7 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
     apply_penalties_dev(R);
     if (defer_copy) {
       CUDA_CHECK(cudaMemcpyAsync(logits_pin_, eng_->logits_dev(), (size_t)R * V * 4, cudaMemcpyDeviceToHost, eng_->stream()));
-      CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
+      if (!verify_view_) CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
     }
   } catch (...) { eng_->disarm_mask(); pen_armed_ = false; for (auto& p : parts) p.seq->broken = true; throw; }
   const double t_eng = hive::mono_ms();

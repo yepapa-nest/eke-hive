@@ -365,21 +365,31 @@ void QwenEngine::mtp_step(QwenSeq& s, int step, int32_t tok, const bf16* h_in, i
   if (sampled) {
     const int V = (draft_q_.p && draft_fmt_ > 0 && draft_n_ > 0) ? draft_n_ : c_.vocab;
     const int32_t* vmap = (draft_q_.p && draft_fmt_ > 0 && draft_n_ > 0) ? draft_rows_.as<int32_t>() : nullptr;
-    if (draft_q_.p && draft_fmt_ > 0 && fn_gemv8_ok(V, H, draft_gs_, 1)) {
+    if (draft_q_.p && draft_fmt_ == 4 && (H % 256) == 0) {
+      fn_gemv_fp4_head(draft_q_.as<uint8_t>(), draft_s_.as<bf16>(), V, H, xfin_.as<bf16>(), 1, nullptr, lg, stream_);
+    } else if (draft_q_.p && draft_fmt_ > 0 && fn_gemv8_ok(V, H, draft_gs_, 1)) {
       fn_gemv8(draft_q_.as<uint8_t>(), draft_s_.as<float>(), draft_fmt_, draft_gs_, V, H, xfin_.as<bf16>(), H, 1, nullptr, V, stream_, lg);
     } else {
       head_logits(xfin_.as<bf16>(), 1, lg);
     }
-    df2::topk16(lg, 1, V, mtp_sd_tval_.as<float>(), mtp_sd_tidx_.as<int32_t>(), mtp_sd_cand_.as<int32_t>(), stream_);
     auto& result = mtp_results_.as<DraftResult<1>>()[step];
-    df2::sample_t1_sparse(lg, mtp_sd_cand_.as<int32_t>(), vmap, V, mtp_sd_params_d_.as<Df2StepParams>(),
-                          result.ids, result.confidence, result.tokens, result.probabilities,
-                          stream_, step);
+    static const bool fast_sd = !(getenv("HIVE_QWEN_FAST_DRAFT_SD") && strcmp(getenv("HIVE_QWEN_FAST_DRAFT_SD"), "0") == 0);
+    if (fast_sd) {
+      df2::sample_sparse_1cta(lg, 1, V, vmap, mtp_sd_params_d_.as<Df2StepParams>(),
+                              result.ids, result.confidence, result.tokens, result.probabilities, stream_, step);
+    } else {
+      df2::topk16(lg, 1, V, mtp_sd_tval_.as<float>(), mtp_sd_tidx_.as<int32_t>(), mtp_sd_cand_.as<int32_t>(), stream_);
+      df2::sample_t1_sparse(lg, mtp_sd_cand_.as<int32_t>(), vmap, V, mtp_sd_params_d_.as<Df2StepParams>(),
+                            result.ids, result.confidence, result.tokens, result.probabilities,
+                            stream_, step);
+    }
     return;
   }
-  if (draft_q_.p) {   // 8-bit draft head (all rows, or the HIVE_QWEN_DRAFT_VOCAB rows)
+  if (draft_q_.p) {   // 4-bit / 8-bit draft head (all rows, or the HIVE_QWEN_DRAFT_VOCAB rows)
     const int V = draft_n_ > 0 ? draft_n_ : c_.vocab;
-    if (draft_fmt_ > 0) {
+    if (draft_fmt_ == 4 && (H % 256) == 0) {
+      fn_gemv_fp4_head(draft_q_.as<uint8_t>(), draft_s_.as<bf16>(), V, H, xfin_.as<bf16>(), 1, draft_lg_.as<bf16>(), nullptr, stream_);
+    } else if (draft_fmt_ > 0) {
       fn_gemv8(draft_q_.as<uint8_t>(), draft_s_.as<float>(), draft_fmt_, draft_gs_, V, H, xfin_.as<bf16>(), H, 1, draft_lg_.as<bf16>(), V, stream_);
     } else {
       const glm::Fp8BMat W{draft_q_.as<uint8_t>(), draft_s_.as<float>(), V, H};
@@ -613,20 +623,30 @@ void QwenEngine::mtp_step_rows(QwenSeq* const* seqs, int S, int step, const int3
     const int V = (draft_q_.p && draft_fmt_ > 0 && draft_n_ > 0) ? draft_n_ : c_.vocab;
     const int32_t* vmap = (draft_q_.p && draft_fmt_ > 0 && draft_n_ > 0) ? draft_rows_.as<int32_t>() : nullptr;
     float* lg = logits_dev_.as<float>();
-    if (draft_q_.p && draft_fmt_ > 0 && fn_gemv8_ok(V, H, draft_gs_, S)) {
+    if (draft_q_.p && draft_fmt_ == 4 && (H % 256) == 0) {
+      fn_gemv_fp4_head(draft_q_.as<uint8_t>(), draft_s_.as<bf16>(), V, H, xfin_.as<bf16>(), S, nullptr, lg, stream_);
+    } else if (draft_q_.p && draft_fmt_ > 0 && fn_gemv8_ok(V, H, draft_gs_, S)) {
       fn_gemv8(draft_q_.as<uint8_t>(), draft_s_.as<float>(), draft_fmt_, draft_gs_, V, H, xfin_.as<bf16>(), H, S, nullptr, V, stream_, lg);
     } else {
       head_logits(xfin_.as<bf16>(), S, lg);
     }
-    df2::topk16(lg, S, V, mtp_sd_tval_.as<float>(), mtp_sd_tidx_.as<int32_t>(), mtp_sd_cand_.as<int32_t>(), stream_);
     auto& result = mtp_results_.as<DraftResult<kDraftRows>>()[step];
-    df2::sample_t1_sparse_batch(lg, mtp_sd_cand_.as<int32_t>(), vmap, S, V, mtp_sd_params_d_.as<Df2StepParams>(),
-                                result.ids, result.confidence, result.tokens, result.probabilities,
-                          stream_, step);
+    static const bool fast_sd = !(getenv("HIVE_QWEN_FAST_DRAFT_SD") && strcmp(getenv("HIVE_QWEN_FAST_DRAFT_SD"), "0") == 0);
+    if (fast_sd) {
+      df2::sample_sparse_1cta(lg, S, V, vmap, mtp_sd_params_d_.as<Df2StepParams>(),
+                              result.ids, result.confidence, result.tokens, result.probabilities, stream_, step);
+    } else {
+      df2::topk16(lg, S, V, mtp_sd_tval_.as<float>(), mtp_sd_tidx_.as<int32_t>(), mtp_sd_cand_.as<int32_t>(), stream_);
+      df2::sample_t1_sparse_batch(lg, mtp_sd_cand_.as<int32_t>(), vmap, S, V, mtp_sd_params_d_.as<Df2StepParams>(),
+                                  result.ids, result.confidence, result.tokens, result.probabilities,
+                            stream_, step);
+    }
     return;
   }
   const int V = draft_n_ > 0 ? draft_n_ : c_.vocab;
-  if (draft_fmt_ > 0) {
+  if (draft_fmt_ == 4 && (H % 256) == 0) {
+    fn_gemv_fp4_head(draft_q_.as<uint8_t>(), draft_s_.as<bf16>(), V, H, xfin_.as<bf16>(), S, draft_lg_.as<bf16>(), nullptr, stream_);
+  } else if (draft_fmt_ > 0) {
     fn_gemv8(draft_q_.as<uint8_t>(), draft_s_.as<float>(), draft_fmt_, draft_gs_, V, H, xfin_.as<bf16>(), H, S, draft_lg_.as<bf16>(), V, stream_);
   } else {
     const glm::Fp8BMat W{draft_q_.as<uint8_t>(), draft_s_.as<float>(), V, H};
@@ -1111,9 +1131,8 @@ void QwenEngine::mtp_after_forward(const std::vector<RowInfo>& rows, const int32
       CUDA_CHECK(cudaMemcpyAsync(s.h_last.p, fh_.as<bf16>() + (size_t)m * HC, (size_t)HC * 2, cudaMemcpyDeviceToDevice, stream_));
       s.h_last_valid = true;
     }
-    did_work = R > 0;
   }
-  if (did_work) CUDA_CHECK(cudaStreamSynchronize(stream_));
+  if (did_work && prefill) CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 void QwenEngine::dflash2_after_forward(const bf16* cap_buf, int cap_first, int cap_rows, const std::vector<RowInfo>& rows, bool prefill) {

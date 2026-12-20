@@ -816,6 +816,361 @@ __global__ void confidence_kernel(const float* logits, const int32_t* ids, int v
   sum = cu::block_allreduce<8>(sum, red, 0.f);
   if (threadIdx.x == 0) out[blockIdx.x] = 1.f / sum;
 }
+
+__device__ __forceinline__ uint32_t df2_f32_to_ord(float v) {
+  if (v == 0.0f) v = 0.0f;
+  const uint32_t u = __float_as_uint(v);
+  return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ bool df2_better_vi(float va, int32_t ia, float vb, int32_t ib) {
+  return (va > vb) || (va == vb && ia < ib);
+}
+
+// Single-CTA 512-thread 11-bit Radix + 16-warp bucket scan + 128-elem bitonic sort sparse draft sampler (K=16).
+// Replaces 3 launches (topk16_part + topk16_merge + 1-thread sample_t1_sparse) with 1 launch reading L2 logits directly.
+__global__ void __launch_bounds__(512, 2)
+sample_sparse_1cta_kernel(const float* __restrict__ logits, int V,
+                          const int32_t* __restrict__ vocab_map,
+                          const Df2StepParams* __restrict__ params,
+                          int32_t* __restrict__ out_ids, float* __restrict__ out_conf,
+                          int32_t* __restrict__ q_ids_out, float* __restrict__ q_probs_out,
+                          int u_idx) {
+  constexpr int K = 16;
+  __shared__ uint32_t sh_hist[2048];
+  __shared__ uint32_t sh_wsum[16];
+  __shared__ uint32_t sh_wmask[16];
+  __shared__ float sh_cv[128];
+  __shared__ int32_t sh_ci[128];
+  __shared__ float sh_tv[K];
+  __shared__ int32_t sh_cid[K];
+  __shared__ float sh_w[K];
+  __shared__ uint32_t sh_thr_prefix;
+  __shared__ uint32_t sh_thr_mask;
+  __shared__ int32_t sh_gt_cnt;
+  __shared__ int32_t sh_eq_cnt;
+  __shared__ int32_t sh_valid_cnt;
+  __shared__ int32_t sh_pos;
+  __shared__ int sh_win_w;
+  __shared__ int sh_pre_w;
+  __shared__ int sh_b_sel;
+  __shared__ int sh_gt_add;
+  __shared__ int sh_eq_out;
+  __shared__ int sh_nvalid;
+  __shared__ float sh_it;
+
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const float* lrow = logits + (size_t)row * V;
+
+  auto find_bucket_16w = [&](int nbuckets, int need) {
+    const int hi = 2047 - tid * 4;
+    uint32_t s4 = 0u;
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+      const int b = hi - d;
+      s4 += (b < nbuckets) ? sh_hist[b] : 0u;
+    }
+    uint32_t ws = s4;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const uint32_t n = __shfl_up_sync(0xFFFFFFFFu, ws, off);
+      if (lane >= off) ws += n;
+    }
+    if (lane == 31) sh_wsum[warp] = ws;
+    __syncthreads();
+    if (warp == 0) {
+      uint32_t wv = (lane < 16) ? sh_wsum[lane] : 0u;
+      uint32_t wp = wv;
+#pragma unroll
+      for (int off = 1; off < 16; off <<= 1) {
+        const uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wp, off);
+        if (lane >= off) wp += n;
+      }
+      const uint32_t m = __ballot_sync(0xFFFFFFFFu, lane < 16 && (int)wp >= need);
+      const int ww = (m != 0u) ? (__ffs(m) - 1) : 15;
+      if (lane == ww) { sh_win_w = ww; sh_pre_w = (int)(wp - wv); }
+    }
+    __syncthreads();
+    if (warp == sh_win_w) {
+      const int tot = sh_pre_w + (int)ws;
+      const uint32_t m = __ballot_sync(0xFFFFFFFFu, tot >= need);
+      const int wl = (m != 0u) ? (__ffs(m) - 1) : 31;
+      if (lane == wl) {
+        int acc = tot - (int)s4;
+        int chosen = max(0, hi - 3);
+        int eq_c = 0;
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+          const int b = hi - d;
+          const int c = (b < nbuckets) ? (int)sh_hist[b] : 0;
+          if (acc + c >= need) { chosen = b; eq_c = c; break; }
+          acc += c;
+        }
+        sh_b_sel = chosen;
+        sh_gt_add = acc;
+        sh_eq_out = eq_c;
+      }
+    }
+    __syncthreads();
+  };
+
+  for (int b = tid; b < 2048; b += 512) sh_hist[b] = 0u;
+  if (tid == 0) sh_valid_cnt = 0;
+  __syncthreads();
+
+  int local_valid = 0;
+  if ((V & 3) == 0 && ((reinterpret_cast<uintptr_t>(lrow) & 15u) == 0)) {
+    const int V4 = V >> 2;
+    const float4* lrow4 = reinterpret_cast<const float4*>(lrow);
+    for (int i4 = tid; i4 < V4; i4 += 512) {
+      const float4 f = lrow4[i4];
+      if (!isnan(f.x)) { atomicAdd(&sh_hist[df2_f32_to_ord(f.x) >> 21], 1u); ++local_valid; }
+      if (!isnan(f.y)) { atomicAdd(&sh_hist[df2_f32_to_ord(f.y) >> 21], 1u); ++local_valid; }
+      if (!isnan(f.z)) { atomicAdd(&sh_hist[df2_f32_to_ord(f.z) >> 21], 1u); ++local_valid; }
+      if (!isnan(f.w)) { atomicAdd(&sh_hist[df2_f32_to_ord(f.w) >> 21], 1u); ++local_valid; }
+    }
+  } else {
+    for (int i = tid; i < V; i += 512) {
+      const float v = lrow[i];
+      if (!isnan(v)) { atomicAdd(&sh_hist[df2_f32_to_ord(v) >> 21], 1u); ++local_valid; }
+    }
+  }
+  if (local_valid > 0) atomicAdd(&sh_valid_cnt, local_valid);
+  __syncthreads();
+
+  if (sh_valid_cnt <= K) {
+    if (tid == 0) sh_pos = 0;
+    __syncthreads();
+    for (int i = tid; i < V; i += 512) {
+      const float v = lrow[i];
+      if (!isnan(v)) {
+        const int p = atomicAdd(&sh_pos, 1);
+        if (p < 128) { sh_cv[p] = v; sh_ci[p] = i; }
+      }
+    }
+    __syncthreads();
+    for (int p = sh_pos + tid; p < 128; p += 512) { sh_cv[p] = -INFINITY; sh_ci[p] = -1; }
+    __syncthreads();
+  } else {
+    find_bucket_16w(2048, K);
+    if (tid == 0) {
+      sh_thr_prefix = (uint32_t)sh_b_sel << 21;
+      sh_thr_mask = 0xFFE00000u;
+      sh_gt_cnt = sh_gt_add;
+      sh_eq_cnt = sh_eq_out;
+    }
+    __syncthreads();
+
+    if (sh_gt_cnt + sh_eq_cnt > 128) {
+      const uint32_t pfx1 = sh_thr_prefix;
+      for (int b = tid; b < 2048; b += 512) sh_hist[b] = 0u;
+      __syncthreads();
+      for (int i = tid; i < V; i += 512) {
+        const float v = lrow[i];
+        if (!isnan(v)) {
+          const uint32_t ord = df2_f32_to_ord(v);
+          if ((ord & 0xFFE00000u) == pfx1) atomicAdd(&sh_hist[(ord >> 10) & 0x7FFu], 1u);
+        }
+      }
+      __syncthreads();
+      find_bucket_16w(2048, K - sh_gt_cnt);
+      if (tid == 0) {
+        sh_thr_prefix = pfx1 | ((uint32_t)sh_b_sel << 10);
+        sh_thr_mask = 0xFFFFFC00u;
+        sh_gt_cnt += sh_gt_add;
+        sh_eq_cnt = sh_eq_out;
+      }
+      __syncthreads();
+    }
+
+    if (sh_gt_cnt + sh_eq_cnt > 128) {
+      const uint32_t pfx2 = sh_thr_prefix;
+      for (int b = tid; b < 2048; b += 512) sh_hist[b] = 0u;
+      __syncthreads();
+      for (int i = tid; i < V; i += 512) {
+        const float v = lrow[i];
+        if (!isnan(v)) {
+          const uint32_t ord = df2_f32_to_ord(v);
+          if ((ord & 0xFFFFFC00u) == pfx2) atomicAdd(&sh_hist[ord & 0x3FFu], 1u);
+        }
+      }
+      __syncthreads();
+      find_bucket_16w(1024, K - sh_gt_cnt);
+      if (tid == 0) {
+        sh_thr_prefix = pfx2 | (uint32_t)sh_b_sel;
+        sh_thr_mask = 0xFFFFFFFFu;
+        sh_gt_cnt += sh_gt_add;
+        sh_eq_cnt = sh_eq_out;
+      }
+      __syncthreads();
+    }
+
+    const uint32_t pfx = sh_thr_prefix;
+    const uint32_t msk = sh_thr_mask;
+    if (sh_gt_cnt + sh_eq_cnt <= 128) {
+      if (tid == 0) sh_pos = 0;
+      __syncthreads();
+      for (int i = tid; i < V; i += 512) {
+        const float v = lrow[i];
+        if (!isnan(v) && (df2_f32_to_ord(v) & msk) >= pfx) {
+          const int p = atomicAdd(&sh_pos, 1);
+          if (p < 128) { sh_cv[p] = v; sh_ci[p] = i; }
+        }
+      }
+      __syncthreads();
+      for (int p = sh_pos + tid; p < 128; p += 512) { sh_cv[p] = -INFINITY; sh_ci[p] = -1; }
+      __syncthreads();
+    } else {
+      if (tid == 0) sh_pos = 0;
+      __syncthreads();
+      for (int i = tid; i < V; i += 512) {
+        const float v = lrow[i];
+        if (!isnan(v) && df2_f32_to_ord(v) > pfx) {
+          const int p = atomicAdd(&sh_pos, 1);
+          if (p < 128) { sh_cv[p] = v; sh_ci[p] = i; }
+        }
+      }
+      __syncthreads();
+      for (int i0 = 0; i0 < V; i0 += 512) {
+        if (sh_pos >= 128) break;
+        const int i = i0 + tid;
+        float v = -INFINITY;
+        bool eq = false;
+        if (i < V) {
+          v = lrow[i];
+          eq = (!isnan(v) && df2_f32_to_ord(v) == pfx);
+        }
+        const uint32_t mw = __ballot_sync(0xFFFFFFFFu, eq);
+        if (lane == 0) sh_wmask[warp] = mw;
+        __syncthreads();
+        const int base_p = sh_pos;
+        if (eq) {
+          int off = __popc(mw & ((1u << lane) - 1u));
+          for (int w = 0; w < warp; ++w) off += __popc(sh_wmask[w]);
+          if (base_p + off < 128) { sh_cv[base_p + off] = v; sh_ci[base_p + off] = i; }
+        }
+        __syncthreads();
+        if (tid == 0) {
+          int tot = 0;
+          for (int w = 0; w < 16; ++w) tot += __popc(sh_wmask[w]);
+          sh_pos = min(128, base_p + tot);
+        }
+        __syncthreads();
+      }
+      for (int p = sh_pos + tid; p < 128; p += 512) { sh_cv[p] = -INFINITY; sh_ci[p] = -1; }
+      __syncthreads();
+    }
+  }
+
+  for (int k = 2; k <= 128; k <<= 1) {
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      if (tid < 64) {
+        const int low = tid & (j - 1);
+        const int i0 = ((tid - low) << 1) + low;
+        const int i1 = i0 ^ j;
+        const bool desc_dir = ((i0 & k) == 0);
+        const float v0 = sh_cv[i0], v1 = sh_cv[i1];
+        const int32_t id0 = sh_ci[i0], id1 = sh_ci[i1];
+        const bool swap = desc_dir ? df2_better_vi(v1, id1, v0, id0) : df2_better_vi(v0, id0, v1, id1);
+        if (swap) {
+          sh_cv[i0] = v1; sh_ci[i0] = id1;
+          sh_cv[i1] = v0; sh_ci[i1] = id0;
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  const Df2StepParams* sp = params ? params + row : nullptr;
+  int32_t* qid = q_ids_out ? q_ids_out + (size_t)row * K : nullptr;
+  float* qpr = q_probs_out ? q_probs_out + (size_t)row * K : nullptr;
+
+  if (tid == 0) {
+    int nv = 0;
+    for (int j = 0; j < K; ++j) {
+      if (sh_ci[j] >= 0 && isfinite(sh_cv[j])) {
+        sh_cid[nv] = vocab_map ? vocab_map[sh_ci[j]] : sh_ci[j];
+        sh_tv[nv] = sh_cv[j];
+        ++nv;
+      }
+    }
+    sh_nvalid = nv;
+    sh_it = (sp && sp->inv_temp > 0.f) ? sp->inv_temp : 0.f;
+  }
+  __syncthreads();
+
+  const int nvalid = sh_nvalid;
+  if (nvalid == 0) {
+    if (tid == 0) { out_ids[row] = 0; out_conf[row] = 0.f; }
+    if (tid < K) {
+      if (qid) qid[tid] = -1;
+      if (qpr) qpr[tid] = 0.f;
+    }
+    return;
+  }
+
+  const float mx = sh_tv[0];
+  const float it = sh_it;
+  if (tid < nvalid) {
+    sh_w[tid] = (it <= 0.f) ? expf(sh_tv[tid] - mx) : expf((sh_tv[tid] - mx) * it);
+  }
+  __syncthreads();
+
+  if (tid != 0) return;
+
+  if (it <= 0.f) {
+    float sum = 0.f;
+    for (int j = 0; j < nvalid; ++j) sum += sh_w[j];
+    out_ids[row] = sh_cid[0];
+    out_conf[row] = (sum > 0.f) ? (1.f / sum) : 0.f;
+    for (int j = 0; j < K; ++j) {
+      if (qid) qid[j] = (j == 0) ? sh_cid[0] : -1;
+      if (qpr) qpr[j] = (j == 0) ? 1.f : 0.f;
+    }
+    return;
+  }
+
+  float sum_all = 0.f;
+  for (int j = 0; j < nvalid; ++j) sum_all += sh_w[j];
+
+  int keep = nvalid;
+  if (sp->top_k > 0 && sp->top_k < keep) keep = sp->top_k;
+  if (sp->min_p > 0.f) {
+    const float thr = sh_w[0] * sp->min_p;
+    int k2 = 0;
+    while (k2 < keep && sh_w[k2] >= thr) ++k2;
+    keep = k2 > 0 ? k2 : 1;
+  }
+  if (sp->top_p > 0.f && sp->top_p < 1.f && sum_all > 0.f) {
+    const float target = sp->top_p * sum_all;
+    float cum = 0.f;
+    int k2 = 0;
+    while (k2 < keep) { cum += sh_w[k2]; ++k2; if (cum >= target) break; }
+    keep = k2 > 0 ? k2 : 1;
+  }
+
+  float sum_keep = 0.f;
+  for (int j = 0; j < keep; ++j) sum_keep += sh_w[j];
+  const float inv_keep = (sum_keep > 0.f) ? (1.f / sum_keep) : 1.f;
+  const float u = sp->u[u_idx] * sum_keep;
+  float cum = 0.f;
+  int picked = keep - 1;
+  bool found = false;
+  for (int j = 0; j < K; ++j) {
+    const float pr = (j < keep) ? (sh_w[j] * inv_keep) : 0.f;
+    if (qid) qid[j] = (j < keep) ? sh_cid[j] : -1;
+    if (qpr) qpr[j] = pr;
+    if (j < keep && !found) {
+      cum += sh_w[j];
+      if (u <= cum) { picked = j; found = true; }
+    }
+  }
+  out_ids[row] = sh_cid[picked];
+  out_conf[row] = sh_w[0] * inv_keep;
+}
 }  // namespace
 
 void copy_mixed(const bf16* x, bf16* out, int rows, int slot, cudaStream_t s) {
@@ -993,6 +1348,14 @@ void sample_t1_sparse_batch(const float* logits, const int32_t* candidates, cons
                             int32_t* q_ids_out, float* q_probs_out, cudaStream_t s, int u_idx) {
   if (rows <= 0) return;
   sample_t1_sparse_kernel<<<rows, 1, 0, s>>>(logits, candidates, vocab_map, vocab_stride, sample_params, ids_out, conf_out, q_ids_out, q_probs_out, u_idx);
+  CUDA_CHECK(cudaGetLastError());
+}
+void sample_sparse_1cta(const float* logits, int rows, int vocab, const int32_t* vocab_map,
+                        const Df2StepParams* sample_params, int32_t* ids_out, float* conf_out,
+                        int32_t* q_ids_out, float* q_probs_out, cudaStream_t s, int u_idx) {
+  if (rows <= 0 || vocab <= 0) return;
+  sample_sparse_1cta_kernel<<<rows, 512, 0, s>>>(logits, vocab, vocab_map, sample_params,
+                                                 ids_out, conf_out, q_ids_out, q_probs_out, u_idx);
   CUDA_CHECK(cudaGetLastError());
 }
 void raw_confidence(const float* logits, const int32_t* ids, int rows, int vocab, float* out, cudaStream_t s) {

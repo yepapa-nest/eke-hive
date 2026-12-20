@@ -985,24 +985,39 @@ __global__ void __launch_bounds__(256, 1) a4v2_gemm_kernel(glm::ExpertRecLayout 
 }
 
 // the reduce fused with the MoE combine (moe_combine_kernel's arithmetic): out[row] = bf16(bf16(Σ_k part·w) + bf16(bf16(sigmoid(bf16(gate
-//   logit))) · shared)) — the fp32 sum is the one pf_reduce_kernel stores, so the result is bit-identical to reduce → moe_combine
+//   logit))) · shared)) — vectorized 16B uint4 (8 bf16/thread) when H % 8 == 0, bit-identical to reduce → moe_combine
 __global__ void pf_reduce_combine_kernel(const bf16* __restrict__ part, const int32_t* __restrict__ ids, const float* __restrict__ w, int M, int K, int E,
                                          int H, const bf16* __restrict__ shared, const float* __restrict__ lg, int ld, int col, bf16* __restrict__ out) {
-  const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 2;
+  const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
   if (i >= (size_t)M * H) return;
   const int m = (int)(i / H), n = (int)(i % H);
-  float a0 = 0.f, a1 = 0.f;
+  float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   for (int k = 0; k < K; ++k) {
     const int p = m * K + k, e = ids[p];
     if (e < 0 || e >= E) continue;
-    const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(part + (size_t)p * H + n));
+    const uint4 pv = *reinterpret_cast<const uint4*>(part + (size_t)p * H + n);
+    const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&pv);
     const float wv = w[p];
-    a0 += v.x * wv; a1 += v.y * wv;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(p2[j]);
+      a[j * 2] += f.x * wv;
+      a[j * 2 + 1] += f.y * wv;
+    }
   }
   auto rb = [](float x) { return __bfloat162float(__float2bfloat16(x)); };
-  const float g = rb(1.f / (1.f + expf(-rb(lg[(size_t)m * ld + col]))));
-  const float2 sh = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(shared + i));
-  *reinterpret_cast<__nv_bfloat162*>(out + i) = __halves2bfloat162(__float2bfloat16(rb(a0) + rb(g * sh.x)), __float2bfloat16(rb(a1) + rb(g * sh.y)));
+  const float g = rb(1.f / (1.f + __expf(-rb(lg[(size_t)m * ld + col]))));
+  const uint4 shv = *reinterpret_cast<const uint4*>(shared + i);
+  const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&shv);
+  uint4 ov;
+  __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 sh = __bfloat1622float2(s2[j]);
+    o2[j] = __halves2bfloat162(__float2bfloat16(rb(a[j * 2]) + rb(g * sh.x)),
+                               __float2bfloat16(rb(a[j * 2 + 1]) + rb(g * sh.y)));
+  }
+  *reinterpret_cast<uint4*>(out + i) = ov;
 }
 
 int g_pf_gn = getenv("HIVE_QWEN_MOE_PF_GN") && atoi(getenv("HIVE_QWEN_MOE_PF_GN")) == 128 ? 128 : 64;   // short-prompt gate|up block width
@@ -1109,8 +1124,8 @@ void fn_moe_prefill(const glm::ExpertRecLayout& L, const uint8_t* const* tab, in
     }
     const size_t pairs2 = (size_t)n * H / 2;
     if (cmb)
-      pf_reduce_combine_kernel<<<(unsigned)((pairs2 + 255) / 256), 256, 0, st>>>(W.part, sid, w + (size_t)s0 * K, n, K, E, H, cmb->shared + (size_t)s0 * H,
-                                                                                 cmb->lg + (size_t)s0 * cmb->ld, cmb->ld, cmb->col, cmb->out + (size_t)s0 * H);
+      pf_reduce_combine_kernel<<<(unsigned)(((size_t)n * H / 8 + 255) / 256), 256, 0, st>>>(W.part, sid, w + (size_t)s0 * K, n, K, E, H, cmb->shared + (size_t)s0 * H,
+                                                                                             cmb->lg + (size_t)s0 * cmb->ld, cmb->ld, cmb->col, cmb->out + (size_t)s0 * H);
     else
       pf_reduce_kernel<<<(unsigned)((pairs2 + 255) / 256), 256, 0, st>>>(W.part, sid, w + (size_t)s0 * K, n, K, E, H, out + (size_t)s0 * H);
   }
@@ -1156,8 +1171,8 @@ void fn_moe_fp8_prefill(const glm::Fp8BMat* table, int E, const int32_t* ids, co
     }
     const size_t pairs2 = (size_t)n * H / 2;
     if (cmb)
-      pf_reduce_combine_kernel<<<(unsigned)((pairs2 + 255) / 256), 256, 0, st>>>(W.part, sid, w + (size_t)s0 * K, n, K, E, H, cmb->shared + (size_t)s0 * H,
-                                                                                 cmb->lg + (size_t)s0 * cmb->ld, cmb->ld, cmb->col, cmb->out + (size_t)s0 * H);
+      pf_reduce_combine_kernel<<<(unsigned)(((size_t)n * H / 8 + 255) / 256), 256, 0, st>>>(W.part, sid, w + (size_t)s0 * K, n, K, E, H, cmb->shared + (size_t)s0 * H,
+                                                                                             cmb->lg + (size_t)s0 * cmb->ld, cmb->ld, cmb->col, cmb->out + (size_t)s0 * H);
     else
       pf_reduce_kernel<<<(unsigned)((pairs2 + 255) / 256), 256, 0, st>>>(W.part, sid, w + (size_t)s0 * K, n, K, E, H, out + (size_t)s0 * H);
   }

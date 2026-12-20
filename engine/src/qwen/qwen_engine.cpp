@@ -93,7 +93,7 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
   al(shared_out_, R * H * 2); al(sh_gu_, R * 2 * c.shared_inter * 2); al(sh_y_, R * c.shared_inter * 2);
   al(router_, R * (c.n_experts + 1) * 4); al(rids_, R * c.n_act * 4); al(rw_, R * c.n_act * 4);
   ws_bytes_ = std::max(gdn_workspace_bytes(max_chunk, c.lin_v_heads), qsa_select_ws_bytes(64, (int)std::min<int64_t>(c.max_position, 1 << 20)));
-  if (getenv("HIVE_QWEN_QSA_MR") && atoi(getenv("HIVE_QWEN_QSA_MR")) > 0)   // opt-in multi-row prefill attention: the union lists of a chunk
+  if (!env_off("HIVE_QWEN_QSA_MR"))   // multi-row prefill attention (default on in qsa.cu): size workspace for max_chunk union lists
     ws_bytes_ = std::max(ws_bytes_, qsa_attention_mr_ws_bytes(max_chunk));
   al(ws_, ws_bytes_);
   al(logits_dev_, (size_t)64 * c.vocab * 4); al(xfin_, 64 * H * 2);
@@ -222,7 +222,7 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
     else {
       if (const char* mr = getenv("HIVE_QWEN_DENSE_MX_ROWS"); mr && atoi(mr) > 0) mx_rows_ = std::max(1, atoi(mr));   // see lin()
       if (mx_rows_ <= kDecRows) fprintf(stderr, "[qwen] MXFP8 dense GEMMs from %d rows up (HIVE_QWEN_DENSE_MX_ROWS): batched verify rows included\n", mx_rows_);
-      mx_kcap_ = std::max(c.lin_v_width(), c.q_width());   // the widest input among the 8-bit copies a prefill GEMM uses (o_proj / out_proj)
+      mx_kcap_ = std::max({c.lin_v_width(), c.q_width(), c.hcw()});   // covers att/lin/sh projections and hc.down_inj (hcw)
       al(mxa_, (size_t)max_chunk * mx_kcap_); al(mxas_, fn_mx_scale_bytes(max_chunk, mx_kcap_));
       // the weight scratch for the largest 8-bit matrix a prefill GEMM can take this way (not dense8_max: that is lm_head, 636 MB)
       size_t smax = 0;   // the largest MXFP8 matrix a prefill GEMM can take this way (its scales need smax / 32 bytes in tiles)
@@ -231,7 +231,7 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
       };
       auto layer = [&](const LayerW& L) {
         take(L.att.in); take(L.att.out); take(L.lin.in); take(L.lin.out); take(L.moe.sh_gu); take(L.moe.sh_down);
-        take(L.hc_attn.up); take(L.hc_mlp.up); take(L.plew.key); take(L.plew.value);
+        take(L.hc_attn.up); take(L.hc_mlp.up); take(L.hc_attn.down_inj); take(L.hc_mlp.down_inj); take(L.plew.key); take(L.plew.value);
       };
       for (int l = 0; l < c.n_layers; ++l) layer(m.layer(l));
       if (m.mtp()) layer(m.mtp()->layer);
@@ -365,23 +365,28 @@ QwenEngine::QwenEngine(QwenModel& m, GlmExperts* x, QwenFp8Experts* fp8, int max
         fprintf(stderr, "[qwen] ⚠️HIVE_QWEN_DRAFT_VOCAB=%s: no usable token ids — the draft head scores the whole vocabulary\n", dv);
       }
     }
-    // HIVE_QWEN_DRAFT_FP8 (default on): the draft head reads an 8-bit copy of lm_head (half the bytes of the draft heads per step; outputs
-    //   unchanged — the verify step scores the drafts with the full head). When fn_gemv8 supports the shape (H % 64 == 0), uses group-128
-    //   INT8 on SM120 BF16 Tensor Cores (fn_gemv8) instead of scalar fp8b_gemv (~3x faster draft head, higher cosine). With
-    //   HIVE_QWEN_DRAFT_VOCAB the copy holds only the listed rows (draft_n_ × hidden, ascending token id).
+    // HIVE_QWEN_DRAFT_Q4 (opt-in, default off): 4-bit E2M1 + BF16 scale (gs=32) draft head via SM120 HW FP4.
+    // Default keeps 8-bit draft head (higher c8 MTP acceptance and throughput).
     if (!env_off("HIVE_QWEN_DRAFT_FP8")) {
       const int V = draft_n_ > 0 ? draft_n_ : c.vocab, Hd = c.hidden;
-      const bool use_tc8 = fn_gemv8_ok(V, Hd, 128, 1);
-      draft_fmt_ = use_tc8 ? 2 : 0;
-      draft_gs_ = 128;
-      al(draft_q_, (size_t)V * Hd);
-      al(draft_s_, use_tc8 ? (size_t)V * ((Hd + 127) / 128) * 4 : (size_t)((V + 127) / 128) * ((Hd + 127) / 128) * 4);
+      const bool use_q4 = getenv("HIVE_QWEN_DRAFT_Q4") && atoi(getenv("HIVE_QWEN_DRAFT_Q4")) > 0 && (Hd % 256) == 0;
+      const bool use_tc8 = !use_q4 && fn_gemv8_ok(V, Hd, 128, 1);
+      draft_fmt_ = use_q4 ? 4 : (use_tc8 ? 2 : 0);
+      draft_gs_ = use_q4 ? 32 : 128;
+      if (use_q4) {
+        al(draft_q_, (size_t)V * (Hd >> 1));
+        al(draft_s_, (size_t)V * (Hd >> 5) * 2);
+      } else {
+        al(draft_q_, (size_t)V * Hd);
+        al(draft_s_, use_tc8 ? (size_t)V * ((Hd + 127) / 128) * 4 : (size_t)((V + 127) / 128) * ((Hd + 127) / 128) * 4);
+      }
       if (m_.mtp()) {
         al(draft_lg_, (size_t)V * 2 * kDraftRows);
         al(draft_part_, (size_t)fn_draft_pick_parts(V) * 12 * kDraftRows);
       }
       auto quant_draft = [&](const bf16* src) {
-        if (use_tc8) fn_quant8(src, V, Hd, draft_fmt_, draft_gs_, draft_q_.as<uint8_t>(), draft_s_.as<float>(), stream_);
+        if (use_q4) fn_quant_fp4_head(src, V, Hd, draft_q_.as<uint8_t>(), draft_s_.as<bf16>(), stream_);
+        else if (use_tc8) fn_quant8(src, V, Hd, draft_fmt_, draft_gs_, draft_q_.as<uint8_t>(), draft_s_.as<float>(), stream_);
         else fn_quant_fp8b(src, V, Hd, draft_q_.as<uint8_t>(), draft_s_.as<float>(), stream_);
       };
       if (draft_n_ > 0) {
@@ -692,6 +697,7 @@ void QwenEngine::kv_reserve(QwenSeq& s, int64_t tokens, bool reclaim) {
 }
 
 void QwenEngine::kv_trim(QwenSeq& s, int64_t tokens) {
+  if (tokens >= s.kv_tokens) return;
   if (mtpkv_inflight_) {
     CUDA_CHECK(cudaEventSynchronize(mtpkv_done_));
     mtpkv_inflight_ = false;
@@ -1290,7 +1296,10 @@ void QwenEngine::router_logits(const QMat& W, const bf16* x, int rows, float* lg
 
 void QwenEngine::head_logits(const bf16* x, int rows, float* out) {
   const QMat& W = m_.lm_head();
-  if (W.fmt8 && rows <= kDecRows && fn_gemv8_ok(W.out, W.in, W.gs8, rows))   // HIVE_QWEN_DENSE8_HEAD: the 8-bit copy, fp32 logits
+  static const bool fast_int8_head = !env_off("HIVE_QWEN_INT8_HEAD_FAST");
+  if (fast_int8_head && W.fmt8 == 2 && W.gs8 == 128 && (W.in % 256) == 0 && rows <= kDecRows)
+    fn_gemv8_head(W.q8.as<uint8_t>(), W.s8.as<float>(), W.out, W.in, x, rows, out, stream_);
+  else if (W.fmt8 && rows <= kDecRows && fn_gemv8_ok(W.out, W.in, W.gs8, rows))   // HIVE_QWEN_DENSE8_HEAD: the 8-bit copy, fp32 logits
     fn_gemv8(W.q8.as<uint8_t>(), W.s8.as<float>(), W.fmt8, W.gs8, W.out, W.in, x, c_.hidden, rows, nullptr, c_.vocab, stream_, out);
   else if (rows <= kDecRows && c_.hidden % 32 == 0)   // bf16 head: batch-invariant GEMV (cuBLAS picked other algorithms per row count)
     fn_gemv_tc(W.p(), c_.vocab, c_.hidden, x, c_.hidden, rows, nullptr, c_.vocab, out, stream_);
@@ -1311,6 +1320,10 @@ const int32_t* QwenEngine::dflash2_vocab_map() const {
 void QwenEngine::head_logits_draft(const bf16* x, int rows, float* out) {
   if (dflash2_vocab_map() && draft_q_.p && draft_fmt_ > 0 && rows <= kDecRows) {
     const int V = draft_n_;
+    if (draft_fmt_ == 4 && (c_.hidden % 256) == 0) {
+      fn_gemv_fp4_head(draft_q_.as<uint8_t>(), draft_s_.as<bf16>(), V, c_.hidden, x, rows, nullptr, out, stream_);
+      return;
+    }
     if (fn_gemv8_ok(V, c_.hidden, draft_gs_, rows)) {
       fn_gemv8(draft_q_.as<uint8_t>(), draft_s_.as<float>(), draft_fmt_, draft_gs_, V, c_.hidden, x, c_.hidden, rows, nullptr, V, stream_, out);
       return;
@@ -1334,14 +1347,21 @@ void QwenEngine::head(const bf16* h, int rows, float* logits_host) {
 void QwenEngine::arm_mask(const float* pen, int rows, const float* const* ctx) {
   if (!mask_flags_) return;
   HIVE_CHECK(rows >= 0 && rows <= 64, "qwen: token mask rows");
+  bool any = false;
   std::memset(mask_flags_, 0, 64 * sizeof(float));
-  if (pen && rows > 0) std::memcpy(mask_flags_, pen, (size_t)rows * sizeof(float));
+  if (pen && rows > 0) {
+    std::memcpy(mask_flags_, pen, (size_t)rows * sizeof(float));
+    for (int i = 0; i < rows; ++i) if (pen[i] != 0.f) { any = true; break; }
+  }
   for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
     if (!cond_flags_[k]) continue;
     std::memset(cond_flags_[k], 0, 64 * sizeof(float));
-    if (ctx && ctx[k] && rows > 0) std::memcpy(cond_flags_[k], ctx[k], (size_t)rows * sizeof(float));
+    if (ctx && ctx[k] && rows > 0) {
+      std::memcpy(cond_flags_[k], ctx[k], (size_t)rows * sizeof(float));
+      if (!any) for (int i = 0; i < rows; ++i) if (ctx[k][i] != 0.f) { any = true; break; }
+    }
   }
-  mask_armed_ = true;
+  mask_armed_ = any;
 }
 
 // ---- forward ----------------------------------------------------------------------------------------------------------------------------
@@ -1378,7 +1398,7 @@ void QwenEngine::layer_front(int l, const std::vector<RowInfo>& rows, const int3
   }
 }
 
-void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill, float* logits_host, bool all_logits) {
+void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, bool prefill, float* logits_host, bool all_logits, bool compute_head) {
   const int R = (int)rows.size(), HC = c_.hcw();
   HIVE_CHECK(R >= 1 && R <= max_chunk_, "qwen: forward rows");
   const double t0 = hive::mono_ms();
@@ -1418,7 +1438,7 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
     fprintf(stderr, "[qwen-graph] %ld forwards: replayed %ld · captured %ld · first-seen eager %ld · %zu graphs\n", gstat_n_, gstat_replay_,
             gstat_capture_, gstat_first_, graphs_.size());
   if (!prefill && graph_forward(rows, ids, logits_host, all_logits)) {
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (logits_host || map_now_) CUDA_CHECK(cudaStreamSynchronize(stream_));
     route_bookkeeping();
     ++st_.steps;
     if (dflash2_) { if (!verify_) dflash2_after_forward(df2_cap_dec_.as<bf16>(), 0, R, rows, false); }
@@ -1510,9 +1530,11 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
   }
   if (tail_) run_tail(rows, ids, prefill, tail_coords.data(), h);
   if (m_.mtp() && mtp_on()) CUDA_CHECK(cudaMemcpyAsync(fh_.p, h, (size_t)R * HC * 2, cudaMemcpyDeviceToDevice, stream_));
-  const int r0 = all_logits ? 0 : R - 1, nr = all_logits ? R : 1;
-  head(h + (size_t)r0 * HC, nr, logits_host);
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  if (!prefill || compute_head || logits_host != nullptr) {
+    const int r0 = all_logits ? 0 : R - 1, nr = all_logits ? R : 1;
+    head(h + (size_t)r0 * HC, nr, logits_host);
+  }
+  if (prefill || logits_host != nullptr || map_now_) CUDA_CHECK(cudaStreamSynchronize(stream_));
   route_bookkeeping();
   if (!prefill) ++st_.steps;
   if (dflash2_) {
@@ -1528,7 +1550,7 @@ void QwenEngine::forward(const std::vector<RowInfo>& rows, const int32_t* ids, b
   st_.ms_total += hive::mono_ms() - t0;
 }
 
-void QwenEngine::prefill(QwenSeq& s, const int32_t* ids, int T, float* logits_last) {
+void QwenEngine::prefill(QwenSeq& s, const int32_t* ids, int T, float* logits_last, bool compute_head) {
   HIVE_CHECK(T >= 1 && s.pos + T <= s.cap, "qwen: sequence capacity exceeded");
   HIVE_CHECK((int64_t)s.tokens.size() == s.pos, "qwen: sequence tokens out of step with its position");
   // boundary_base/span (qwen_engine.h): restored on exit — a short prefill admitted inside a layer yield of this one runs this function too
@@ -1561,11 +1583,12 @@ void QwenEngine::prefill(QwenSeq& s, const int32_t* ids, int T, float* logits_la
       const int n = std::min(span, T - off);
       emb_base_ = off;
       boundary_base = (double)off / T; boundary_span = (double)n / T;
-      if (n > max_chunk_) prefill_layer_major(s, ids + off, n, off + n == T ? logits_last : nullptr);
+      if (n > max_chunk_) prefill_layer_major(s, ids + off, n, (off + n == T && compute_head) ? logits_last : nullptr);
       else {
         std::vector<RowInfo> rows(n);
         for (int i = 0; i < n; ++i) rows[i] = {&s, s.pos + i};
-        forward(rows, ids + off, true, off + n == T ? logits_last : nullptr, false);
+        const bool last_chunk = (off + n == T);
+        forward(rows, ids + off, true, (last_chunk && compute_head) ? logits_last : nullptr, false, last_chunk && compute_head);
       }
     }
   } else {
@@ -1575,7 +1598,8 @@ void QwenEngine::prefill(QwenSeq& s, const int32_t* ids, int T, float* logits_la
       boundary_base = (double)off / T; boundary_span = (double)n / T;
       std::vector<RowInfo> rows(n);
       for (int i = 0; i < n; ++i) rows[i] = {&s, s.pos + i};
-      forward(rows, ids + off, true, off + n == T ? logits_last : nullptr, false);
+      const bool last_chunk = (off + n == T);
+      forward(rows, ids + off, true, (last_chunk && compute_head) ? logits_last : nullptr, false, last_chunk && compute_head);
     }
   }
   emb_base_ = 0;
@@ -1625,6 +1649,7 @@ bool QwenEngine::graph_forward(const std::vector<RowInfo>& rows, const int32_t* 
   else if (verify_) for (const VPart& vp : vparts_) key += "," + std::to_string(vp.M) + "@" + std::to_string(vp.r0);
   if (map_now_) key += ":map";   // with the routing D2H nodes
   if (hyb_now_) key += ":hyb";   // with the CPU host nodes
+  if (mask_armed_) key += ":msk";   // skip mask_logits nodes when no row has a non-zero mask penalty
   graph_ctx_ = ctx;
   // host part: the same pinned buffers the captured kernels read (earlier work on the stream may still read them — wait for it first)
   CUDA_CHECK(cudaStreamSynchronize(stream_));

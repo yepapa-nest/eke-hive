@@ -32,7 +32,7 @@ QMat QwenModel::mat(const std::string& name) { return stack({name}); }
 void QwenModel::make_dense8() {
   const char* v = getenv("HIVE_QWEN_DENSE8");
   if (!v || !*v || !strcmp(v, "0") || !strcmp(v, "bf16")) return;
-  dense8_ = !strcmp(v, "int8") ? 2 : 1;
+  dense8_ = !strcmp(v, "mxfp8") ? 3 : (!strcmp(v, "int8") ? 2 : 1);
   const int gs_env = getenv("HIVE_QWEN_DENSE8_GS") ? atoi(getenv("HIVE_QWEN_DENSE8_GS")) : 0;
   size_t bytes = 0, dropped = 0;
   int n = 0;
@@ -43,13 +43,21 @@ void QwenModel::make_dense8() {
   auto conv = [&](QMat& m, bool keep_bf16 = false) {
     if (!m.buf.p) return;
     if (m.in % 64) return;
-    int gs = gs_env > 0 ? gs_env : (dense8_ == 1 ? m.in : 128);
-    gs = std::max(64, gs / 64 * 64);
-    if (m.in % gs && gs != m.in) gs = m.in;
-    const int ng = (m.in + gs - 1) / gs;
-    m.q8.alloc((size_t)m.out * m.in); m.s8.alloc((size_t)m.out * ng * 4);
-    fn_quant8(m.p(), m.out, m.in, dense8_, gs, m.q8.as<uint8_t>(), m.s8.as<float>(), 0);
-    m.fmt8 = dense8_; m.gs8 = gs;
+    if (dense8_ == 3) {
+      m.q8.alloc((size_t)m.out * m.in);
+      m.s8.alloc((size_t)m.out * (m.in / 32));
+      fn_quant8(m.p(), m.out, m.in, 3, 32, m.q8.as<uint8_t>(), m.s8.as<float>(), 0);
+      m.fmt8 = 3; m.gs8 = 32;
+      ++mx8_;
+    } else {
+      int gs = gs_env > 0 ? gs_env : (dense8_ == 1 ? m.in : 128);
+      gs = std::max(64, gs / 64 * 64);
+      if (m.in % gs && gs != m.in) gs = m.in;
+      const int ng = (m.in + gs - 1) / gs;
+      m.q8.alloc((size_t)m.out * m.in); m.s8.alloc((size_t)m.out * ng * 4);
+      fn_quant8(m.p(), m.out, m.in, dense8_, gs, m.q8.as<uint8_t>(), m.s8.as<float>(), 0);
+      m.fmt8 = dense8_; m.gs8 = gs;
+    }
     bytes += m.q8.n + m.s8.n; ++n;
     dense8_max_ = std::max(dense8_max_, (size_t)m.out * m.in);
     if (drop && !keep_bf16) { CUDA_CHECK(cudaDeviceSynchronize()); dropped += m.buf.n; m.buf.free(); }
@@ -80,8 +88,9 @@ void QwenModel::make_dense8() {
   if (getenv("HIVE_QWEN_DENSE8_HEAD") && atoi(getenv("HIVE_QWEN_DENSE8_HEAD")) > 0) conv(lm_head_, true);   // bf16 kept: prefill head, the draft head's copy
   CUDA_CHECK(cudaDeviceSynchronize());
   vram_bytes_ = vram_bytes_ + bytes - dropped;
-  fprintf(stderr, "[qwen] dense 8-bit weights (%s, group %s): %d matrices · %.2f GiB VRAM%s\n", dense8_ == 1 ? "FP8 e4m3" : "INT8",
-          gs_env > 0 ? std::to_string(gs_env).c_str() : (dense8_ == 1 ? "row" : "128"), n, bytes / 1073741824.0,
+  fprintf(stderr, "[qwen] dense 8-bit weights (%s, group %s): %d matrices · %.2f GiB VRAM%s\n",
+          dense8_ == 3 ? "MXFP8 e4m3+ue8m0" : (dense8_ == 1 ? "FP8 e4m3" : "INT8"),
+          dense8_ == 3 ? "32" : (gs_env > 0 ? std::to_string(gs_env).c_str() : (dense8_ == 1 ? "row" : "128")), n, bytes / 1073741824.0,
           drop ? (" · bf16 originals freed (" + std::to_string((long long)(dropped >> 20)) + " MiB) — prefill expands them per GEMM").c_str()
                : " beside the bf16 originals (prefill)");
 }
