@@ -428,6 +428,7 @@ struct Session {
   std::vector<int32_t> tokens;  // tokens processed by seq, in order
   double last_used = 0;
   uint32_t turns = 0;  // requests admitted to this session (used by tiered eviction)
+  size_t last_disk_ckpt_pos = 0;  // prompt position of the last disk checkpoint persisted to sstore (HIVE_STORE_MIN_DELTA)
   bool drop_after_finish = false;  // set by {"op":"drop"} when the session is active/prefilling; dropped immediately on completion
   // Conversation KV reuse. The reference encoder defaults to drop_thinking=True, which strips the previous answer's reasoning from the
   //   next turn's prompt, so the session tokens (prompt + generation) and the new request diverge at the start of the previous answer.
@@ -2293,11 +2294,18 @@ int main(int argc, char** argv) {
     //   persisted within <= 16 tokens of prompt end, write the disk ckpt metadata against that snapshot's already-stored image (0 new pack bytes,
     //   no extra pack fsync, half the SSD churn) while keeping the full prompt-end checkpoint and logits in RAM.
     static const bool reuse_near_snap = !(getenv("HIVE_STORE_REUSE_NEAR_SNAP") && strcmp(getenv("HIVE_STORE_REUSE_NEAR_SNAP"), "0") == 0);
+    // HIVE_STORE_MIN_DELTA (default 512 tokens; "0" = write every turn): skip redundant SSD checkpoint writes when the session's
+    //   prompt grew by fewer than N tokens since the last persisted disk checkpoint (RAM S->ckpt is always updated on every turn).
+    static const size_t store_min_delta = (getenv("HIVE_STORE_MIN_DELTA") && *getenv("HIVE_STORE_MIN_DELTA")) ? (size_t)std::max(0, atoi(getenv("HIVE_STORE_MIN_DELTA"))) : 512u;
     if (sstore) {
-      if (reuse_near_snap && X.near_snap)
+      if (reuse_near_snap && X.near_snap) {
         sstore->put_ckpt(X.sid, X.near_snap, {}, to_store_sig(X.near_snap_sig), X.history);
-      else
+        S->last_disk_ckpt_pos = (size_t)X.near_snap->pos;
+      } else if (S->last_disk_ckpt_pos == 0 || (size_t)S->ckpt->pos < S->last_disk_ckpt_pos ||
+                 (size_t)S->ckpt->pos - S->last_disk_ckpt_pos >= store_min_delta) {
         sstore->put_ckpt(X.sid, S->ckpt, S->ckpt_logits, to_store_sig(S->ckpt_sig), X.history);  // written on the store's thread
+        S->last_disk_ckpt_pos = (size_t)S->ckpt->pos;
+      }
     }
     X.near_snap.reset();
     X.near_snap_sig.clear();
@@ -3439,6 +3447,16 @@ int main(int argc, char** argv) {
         // (<=16 tokens before end) which a rewinding family absorbs via zero-copy live rewind on the next turn.
         std::erase_if(hints, [&](size_t h) { return ids.size() - h <= 16; });
       }
+    } else {
+      // Ephemeral one-shot requests have no follow-up turn; cutting the generation suffix (<=16 tokens before end) would
+      // only split short prefills into two chunks and write an unused boundary snapshot to RAM and SSD.
+      // For persistent incremental turns (common > 0), skip generation-suffix cuts while cumulative growth past the last
+      // reusable prefix is below HIVE_GEN_CUT_MIN_DELTA (default 512 tokens; "0" = always cut): re-reading <512 tokens on
+      // the next turn is far cheaper than doubling small-prefill TTFT and writing a full recurrent-state snapshot every turn.
+      static const size_t gen_cut_min_delta = (getenv("HIVE_GEN_CUT_MIN_DELTA") && *getenv("HIVE_GEN_CUT_MIN_DELTA")) ? (size_t)std::max(0, atoi(getenv("HIVE_GEN_CUT_MIN_DELTA"))) : 512u;
+      const bool skip_gen_cut = A->ephemeral ||
+                                (common > 0 && gen_cut_min_delta > 0 && ids.size() > common && ids.size() - common < gen_cut_min_delta);
+      if (skip_gen_cut) std::erase_if(hints, [&](size_t h) { return ids.size() - h <= 16; });
     }
     // HIVE_PREFIX_LEARN: shared by other conversations, so kept whatever this one's history (like the first turn's head snapshot)
     if (learned_at && !fake_head && learned_at > common && !std::binary_search(hints.begin(), hints.end(), learned_at)) {
@@ -3463,8 +3481,8 @@ int main(int argc, char** argv) {
       }
     }
     // HIVE_PREFIX_INTERVAL: the same requests that may take boundary snapshots (a rewinding family continues a changed history from its
-    //   live or archived state instead)
-    J.interval_ok = prefix_interval > 0 && prefix_share && !fake_head && (!has_images || image_ckpt) &&
+    //   live or archived state instead; ephemeral one-shot requests do not persist mid-prefill snapshots)
+    J.interval_ok = prefix_interval > 0 && prefix_share && !A->ephemeral && !fake_head && (!has_images || image_ckpt) &&
                     !RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>;
     J.last_snap_at = common;
     if (history && J.extra_left <= 0 && !hints.empty() && !RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>) {

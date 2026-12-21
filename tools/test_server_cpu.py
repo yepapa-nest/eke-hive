@@ -2389,6 +2389,36 @@ class TokenCacheTests(unittest.TestCase):
         self.check('short-key', self.render([('user', 'unrelated and short')]))   # below the 4,096-character floor: whole
         self.assertEqual(self.cache.hits, h1)
 
+    def test_exact_match_fast_path_and_parallel_whole_split(self):
+        """Exact-match prompts skip re-tokenization; cold >=32K prompts split at safe special-token boundaries and match single-call."""
+        os.environ['HIVE_TOKEN_CACHE_VERIFY'] = '0'
+        turns = []
+        for k in range(80):
+            turns += [
+                ('user', f'turn {k}: ' + ('the engine streams experts over PCIe \uc11c\ubc84 \ubd84\uc11d ' * 8)),
+                ('assistant', f'reply {k}: ' + ('def f(x): return x + 1\n' * 6)),
+            ]
+        prompt = self.render(turns + [('user', 'final question')])
+        self.assertGreaterEqual(len(prompt), 32_768)
+        ids, ends = self.cache.tokenize('par1', prompt)
+        enc = s.TOK(prompt, return_offsets_mapping=True)
+        self.assertEqual(ids, list(enc['input_ids']))
+        self.assertEqual(list(ends), [e for _, e in enc['offset_mapping']])
+        self.assertGreaterEqual(self.cache.parallel_splits, 1)
+        # Exact match under same key hits fast path and preserves ids/ends/diverge
+        h0 = self.cache.hits
+        ids2, ends2 = self.cache.tokenize('par1', prompt)
+        self.assertEqual(self.cache.hits, h0 + 1)
+        self.assertEqual(ids2, ids)
+        self.assertEqual(list(ends2), list(ends))
+        self.assertEqual(self.cache.last_diverge.pop('par1'), (len(ids), len(ids)))
+        # Cross-session exact match via 4,096-char prefix bucket
+        h1 = self.cache.hits
+        ids3, ends3 = self.cache.tokenize('par2', prompt)
+        self.assertEqual(self.cache.hits, h1 + 1)
+        self.assertEqual(ids3, ids)
+        self.assertEqual(list(ends3), list(ends))
+
     def test_short_conversations_do_not_push_out_long_ones(self):
         """2026-10-28: kept by tokens, not by count — 200 short conversations after a long one leave the long one in the cache (its next
         turn reuses the prefix); the token budget evicts the least recently used once exceeded; the kept-token count stays exact."""

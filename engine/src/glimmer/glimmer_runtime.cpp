@@ -201,6 +201,7 @@ bool Runtime::rewind(Seq& s, size_t n) const {
 
 bool Runtime::evict_one_vram_prefix() const {
   if (vram_prefix_cache_.empty()) return false;
+  CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
   auto victim = std::min_element(vram_prefix_cache_.begin(), vram_prefix_cache_.end(),
                                  [](const VramPrefixEntry& a, const VramPrefixEntry& b) {
                                    return a.lru_tick < b.lru_tick;
@@ -208,6 +209,26 @@ bool Runtime::evict_one_vram_prefix() const {
   vram_prefix_used_bytes_ -= std::min(vram_prefix_used_bytes_, victim->blob.data.n);
   vram_prefix_cache_.erase(victim);
   return true;
+}
+
+void Runtime::try_store_vram_prefix(const Seq& s) const {
+  if (vram_prefix_budget_bytes_ == 0 || s.generation == 0 || s.pos < 1024) return;
+  for (auto& e : vram_prefix_cache_) {
+    if (e.generation == s.generation && e.pos == s.pos && e.tokens == s.tokens) {
+      e.lru_tick = ++vram_prefix_tick_;
+      return;
+    }
+  }
+  VramPrefixBlob blob;
+  const size_t cap = std::min(vram_prefix_entry_cap_bytes_, vram_prefix_budget_bytes_);
+  if (!model_.eng().capture_vram_prefix(s, blob, cap)) return;
+  while (vram_prefix_used_bytes_ + blob.data.n > vram_prefix_budget_bytes_ && evict_one_vram_prefix()) {}
+  if (vram_prefix_used_bytes_ + blob.data.n <= vram_prefix_budget_bytes_) {
+    vram_prefix_used_bytes_ += blob.data.n;
+    vram_prefix_cache_.push_back(VramPrefixEntry{
+        s.generation, s.pos, s.tokens, std::move(blob), ++vram_prefix_tick_,
+    });
+  }
 }
 
 void Runtime::set_kv_reclaim(std::function<bool()> f) {
@@ -303,6 +324,7 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
       async_busy_ = true;
     }
     async_cv_.notify_one();
+    if (!base) try_store_vram_prefix(s);
     return;
   }
 
@@ -356,6 +378,7 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   if (!pend[cur].empty()) CUDA_CHECK(cudaEventRecord(pin_ev_[cur], st));
   flush_slot(cur ^ 1);
   flush_slot(cur);
+  if (!base) try_store_vram_prefix(s);
 }
 
 void Runtime::load_image(Seq& s, const SeqImage& img) const {
@@ -475,19 +498,7 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   s.mtp_hidden_valid = img.mtp_hidden_valid;
 
   // Populate GPU-resident shared-prefix cache for hot non-inplace loads (>=1024 tokens) so future shared-prefix hits take <0.5 ms D2D.
-  if (!same_lineage_inplace && vram_prefix_budget_bytes_ > 0 && img.generation != 0 && pos >= 1024) {
-    VramPrefixBlob blob;
-    const size_t cap = std::min(vram_prefix_entry_cap_bytes_, vram_prefix_budget_bytes_);
-    if (model_.eng().capture_vram_prefix(s, blob, cap)) {
-      while (vram_prefix_used_bytes_ + blob.data.n > vram_prefix_budget_bytes_ && evict_one_vram_prefix()) {}
-      if (vram_prefix_used_bytes_ + blob.data.n <= vram_prefix_budget_bytes_) {
-        vram_prefix_used_bytes_ += blob.data.n;
-        vram_prefix_cache_.push_back(VramPrefixEntry{
-            img.generation, pos, img.tokens, std::move(blob), ++vram_prefix_tick_,
-        });
-      }
-    }
-  }
+  if (!same_lineage_inplace) try_store_vram_prefix(s);
 }
 
 void Runtime::apply_penalties_dev(int) {

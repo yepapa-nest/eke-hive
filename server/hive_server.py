@@ -1657,14 +1657,17 @@ class TokenCache:
     def __init__(self):
         import collections, threading
         self.entries = collections.OrderedDict()
+        self.head_buckets: dict[str, set[str]] = {}  # prompt[:4096] -> set of entry keys (O(1) cross-session lookup)
         self.kept_tokens = 0  # token ids held by entries (limits())
         self.lock = threading.Lock()
         self.tok = None
         self.cut_ids = frozenset()
+        self.cut_markers: list[tuple[str, int]] = []  # safe special-token (text, id) pairs for parallel boundary splitting
         self.lead: list[int] = []
         self.supported = False
         self.disabled = False
         self.hits = 0
+        self.parallel_splits = 0
         # per conversation key: (tokens of its previous prompt, tokens this prompt shares with it) — the request record's prev_prompt_tokens
         #   and diverge_at (how far the conversation stayed a prefix of itself; tools/reread_report.py)
         self.last_diverge: dict = {}
@@ -1676,9 +1679,27 @@ class TokenCache:
     def enabled() -> bool:
         return os.environ.get("HIVE_TOKEN_CACHE", "1") != "0"
 
+    @staticmethod
+    def parallel_enabled() -> bool:
+        return os.environ.get("HIVE_TOKEN_PARALLEL", "1") != "0"
+
+    def _bucket_add(self, key: str, prompt: str) -> None:  # under self.lock
+        if len(prompt) >= 4096:
+            self.head_buckets.setdefault(prompt[:4096], set()).add(key)
+
+    def _bucket_del(self, key: str, prompt: str) -> None:  # under self.lock
+        if len(prompt) >= 4096:
+            h = prompt[:4096]
+            s = self.head_buckets.get(h)
+            if s is not None:
+                s.discard(key)
+                if not s:
+                    del self.head_buckets[h]
+
     def _bind(self, tok) -> None:
         """Per tokenizer: cut-point ids, the leading added tokens, and whether the template appends anything at the end."""
-        self.tok, self.entries, self.kept_tokens = tok, type(self.entries)(), 0
+        self.tok, self.entries, self.head_buckets, self.kept_tokens = tok, type(self.entries)(), {}, 0
+        self.cut_markers = []
         try:
             full = list(tok("x")["input_ids"])
             bare = list(tok("x", add_special_tokens=False)["input_ids"])
@@ -1693,7 +1714,22 @@ class TokenCache:
             #   on both sides of it into that one token — the tokens kept before the marker would then differ from a whole
             #   tokenization (tools/test_server_cpu.py test_marker_inside_a_longer_added_token_is_not_a_cut_point).
             every = [(getattr(t, "content", None) or str(t)) for t in dec.values()]
-            self.cut_ids = frozenset(i for i, text in cut.items() if text and not any(text in other[1:] for other in every))
+            joined_tails = "\0".join(o[1:] for o in every if len(o) > 1)
+            safe = {
+                i: text for i, text in cut.items()
+                if text and (
+                    (text not in joined_tails) if ("\0" not in text) else (not any(text in other[1:] for other in every))
+                )
+            }
+            self.cut_ids = frozenset(safe)
+            # Prioritize common chat turn boundary markers for parallel cold-prompt splitting, followed by other safe markers >= 4 chars.
+            preferred = ("<|im_start|>", "<|im_end|>", "<|start|>", "<|end|>", "<|turn>", "<turn|>",
+                         "<|user|>", "<|assistant|>", "<|system|>", "<|begin_of_text|>")
+            text_to_id = {text: i for i, text in safe.items()}
+            ordered = [(m, text_to_id[m]) for m in preferred if m in text_to_id]
+            seen_m = {m for m, _ in ordered}
+            ordered.extend((text, i) for i, text in safe.items() if len(text) >= 4 and text not in seen_m)
+            self.cut_markers = ordered
             self.supported = self.supported and bool(self.cut_ids)
         except Exception:  # noqa: BLE001 — a tokenizer without offsets or added-token metadata: whole tokenization only
             self.supported = False
@@ -1704,11 +1740,79 @@ class TokenCache:
             self._bind(TOK)
         return self.enabled() and self.supported and not self.disabled
 
-    def _whole(self, prompt: str):
+    def _whole_single(self, prompt: str):
         from array import array
         enc = TOK(prompt, return_offsets_mapping=True)
         offs = enc["offset_mapping"]
         return list(enc["input_ids"]), array("l", [e for _, e in offs]), array("l", [b for b, _ in offs])
+
+    def _whole(self, prompt: str):
+        """Tokenize a full prompt with offsets. For cold long prompts (>= 32K chars), splits strictly at validated safe
+        special-token boundaries (cut_markers) and encodes trailing chunks in one batched call so fast Rust tokenizers
+        parallelize across CPU cores (3-4.7x faster, bit-exact). Every chunk boundary is verified against the marker's
+        exact id and span; any anomaly falls back cleanly to _whole_single()."""
+        if (not self.disabled and self.supported and self.parallel_enabled()
+                and len(prompt) >= 32_768 and self.cut_markers):
+            res = self._whole_parallel(prompt)
+            if res is not None:
+                return res
+        return self._whole_single(prompt)
+
+    def _whole_parallel(self, prompt: str):
+        from array import array
+        n_chars = len(prompt)
+        n_chunks = min(12, max(2, n_chars // 16_384))
+        step = n_chars // n_chunks
+        marker = None
+        mid = -1
+        cuts = None
+        for m_text, m_id in self.cut_markers:
+            first = prompt.find(m_text, 1)
+            if first < 0:
+                continue
+            cand = [0]
+            for k in range(1, n_chunks):
+                pos = prompt.find(m_text, max(cand[-1] + 1, k * step))
+                if pos > cand[-1] and pos < n_chars:
+                    cand.append(pos)
+            if len(cand) < 2:
+                # Fallback if all markers sit in the first half: split at the first valid marker >= 1.
+                if first < n_chars:
+                    cand.append(first)
+            if len(cand) >= 2:
+                cand.append(n_chars)
+                marker, mid, cuts = m_text, m_id, cand
+                break
+        if cuts is None or len(cuts) < 3:
+            return None
+        pieces = [prompt[cuts[i]:cuts[i + 1]] for i in range(len(cuts) - 1)]
+        mlen = len(marker)
+        try:
+            enc0 = TOK(pieces[0], return_offsets_mapping=True)
+            enc_rest = TOK(pieces[1:], add_special_tokens=False, return_offsets_mapping=True)
+        except Exception:  # noqa: BLE001 — tokenizer does not support batched list input or offsets
+            return None
+        ids = list(enc0["input_ids"])
+        offs0 = enc0["offset_mapping"]
+        ends = array("l", [e for _, e in offs0])
+        starts = array("l", [b for b, _ in offs0])
+        rest_ids = enc_rest["input_ids"]
+        rest_offs = enc_rest["offset_mapping"]
+        if len(rest_ids) != len(pieces) - 1 or len(rest_offs) != len(pieces) - 1:
+            return None
+        for ci, (c_ids, c_offs) in enumerate(zip(rest_ids, rest_offs)):
+            # Lossless boundary proof: every split piece must begin with the exact safe marker token spanning (0, mlen).
+            if not c_ids or c_ids[0] != mid or not c_offs or c_offs[0][0] != 0 or c_offs[0][1] != mlen:
+                return None
+            base = cuts[ci + 1]
+            ids.extend(c_ids)
+            ends.extend(e + base for _, e in c_offs)
+            starts.extend(b + base for b, _ in c_offs)
+        self.parallel_splits += 1
+        n_v = int(os.environ.get("HIVE_TOKEN_CACHE_VERIFY", "32") or 0)
+        if n_v > 0 and self.parallel_splits % n_v == 0:
+            self._verify_later(prompt, list(ids))
+        return ids, ends, starts
 
     def _reuse(self, e, c: int, prompt: str):
         """(ids, ends, starts, cuts) of prompt from the kept entry e, whose prompt shares the first c characters with it — the tokens
@@ -1763,6 +1867,8 @@ class TokenCache:
             with self.lock:
                 e = self.entries.get(key)
             if e is not None:
+                if e[0] == prompt:
+                    return e[1].tolist(), e[2]
                 got = self._reuse(e, _common_prefix_len(e[0], prompt), prompt)
         if got is None:
             got = self._whole(prompt)
@@ -1775,39 +1881,47 @@ class TokenCache:
         if self.tok is not TOK:
             self._bind(TOK)
         if self.disabled or not self.supported or not self.enabled():
-            ids, ends, _ = self._whole(prompt)
+            ids, ends, _ = self._whole_single(prompt)
             return ids, ends
         with self.lock:
             e = self.entries.get(key)
             if e is not None:
                 self.entries.move_to_end(key)
-            # 2026-11-11: only the kept prompts that begin with this prompt's first 4,096 characters can share that many with it, so
-            #   only those are compared character by character (the same choice as comparing every entry: the first of the longest
-            #   common prefixes of 4,096+). Comparing every entry cost a short one-shot request 0.9 ms at 1,000 kept prompts and
-            #   3.8 ms at 4,000 (CPU-only host, short kept prompts; more with long ones), for every request with a new key — the
-            #   one-shot requests that fill the cache; now 0.06 ms at either (a prompt under 4,096 characters compares with none).
-            head = prompt[:4096] if e is None and len(prompt) >= 4096 else None
-            others = [x for x in self.entries.values() if x[0].startswith(head)] if head is not None else []
+            # Fast exact-match path: avoid re-tokenizing the tail and copying 200K-element arrays when the prompt is unchanged.
+            if e is not None and e[0] == prompt:
+                self.last_diverge[key] = (len(e[1]), len(e[1]))
+                while len(self.last_diverge) > 4096:
+                    self.last_diverge.pop(next(iter(self.last_diverge)))
+                self.hits += 1
+                return e[1].tolist(), e[2]
+            # O(1) cross-session lookup by the first 4,096 characters (also consulted below if the same key diverged early).
+            head = prompt[:4096] if len(prompt) >= 4096 else None
+            cand_keys = self.head_buckets.get(head) if head is not None else None
+            others = [self.entries[k] for k in cand_keys if k != key and k in self.entries] if cand_keys else []
         c = None
-        if e is None and others:
-            # Content first, like the engine's prefix reuse: a conversation whose key is new (a client began sending a conversation
-            #   key, a recent-message window moved its first message, a new conversation with the same long system prompt) still
-            #   shares its prompt with a kept one — take the kept prompt with the longest common prefix instead of tokenizing whole
-            #   (measured 2026-10-08: tokenize p50 80 ms / max 588 ms at 64K+ tokens, the misses being whole tokenizations).
-            best = max(((_common_prefix_len(x[0], prompt), x) for x in others), key=lambda t: t[0])
-            if best[0] >= 4096:
-                c, e = best
-        got = None
-        same_key = e is not None and c is None  # the kept prompt is this conversation's own previous prompt
+        same_key = e is not None
         if e is not None:
-            if c is None:
-                c = _common_prefix_len(e[0], prompt)
-            if same_key:
-                with self.lock:
-                    self.last_diverge[key] = (len(e[1]), bisect.bisect_right(e[2], c))
-                    while len(self.last_diverge) > 4096:
-                        self.last_diverge.pop(next(iter(self.last_diverge)))
-            got = self._reuse(e, c, prompt)
+            c = _common_prefix_len(e[0], prompt)
+            with self.lock:
+                self.last_diverge[key] = (len(e[1]), bisect.bisect_right(e[2], c))
+                while len(self.last_diverge) > 4096:
+                    self.last_diverge.pop(next(iter(self.last_diverge)))
+        if (e is None or (c is not None and c < 4096)) and others:
+            # Content first, like the engine's prefix reuse: a conversation whose key is new (a client began sending a conversation
+            #   key, a recent-message window moved its first message, a new conversation with the same system prompt) or whose own
+            #   history diverged early still reuses the kept prompt with the longest common prefix (>= 4,096 chars).
+            best = max(((_common_prefix_len(x[0], prompt), x) for x in others), key=lambda t: t[0])
+            if best[0] >= 4096 and (c is None or best[0] > c):
+                c, e = best
+                same_key = False
+        got = None
+        if e is not None:
+            if e[0] == prompt:
+                ids = e[1].tolist()
+                ends, starts, cuts = e[2], e[3], e[4]
+                got = (ids, ends, starts, cuts)
+            else:
+                got = self._reuse(e, c, prompt)
         if got is None:
             ids, ends, starts = self._whole(prompt)
             cuts = array("l", [starts[i] for i, v in enumerate(ids) if v in self.cut_ids])
@@ -1820,13 +1934,16 @@ class TokenCache:
         with self.lock:
             old = self.entries.get(key)
             if old is not None:
+                self._bucket_del(key, old[0])
                 self.kept_tokens -= len(old[1])
             self.entries[key] = (prompt, array("l", ids), ends, starts, cuts)
+            self._bucket_add(key, prompt)
             self.entries.move_to_end(key)
             self.kept_tokens += len(ids)
             cap, budget = self.limits()
             while len(self.entries) > 1 and (len(self.entries) > cap or self.kept_tokens > budget):
                 k, gone = self.entries.popitem(last=False)
+                self._bucket_del(k, gone[0])
                 self.kept_tokens -= len(gone[1])
                 self.sent_len.pop(k, None)
         return ids, ends

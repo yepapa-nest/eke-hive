@@ -508,6 +508,7 @@ class Runtime {
     int64_t mtp_written = 0;
     bool h_last_valid = false;
     bool kv_fp8 = false;
+    bool has_dflash2 = false;
     std::vector<int32_t> tokens;
     DevBuf blob;
     uint64_t lru_tick = 0;
@@ -519,6 +520,7 @@ class Runtime {
   mutable uint64_t vram_prefix_tick_ = 0;
   bool evict_one_vram_prefix() const;
   void clear_vram_prefix_cache() const;
+  void try_store_vram_prefix(const Seq& s, bool sync_stream) const;
 };
 
 }  // namespace hive::qwen::fam

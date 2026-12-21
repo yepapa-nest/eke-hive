@@ -393,6 +393,7 @@ class Runtime {
     uint64_t lru_tick = 0;
   };
   bool evict_one_vram_prefix() const;
+  void try_store_vram_prefix(const Seq& s) const;
   size_t vram_prefix_budget_bytes_ = 0;
   size_t vram_prefix_entry_cap_bytes_ = 512u << 20;
   mutable size_t vram_prefix_used_bytes_ = 0;

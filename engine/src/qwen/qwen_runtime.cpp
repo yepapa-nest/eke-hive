@@ -329,6 +329,75 @@ void Runtime::clear_vram_prefix_cache() const {
   vram_prefix_used_bytes_ = 0;
 }
 
+void Runtime::try_store_vram_prefix(const Seq& s, bool sync_stream) const {
+  if (vram_prefix_budget_bytes_ == 0 || s.generation == 0 || s.pos < 512 || s.tail) return;
+  const bool has_df2 = (s.dflash2 != nullptr);
+  if (has_df2 && s.dflash2->length != s.pos) return;
+  for (auto& e : vram_prefix_cache_) {
+    if (e.generation == s.generation && e.pos == s.pos && e.kv_fp8 == s.kv_fp8 &&
+        e.has_dflash2 == has_df2 && e.tokens == s.tokens) {
+      e.lru_tick = ++vram_prefix_tick_;
+      return;
+    }
+  }
+  const QwenConfig& c = model_.qm().cfg();
+  const size_t row_kv = qsa_kv_row_bytes(s.kv_fp8), row_i = (size_t)c.idx_dim * 2, R = (size_t)c.idx_ratio;
+  const size_t n_pos = (size_t)s.pos, n_grp = n_pos / R;
+  const size_t n_mtp = (size_t)std::max<int64_t>(0, std::min<int64_t>(s.mtp_written, s.pos));
+  const size_t n_mgrp = n_mtp / R;
+  size_t need = 0;
+  for (size_t i = 0; i < s.conv.size(); ++i) need += s.conv[i].n + s.state[i].n;
+  if (s.ple_state.p) need += s.ple_state.n;
+  need += n_pos * 12;
+  need += s.attn.size() * (n_pos * row_kv * 2 + n_pos * row_i + n_grp * row_i);
+  if (s.h_last.p) {
+    need += n_mtp * row_kv * 2 + n_mtp * row_i + n_mgrp * row_i;
+    if (s.h_last_valid) need += s.h_last.n;
+  }
+  if (has_df2) {
+    for (int l = 0; l < QwenDFlash2Config::layers; ++l) need += s.dflash2->bytes_at(l, s.pos) * 2;
+  }
+  const size_t cap = std::min(vram_prefix_entry_cap_bytes_, vram_prefix_budget_bytes_);
+  if (need == 0 || need > cap) return;
+  size_t fr = 0, tot = 0;
+  if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr <= need + (3ull << 30)) return;
+  while (vram_prefix_used_bytes_ + need > vram_prefix_budget_bytes_ && evict_one_vram_prefix()) {}
+  if (vram_prefix_used_bytes_ + need > vram_prefix_budget_bytes_) return;
+  DevBuf blob;
+  blob.alloc(need);
+  cudaStream_t st = eng_->stream();
+  uint8_t* dst = blob.as<uint8_t>();
+  size_t off = 0;
+  auto d2d_get = [&](const void* src, size_t n) {
+    if (n > 0) CUDA_CHECK(cudaMemcpyAsync(dst + off, src, n, cudaMemcpyDeviceToDevice, st));
+    off += n;
+  };
+  for (size_t i = 0; i < s.conv.size(); ++i) { d2d_get(s.conv[i].p, s.conv[i].n); d2d_get(s.state[i].p, s.state[i].n); }
+  if (s.ple_state.p) d2d_get(s.ple_state.p, s.ple_state.n);
+  d2d_get(s.rope.p, n_pos * 12);
+  for (const AttnCache& a : s.attn) {
+    d2d_get(a.k.p, n_pos * row_kv); d2d_get(a.v.p, n_pos * row_kv);
+    d2d_get(a.ik.p, n_pos * row_i); d2d_get(a.gk.p, n_grp * row_i);
+  }
+  if (s.h_last.p) {
+    d2d_get(s.mtp.k.p, n_mtp * row_kv); d2d_get(s.mtp.v.p, n_mtp * row_kv);
+    d2d_get(s.mtp.ik.p, n_mtp * row_i); d2d_get(s.mtp.gk.p, n_mgrp * row_i);
+    if (s.h_last_valid) d2d_get(s.h_last.p, s.h_last.n);
+  }
+  if (has_df2) {
+    for (int l = 0; l < QwenDFlash2Config::layers; ++l) {
+      const size_t df_bytes = s.dflash2->bytes_at(l, s.pos);
+      d2d_get(s.dflash2->key[l].p, df_bytes);
+      d2d_get(s.dflash2->value[l].p, df_bytes);
+    }
+  }
+  if (sync_stream) CUDA_CHECK(cudaStreamSynchronize(st));
+  vram_prefix_used_bytes_ += need;
+  vram_prefix_cache_.push_back(VramPrefixEntry{
+      s.generation, s.pos, s.rope_delta, s.mtp_written, s.h_last_valid, s.kv_fp8, has_df2, s.tokens, std::move(blob), ++vram_prefix_tick_,
+  });
+}
+
 void Runtime::set_kv_reclaim(std::function<bool()> f) {
   eng_->kv_reclaim_ = [this, upstream = std::move(f)]() -> bool {
     if (evict_one_vram_prefix()) return true;
@@ -742,64 +811,7 @@ void Runtime::save_image(const Seq& s, SeqImage& img, const SeqImage* base) cons
   }
   img = std::move(out);
   // Pre-populate GPU-resident shared-prefix cache on fresh prefix snapshots (>=512 tokens) so even the very first cross-session reuse hits D2D (<0.5 ms).
-  if (!base && vram_prefix_budget_bytes_ > 0 && s.generation != 0 && s.pos >= 512 && !s.tail && !s.dflash2) {
-    bool exists = false;
-    for (auto& e : vram_prefix_cache_) {
-      if (e.generation == s.generation && e.pos == s.pos && e.kv_fp8 == s.kv_fp8 && e.tokens == s.tokens) {
-        e.lru_tick = ++vram_prefix_tick_;
-        exists = true;
-        break;
-      }
-    }
-    if (!exists) {
-      const size_t n_pos = (size_t)s.pos, n_grp = n_pos / R;
-      const size_t n_mtp = (size_t)std::max<int64_t>(0, std::min<int64_t>(s.mtp_written, s.pos));
-      const size_t n_mgrp = n_mtp / R;
-      size_t need = 0;
-      for (size_t i = 0; i < s.conv.size(); ++i) need += s.conv[i].n + s.state[i].n;
-      if (s.ple_state.p) need += s.ple_state.n;
-      need += n_pos * 12;
-      need += s.attn.size() * (n_pos * row_kv * 2 + n_pos * row_i + n_grp * row_i);
-      if (s.h_last.p) {
-        need += n_mtp * row_kv * 2 + n_mtp * row_i + n_mgrp * row_i;
-        if (s.h_last_valid) need += s.h_last.n;
-      }
-      const size_t cap = std::min(vram_prefix_entry_cap_bytes_, vram_prefix_budget_bytes_);
-      if (need > 0 && need <= cap) {
-        size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > need + (3ull << 30)) {
-          while (vram_prefix_used_bytes_ + need > vram_prefix_budget_bytes_ && evict_one_vram_prefix()) {}
-          if (vram_prefix_used_bytes_ + need <= vram_prefix_budget_bytes_) {
-            DevBuf blob;
-            blob.alloc(need);
-            cudaStream_t st = eng_->stream();
-            uint8_t* dst = blob.as<uint8_t>();
-            size_t off = 0;
-            auto d2d_get = [&](const void* src, size_t n) {
-              if (n > 0) CUDA_CHECK(cudaMemcpyAsync(dst + off, src, n, cudaMemcpyDeviceToDevice, st));
-              off += n;
-            };
-            for (size_t i = 0; i < s.conv.size(); ++i) { d2d_get(s.conv[i].p, s.conv[i].n); d2d_get(s.state[i].p, s.state[i].n); }
-            if (s.ple_state.p) d2d_get(s.ple_state.p, s.ple_state.n);
-            d2d_get(s.rope.p, n_pos * 12);
-            for (const AttnCache& a : s.attn) {
-              d2d_get(a.k.p, n_pos * row_kv); d2d_get(a.v.p, n_pos * row_kv);
-              d2d_get(a.ik.p, n_pos * row_i); d2d_get(a.gk.p, n_grp * row_i);
-            }
-            if (s.h_last.p) {
-              d2d_get(s.mtp.k.p, n_mtp * row_kv); d2d_get(s.mtp.v.p, n_mtp * row_kv);
-              d2d_get(s.mtp.ik.p, n_mtp * row_i); d2d_get(s.mtp.gk.p, n_mgrp * row_i);
-              if (s.h_last_valid) d2d_get(s.h_last.p, s.h_last.n);
-            }
-            vram_prefix_used_bytes_ += need;
-            vram_prefix_cache_.push_back(VramPrefixEntry{
-                s.generation, s.pos, s.rope_delta, s.mtp_written, s.h_last_valid, s.kv_fp8, s.tokens, std::move(blob), ++vram_prefix_tick_,
-            });
-          }
-        }
-      }
-    }
-  }
+  if (!base) try_store_vram_prefix(s, false);
   static const bool trace = getenv("HIVE_PROFILE") && atoi(getenv("HIVE_PROFILE")) > 0;
   if (trace)
     fprintf(stderr, "[qwen-ckpt] pos %lld base %lld · copied %.1f of %.1f MB · %.1f ms\n", (long long)s.pos, base ? (long long)base->pos : -1LL, copied / 1e6,
@@ -815,9 +827,11 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   const size_t row_kv = qsa_kv_row_bytes(s.kv_fp8), row_i = (size_t)c.idx_dim * 2, R = (size_t)c.idx_ratio;
 
   // Fast D2D hit in GPU-resident shared-prefix cache (<0.5 ms vs 20-50 ms PCIe H2D).
-  if (vram_prefix_budget_bytes_ > 0 && img.generation != 0 && img.pos > 0 && !s.tail && !s.dflash2) {
+  const bool has_df2 = (s.dflash2 != nullptr);
+  if (vram_prefix_budget_bytes_ > 0 && img.generation != 0 && img.pos > 0 && !s.tail) {
     for (auto& e : vram_prefix_cache_) {
-      if (e.generation == img.generation && e.pos == img.pos && e.kv_fp8 == s.kv_fp8 && e.tokens == img.tokens) {
+      if (e.generation == img.generation && e.pos == img.pos && e.kv_fp8 == s.kv_fp8 &&
+          e.has_dflash2 == has_df2 && e.tokens == img.tokens) {
         s.ckpt_fence->wait();
         eng_->kv_reserve(s, std::min<int64_t>(s.cap, img.pos + QwenEngine::kKvSlack));
         cudaStream_t st = eng_->stream();
@@ -842,6 +856,14 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
           d2d_put(s.mtp.k.p, n_mtp * row_kv); d2d_put(s.mtp.v.p, n_mtp * row_kv);
           d2d_put(s.mtp.ik.p, n_mtp * row_i); d2d_put(s.mtp.gk.p, n_mgrp * row_i);
           if (e.h_last_valid) d2d_put(s.h_last.p, s.h_last.n);
+        }
+        if (has_df2) {
+          for (int l = 0; l < QwenDFlash2Config::layers; ++l) {
+            const size_t df_bytes = s.dflash2->bytes_at(l, e.pos);
+            d2d_put(s.dflash2->key[l].p, df_bytes);
+            d2d_put(s.dflash2->value[l].p, df_bytes);
+          }
+          s.dflash2->length = e.pos;
         }
         CUDA_CHECK(cudaStreamSynchronize(st));
         e.lru_tick = ++vram_prefix_tick_;
@@ -923,56 +945,7 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   s.h_last_valid = img.h_last_valid && s.h_last.p; s.mtp_written = img.mtp_written; s.mtp_hidden_valid = eng_->draft_ready(s);
 
   // Populate GPU-resident shared-prefix cache for hot non-inplace loads (>=512 tokens) when physical VRAM has comfortable headroom.
-  if (keep_pos == 0 && vram_prefix_budget_bytes_ > 0 && img.generation != 0 && img.pos >= 512 && !s.tail && !s.dflash2) {
-    const size_t n_pos = (size_t)s.pos;
-    const size_t n_grp = n_pos / R;
-    const size_t n_mtp = (size_t)std::max<int64_t>(0, std::min<int64_t>(s.mtp_written, s.pos));
-    const size_t n_mgrp = n_mtp / R;
-    size_t need = 0;
-    for (size_t i = 0; i < s.conv.size(); ++i) need += s.conv[i].n + s.state[i].n;
-    if (s.ple_state.p) need += s.ple_state.n;
-    need += n_pos * 12;
-    need += s.attn.size() * (n_pos * row_kv * 2 + n_pos * row_i + n_grp * row_i);
-    if (s.h_last.p) {
-      need += n_mtp * row_kv * 2 + n_mtp * row_i + n_mgrp * row_i;
-      if (s.h_last_valid) need += s.h_last.n;
-    }
-    const size_t cap = std::min(vram_prefix_entry_cap_bytes_, vram_prefix_budget_bytes_);
-    if (need > 0 && need <= cap) {
-      size_t fr = 0, tot = 0;
-      if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > need + (3ull << 30)) {
-        while (vram_prefix_used_bytes_ + need > vram_prefix_budget_bytes_ && evict_one_vram_prefix()) {}
-        if (vram_prefix_used_bytes_ + need <= vram_prefix_budget_bytes_) {
-          DevBuf blob;
-          blob.alloc(need);
-          cudaStream_t st = eng_->stream();
-          uint8_t* dst = blob.as<uint8_t>();
-          size_t off = 0;
-          auto d2d_get = [&](const void* src, size_t n) {
-            if (n > 0) CUDA_CHECK(cudaMemcpyAsync(dst + off, src, n, cudaMemcpyDeviceToDevice, st));
-            off += n;
-          };
-          for (size_t i = 0; i < s.conv.size(); ++i) { d2d_get(s.conv[i].p, s.conv[i].n); d2d_get(s.state[i].p, s.state[i].n); }
-          if (s.ple_state.p) d2d_get(s.ple_state.p, s.ple_state.n);
-          d2d_get(s.rope.p, n_pos * 12);
-          for (const AttnCache& a : s.attn) {
-            d2d_get(a.k.p, n_pos * row_kv); d2d_get(a.v.p, n_pos * row_kv);
-            d2d_get(a.ik.p, n_pos * row_i); d2d_get(a.gk.p, n_grp * row_i);
-          }
-          if (s.h_last.p) {
-            d2d_get(s.mtp.k.p, n_mtp * row_kv); d2d_get(s.mtp.v.p, n_mtp * row_kv);
-            d2d_get(s.mtp.ik.p, n_mtp * row_i); d2d_get(s.mtp.gk.p, n_mgrp * row_i);
-            if (s.h_last_valid) d2d_get(s.h_last.p, s.h_last.n);
-          }
-          CUDA_CHECK(cudaStreamSynchronize(st));
-          vram_prefix_used_bytes_ += need;
-          vram_prefix_cache_.push_back(VramPrefixEntry{
-              s.generation, s.pos, s.rope_delta, s.mtp_written, s.h_last_valid, s.kv_fp8, s.tokens, std::move(blob), ++vram_prefix_tick_,
-          });
-        }
-      }
-    }
-  }
+  if (keep_pos == 0) try_store_vram_prefix(s, true);
   static const bool trace = getenv("HIVE_PROFILE") && atoi(getenv("HIVE_PROFILE")) > 0;
   if (trace)
     fprintf(stderr, "[qwen-ckpt] load pos %lld keep %zu (mtp %zu) · copied %.1f of %.1f MB · %.1f ms\n", (long long)img.pos, keep_pos, keep_mtp,
