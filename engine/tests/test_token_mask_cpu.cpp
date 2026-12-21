@@ -242,6 +242,29 @@ int main() {
       f.feed(1); f.feed(2); f.feed(4); EXPECT(f.kor && f.kor_eng && f.kor_u8 == 0 && f.row_glue() == 5.f, "u8-frag: 1B+2B completes Hangul");
       f.feed(1); f.feed(6); f.feed(3); f.feed(3); EXPECT(!f.kor_eng && f.kor_u8 == 0 && f.row_glue() == 0.f, "u8-frag: ideograph lead + cont bytes stays non-Hangul");
     }
+    // inline double-quote parity, opening-quote leading-space English guard, and multi-token answer-channel header (2026-12-21)
+    {
+      // 0: Hangul (1|4) · 1: '"' (2|4=6) · 2: '"<Hangul>' (1|4|8=13, odd quote + ends in Hangul) · 3: "\n" (2|128) · 4: "hello" (16)
+      const uint8_t qb[5] = {1 | 4, 2 | 4, 1 | 4 | 8, 2 | 128, 16};
+      tmask::State q; q.on = true; q.penalty = 5.f; q.cls = qb; q.n_cls = 5; q.eng_cap = 5.f; q.para_cap = 3.5f; q.kor_prompt = true;
+      q.reset_answer_span();
+      EXPECT(q.ans_eng && q.row_eng() == 3.5f && q.row_glue() == 0.f, "ans_eng: leading-space English shifted at answer start, capitalized glue unshifted");
+      q.feed(0); q.feed(1);  // Hangul then opening '"'
+      EXPECT(q.in_quote && !q.kor_eng && q.quote_eng && q.row_eng() == 3.5f && q.row_glue() == 0.f, "quote: opening quote shifts leading-space eng, keeps glue unshifted");
+      q.feed(0); q.feed(1);  // Hangul inside quote then closing '"'
+      EXPECT(!q.in_quote && q.kor && q.kor_eng && q.row_eng() == 5.f && q.row_glue() == 5.f, "quote: closing quote after Hangul preserves kor_eng");
+      q.feed(1); q.feed(4); q.feed(1);  // '"hello"'
+      EXPECT(!q.in_quote && !q.kor_eng && q.row_eng() == 0.f, "quote: closing quote after English keeps kor_eng off");
+      q.feed(2); q.feed(0); q.feed(1);  // '"<Hangul>' + Hangul + '"'
+      EXPECT(!q.in_quote && q.kor_eng && q.row_eng() == 5.f, "quote: odd quote inside Hangul token pairs with closing quote");
+      // Multi-token answer-open sequence (e.g. " to=user<|message|>" = [10, 11, 12], closed by "<|eom|>" = 20)
+      tmask::State ms; ms.on = true; ms.penalty = 5.f; ms.cls = qb; ms.n_cls = 5; ms.eng_cap = 5.f; ms.kor_prompt = true;
+      ms.in_think = true; ms.end_seq[0] = 10; ms.end_seq[1] = 11; ms.end_seq[2] = 12; ms.end_len = 3; ms.start = 20;
+      ms.feed(10); ms.feed(10); ms.feed(11); EXPECT(!ms.active(), "end_seq: partial / overlapped prefix stays in_think");
+      ms.feed(12); EXPECT(ms.active() && ms.ans_eng, "end_seq: full match enters answer span");
+      ms.feed(0); EXPECT(ms.row_eng() == 5.f, "end_seq: Korean context active in answer span");
+      ms.feed(20); EXPECT(!ms.active(), "end_seq: start token (<|eom|>) closes answer span again");
+    }
     printf("token_mask context lists: state and verify rows ok\n");
   }
   if (fails) { fprintf(stderr, "test_token_mask_cpu: %d failure(s)\n", fails); return 1; }

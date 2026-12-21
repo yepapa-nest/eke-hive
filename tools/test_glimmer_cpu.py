@@ -329,6 +329,41 @@ def test_template_cache_glimmer_parity():
 
         # Inline probe hits for boundary_hints
         assert tc.can_hit_jobs(conv2, [(len(conv2) - 1, [{"role": "user", "content": "probe"}])], tools, "thinking", "high")
+
+        # 2-message one-shot requests ([system+tools, user]) must cache and reuse the system+tools prefix block (P=1)
+        tc2 = hs.TemplateCache()
+        one_a = [{"role": "system", "content": "Long rules."}, {"role": "user", "content": "item A"}]
+        one_b = [{"role": "system", "content": "Long rules."}, {"role": "user", "content": "item B"}]
+        full_a, _ = hs._encode_prompt_full(one_a, tools, "thinking", "high")
+        tc2.observe(one_a, tools, "thinking", "high", full_a, [])
+        got_b = tc2.render(one_b, tools, "thinking", "high", store=True)
+        full_b, _ = hs._encode_prompt_full(one_b, tools, "thinking", "high")
+        assert got_b is not None and got_b[0] == full_b and tc2.hits == 1
+
+        # Deep (>24 messages) multi-round tool loops must still hit the earlier anchor within the 96-message lookback window
+        long_conv = list(conv)
+        for step_idx in range(16):  # +32 tool messages (>24)
+            cid = f"loop_{step_idx}"
+            long_conv.append({"role": "assistant", "content": "", "tool_calls": [{"id": cid, "function": {"name": "search", "arguments": '{"q":"x"}'}}]})
+            long_conv.append({"role": "tool", "tool_call_id": cid, "content": '{"ok":1}'})
+        long_conv.append({"role": "user", "content": "after 32 tool messages"})
+        got_long = tc.render(long_conv, tools, "thinking", "high", store=False)
+        full_long, _ = hs._encode_prompt_full(long_conv, tools, "thinking", "high")
+        assert got_long is not None and got_long[0] == full_long
+
+        # Language-mixing filter mode & multi-token answer-channel span fields for muse_glimmer
+        class FakeSpanTok:
+            def encode(self, s, add_special_tokens=False):
+                if s == " to=user<|message|>":
+                    return [328, 76976, 200023]
+                if s == "<|eom|>":
+                    return [200007]
+                return []
+        hs.TOK = FakeSpanTok()
+        hs._GLIMMER_MASK_SPAN_IDS = None
+        assert hs.hanja_filter_mode({"hanja_filter": True, "hanja_penalty": 5}, None) == ("on", 5.0)
+        sp = hs.glimmer_mask_span_fields()
+        assert sp == {"mask_think_end_seq": [328, 76976, 200023], "mask_in_think": True, "mask_think_start": 200007}
     finally:
         hs.FAMILY, hs.ENC, hs.TOK, glimmer.TOK = prev
 

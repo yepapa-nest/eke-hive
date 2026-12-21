@@ -2844,11 +2844,22 @@ int main(int argc, char** argv) {
             A->mstate.kor_prompt = ikp != q.end() && ikp->is_boolean() && ikp->get<bool>();
           }
         }
-        const auto ie = q.find("mask_think_end"), is = q.find("mask_think_start"), io = q.find("mask_in_think");
+        const auto ie = q.find("mask_think_end"), ies = q.find("mask_think_end_seq"), is = q.find("mask_think_start"), io = q.find("mask_in_think");
         auto id_of = [&](const json* v) { return v && v->is_number_integer() && v->get<int64_t>() >= 0 && v->get<int64_t>() < (int64_t)c.vocab ? (int32_t)v->get<int64_t>() : -1; };
         A->mstate.end = id_of(ie != q.end() ? &*ie : nullptr);
+        if (ies != q.end() && ies->is_array() && !ies->empty() && ies->size() <= 8) {
+          bool seq_ok = true;
+          for (size_t k = 0; k < ies->size(); ++k) {
+            const int32_t tid = id_of(&(*ies)[k]);
+            if (tid < 0) { seq_ok = false; break; }
+            A->mstate.end_seq[k] = tid;
+          }
+          if (seq_ok) A->mstate.end_len = (uint8_t)ies->size();
+        }
         A->mstate.start = id_of(is != q.end() ? &*is : nullptr);
-        A->mstate.in_think = A->mstate.end >= 0 && io != q.end() && io->is_boolean() && io->get<bool>();
+        const bool has_end = (A->mstate.end_len > 0 || A->mstate.end >= 0);
+        A->mstate.in_think = has_end && io != q.end() && io->is_boolean() && io->get<bool>();
+        if (!A->mstate.in_think) A->mstate.reset_answer_span();
         // "mask_penalty": Δ > 0 lowers the listed logits by Δ (absent, ≤ 0, non-finite or not a number = ∞: never sampled)
         const auto ip = q.find("mask_penalty");
         if (ip != q.end() && ip->is_number() && std::isfinite(ip->get<double>()) && ip->get<double>() > 0.0) A->mstate.penalty = (float)ip->get<double>();
@@ -3029,6 +3040,7 @@ int main(int argc, char** argv) {
           Session fresh;
           if (disk_ckpt) {
             fresh.ckpt = disk_ckpt->image; fresh.ckpt_logits = std::move(disk_ckpt->logits); fresh.ckpt_sig = from_store_sig(disk_ckpt->sig);
+            fresh.last_disk_ckpt_pos = disk_ckpt->image ? (size_t)std::max<int64_t>(0, disk_ckpt->image->pos) : 0;
             fresh.last_used = now_ms();
           }
           it = sessions.emplace(A->sid, std::move(fresh)).first;
@@ -3412,9 +3424,42 @@ int main(int argc, char** argv) {
     // Boundaries supplied by the server (the request's "boundaries") — integers only, inside (0, length), sorted and deduplicated. Unknown formats are dropped (absorbed).
     auto& hints = J.hints;
     if (prefix_share && !fake_head && (!has_images || image_ckpt) && q.contains("boundaries") && q["boundaries"].is_array()) {
-      for (const auto& b : q["boundaries"])
-        if (b.is_number_integer() && b.get<int64_t>() > (int64_t)common && b.get<int64_t>() < (int64_t)ids.size() && b.get<int64_t>() >= (hint_min_tokens >= 0 ? hint_min_tokens : ckpt_min_tokens))
-          hints.push_back((size_t)b.get<int64_t>());
+      const int64_t min_b = hint_min_tokens >= 0 ? hint_min_tokens : ckpt_min_tokens;
+      for (const auto& b : q["boundaries"]) {
+        if (!b.is_number_integer()) continue;
+        const int64_t bv = b.get<int64_t>();
+        if (bv < min_b || bv >= (int64_t)ids.size()) continue;
+        if (bv > (int64_t)common) {
+          hints.push_back((size_t)bv);
+        } else if (!A->ephemeral && !RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>) {
+          // Preserve or promote the generation-suffix boundary (typically N-3, before "<|im_start|>assistant\n<think>\n") into RAM
+          // shared_snaps during warm-up / checkpoint restore: otherwise a 1-token warm-up at N leaves S->ckpt at N without N-3 in RAM,
+          // forcing the first real user turn (which diverges at N-3) to reset and read gigabytes back from the SSD session store.
+          const size_t bz = (size_t)bv;
+          if (bz == common && pick == 2 && S->ckpt && (size_t)S->ckpt->pos == bz && S->ckpt->tokens.size() == bz) {
+            const uint64_t skey = prefix_key(ids.data(), bz, sig_upto_j(J, bz));
+            if (!shared_snaps.count(skey)) {
+              shared_snaps[skey] = SharedSnap{S->ckpt, S->ckpt_sig, false, now_ms()};
+              host_total();
+            }
+          } else if (common == ids.size() && ids.size() - bz <= 16 && sstore) {
+            const uint64_t skey = prefix_key(ids.data(), bz, sig_upto_j(J, bz));
+            bool in_hist = shared_snaps.count(skey) > 0;
+            for (const auto& f : S->history) if (f.image && (size_t)f.image->pos == bz) { in_hist = true; break; }
+            if (!in_hist) {
+              for (const auto& [ck, cpos] : sstore->snap_candidates((int64_t)bz - 1, (int64_t)bz + 1, [&](int64_t p) { return ids[(size_t)p]; })) {
+                if (cpos == (int64_t)bz && ck == skey) {
+                  if (auto L = sstore->load_snap(ck)) {
+                    shared_snaps[ck] = SharedSnap{L->image, from_store_sig(L->sig), L->upper_skipped, now_ms()};
+                    host_total();
+                  }
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
       std::sort(hints.begin(), hints.end());
       hints.erase(std::unique(hints.begin(), hints.end()), hints.end());
     }
@@ -3454,8 +3499,14 @@ int main(int argc, char** argv) {
       // reusable prefix is below HIVE_GEN_CUT_MIN_DELTA (default 512 tokens; "0" = always cut): re-reading <512 tokens on
       // the next turn is far cheaper than doubling small-prefill TTFT and writing a full recurrent-state snapshot every turn.
       static const size_t gen_cut_min_delta = (getenv("HIVE_GEN_CUT_MIN_DELTA") && *getenv("HIVE_GEN_CUT_MIN_DELTA")) ? (size_t)std::max(0, atoi(getenv("HIVE_GEN_CUT_MIN_DELTA"))) : 512u;
-      const bool skip_gen_cut = A->ephemeral ||
-                                (common > 0 && gen_cut_min_delta > 0 && ids.size() > common && ids.size() - common < gen_cut_min_delta);
+      bool has_near_inmem_base = false;
+      if (!A->ephemeral && common > 0 && gen_cut_min_delta > 0 && ids.size() > common && ids.size() - common < gen_cut_min_delta) {
+        auto ok_pos = [&](size_t p) { return p > 0 && p <= common && ids.size() - p < gen_cut_min_delta; };
+        if (S->ckpt && ok_pos((size_t)S->ckpt->pos)) has_near_inmem_base = true;
+        for (const auto& f : S->history) if (f.image && ok_pos((size_t)f.image->pos)) { has_near_inmem_base = true; break; }
+        if (!has_near_inmem_base && J.last_boundary && ok_pos((size_t)J.last_boundary->pos)) has_near_inmem_base = true;
+      }
+      const bool skip_gen_cut = A->ephemeral || has_near_inmem_base;
       if (skip_gen_cut) std::erase_if(hints, [&](size_t h) { return ids.size() - h <= 16; });
     }
     // HIVE_PREFIX_LEARN: shared by other conversations, so kept whatever this one's history (like the first turn's head snapshot)
@@ -4264,8 +4315,9 @@ int main(int argc, char** argv) {
       // ---- Family-agnostic lossless Tree Speculative Decoding (Sequoia exact without-replacement + hybrid suffix tree) ----
       const bool tree_handled = [&](auto& rt_t) -> bool {
       if constexpr (RtHasTreeSpec<std::remove_reference_t<decltype(rt_t)>, Seq, ForwardStats>) {
+        constexpr bool tree_can_mask = RtHasRowMask<std::remove_reference_t<decltype(rt_t)>>;
         if (tree_spec_on() && rt_t.tree_spec_enabled() && !A.pres.enabled() && !A.tool.on && !A.jmask.active() &&
-            !A.mstate.on && !(A.lguard.force_think_end && A.in_think)) {
+            (!A.mstate.on || tree_can_mask) && !(A.lguard.force_think_end && A.in_think)) {
           int max_d = std::min({rt_t.mtp_block(), mtp_max, A.max_tokens - A.n});
           if (A.think_cap > 0 && A.in_think) max_d = std::min(max_d, std::max(0, A.think_cap - A.think_n));
           const int budget = std::clamp(rt_t.tree_budget(), 2, hive::tree::kMaxTreeNodes);
@@ -4298,6 +4350,30 @@ int main(int argc, char** argv) {
                 if (lazy_tree) rt_set_verify_mode(rt_t, false, A.temperature > 0.f);
               }
               if (!lazy_tree) rt_set_verify_logits(rt_t, A.temperature > 0.f);
+              if constexpr (tree_can_mask) {
+                if (A.mstate.on) {
+                  std::vector<hive::tmask::State> mst((size_t)B);
+                  std::vector<float> mf((size_t)B, 0.f), mc[hive::tmask::kCtxLists];
+                  if (A.mstate.cls) for (auto& v : mc) v.resize((size_t)B, 0.f);
+                  for (int i = 0; i < B; ++i) {
+                    if (i == 0) mst[0] = A.mstate;
+                    else {
+                      const int p = dtree.parent[(size_t)i];
+                      mst[(size_t)i] = mst[(size_t)(p >= 0 && p < i ? p : 0)];
+                      mst[(size_t)i].feed(dtree.tok[(size_t)i]);
+                    }
+                    mf[(size_t)i] = mst[(size_t)i].row();
+                    if (A.mstate.cls) {
+                      mc[0][(size_t)i] = mst[(size_t)i].row_kor();
+                      mc[1][(size_t)i] = mst[(size_t)i].row_glue();
+                      mc[2][(size_t)i] = mst[(size_t)i].row_eng();
+                      mc[3][(size_t)i] = mst[(size_t)i].row_other();
+                    }
+                  }
+                  rt_set_row_mask(rt_t, mf);
+                  if (A.mstate.cls) rt_set_row_mask_ctx(rt_t, mc);
+                }
+              }
               sh_f0 = now_ms();
               rt_t.forward_verify_tree(seq, dtree, trows, &ds_t);
               rt_set_verify_logits(rt_t, true);

@@ -156,6 +156,11 @@ struct AttnSeq {
   int q_pos0 = 0;
 };
 
+void apply_extra_penalties_f32(float* logits, int V, const int32_t* rows, const int32_t* toks,
+                               const float* deltas, int count, cudaStream_t st);
+
+void mask_logits_f32(float* logits, int rows, int V, const float* pen, const int32_t* ids, int n, cudaStream_t st);
+
 // Fused Q/K weightless RMSNorm + optional NeoX split-half RoPE + BF16 paged KV write.
 // Reads Q/K/V with row strides (ldq_in, ldk_in, ldv_in), writes contiguous normed+rotated Q to q_out [rows, H*D]
 // and normed+rotated K + raw V directly into paged KV cache. q_in may alias q_out when ldq_in == H*D.

@@ -1914,12 +1914,21 @@ bool GlimmerDFlash2::propose_tree(const GlimmerDFlash2State& state, int32_t anch
     const char* v = getenv("HIVE_GLIMMER_TREE_MINP");
     return (v && *v) ? std::clamp((float)std::atof(v), 0.001f, 0.5f) : 0.015f;
   }();
-  const float eff_temp = (temperature > 0.f) ? std::max(base_tree_temp, temperature * 3.0f) : base_tree_temp;
+  static const float spine_min_prob = [] {
+    const char* v = getenv("HIVE_GLIMMER_TREE_SPINE_MINP");
+    return (v && *v) ? std::max(0.f, (float)std::atof(v)) : 0.02f;
+  }();
+  static const int min_spine_depth = [] {
+    const char* v = getenv("HIVE_GLIMMER_TREE_MIN_SPINE");
+    return (v && *v) ? std::clamp(std::atoi(v), 1, 15) : 4;
+  }();
+  const float eff_temp = (temperature > 0.f) ? std::clamp(temperature * 1.6f, 1.25f, base_tree_temp) : base_tree_temp;
 
   const int neural_budget = (suffix && !suffix->empty() && budget >= 24) ? (budget - std::min<int>((int)suffix->size(), 8)) : budget;
   out_tree = hive::tree::build_dflash2_tree(anchor, I.h_stage->cands, I.h_stage->scores, k, 16,
                                             neural_budget, eff_temp, max_branch, min_prob,
-                                            temperature, rng);
+                                            temperature, rng,
+                                            (temperature > 0.f) ? spine_min_prob : 0.f, min_spine_depth);
   if (suffix && !suffix->empty()) {
     hive::tree::merge_suffix_branch(out_tree, *suffix, budget);
   }

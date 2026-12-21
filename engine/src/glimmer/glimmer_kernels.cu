@@ -3030,4 +3030,24 @@ void apply_extra_penalties_f32(float* logits, int V, const int32_t* rows, const 
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void mask_logits_k(float* __restrict__ lg, int rows, int V,
+                              const float* __restrict__ pen, const int32_t* __restrict__ ids, int n) {
+  const int j = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= n) return;
+  const int32_t id = ids[j];
+  for (int r = 0; r < rows; ++r) {
+    const float p = pen[r];
+    if (p != 0.f) {
+      float* x = lg + (size_t)r * V + id;
+      *x = isinf(p) ? -INFINITY : (*x - p);
+    }
+  }
+}
+
+void mask_logits_f32(float* logits, int rows, int V, const float* pen, const int32_t* ids, int n, cudaStream_t st) {
+  if (rows <= 0 || n <= 0) return;
+  mask_logits_k<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(logits, rows, V, pen, ids, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace hive::glimmer::k

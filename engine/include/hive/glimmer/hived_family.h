@@ -24,6 +24,7 @@
 #include "hive/layer_yield.h"
 #include "hive/presence.h"
 #include "hive/spec_sample.h"
+#include "hive/token_mask.h"
 #include "hive/tree_spec.h"
 
 namespace hive::glimmer::fam {
@@ -262,8 +263,16 @@ class Runtime {
   int layer_yield_cap() const { return ly_.cap; }
   const RuntimeOptions& opt() const { return opt_; }
 
-  // GPU-side presence / frequency penalties
+  // GPU-side presence / frequency penalties and answer-span language-mixing token filter
   void set_row_penalties(const hive::presence::GpuBatch& b) { row_pen_ = b; }
+  const std::vector<int32_t>* token_mask() const { return mask_host_.empty() ? nullptr : &mask_host_; }
+  void set_row_mask(const std::vector<float>& f) { row_mask_ = f; }
+  const std::vector<uint8_t>* token_ctx() const { return ctx_host_.empty() ? nullptr : &ctx_host_; }
+  float token_eng_cap() const { return eng_cap_; }
+  float token_para_cap() const { return para_cap_; }
+  void set_row_mask_ctx(const std::vector<float>* f) {
+    for (int k = 0; k < hive::tmask::kCtxLists; ++k) row_ctx_[k] = f[k];
+  }
 
   int n_cands() const { return opt_.sampler_cands; }
   float* row_inv_temp() { return cand_it_h_; }
@@ -320,6 +329,7 @@ class Runtime {
 
  private:
   void apply_penalties_dev(int M);
+  void apply_mask_dev(int M);
   void cands(int M, bool argmax_only = false);
 
   Model& model_;
@@ -342,6 +352,13 @@ class Runtime {
 
   hive::presence::GpuBatch row_pen_;
   DevBuf pen_ids_d_, pen_cnts_d_, pen_offs_d_, pen_p_d_, pen_f_d_;
+
+  std::vector<int32_t> mask_host_, cond_host_[hive::tmask::kCtxLists];
+  std::vector<uint8_t> ctx_host_;
+  DevBuf mask_ids_d_, cond_ids_d_[hive::tmask::kCtxLists], mask_pen_d_;
+  std::vector<float> row_mask_, row_ctx_[hive::tmask::kCtxLists];
+  float eng_cap_ = hive::tmask::kCtxMaxShift;
+  float para_cap_ = hive::tmask::kCtxParaShift;
 
   float* cand_it_h_ = nullptr;
   float* cand_it_d_ = nullptr;

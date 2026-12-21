@@ -133,7 +133,7 @@ def context_class(text: str, han_lead: bool = False) -> int:
                 han = True
         elif c in RESET:
             if st != 3:
-                if c == '"' and not line and st != 2:
+                if c == '"' and not line:
                     st, quote_only, pipe_only = 2, True, False
                 elif c == "|" and not line and st != 2:
                     st, quote_only, pipe_only = 2, False, True
@@ -145,9 +145,13 @@ def context_class(text: str, han_lead: bool = False) -> int:
             latin = True
     if fence:
         return (2 | 8 | (16 if latin else 0) | (128 if line else 0))
-    b2 = 4 if ((st == 1 and text and is_hangul(text[-1]) and not han_lead) or (st == 2 and (quote_only or pipe_only))) else 0
-    b3 = 8 if ((st == 0 and han) or (st == 2 and pipe_only)) else 0
-    return (st | b2 | b3 | (16 if latin else 0) | (32 if depth > 0 else 0) | (64 if close else 0) | (128 if line else 0))
+    odd_q = not line and ((text.count('"') & 1) == 1)
+    is_q = (st == 2 and quote_only and not line and '"' in text)
+    odd_kor_quote = (st == 1 and odd_q)
+    b2 = 4 if ((st == 1 and text and is_hangul(text[-1]) and not han_lead) or is_q or (st == 2 and pipe_only)) else 0
+    b3 = 8 if ((st == 0 and han) or (st == 2 and pipe_only) or odd_kor_quote) else 0
+    b4 = (0 if odd_q else 16) if is_q else (16 if latin else 0)
+    return (st | b2 | b3 | b4 | (32 if depth > 0 else 0) | (64 if close else 0) | (128 if line else 0))
 
 
 # file extensions and domain suffixes written right after a name ("보고서.pdf", "naver.com"): not English words glued into a sentence
@@ -172,7 +176,7 @@ def glue_piece(text: str) -> bool:
     if text[0] in GLUE_PUNCT:
         w = text[1:]
         return len(w) >= 2 and w.isalpha() and w.islower() and w not in EXT_KEEP
-    if text.lower() in EXT_KEEP and text.lower() not in ENG_FUNC_2:
+    if text in EXT_KEEP and text not in ENG_FUNC_2:
         return False
     a, b = text[0], text[1]
     if is_latin(a) and is_latin(b) and a.islower() and b.islower():
@@ -292,7 +296,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--family", choices=("hy4", "qwen", "qwen4", "ml5"), help="reject a checkpoint from another model family")
+    parser.add_argument("--family", choices=("hy4", "qwen", "qwen4", "ml5", "glimmer"), help="reject a checkpoint from another model family")
     parser.add_argument("--context", type=Path, metavar="PREFIX",
                         help="also write the context lists of hive/token_mask.h: PREFIX.kor.bin (single ideographs, ideograph lead bytes "
                              "and other scripts — penalized in Korean context), PREFIX.glue.bin (Latin word pieces without a leading space "
@@ -322,7 +326,7 @@ def main():
     else:
         config = json.loads((args.checkpoint / "config.json").read_text())
         family = config.get("model_type", "unknown")
-        expected = {"hy4": "hy_v4_flash", "qwen": "qwen4_exp", "qwen4": "qwen4_moe"}
+        expected = {"hy4": "hy_v4_flash", "qwen": "qwen4_exp", "qwen4": "qwen4_moe", "glimmer": "muse_glimmer"}
         if args.family and family != expected[args.family]:
             parser.error(f"--family {args.family} requires model_type {expected[args.family]}, got {family}")
         from transformers import AutoTokenizer

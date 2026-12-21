@@ -1901,6 +1901,31 @@ size_t attn_split_bytes(int max_rows, int H, int D, int max_splits) {
   return (size_t)max_rows * H * max_splits * (D + 2) * sizeof(float);
 }
 
+namespace {
+
+int glimmer_device_sm_count() {
+  static int sms = [] {
+    int dev = 0, n = 188;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+      cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+    }
+    return std::max(1, n);
+  }();
+  return sms;
+}
+
+// Align 1-CTA/SM (96 KiB dynamic SMEM) GQA=16 Split-K launch count to exact full GPU wave multiples
+// so 32K..64K global-attention verification does not pay a partial 1.36-wave tail (e.g. 256 CTAs on 188 SMs).
+int align_gqa16_tc_splits(int max_k_len, int base_ctas) {
+  const int sms = glimmer_device_sm_count();
+  const int bc = std::max(1, base_ctas);
+  const int w1 = std::min(94, std::max(33, sms / bc));
+  const int w2 = std::min(94, std::max(w1, (2 * sms) / bc));
+  return (max_k_len <= 65536) ? w1 : w2;
+}
+
+}  // namespace
+
 int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf,
                        int n_seqs, int total_rows, int split_cap_entries) {
   if (!has_split_buf) return 1;
@@ -1956,17 +1981,21 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
     }
   } else if (max_q_per_seq <= 16) {
     const int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(max_q_per_seq, max_k_len, window, split_buf != nullptr, n_seqs);
+    int n_splits_used = n_splits;
     // Hybrid GQA dispatch: use 4-head/CTA (2 CTAs/SM, 4x more CTAs) for SWA and short/medium context (n_splits <= 32),
     // and 16-head/CTA (4x less HBM KV traffic) for long global context (n_splits > 32, i.e., >32K tokens).
     if (n_splits > 32) {
-      attn_verify_tc_splitk_k<<<dim3(n_seqs, L.Hkv, n_splits), 512, 87040, st>>>(
-          q, out, split_buf, H, L, type_layer, seqs, n_seqs, scale_log2e, window, n_splits);
+      const int sp_aligned = (force_splits > 0) ? n_splits : align_gqa16_tc_splits(max_k_len, n_seqs * L.Hkv);
+      attn_verify_tc_splitk_k<<<dim3(n_seqs, L.Hkv, sp_aligned), 512, 87040, st>>>(
+          q, out, split_buf, H, L, type_layer, seqs, n_seqs, scale_log2e, window, sp_aligned);
+      n_splits_used = sp_aligned;
     } else {
       attn_verify_gqa4_tc_splitk_k<<<dim3(n_seqs * 4, L.Hkv, n_splits), 128, 0, st>>>(
           q, out, split_buf, H, L, type_layer, seqs, n_seqs, scale_log2e, window, n_splits);
+      n_splits_used = n_splits;
     }
-    if (n_splits > 1) {
-      attn_decode_reduce_k<<<dim3(rows, H), 128, 0, st>>>(split_buf, out, rows, H, n_splits);
+    if (n_splits_used > 1) {
+      attn_decode_reduce_k<<<dim3(rows, H), 128, 0, st>>>(split_buf, out, rows, H, n_splits_used);
     }
   } else {
     const int max_mt = (max_q_per_seq + 15) / 16;
@@ -1998,9 +2027,10 @@ void attn_verify_tree_paged_bf16(const bf16* q, bf16* out, int B, int H, const K
     tree_smem_cfg = true;
   }
   const float scale_log2e = scale * 1.4426950408889634f;
-  const int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(16, max_k_len, window, split_buf != nullptr);
+  int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(16, max_k_len, window, split_buf != nullptr);
   const int q_tiles = (B + 15) / 16;
   if (n_splits > 32) {
+    if (force_splits <= 0) n_splits = align_gqa16_tc_splits(max_k_len, q_tiles * L.Hkv);
     attn_verify_tree_tc_splitk_k<<<dim3(q_tiles, L.Hkv, n_splits), 512, 98304, st>>>(
         q, out, split_buf, H, L, type_layer, seq_d, B, anc_mask_d, depth_d, scale_log2e, window, n_splits);
   } else {

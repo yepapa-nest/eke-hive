@@ -56,8 +56,10 @@ constexpr float kCtxParaShift = 3.5f; // gentle paragraph-start shift against En
 struct State {
   bool on = false;         // the request asked for the filter (and the runtime has a list)
   float penalty = INFINITY;   // Δ subtracted from the listed logits (∞ = removed)
-  bool in_think = false;   // inside <think> … </think>
+  bool in_think = false;   // inside <think> … </think> (or before a multi-token answer-channel header such as Muse Glimmer's " to=user<|message|>")
   int32_t end = -1, start = -1;   // </think> and <think> ids (start −1: a later <think> does not reopen the span)
+  int32_t end_seq[8] = {};        // optional multi-token answer-open sequence (when end_len > 0, overrides single-token `end`)
+  uint8_t end_len = 0, end_pos = 0;
   // context lists: the runtime's per-token class table (nullptr = none: the unconditional list only), the shift cap of the "eng" list
   //   (0 = that list is off) and the state of the output so far
   const uint8_t* cls = nullptr;
@@ -72,12 +74,46 @@ struct State {
   bool para_eng = false;  // fresh line start after Korean prose: gentle shift on glue/eng until the first ASCII letter/digit
   bool para_kor = false;  // fresh line/quote start after Korean prose: keep single-ideograph/other-script shift active
   bool in_code = false;   // inside a fenced code block (``` ... ```)
+  bool in_quote = false;  // inside an inline straight double-quote pair ("...") on the current line
+  bool quote_eng = false; // right after an opening '"' in Korean prose: gentle shift on leading-space English words (" masses") while leaving '"hello"' free
+  bool ans_eng = false;   // at the very first token of an answer to a Korean prompt: gentle shift on leading-space English words (" recent") while leaving "The ..." free
   bool foreign = false;   // a foreign passage has begun outside the Korean context
   bool foreign0 = false;  // … the answer begins in one (request "mask_foreign_start")
   uint8_t depth = 0, saved = 0;   // open brackets, and the context the outermost one was opened in (bit 0 kor · 1 kor_eng · 2 foreign)
   uint8_t kor_u8 = 0;             // remaining UTF-8 continuation bytes to complete a split Hangul syllable (e==0 && kCtxGlue fragments)
+  void reset_answer_span() {
+    kor = kor_eng = kor_seen = line_kor = para_eng = para_kor = in_code = in_quote = quote_eng = false;
+    foreign = foreign0;
+    depth = 0;
+    kor_u8 = 0;
+    ans_eng = kor_prompt && !foreign0;
+  }
   void feed(int32_t t) {
     if (!on) return;
+    if (in_think) {
+      if (end_len > 0) {
+        if (t == end_seq[end_pos]) {
+          if (++end_pos >= end_len) {
+            in_think = false;
+            end_pos = 0;
+            reset_answer_span();
+          }
+        } else {
+          end_pos = (t == end_seq[0]) ? 1 : 0;
+        }
+      } else if (t == end) {
+        in_think = false;
+        reset_answer_span();
+      }
+      return;
+    }
+    if (start >= 0 && t == start) {
+      in_think = true;
+      end_pos = 0;
+      return;
+    }
+    ans_eng = false;
+    quote_eng = false;
     if (cls && t >= 0 && t < n_cls) {
       const uint8_t c = cls[t], e = c & 3;
       const bool is_kor_frag = (e == 0) && (c & kCtxGlue);
@@ -100,18 +136,31 @@ struct State {
         const bool is_fence = (e == kCtxEnd) && (c & kCtxHan) && !(c & kCtxGlue);
         const bool is_quote = (e == kCtxEnd) && (c & kCtxGlue) && !(c & kCtxHan);
         const bool was_kor = kor || para_kor;
-        if (c & kCtxLine) depth = 0;
+        if (c & kCtxLine) { depth = 0; in_quote = false; }
         if ((c & kCtxClose) && depth > 0 && --depth == 0) { kor = saved & 1; kor_eng = saved & 2; foreign = saved & 4; para_eng = para_kor = false; }
         if (c & kCtxOpen) { if (depth == 0) saved = (uint8_t)((kor ? 1 : 0) | (kor_eng ? 2 : 0) | (foreign ? 4 : 0)); if (depth < 255) ++depth; }
         if (is_fence) {
           in_code = !in_code;
-          kor = kor_eng = para_eng = para_kor = line_kor = false;
+          kor = kor_eng = para_eng = para_kor = line_kor = in_quote = false;
         } else if (e == kCtxKor) {
+          if (c & kCtxHan) in_quote = !in_quote;  // odd number of inline '"' inside a token ending in Hangul
           kor = true; kor_seen = true; line_kor = true; foreign = false; para_eng = para_kor = false;
           kor_eng = !(c & kCtxLatin);
         } else if (is_quote) {
-          kor_eng = false;
-          if (c & kCtxLatin) para_eng = false;
+          if (c & kCtxLatin) {
+            // Even number of inline '"' ending in an opening '"' (e.g. JSON separator '": "' or '", "'): parity stays unchanged, fresh quote opens
+            kor_eng = false;
+            para_eng = false;
+            if (in_quote && kor_prompt && kor_seen && !foreign && !in_code) quote_eng = true;
+          } else if (!in_quote) {
+            // Odd opening quote: let a direct English quote ('"hello"') start unpenalized, while guarding against leading-space leaks ('" masses')
+            in_quote = true;
+            kor_eng = false;
+            if (kor_prompt && kor_seen && !foreign && !in_code) quote_eng = true;
+          } else {
+            // Odd closing quote: if the quoted span ended in Hangul (kor_eng == true, e.g. '"<Hangul>"'), keep kor_eng active afterwards
+            in_quote = false;
+          }
         } else {
           if (e == kCtxEnd) {
             kor = kor_eng = false;
@@ -137,8 +186,6 @@ struct State {
         }
       }
     }
-    if (in_think) { if (t == end) { in_think = false; kor = kor_eng = kor_seen = line_kor = para_eng = para_kor = in_code = false; foreign = foreign0; depth = 0; kor_u8 = 0; } }   // the answer starts outside the context of the thinking text
-    else if (start >= 0 && t == start) in_think = true;
   }
   bool active() const { return on && !in_think; }
   float row() const { return active() && !(foreign && std::isfinite(penalty)) ? penalty : 0.f; }   // the unconditional list's shift (0 = untouched)
@@ -160,7 +207,7 @@ struct State {
   float row_eng() const {
     if (!active()) return 0.f;
     if (kor_eng && eng_cap > 0.f) return ctx_shift(eng_cap);
-    if (para_eng && para_cap > 0.f && eng_cap > 0.f) return ctx_shift(para_cap < eng_cap ? para_cap : eng_cap);
+    if ((para_eng || quote_eng || ans_eng) && para_cap > 0.f && eng_cap > 0.f) return ctx_shift(para_cap < eng_cap ? para_cap : eng_cap);
     return 0.f;
   }
 };

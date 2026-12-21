@@ -484,7 +484,7 @@ HANJA_PENALTY_DEFAULT = _penalty(os.environ.get("HIVE_HANJA_PENALTY_DEFAULT"), 5
 
 def hanja_filter_mode(body: dict, headers) -> tuple:
     """Return the request override, then the configured family filter default."""
-    if FAMILY not in ("qwen4_exp", "qwen4_moe", "hy_v4_flash", "mistral_large5"):
+    if FAMILY not in ("qwen4_exp", "qwen4_moe", "hy_v4_flash", "mistral_large5", "muse_glimmer"):
         return ("off", "family")
     kw = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
     for v in (body.get("hanja_filter"), kw.get("hanja_filter"), headers.get("x-hanja-filter") if headers is not None else None):
@@ -494,6 +494,35 @@ def hanja_filter_mode(body: dict, headers) -> tuple:
     if HANJA_FILTER_DEFAULT:
         return ("on", _penalty(body.get("hanja_penalty", kw.get("hanja_penalty")), HANJA_PENALTY_DEFAULT))
     return ("off", "default")
+
+
+_GLIMMER_MASK_SPAN_IDS = None
+
+
+def glimmer_mask_span_fields() -> dict:
+    """Multi-token answer-channel header (' to=user<|message|>') and closing '<|eom|>' token for Muse Glimmer 1.5."""
+    global _GLIMMER_MASK_SPAN_IDS
+    if TOK is None:
+        return {}
+    if _GLIMMER_MASK_SPAN_IDS is None or _GLIMMER_MASK_SPAN_IDS[0] is not TOK:
+        end_seq, eom_id = [], None
+        try:
+            es = list(TOK.encode(" to=user<|message|>", add_special_tokens=False))
+            if 1 <= len(es) <= 8 and all(isinstance(x, int) and x >= 0 for x in es):
+                end_seq = es
+            em = list(TOK.encode("<|eom|>", add_special_tokens=False))
+            if len(em) == 1 and isinstance(em[0], int) and em[0] >= 0:
+                eom_id = em[0]
+        except Exception:  # noqa: BLE001
+            end_seq, eom_id = [], None
+        _GLIMMER_MASK_SPAN_IDS = (TOK, end_seq, eom_id)
+    _, end_seq, eom_id = _GLIMMER_MASK_SPAN_IDS
+    if not end_seq:
+        return {}
+    out = {"mask_think_end_seq": list(end_seq), "mask_in_think": True}
+    if eom_id is not None:
+        out["mask_think_start"] = eom_id
+    return out
 
 
 _HANJA_CJK = re.compile(
@@ -1372,7 +1401,7 @@ class TemplateCache:
     def _find_split(self, messages: list[dict], has_tools: bool, thinking_mode: str) -> tuple[int, bool] | None:
         """Deepest clean split point (P, next_must_be_asst) in messages with 1 <= P < len(messages), or None."""
         n = len(messages)
-        if n < 3:
+        if n < 2:
             return None
         hf = self._is_hf_adapter()
         glim = self._is_glimmer()
@@ -1453,7 +1482,7 @@ class TemplateCache:
         hf = self._is_hf_adapter()
         glim = self._is_glimmer()
         eff_drop = thinking_mode == "thinking" and not has_tools and not hf
-        for P in range(n - 1, max(0, n - 24), -1):
+        for P in range(n - 1, max(0, n - 96), -1):
             key = (P, self._msg_sig(messages[P - 1]), m0_sig, t_sig, thinking_mode, effort, has_tools)
             with self.lock:
                 entry = self.entries.get(key)
@@ -1487,7 +1516,7 @@ class TemplateCache:
 
     def can_hit_jobs(self, messages: list[dict], jobs: list, tools, thinking_mode: str, effort) -> bool:
         """True when every probe render in `jobs` (cut, suffix) is expected to hit this cache inline (no RenderPool needed)."""
-        if not self.usable() or not jobs or len(messages) < 3:
+        if not self.usable() or not jobs or len(messages) < 2:
             return False
         has_tools = bool(tools) or any(isinstance(m, dict) and m.get("tools") for m in messages)
         m0_sig = self._msg_sig(messages[0])
@@ -1501,7 +1530,7 @@ class TemplateCache:
                 if n < 2:
                     return False
                 found = False
-                for P in range(min(cut, n - 1), max(0, n - 24), -1):
+                for P in range(min(cut, n - 1), max(0, n - 96), -1):
                     key = (P, self._msg_sig(messages[P - 1]), m0_sig, t_sig, thinking_mode, effort, has_tools)
                     entry = self.entries.get(key)
                     if entry is None:
@@ -1548,7 +1577,7 @@ class TemplateCache:
         threading.Thread(target=check, daemon=True).start()
 
     def render(self, messages: list[dict], tools, thinking_mode: str, effort, store: bool = True) -> tuple[str, list[dict]] | None:
-        if not self.usable() or len(messages) < 3:
+        if not self.usable() or len(messages) < 2:
             return None
         has_tools = bool(tools) or any(isinstance(m, dict) and m.get("tools") for m in messages)
         hit = self._lookup(messages, tools, thinking_mode, effort, has_tools)
@@ -1573,7 +1602,7 @@ class TemplateCache:
         return None
 
     def observe(self, messages: list[dict], tools, thinking_mode: str, effort, prompt: str, media: list) -> None:
-        if media or not self.usable() or len(messages) < 3:
+        if media or not self.usable() or len(messages) < 2:
             return
         if not all(self._is_plain_msg(m) for m in messages):
             return
@@ -1761,7 +1790,7 @@ class TokenCache:
     def _whole_parallel(self, prompt: str):
         from array import array
         n_chars = len(prompt)
-        n_chunks = min(12, max(2, n_chars // 16_384))
+        n_chunks = min(24, max(2, n_chars // 12_288))
         step = n_chars // n_chunks
         marker = None
         mid = -1
@@ -1788,23 +1817,27 @@ class TokenCache:
         pieces = [prompt[cuts[i]:cuts[i + 1]] for i in range(len(cuts) - 1)]
         mlen = len(marker)
         try:
-            enc0 = TOK(pieces[0], return_offsets_mapping=True)
-            enc_rest = TOK(pieces[1:], add_special_tokens=False, return_offsets_mapping=True)
+            # Encode every chunk (including piece 0) in a single batched call so Rust/Rayon parallelizes piece 0
+            # (often a 40-100 KB system + tools block) alongside the conversation chunks instead of running it serially.
+            enc_all = TOK(pieces, add_special_tokens=False, return_offsets_mapping=True)
         except Exception:  # noqa: BLE001 — tokenizer does not support batched list input or offsets
             return None
-        ids = list(enc0["input_ids"])
-        offs0 = enc0["offset_mapping"]
-        ends = array("l", [e for _, e in offs0])
-        starts = array("l", [b for b, _ in offs0])
-        rest_ids = enc_rest["input_ids"]
-        rest_offs = enc_rest["offset_mapping"]
-        if len(rest_ids) != len(pieces) - 1 or len(rest_offs) != len(pieces) - 1:
+        all_ids = enc_all["input_ids"]
+        all_offs = enc_all["offset_mapping"]
+        if len(all_ids) != len(pieces) or len(all_offs) != len(pieces) or not all_ids[0]:
             return None
-        for ci, (c_ids, c_offs) in enumerate(zip(rest_ids, rest_offs)):
-            # Lossless boundary proof: every split piece must begin with the exact safe marker token spanning (0, mlen).
+        ids = list(self.lead) + list(all_ids[0])
+        offs0 = all_offs[0]
+        lead_zeros = [0] * len(self.lead)
+        ends = array("l", lead_zeros + [e for _, e in offs0])
+        starts = array("l", lead_zeros + [b for b, _ in offs0])
+        for ci in range(1, len(pieces)):
+            c_ids = all_ids[ci]
+            c_offs = all_offs[ci]
+            # Lossless boundary proof: every split piece after piece 0 must begin with the exact safe marker token spanning (0, mlen).
             if not c_ids or c_ids[0] != mid or not c_offs or c_offs[0][0] != 0 or c_offs[0][1] != mlen:
                 return None
-            base = cuts[ci + 1]
+            base = cuts[ci]
             ids.extend(c_ids)
             ends.extend(e + base for _, e in c_offs)
             starts.extend(b + base for b, _ in c_offs)
@@ -4965,13 +4998,15 @@ async def chat(request: Request):
     hanja_mode = hanja_filter_mode(body, getattr(request, "headers", None))
     if hanja_mode[0] == "on":
         t_start, t_end = think_token_ids()
+        g_span = glimmer_mask_span_fields() if (t_end is None and FAMILY == "muse_glimmer") else {}
         kw_h = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
         ctx_off = _flag(body.get("hanja_context", kw_h.get("hanja_context"))) is False   # "hanja_context": false = the unconditional list only
         sampling.update({"token_mask": True, **({"mask_penalty": hanja_mode[1]} if math.isfinite(hanja_mode[1]) else {}),
                          **({"mask_context": False} if ctx_off else {}), **({"mask_foreign_start": True} if hanja_foreign_start(messages) else {}),
                          **({"mask_kor_prompt": True} if hanja_korean_prompt(messages) else {}),
                          **({"mask_think_end": t_end, "mask_in_think": think_open_at_end(ids, t_start)} if t_end is not None else {}),
-                         **({"mask_think_start": t_start} if t_start is not None else {})})
+                         **({"mask_think_start": t_start} if t_start is not None else {}),
+                         **g_span})
     allowed_names = allowed_tool_names(body, tools, messages)
     tool_mask = tool_mask_for(allowed_names, ids)
     if tool_mask is not None:

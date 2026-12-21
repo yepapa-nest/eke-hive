@@ -30,7 +30,8 @@ def other_listed(t):   # non-CJK foreign scripts (Cyrillic, Thai, Arabic, ...): 
 def walk(pieces, foreign0=False, kor_prompt=False):
     """the engine's state (hive/token_mask.h State::feed and the row shifts), piece by piece: which pieces would be shifted —
     'A' unconditional list, 'K' Korean context, 'O' other-script context, 'G' right after Hangul, 'E' English word after Korean text, '.' none"""
-    kor = kor_eng = kor_seen = line_kor = para_eng = para_kor = in_code = False
+    kor = kor_eng = kor_seen = line_kor = para_eng = para_kor = in_code = in_quote = quote_eng = False
+    ans_eng = kor_prompt and not foreign0
     foreign, depth, saved = foreign0, 0, (False, False, False)
     out = []
     for p in pieces:
@@ -40,13 +41,14 @@ def walk(pieces, foreign0=False, kor_prompt=False):
             tag = "K"
         elif other_listed(p) and (kor or para_kor or (kor_prompt and kor_seen and not foreign and not in_code and depth == 0)):
             tag = "K"
-        elif (kor_eng or para_eng) and eng_word(p):
+        elif (kor_eng or para_eng or quote_eng or ans_eng) and eng_word(p):
             tag = "E"
         elif (kor_eng or para_eng) and glue_piece(p):
             tag = "G"
         else:
             tag = "."
         out.append(tag)
+        ans_eng = quote_eng = False
         c = context_class(p)
         e = c & 3
         is_pipe = (e == 2) and bool(c & 4) and bool(c & 8)
@@ -55,6 +57,7 @@ def walk(pieces, foreign0=False, kor_prompt=False):
         was_kor = kor or para_kor
         if c & 128:
             depth = 0
+            in_quote = False
         if c & 64 and depth > 0:
             depth -= 1
             if depth == 0:
@@ -66,14 +69,24 @@ def walk(pieces, foreign0=False, kor_prompt=False):
             depth += 1
         if is_fence:
             in_code = not in_code
-            kor = kor_eng = para_eng = para_kor = line_kor = False
+            kor = kor_eng = para_eng = para_kor = line_kor = in_quote = False
         elif e == 1:
+            if c & 8:
+                in_quote = not in_quote
             kor, kor_seen, line_kor, foreign, para_eng, para_kor = True, True, True, False, False, False
             kor_eng = not (c & 16)
         elif is_quote:
-            kor_eng = False
             if c & 16:
-                para_eng = False
+                kor_eng = para_eng = False
+                if in_quote and kor_prompt and kor_seen and not foreign and not in_code:
+                    quote_eng = True
+            elif not in_quote:
+                in_quote = True
+                kor_eng = False
+                if kor_prompt and kor_seen and not foreign and not in_code:
+                    quote_eng = True
+            else:
+                in_quote = False
         else:
             if e == 2:
                 kor = kor_eng = False
@@ -207,6 +220,13 @@ expect(walk(["따로", " so", " 있어"], kor_prompt=True) == ".E.", "walk: 2-le
 expect(walk(["메모에", "so", "있어요"], kor_prompt=True) == ".G.", "walk: bare glued 'so' after Hangul shifted")
 expect(walk(["라이브러리", ".so", " 파일"], kor_prompt=True) == "...", "walk: .so extension stays unshifted")
 expect(walk(["영어로", " I", " am", " in", " Seoul"], kor_prompt=True) == ".....", "walk: ' in' inside English phrase stays unshifted")
+# Closing inline double-quotes after Hangul, Title-case EXT_KEEP glue ("Doc"), and leading-space English after opening JSON quote (2026-12-21)
+expect(walk(["|", " 그걸", ' "', "제미나이", " 앱에서", '"', " remotely", "?"], kor_prompt=True) == "......E.", "walk: English adverb after closing Korean double-quote shifted")
+expect(walk(["|", " 그걸", ' "제미나이', " 앱에서", '"', " remotely", "?"], kor_prompt=True) == ".....E.", "walk: odd quote inside Hangul token toggles quote parity")
+expect(walk(["일정", " 정리해서", "Doc", "으로"], kor_prompt=True) == "..G.", "walk: Title-case 'Doc' glued to Hangul shifted")
+expect(walk(["보고서", ".doc", " 파일"], kor_prompt=True) == "...", "walk: lowercase .doc extension stays unshifted")
+expect(walk(["{", '"', "reason", '": "', "광고", '", "', "next", '": "', " masses", " 캠페인", '"}'], kor_prompt=True) == "........E..", "walk: leading-space English word after JSON opening quote shifted")
+expect(walk([" recent", " 게이트가", " 268"], kor_prompt=True) == "E..", "walk: leading-space lowercase English at Korean answer start shifted")
 
 import base64, hashlib, json, struct, subprocess, tempfile
 from pathlib import Path
@@ -246,6 +266,26 @@ if ml5_man.is_file() and ml5_mask_man.is_file():
     bm = json.loads(ml5_mask_man.read_text())
     got_mh = hashlib.sha256((_ROOT / "config" / "ml5-cjk-mask.bin").read_bytes()).hexdigest()
     expect(got_mh == bm["mask_sha256"], "shipped ml5-cjk-mask.bin sha256")
+
+qwen_man = _ROOT / "config" / "qwen-mix.json"
+if qwen_man.is_file():
+    qm = json.loads(qwen_man.read_text())
+    expect(qm["model_type"] == "qwen4_moe" and qm["vocab_size"] == 248077, "shipped qwen-mix.json metadata")
+    for k, h in qm["sha256"].items():
+        got_h = hashlib.sha256((_ROOT / "config" / f"qwen-mix.{k}.bin").read_bytes()).hexdigest()
+        expect(got_h == h, f"shipped qwen-mix.{k}.bin sha256")
+
+glim_man = _ROOT / "config" / "glimmer-mix.json"
+glim_mask_man = _ROOT / "config" / "glimmer-cjk-mask.bin.json"
+if glim_man.is_file() and glim_mask_man.is_file():
+    gm = json.loads(glim_man.read_text())
+    expect(gm["model_type"] == "muse_glimmer" and gm["vocab_size"] == 202048, "shipped glimmer-mix.json metadata")
+    for k, h in gm["sha256"].items():
+        got_h = hashlib.sha256((_ROOT / "config" / f"glimmer-mix.{k}.bin").read_bytes()).hexdigest()
+        expect(got_h == h, f"shipped glimmer-mix.{k}.bin sha256")
+    gbm = json.loads(glim_mask_man.read_text())
+    got_gmh = hashlib.sha256((_ROOT / "config" / "glimmer-cjk-mask.bin").read_bytes()).hexdigest()
+    expect(got_gmh == gbm["mask_sha256"], "shipped glimmer-cjk-mask.bin sha256")
 if fails:
     print(f"test_cjk_mask_cpu: {fails} failure(s)")
     sys.exit(1)

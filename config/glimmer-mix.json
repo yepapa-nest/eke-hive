@@ -1,0 +1,17 @@
+{
+  "model_type": "muse_glimmer",
+  "vocab_size": 202048,
+  "tokens": {
+    "kor": 41847,
+    "kor_lead_bytes": 446,
+    "glue": 45174,
+    "eng": 50848
+  },
+  "sha256": {
+    "kor": "7189f0e1f9b933a47a68b94795c984a88e9a841af5be5f68f01d14d09008c4f6",
+    "glue": "e3ae4a31daf2908fa2f2bf18250efaac407413eba4bbea0e9fa956455a12deca",
+    "eng": "c93ff1a481d43748270301542961a4d85161fcf369451e2b568e491b2ddaa162",
+    "ctx": "7195a648aebb813ce4b56a736cd01265c5addcec1a4df9ab032de1747dce91a2"
+  },
+  "tokenizer_sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+}

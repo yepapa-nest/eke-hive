@@ -205,11 +205,44 @@ static void test_hybrid_specinfer_sequoia_exactness() {
   printf("[PASS] test_hybrid_specinfer_sequoia_exactness\n");
 }
 
+static void test_adaptive_spine_reallocation() {
+  // High-entropy sampled drafts (K=8 uniform -> step prob 0.125, cumulative prob after 4 steps = 0.00024 < 0.02):
+  // adaptive spine_min_prob=0.02 must stop the dead tail at depth 4 and reallocate budget to root/early forks,
+  // whereas confident drafts (top cand prob ~0.95) must keep the full k=15 spine!
+  constexpr int k = 15, K = 8;
+  std::vector<int32_t> cands(k * K);
+  for (int s = 0; s < k; ++s)
+    for (int c = 0; c < K; ++c) cands[s * K + c] = 1000 + s * 100 + c;
+
+  std::vector<float> flat_scores(k * K * K, 1.0f);  // uniform entropy
+  std::mt19937_64 rng1(123), rng2(123);
+  DraftTree fixed_t = build_dflash2_tree(1, cands.data(), flat_scores.data(), k, K, 32, 1.6f, 4, 0.005f, 1.0f, &rng1, 0.f, 4);
+  DraftTree adapt_t = build_dflash2_tree(1, cands.data(), flat_scores.data(), k, K, 32, 1.6f, 4, 0.005f, 1.0f, &rng2, 0.02f, 4);
+  assert(fixed_t.max_depth() == 15);
+  assert(adapt_t.max_depth() < 15);
+  // Adaptive tree must place strictly more nodes in shallow depths (depth <= 3) than the fixed 15-deep spine tree
+  int shallow_fixed = 0, shallow_adapt = 0;
+  for (int16_t d : fixed_t.depth) if (d >= 1 && d <= 3) ++shallow_fixed;
+  for (int16_t d : adapt_t.depth) if (d >= 1 && d <= 3) ++shallow_adapt;
+  assert(shallow_adapt > shallow_fixed);
+
+  // High-confidence scores: top candidate has +6.0 logit margin -> full depth 15 preserved
+  std::vector<float> conf_scores(k * K * K, 0.0f);
+  for (int s = 0; s < k; ++s)
+    for (int p = 0; p < K; ++p) conf_scores[(s * K + p) * K + 0] = 6.0f;
+  std::mt19937_64 rng3(456);
+  DraftTree conf_t = build_dflash2_tree(1, cands.data(), conf_scores.data(), k, K, 32, 1.6f, 4, 0.015f, 1.0f, &rng3, 0.02f, 4);
+  assert(conf_t.max_depth() == 15);
+  printf("[PASS] test_adaptive_spine_reallocation (shallow nodes %d -> %d, confident depth %d)\n",
+         shallow_fixed, shallow_adapt, conf_t.max_depth());
+}
+
 int main() {
   test_tree_structure_and_suffix_merge();
   test_dflash2_tree_builder_and_greedy();
   test_sequoia_sampled_exactness();
   test_hybrid_specinfer_sequoia_exactness();
+  test_adaptive_spine_reallocation();
   printf("ALL TREE SPEC CPU TESTS PASSED!\n");
   return 0;
 }

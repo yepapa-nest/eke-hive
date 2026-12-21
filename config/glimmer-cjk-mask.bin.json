@@ -1,0 +1,11 @@
+{
+  "model_type": "muse_glimmer",
+  "vocab_size": 202048,
+  "rules": {
+    "han": 7168,
+    "kana": 2066,
+    "han1": 0
+  },
+  "mask_sha256": "76f3cb1fcee616cdd65e320d6d616d4f1dfbb557117ce25b3889650e56827211",
+  "tokenizer_sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+}

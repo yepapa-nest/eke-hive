@@ -74,6 +74,71 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
     vram_prefix_budget_bytes_ = (size_t)pfx_mb << 20;
   }
 
+  // Optional answer-span language-mixing token filter (hive/token_mask.h; tools/build_cjk_mask.py --family glimmer).
+  const int V = model_.eng().cfg().vocab;
+  if (const char* tm = getenv("HIVE_GLIMMER_TOKEN_MASK"); tm && *tm && strcmp(tm, "0") != 0) {
+    if (FILE* f = fopen(tm, "rb")) {
+      int32_t v;
+      while (fread(&v, 4, 1, f) == 1) if (v >= 0 && v < V) mask_host_.push_back(v);
+      fclose(f);
+    }
+    std::sort(mask_host_.begin(), mask_host_.end());
+    mask_host_.erase(std::unique(mask_host_.begin(), mask_host_.end()), mask_host_.end());
+    if (!mask_host_.empty()) {
+      mask_ids_d_.alloc(mask_host_.size() * sizeof(int32_t));
+      CUDA_CHECK(cudaMemcpy(mask_ids_d_.p, mask_host_.data(), mask_host_.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+    const char* cx = getenv("HIVE_GLIMMER_TOKEN_CTX");
+    if (!mask_host_.empty() && cx && *cx && strcmp(cx, "0") != 0) {
+      if (FILE* f = fopen(cx, "rb")) {
+        ctx_host_.assign((size_t)V, 0);
+        const size_t got = fread(ctx_host_.data(), 1, ctx_host_.size(), f);
+        fclose(f);
+        if (got == 0) ctx_host_.clear();
+      }
+      static const char* const envs[3] = {"HIVE_GLIMMER_TOKEN_MASK_KOR", "HIVE_GLIMMER_TOKEN_MASK_GLUE", "HIVE_GLIMMER_TOKEN_MASK_ENG"};
+      if (const char* e = getenv("HIVE_GLIMMER_TOKEN_ENG_SHIFT"); e && *e) {
+        const float v = (float)std::atof(e);
+        eng_cap_ = (v > 0.f && std::isfinite(v)) ? v : 0.f;
+      }
+      if (const char* e = getenv("HIVE_GLIMMER_TOKEN_PARA_SHIFT"); e && *e) {
+        const float v = (float)std::atof(e);
+        para_cap_ = (v > 0.f && std::isfinite(v)) ? v : 0.f;
+      }
+      for (int k = 0; k < 3 && !ctx_host_.empty(); ++k) {
+        const char* fn = getenv(envs[k]);
+        if (!(fn && *fn && strcmp(fn, "0") != 0)) continue;
+        std::vector<int32_t> raw;
+        if (FILE* f = fopen(fn, "rb")) {
+          int32_t x;
+          while (fread(&x, 4, 1, f) == 1) if (x >= 0 && x < V) raw.push_back(x);
+          fclose(f);
+        }
+        std::sort(raw.begin(), raw.end());
+        raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+        if (k == 0) {
+          for (int32_t x : raw) {
+            const uint8_t cb = ctx_host_[x];
+            if ((cb & 3) == hive::tmask::kCtxForeign && !(cb & hive::tmask::kCtxOpen)) cond_host_[3].push_back(x);
+            else cond_host_[0].push_back(x);
+          }
+        } else {
+          cond_host_[k] = std::move(raw);
+        }
+      }
+      for (int k = 0; k < hive::tmask::kCtxLists && !ctx_host_.empty(); ++k) {
+        if (!cond_host_[k].empty()) {
+          cond_ids_d_[k].alloc(cond_host_[k].size() * sizeof(int32_t));
+          CUDA_CHECK(cudaMemcpy(cond_ids_d_[k].p, cond_host_[k].data(),
+                                cond_host_[k].size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+      }
+    }
+    fprintf(stderr,
+            "[glimmer] answer-span token filter: %zu unconditional · %zu kor · %zu other · %zu glue · %zu eng\n",
+            mask_host_.size(), cond_host_[0].size(), cond_host_[3].size(), cond_host_[1].size(), cond_host_[2].size());
+  }
+
   rows_cap_ = std::max(128, opt_.max_batch * 16);
   const int NC = std::max(1, opt_.sampler_cands);
   const size_t cand_words = 3 * (size_t)rows_cap_ + 2 * (size_t)rows_cap_ * NC + 1;
@@ -534,6 +599,53 @@ void Runtime::apply_penalties_dev(int) {
   row_pen_.clear();
 }
 
+void Runtime::apply_mask_dev(int rows) {
+  auto clear_all = [&] {
+    row_mask_.clear();
+    for (auto& v : row_ctx_) v.clear();
+  };
+  if (mask_host_.empty() || rows <= 0) {
+    clear_all();
+    return;
+  }
+  const int n_slots = 1 + hive::tmask::kCtxLists;
+  bool active_slot[1 + hive::tmask::kCtxLists] = {};
+  bool any = false;
+  auto check_vec = [&](const std::vector<float>& v, int n_ids) -> bool {
+    if (n_ids <= 0 || v.empty()) return false;
+    const int lim = std::min(rows, (int)v.size());
+    for (int r = 0; r < lim; ++r) if (v[r] != 0.f) return true;
+    return false;
+  };
+  if (check_vec(row_mask_, (int)mask_host_.size())) { active_slot[0] = true; any = true; }
+  for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+    if (check_vec(row_ctx_[k], (int)cond_host_[k].size())) { active_slot[1 + k] = true; any = true; }
+  }
+  if (!any) {
+    clear_all();
+    return;
+  }
+  std::vector<float> flat((size_t)n_slots * rows, 0.f);
+  for (int r = 0; r < std::min(rows, (int)row_mask_.size()); ++r) flat[r] = row_mask_[r];
+  for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+    for (int r = 0; r < std::min(rows, (int)row_ctx_[k].size()); ++r) flat[(size_t)(1 + k) * rows + r] = row_ctx_[k][r];
+  }
+  const size_t fb = flat.size() * sizeof(float);
+  if (mask_pen_d_.n < fb) mask_pen_d_.alloc(std::max(fb, (size_t)rows_cap_ * n_slots * sizeof(float)));
+  cudaStream_t st = model_.eng().stream();
+  CUDA_CHECK(cudaMemcpyAsync(mask_pen_d_.p, flat.data(), fb, cudaMemcpyHostToDevice, st));
+  const int V = model_.eng().cfg().vocab;
+  float* lg = model_.eng().logits_dev_mut();
+  const float* pd = mask_pen_d_.as<float>();
+  if (active_slot[0]) k::mask_logits_f32(lg, rows, V, pd, mask_ids_d_.as<int32_t>(), (int)mask_host_.size(), st);
+  for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+    if (active_slot[1 + k]) {
+      k::mask_logits_f32(lg, rows, V, pd + (size_t)(1 + k) * rows, cond_ids_d_[k].as<int32_t>(), (int)cond_host_[k].size(), st);
+    }
+  }
+  clear_all();
+}
+
 void Runtime::cands(int M, bool argmax_only) {
   HIVE_CHECK(M > 0 && M <= rows_cap_, "glimmer: candidate row count out of range");
   const int V = model_.eng().cfg().vocab;
@@ -609,6 +721,7 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
   seq.tokens.insert(seq.tokens.end(), ids, ids + M);
   seq.mtp_hidden_valid = model_.eng().mtp_on();
   apply_penalties_dev(1);
+  apply_mask_dev(1);
   if (logits_out) {
     logits_out->resize(V);
     CUDA_CHECK(cudaMemcpyAsync(logits_out->data(), model_.eng().logits_dev(), (size_t)V * sizeof(float),
@@ -641,6 +754,7 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
     seqs[i]->mtp_hidden_valid = mtp;
   }
   apply_penalties_dev(M);
+  apply_mask_dev(M);
   if (logits_out) {
     logits_out->resize(M);
     cudaStream_t st = model_.eng().stream();
@@ -761,6 +875,7 @@ std::span<float> Runtime::forward_verify_batch_view(std::vector<VerifyPart>& par
     parts[i].seq->mtp_hidden_valid = mtp;
   }
   apply_penalties_dev(tot);
+  apply_mask_dev(tot);
   cands(tot, !verify_full_cands_);
 
   std::span<float> out;
@@ -807,6 +922,7 @@ void Runtime::forward_verify_tree(Seq& seq, const hive::tree::DraftTree& tree,
   model_.eng().verify_tree(seq, tree, nullptr);
   seq.mtp_hidden_valid = model_.eng().mtp_on();
   apply_penalties_dev(B);
+  apply_mask_dev(B);
   cands(B, !verify_full_cands_);
   if (verify_logits_) {
     logits_rows.resize((size_t)B * V);

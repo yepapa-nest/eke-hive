@@ -107,7 +107,8 @@ inline int merge_suffix_branch(DraftTree& tree, const std::vector<int32_t>& sfx,
 inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const float* scores,
                                     int k, int K, int budget, float temperature = 1.f,
                                     int max_branch = 4, float min_prob = 0.015f,
-                                    float sample_temp = 0.f, std::mt19937_64* sample_rng = nullptr) {
+                                    float sample_temp = 0.f, std::mt19937_64* sample_rng = nullptr,
+                                    float spine_min_prob = 0.f, int min_spine_depth = 4) {
   DraftTree tree;
   tree.reset(anchor);
   const int cap = std::clamp(budget, 2, kMaxTreeNodes);
@@ -151,7 +152,8 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     int order[32];
     const int k_clamped = std::min(K, 32);
     row_probs(step, prev_c, probs, order);
-    const int lim = std::min(k_clamped, (step == 0) ? std::max(max_branch, 4) : max_branch);
+    const int root_lim = (spine_min_prob > 0.f) ? std::max(max_branch, 6) : std::max(max_branch, 4);
+    const int lim = std::min(k_clamped, (step == 0) ? root_lim : max_branch);
     int pushed = 0;
     for (int r = 0; r < k_clamped && pushed < lim; ++r) {
       const int c = order[r];
@@ -163,15 +165,17 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     }
   };
 
-  // Phase 1: Always seed the full k-step primary spine first (depth = k, 1 + k nodes) so long 10..15-token
-  // runs are NEVER truncated. When do_sample=true, draw primary child from q0(sample_temp) and record node_q[cur]
-  // so verify_tree_sampled gets exact min(1, p/q0) on ch[0] + Residual Sequoia on side forks!
+  // Phase 1: Seed the primary spine first so high-confidence 10..15-token runs are never truncated; when
+  // spine_min_prob > 0 and cumulative survival drops below spine_min_prob past min_spine_depth, stop extending
+  // unreachable dead tail nodes and reallocate those nodes to early high-probability side forks in Phase 2.
   {
     int cur_node = 0;
     int prev_c = 0;
     float cur_prob = 1.0f;
+    float fork_prob = 1.0f;
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     for (int step = 0; step < k && tree.size() < cap; ++step) {
+      if (spine_min_prob > 0.f && step >= std::max(1, min_spine_depth) && cur_prob < spine_min_prob) break;
       float probs[32];
       int order[32];
       row_probs_t(step, prev_c, do_sample ? inv_st : inv_t, probs, order);
@@ -193,10 +197,15 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
         qd.total = 1.0;
       }
       const int32_t chosen_tok = cands[(size_t)step * K + chosen_c];
-      push_children(cur_node, cur_prob, step, prev_c, chosen_c);
+      float fprobs[32];
+      int forder[32];
+      if (do_sample && std::fabs(inv_st - inv_t) > 1e-5f) row_probs(step, prev_c, fprobs, forder);
+      const float step_fork_p = (do_sample && std::fabs(inv_st - inv_t) > 1e-5f) ? fprobs[chosen_c] : probs[chosen_c];
+      push_children(cur_node, fork_prob, step, prev_c, chosen_c);
       const int nxt = tree.add_child(cur_node, chosen_tok, cap);
       if (nxt < 0) break;
       cur_prob *= probs[chosen_c];
+      fork_prob *= step_fork_p;
       cur_node = nxt;
       prev_c = chosen_c;
     }

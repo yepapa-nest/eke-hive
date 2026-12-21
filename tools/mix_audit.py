@@ -20,7 +20,9 @@ def load(prefix, base, eng=True):
 
 def replay(L, ids, foreign0=False, kor_prompt=False):
     A, K, G, E, C = L["A"], L["K"], L["G"], L["E"], L["C"]
-    kor = ke = kseen = lkor = peng = pkor = in_code = False; fo = foreign0; depth = 0; saved = (False, False, False); kor_u8 = 0; tags = []
+    kor = ke = kseen = lkor = peng = pkor = in_code = in_quote = qeng = False
+    aeng = kor_prompt and not foreign0
+    fo = foreign0; depth = 0; saved = (False, False, False); kor_u8 = 0; tags = []
     for t in ids:
         if t in A: tag = "A" if not fo else "a:foreign-passage"
         elif t in K:
@@ -29,10 +31,11 @@ def replay(L, ids, foreign0=False, kor_prompt=False):
                 tag = "O" if is_other else "K"
             else:
                 tag = "k:not-korean-context"
-        elif t in E: tag = "E" if (ke or peng) else "e:after-letter-or-digit"
+        elif t in E: tag = "E" if (ke or peng or qeng or aeng) else "e:after-letter-or-digit"
         elif t in G: tag = "G" if (ke or peng) else "g:after-letter-or-digit"
         else: tag = "-:unlisted"
         tags.append(tag)
+        aeng = False; qeng = False
         c = C[t]; e = c & 3
         if e == 0 and (c & 4):
             if c & 16:
@@ -48,7 +51,7 @@ def replay(L, ids, foreign0=False, kor_prompt=False):
         is_fence = (e == 2) and bool(c & 8) and not bool(c & 4)
         is_quote = (e == 2) and bool(c & 4) and not bool(c & 8)
         was_kor = kor or pkor
-        if c & 128: depth = 0
+        if c & 128: depth = 0; in_quote = False
         if c & 64 and depth > 0:
             depth -= 1
             if depth == 0: kor, ke, fo = saved; peng = pkor = False
@@ -56,12 +59,19 @@ def replay(L, ids, foreign0=False, kor_prompt=False):
             if depth == 0: saved = (kor, ke, fo)
             depth += 1
         if is_fence:
-            in_code = not in_code; kor = ke = peng = pkor = lkor = False
+            in_code = not in_code; kor = ke = peng = pkor = lkor = in_quote = False
         elif e == 1:
+            if c & 8: in_quote = not in_quote
             kor = True; kseen = True; lkor = True; fo = False; peng = pkor = False; ke = not (c & 16)
         elif is_quote:
-            ke = False
-            if c & 16: peng = False
+            if c & 16:
+                ke = peng = False
+                if in_quote and kor_prompt and kseen and not fo and not in_code: qeng = True
+            elif not in_quote:
+                in_quote = True; ke = False
+                if kor_prompt and kseen and not fo and not in_code: qeng = True
+            else:
+                in_quote = False
         else:
             if e == 2:
                 kor = ke = False
