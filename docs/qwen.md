@@ -600,6 +600,24 @@ Updated `RadixArk/Qwen4-35B-A3B-NVFP4` (revision `b5e5f103`+, syncing Qwen's 202
 - Native MTP retains full 1M-context QSA attention (vs DFlash2's 2,048-token sliding window), lifting 43K decode from `302.4 → 422.3–429.5 tok/s` (+39.6–42.0%) while saving `0.55 GiB+` of drafter VRAM.
 - Tested and rejected: `HIVE_QWEN_MTP_K=5/6` (extra sequential draft latency outweighed tail acceptance), 2-limb BF16 Tensor-Core chunkwise GDN (`cos 1.000000` vs FP64 reference, but `4.077 ms` vs recurrence `2.564 ms` at `T=8192` — reverted).
 
+## Qwen4-35B-A3B-NVFP4 R3 SM120 Extreme Optimizations, Post-Warmup RAM Reuse & Context Filter Refinements (2026-12-20 — 2026-12-21)
+
+Further SM120 kernel profiling, session-snapshot reuse analysis, and production language-mixing audits on `Qwen4-35B-A3B-NVFP4` (`450 W`, single RTX PRO 6000 Blackwell 96 GB, `10,240/10,240` experts in VRAM, all kernels `STACK:0 LOCAL:0`) delivered the following lossless improvements:
+
+- **R3 SM120 Kernel & Shared-Prefix D2D Suite (`2026-12-20`):**
+  - **1-Step BF16→MXFP8 `FnMx` Prefill (`hc_down` `K=8192`, `KEEP_BF16=1`) & `uint4` Prefill Combine:** lifts cold prefill throughput by **`+27.4% to +34.0%`** (`6.7K` `31.7K tok/s` · `13.3K` `30.6K tok/s` · `64K` **`2.18 s`** `29.4K tok/s` · `100K` **`3.15 s`** `35.3K tok/s`).
+  - **SM120 Hardware-FP4 SIMT `m=1` MoE Decode, Split-8 Register-Resident GDN WY v2, 1-Pass `uint4` HC Combine+Norm & ViT 1-Pass Bias+LN:** reaches Greedy **`c1 407.1`** / **`c4 887.5`** / **`c8 1,306.0 tok/s`**, Thinking `high` **`c4 934.5`** / **`c8 1,345.5 tok/s`** (`xhigh` `c1 378.8`, code `468.1`, `c8 1,260.6`), `100K` long-context decode **`428.0 tok/s`**, and `896×896` warm Vision TTFT **`87.7 ms`** (`-25.1%`).
+  - **GPU-Resident 2 GiB LRU Shared-Prefix D2D Cache (`HIVE_QWEN_VRAM_PREFIX_CACHE_MB=2048`, including DFlash-2 KV when active):** cuts cross-session shared-prefix restore from `12.76 ms` to **`0.48 ms` (`26.6×`)** and shared-prefix TTFT from `95.5–118.4 ms` to **`52.8–55.9 ms`** (`-45% to -53%`).
+  - **177Q Lossless Quality Gate (`tools/quality_eval.py`):** **`175 / 177 (98.9%)`** (up from `173/177`, `0` pass→fail across all 5 suites, `McNemar p = 1.0000`, `QA 80/80`, `RULER 100K 7/7`).
+- **Post-Warmup Generation-Boundary (`N-3`) RAM Snapshot Promotion & Ephemeral/Small-Delta Snapshot Guards (`hived.cpp`, `2026-12-21`):**
+  - On non-rewindable hybrid GDN models, a background cache warm-up (`max_tokens=1` at position `N`) followed by a real user turn diverges at the assistant generation-prompt boundary (`N-3`). Promoting that generation-suffix boundary snapshot directly into RAM `shared_snaps` (and syncing `last_disk_ckpt_pos` on disk checkpoint restore) eliminates the `3.55 GB` SSD `disk-prefix` re-read, cutting first-turn post-warmup TTFT on a `78.8K` conversation from **`1,750–2,050 ms` to `41.6 ms` (~45× faster, `6.8 ms` RAM restore, `0 B` SSD read)**.
+  - Ephemeral requests (`"store": false` / `X-Hive-Ephemeral: 1`) skip generation-suffix cuts and interval disk writes, and `HIVE_GEN_CUT_MIN_DELTA=512` / `HIVE_STORE_MIN_DELTA=512` prevent 2-chunk prefill splits and redundant SSD writes on small incremental turns.
+- **Unified Parallel `TokenCache` & 2-Message / 96-Message `TemplateCache` (`server/hive_server.py`, `2026-12-21`):**
+  - `TokenCache` splits cold `>=32K` prompts on safe special-token markers and batches all chunks (including chunk 0, up to 24 chunks) into a single parallel Rust tokenizer call with exact offset verification (`95K` cold tokenize `202.0 → 98.2 ms`, `75K` `130.8 → 104.7 ms`).
+  - Lowering `TemplateCache`'s minimum message count from `3` to `2` (enabling `[system+tools, user]` requests) and widening lookback from `24` to `96` messages (covering deep 25+ round agent tool loops) cuts `78.8K` follow-up `prep_ms` from **`135.6–200.5 ms` to `6.9 ms` (`19.7×`)**.
+- **Answer-Span Language-Mixing Context Refinements (`token_mask.h`, `tools/build_cjk_mask.py`, `config/qwen-mix.*`, `2026-12-21`):**
+  - Added 22 pure 2-letter English function words (`ENG_FUNC_2`, preserving units/abbreviations such as `kg`, `ms`, `ok`, `vs`, `db`, `vm`, `.so`; `eng` `51,833`), inline double-quote parity tracking (`in_quote`, preserving `kor_eng` after a closing quote that wrapped Hangul text while keeping JSON `"key": "value"` separators balanced), case-sensitive `EXT_KEEP` glue classification (keeping lowercase `.doc`/`doc` unshifted while shifting Hangul-glued Title-case `Doc`/`App`/`Dev`; `glue` `44,987`), and opening-quote / answer-start leading-space English guards (`quote_eng`, `ans_eng`, shifting `" masses..."` leaks while leaving `"hello"`, `"This..."`, and direct vocatives unpenalized).
+
 ## Switches of this family
 
 | Switch | Default | Meaning |
