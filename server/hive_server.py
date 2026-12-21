@@ -1226,7 +1226,7 @@ class TemplateCache:
         self.disabled = False
         self.hits = 0
         self.misses = 0
-        self._qwen4_hdrs: dict = {}
+        self._adapter_hdrs: dict = {}
 
     @staticmethod
     def enabled() -> bool:
@@ -1236,20 +1236,44 @@ class TemplateCache:
     def _is_qwen4() -> bool:
         return FAMILY == "qwen4_moe"
 
+    @staticmethod
+    def _is_glimmer() -> bool:
+        return FAMILY == "muse_glimmer"
+
+    @classmethod
+    def _is_hf_adapter(cls) -> bool:
+        return cls._is_qwen4() or cls._is_glimmer()
+
+    @staticmethod
+    def _glimmer_tail_tool_names_ok(tail: list[dict]) -> bool:
+        """Glimmer resolves nameless tool messages by scanning prior tool_calls; ensure every tool_call_id is local to tail."""
+        seen_ids: set = set()
+        for m in tail:
+            role = m.get("role")
+            if role == "assistant" and m.get("tool_calls"):
+                for tc in m["tool_calls"]:
+                    if isinstance(tc, dict) and tc.get("id") is not None:
+                        seen_ids.add(tc["id"])
+            elif role == "tool" and not m.get("name"):
+                tcid = m.get("tool_call_id")
+                if tcid is None or tcid not in seen_ids:
+                    return False
+        return True
+
     def usable(self) -> bool:
         if self.disabled or not self.enabled() or ENC is None or TOK is None:
             return False
-        if adapter_family() and not self._is_qwen4():
+        if adapter_family() and not self._is_hf_adapter():
             return False
         if not hasattr(ENC, "encode_messages"):
             return False
-        if self._is_qwen4() and not hasattr(TOK, "apply_chat_template"):
+        if self._is_hf_adapter() and not hasattr(TOK, "apply_chat_template"):
             return False
         b = (FAMILY, ENC, TOK, os.environ.get("HIVE_PLAIN_SPELLINGS", "1"))
         with self.lock:
             if self.bind is None or any(x is not y for x, y in zip(b, self.bind)):
                 self.entries.clear()
-                self._qwen4_hdrs.clear()
+                self._adapter_hdrs.clear()
                 self.size = 0
                 self.bind = b
         return True
@@ -1294,38 +1318,46 @@ class TemplateCache:
                 return i
         return -1
 
-    def _qwen4_empty_hdr(self, thinking_mode: str, effort) -> str:
-        eff = "off" if thinking_mode == "chat" else (effort if effort in ("low", "high", "xhigh") else "high")
-        ck = (thinking_mode == "chat", eff)
+    def _hf_empty_hdr(self, thinking_mode: str, effort) -> str:
+        if self._is_glimmer():
+            eff = effort if effort in ("low", "medium", "high", "xhigh") else "xhigh"
+            ck = ("glimmer", eff, time.strftime("%Y-%m-%d"))
+            sentinel = "__HIVE_GLIMMER_HDR_PROBE__"
+            marker = "<|start|>user<|message|>" + sentinel
+        else:
+            eff = "off" if thinking_mode == "chat" else (effort if effort in ("low", "high", "xhigh") else "high")
+            ck = ("qwen4", thinking_mode == "chat", eff)
+            sentinel = "__HIVE_QWEN4_HDR_PROBE__"
+            marker = "<|im_start|>user\n" + sentinel
         with self.lock:
-            hdr = self._qwen4_hdrs.get(ck)
+            hdr = self._adapter_hdrs.get(ck)
         if hdr is None:
             # transformers refuses empty conversations ([]), so probe with one user message and take the prefix before it.
-            sentinel = "__HIVE_QWEN4_HDR_PROBE__"
             probe, _ = ENC.encode_messages(
                 [{"role": "user", "content": sentinel}],
                 thinking_mode=thinking_mode, reasoning_effort=effort, return_multi_modal_data=True,
             )
-            marker = "<|im_start|>user\n" + sentinel
             pos = probe.find(marker) if isinstance(probe, str) else -1
             if pos <= 0:
-                raise ValueError("qwen4 empty header unavailable")
+                raise ValueError(f"{FAMILY} empty header unavailable")
             hdr = probe[:pos]
             with self.lock:
-                self._qwen4_hdrs[ck] = hdr
+                self._adapter_hdrs[ck] = hdr
         return hdr
 
     def _render_tail(self, tail: list[dict], has_tools: bool, thinking_mode: str, effort) -> tuple[str, list[dict]]:
-        if self._is_qwen4():
+        if self._is_hf_adapter():
             if any(m.get("role") in ("system", "developer") or m.get("tools") for m in tail):
-                raise ValueError("qwen4 tail contains system/tools")
+                raise ValueError(f"{FAMILY} tail contains system/tools")
+            if self._is_glimmer() and not self._glimmer_tail_tool_names_ok(tail):
+                raise ValueError("glimmer tail references earlier tool_call_id")
             t_msgs, _ = inert_image_placeholders(tail, None)
             t_msgs, _ = plain_control_spellings(t_msgs, None)
             t_msgs = [dict(m) for m in t_msgs]
-            hdr = self._qwen4_empty_hdr(thinking_mode, effort)
+            hdr = self._hf_empty_hdr(thinking_mode, effort)
             txt, media = ENC.encode_messages(t_msgs, thinking_mode=thinking_mode, reasoning_effort=effort, return_multi_modal_data=True)
             if not txt.startswith(hdr):
-                raise ValueError("qwen4 tail header mismatch")
+                raise ValueError(f"{FAMILY} tail header mismatch")
             return txt[len(hdr):], (media or {}).get("images") or []
         t_msgs, _ = inert_image_placeholders(tail, None)
         t_msgs, _ = plain_control_spellings(t_msgs, None)
@@ -1342,15 +1374,20 @@ class TemplateCache:
         n = len(messages)
         if n < 3:
             return None
-        q4 = self._is_qwen4()
-        eff_drop = thinking_mode == "thinking" and not has_tools and not q4
+        hf = self._is_hf_adapter()
+        glim = self._is_glimmer()
+        eff_drop = thinking_mode == "thinking" and not has_tools and not hf
         last_u = self._last_user_idx(messages) if eff_drop else n
         for P in range(n - 1, max(0, n - 24), -1):
             if eff_drop and P > last_u:
                 continue
             prev, nxt = messages[P - 1], messages[P]
             pr, nr = prev.get("role"), nxt.get("role")
-            if q4 and nr in ("system", "developer"):
+            if hf and nr in ("system", "developer"):
+                continue
+            if glim and pr == "assistant" and prev.get("tool_calls") and nr == "assistant":
+                continue
+            if glim and not self._glimmer_tail_tool_names_ok(messages[P:]):
                 continue
             if pr == "assistant":
                 if prev.get("tool_calls") and nr == "tool":
@@ -1364,7 +1401,7 @@ class TemplateCache:
                 if eff_drop and P - 1 >= last_u:
                     continue
                 return P, True
-            elif q4 and pr == "tool" and nr == "user":
+            elif hf and pr in ("user", "tool") and nr == "user":
                 return P, False
         return None
 
@@ -1413,8 +1450,9 @@ class TemplateCache:
             return None
         m0_sig = self._msg_sig(messages[0])
         t_sig = self._tools_sig(tools)
-        q4 = self._is_qwen4()
-        eff_drop = thinking_mode == "thinking" and not has_tools and not q4
+        hf = self._is_hf_adapter()
+        glim = self._is_glimmer()
+        eff_drop = thinking_mode == "thinking" and not has_tools and not hf
         for P in range(n - 1, max(0, n - 24), -1):
             key = (P, self._msg_sig(messages[P - 1]), m0_sig, t_sig, thinking_mode, effort, has_tools)
             with self.lock:
@@ -1433,8 +1471,14 @@ class TemplateCache:
                     continue
             if not all(self._is_plain_msg(m) for m in tail):
                 continue
-            if q4 and any(m.get("role") in ("system", "developer") or m.get("tools") for m in tail):
+            if hf and any(m.get("role") in ("system", "developer") or m.get("tools") for m in tail):
                 continue
+            if glim:
+                prev_m = msgs_snap[-1]
+                if prev_m.get("role") == "assistant" and prev_m.get("tool_calls") and tail[0].get("role") == "assistant":
+                    continue
+                if not self._glimmer_tail_tool_names_ok(tail):
+                    continue
             if eff_drop and not any(m.get("role") in ("user", "tool", "system") for m in tail):
                 continue
             if tools == tools_snap and messages[:P] == msgs_snap:
@@ -1448,8 +1492,9 @@ class TemplateCache:
         has_tools = bool(tools) or any(isinstance(m, dict) and m.get("tools") for m in messages)
         m0_sig = self._msg_sig(messages[0])
         t_sig = self._tools_sig(tools)
-        q4 = self._is_qwen4()
-        eff_drop = thinking_mode == "thinking" and not has_tools and not q4
+        hf = self._is_hf_adapter()
+        glim = self._is_glimmer()
+        eff_drop = thinking_mode == "thinking" and not has_tools and not hf
         with self.lock:
             for cut, suffix in jobs:
                 n = cut + len(suffix)
@@ -1467,10 +1512,16 @@ class TemplateCache:
                         continue
                     if not next_asst and first_tail.get("role") == "tool":
                         continue
-                    if q4:
+                    if hf:
                         tail_msgs = messages[P:cut] + list(suffix)
                         if any(m.get("role") in ("system", "developer") or m.get("tools") for m in tail_msgs):
                             continue
+                        if glim:
+                            prev_m = messages[P - 1]
+                            if prev_m.get("role") == "assistant" and prev_m.get("tool_calls") and first_tail.get("role") == "assistant":
+                                continue
+                            if not self._glimmer_tail_tool_names_ok(tail_msgs):
+                                continue
                     if eff_drop:
                         tail_roles = [messages[i].get("role") for i in range(P, cut)] + [m.get("role") for m in suffix]
                         if not any(r in ("user", "tool", "system") for r in tail_roles):
@@ -2657,7 +2708,7 @@ def render_probes_start(messages: list, prompt: str, jobs: list, tools, thinking
         for i, (cut, suffix) in enumerate(jobs):
             try:
                 probe_msgs = list(messages[:cut]) + suffix
-                got = TEMPLATE_CACHE.render(probe_msgs, tools, thinking_mode, effort, store=False)
+                got = TEMPLATE_CACHE.render(probe_msgs, tools, thinking_mode, effort, store=True)
                 if got is not None:
                     pre_out[i] = _probe_result(got[0], got[1], prompt)
                     pre_done[i] = True
@@ -2718,8 +2769,13 @@ def render_probes_finish(pending) -> list:
         if not done[i]:
             try:
                 probe_msgs = list(messages[:cut]) + suffix
-                got = TEMPLATE_CACHE.render(probe_msgs, tools, thinking_mode, effort, store=False) if encode_prompt is _ENCODE_PROMPT else None
-                text, media = got if got is not None else encode_prompt(probe_msgs, tools, thinking_mode, effort)
+                got = TEMPLATE_CACHE.render(probe_msgs, tools, thinking_mode, effort, store=True) if encode_prompt is _ENCODE_PROMPT else None
+                if got is not None:
+                    text, media = got
+                else:
+                    text, media = encode_prompt(probe_msgs, tools, thinking_mode, effort)
+                    if encode_prompt is _ENCODE_PROMPT:
+                        TEMPLATE_CACHE.observe(probe_msgs, tools, thinking_mode, effort, text, media)
             except Exception:  # noqa: BLE001
                 out[i] = None
                 continue

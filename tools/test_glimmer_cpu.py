@@ -238,6 +238,101 @@ def test_streaming_no_tag_leaks() -> None:
             assert "to=user" not in c and "<|message|>" not in c and "<|eom|>" not in c
 
 
+def test_template_cache_glimmer_parity():
+    import hive_server as hs
+
+    class FakeGlimmerTemplateTok:
+        def apply_chat_template(self, msgs, **kw):
+            if not msgs:
+                raise ValueError("empty")
+            eff = kw.get("reasoning_effort", "xhigh")
+            tools = kw.get("tools")
+            out = ["<|begin_of_text|><|start|>system<|message|>Reasoning strength: " + eff + "."]
+            rest = msgs
+            if msgs and msgs[0]["role"] in ("system", "developer"):
+                out.append("\n\n" + str(msgs[0].get("content") or ""))
+                rest = msgs[1:]
+            if tools:
+                out.append("\n\n<tools>" + json.dumps(tools, sort_keys=True) + "</tools>")
+            out.append("<|eot|>")
+            for idx, m in enumerate(rest):
+                role = m["role"]
+                end_tok = "<|eom|>" if (idx + 1 < len(rest) and rest[idx + 1]["role"] == role) else "<|eot|>"
+                if role == "user":
+                    out.append("<|start|>user<|message|>" + str(m.get("content") or "") + "<|eot|>")
+                elif role == "tool":
+                    tname = m.get("name")
+                    if not tname:
+                        tcid = m.get("tool_call_id")
+                        for pm in msgs:
+                            for tc in pm.get("tool_calls") or []:
+                                if tc.get("id") == tcid:
+                                    tname = tc["function"]["name"]
+                    if not tname:
+                        raise ValueError("missing tool name")
+                    out.append(f"<|start|>tool {tname}<|message|>{m.get('content') or ''}<|eot|>")
+                elif role == "assistant":
+                    if m.get("reasoning_content"):
+                        out.append("<|start|>assistant to=self<|message|>" + m["reasoning_content"] + "<|eom|>")
+                    if m.get("tool_calls"):
+                        for ti, tc in enumerate(m["tool_calls"]):
+                            tail_e = end_tok if ti == len(m["tool_calls"]) - 1 else "<|eom|>"
+                            out.append(f"<|start|>assistant to={tc['function']['name']}<|message|>{json.dumps(tc['function']['arguments'], sort_keys=True)}{tail_e}")
+                    else:
+                        out.append("<|start|>assistant to=user<|message|>" + str(m.get("content") or "") + "<|eot|>")
+            if kw.get("add_generation_prompt"):
+                out.append("<|start|>assistant")
+            return "".join(out)
+
+    tools = [{"type": "function", "function": {"name": "search", "parameters": {"properties": {"q": {"type": "string"}}}}}]
+    ftok = FakeGlimmerTemplateTok()
+    prev = (hs.FAMILY, hs.ENC, hs.TOK, glimmer.TOK)
+    try:
+        hs.FAMILY = "muse_glimmer"
+        hs.ENC = glimmer
+        hs.TOK = ftok
+        glimmer.TOK = ftok
+        tc = hs.TemplateCache()
+        assert tc.usable(), "TemplateCache must be usable for muse_glimmer"
+
+        conv = [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "reasoning_content": "plan 1", "content": "reply 1"},
+            {"role": "user", "content": "turn 2"},
+        ]
+        full1, _ = hs._encode_prompt_full(conv, tools, "thinking", "high")
+        tc.observe(conv, tools, "thinking", "high", full1, [])
+
+        conv2 = conv + [
+            {"role": "assistant", "reasoning_content": "plan 2", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "search", "arguments": '{"q":"hive"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": '{"ok":true}'},
+            {"role": "user", "content": "turn 3"},
+        ]
+        got2 = tc.render(conv2, tools, "thinking", "high", store=True)
+        full2, _ = hs._encode_prompt_full(conv2, tools, "thinking", "high")
+        assert got2 is not None and got2[0] == full2 and tc.hits == 1
+
+        # Effort change must miss cleanly
+        assert tc.render(conv2, tools, "thinking", "low", store=False) is None
+
+        # Consecutive assistant after tool_calls changes end_token (<|eot|> -> <|eom|>): must not reuse across that boundary
+        conv_consec = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c9", "function": {"name": "search", "arguments": '{"q":"a"}'}}]},
+            {"role": "assistant", "content": "follow"},
+        ]
+        full_c, _ = hs._encode_prompt_full(conv_consec, tools, "thinking", "high")
+        got_c = tc.render(conv_consec, tools, "thinking", "high", store=False)
+        assert got_c is None or got_c[0] == full_c
+
+        # Inline probe hits for boundary_hints
+        assert tc.can_hit_jobs(conv2, [(len(conv2) - 1, [{"role": "user", "content": "probe"}])], tools, "thinking", "high")
+    finally:
+        hs.FAMILY, hs.ENC, hs.TOK, glimmer.TOK = prev
+
+
 if __name__ == "__main__":
     test_effort_mapping()
     test_parse_channels_and_tools()
@@ -246,4 +341,5 @@ if __name__ == "__main__":
     test_streaming_think_end_tool_recipient()
     test_streaming_no_tag_leaks()
     test_launcher_dry_run()
+    test_template_cache_glimmer_parity()
     print("test_glimmer_cpu: PASS")
