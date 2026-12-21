@@ -17,7 +17,7 @@ import argparse
 import asyncio
 import atexit
 import concurrent.futures
-from contextlib import aclosing, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 import hashlib
 import hmac
 import json
@@ -40,7 +40,16 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.datastructures import Headers
 
-app = FastAPI()
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    logging.getLogger("uvicorn.access").addFilter(_NoHealthAccess())
+    # HIVE_HINT_PARALLEL: spawn the hint render workers in the background so the first long request does not wait for them
+    if RENDER_POOL.usable():
+        threading.Thread(target=RENDER_POOL.warm, daemon=True).start()
+    yield
+
+
+app = FastAPI(lifespan=_lifespan)
 
 # ---- public exposure ---------------------------------------------------------------------------
 # The server has no accounts: whoever can reach the port can run inference and call the control endpoints (sleep/wake/flush).
@@ -3828,18 +3837,6 @@ class _NoHealthAccess(logging.Filter):  # drop /health and /live access-log line
     def filter(self, record):
         msg = record.getMessage()
         return '"GET /health' not in msg and '"GET /live' not in msg
-
-
-@app.on_event("startup")
-async def _quiet_health_log():
-    logging.getLogger("uvicorn.access").addFilter(_NoHealthAccess())
-
-
-@app.on_event("startup")
-async def _start_render_pool():
-    # HIVE_HINT_PARALLEL: spawn the hint render workers in the background so the first long request does not wait for them
-    if RENDER_POOL.usable():
-        threading.Thread(target=RENDER_POOL.warm, daemon=True).start()
 
 
 @app.get('/live')

@@ -172,7 +172,7 @@ def glue_piece(text: str) -> bool:
     if text[0] in GLUE_PUNCT:
         w = text[1:]
         return len(w) >= 2 and w.isalpha() and w.islower() and w not in EXT_KEEP
-    if text.lower() in EXT_KEEP:
+    if text.lower() in EXT_KEEP and text.lower() not in ENG_FUNC_2:
         return False
     a, b = text[0], text[1]
     if is_latin(a) and is_latin(b) and a.islower() and b.islower():
@@ -207,6 +207,12 @@ ENG_NAMES = {"beijing", "nanjing", "chongqing", "sterling", "fleming", "browning
              "jinping", "lansing", "rowling"}
 
 
+# Pure 2-letter lowercase English function words that leak into Korean prose (e.g. "메모에 so 있어요")
+# while keeping short units/abbreviations (" kg", " cm", " ms", " ls", " am", " pm", " ok", " vs", " ai", " db", " vm") untouched.
+ENG_FUNC_2 = frozenset({
+    "so", "is", "to", "in", "on", "of", "at", "by", "as", "or", "if", "it",
+    "be", "do", "up", "we", "he", "my", "an", "me", "us", "go",
+})
 # Non-Western-European Latin letters (Vietnamese, Turkish, East European): short 1-2 char lowercase tokens holding one (e.g. " dữ", " lạ",
 # " eğ") are foreign leaks inside Korean prose, while Western European accents (" à", " é", " ü") stay outside the short-token rule.
 _RARE_LATIN = frozenset("đơưăğışčřłőűćńśźżěůďťňșțţąę")
@@ -218,17 +224,20 @@ def is_rare_latin(c: str) -> bool:
 
 
 def eng_word(text: str) -> bool:
-    """an English word (or its first piece) with a leading space, three letters or more — plus 1-2 char lowercase tokens carrying a
-    Vietnamese / Turkish / East-European letter (" dữ", " lạ", " eğ"). Lowercase: " basically", " later", " yester", " período". With a
-    capital only what is not a name: a closed-class word (" However", " Nobody") or a word with a derivational suffix (" Basically",
-    " Interesting", " Information", " Sitting"); " Python", " Galaxy", " Apple", " I", " API" are left alone. Two-letter ASCII pieces
-    (" kg", " cm", " ls"), units and pieces with digits or symbols are left alone as well."""
+    """an English word (or its first piece) with a leading space, three letters or more — plus pure 2-letter English function words
+    (" so", " is", " to", " in", ...) and 1-2 char lowercase tokens carrying a Vietnamese / Turkish / East-European letter
+    (" dữ", " lạ", " eğ"). Lowercase: " basically", " later", " yester", " período". With a capital only what is not a name: a
+    closed-class word (" However", " Nobody") or a word with a derivational suffix (" Basically", " Interesting", " Information",
+    " Sitting"); " Python", " Galaxy", " Apple", " I", " API" are left alone. Two-letter units and commands (" kg", " cm", " ls"),
+    units and pieces with digits or symbols are left alone as well."""
     w = text[1:]
     if text[:1] != " " or not w or not w.isalpha() or not all(is_latin(c) for c in w):
         return False
     if w.islower():
         if len(w) >= 3:
             return w not in ENG_KEEP
+        if w in ENG_FUNC_2:
+            return True
         return any(is_rare_latin(c) for c in w)
     if len(w) >= 3 and w[0].isupper() and w[1:].islower() and w.isascii():
         lw = w.lower()

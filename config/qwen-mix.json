@@ -4,13 +4,13 @@
   "tokens": {
     "kor": 42393,
     "kor_lead_bytes": 331,
-    "glue": 44962,
-    "eng": 51811
+    "glue": 44965,
+    "eng": 51833
   },
   "sha256": {
     "kor": "97217c1fca3536c1035f75b04825e945ce0a16868dce1cbcc8825a538e8e4ca7",
-    "glue": "79c2cb5e1112dee2f114927c8421d031a8626c846c4e180b1e4d86e55581eadc",
-    "eng": "bcfb5c44ac591792cc4bac51a4d87b6e3e909871d9c03f65175d84bef20eb48e",
+    "glue": "b33666e8a4d00ab1d79216564e32c9a729fe70eab9225776c22b578f717579ae",
+    "eng": "9812c4317e0aa1e1e5b54d844a737bec9ec09a06327c2d95f1847a3465785458",
     "ctx": "b648d9edac060f09430d1f10918cac5368b22769f53416dbf23d302ce0f2382b"
   },
   "tokenizer_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"

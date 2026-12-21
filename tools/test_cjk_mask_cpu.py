@@ -122,11 +122,11 @@ expect(all(other_script(c) for c in "пЖทअعש"), "other_script: Cyrillic, 
 # glue pieces: Latin word pieces; single letters, capitals, digits, pieces with a leading space are not
 expect(all(glue_piece(t) for t in ("staging", "didn", "report", "Within", "InBackground", "ToString", "OnClickListener", "https", "-simple", ".help", ".me", "_special", "/weather", ",museum", "/qu", "_ne", "período")), "glue_piece: word pieces")
 expect(not any(glue_piece(t) for t in ("C", "SE", "S24", "WiFi", "ToDo", "eSIM", "n", "k", " staging", "i", "GB", "24", "한", "é", "pdf", "txt", "com", ".pdf", ".com", ".kr", ".py", "-x", ".Help", "..help", "- simple", "한글", "漢字")), "glue_piece: left alone")
-# English words after Korean text: lowercase, leading space, three letters or more (plus 1-2 char rare non-Western Latin)
-expect(all(eng_word(t) for t in (" basically", " later", " yesterday", " while", " git", " yester", " período", " política", " nguyên", " café", " dữ", " lạ", " eğ", " để")), "eng_word: words")
+# English words after Korean text: lowercase, leading space, three letters or more (plus 2-letter function words and 1-2 char rare non-Western Latin)
+expect(all(eng_word(t) for t in (" basically", " later", " yesterday", " while", " git", " yester", " período", " política", " nguyên", " café", " dữ", " lạ", " eğ", " để", " so", " is", " in", " to", " of", " on", " by", " if", " it")), "eng_word: words")
 expect(all(eng_word(t) for t in (" However", " Nobody", " Perhaps", " Basically", " Interesting", " Information", " Beautiful", " Technically", " Movement", " Sitting", " Running", " Waiting")), "eng_word: capitals that are not names")
 expect(not any(eng_word(t) for t in ("later", " Python", " Galaxy", " Apple", " Google", " Samsung", " Tesla", " Korea", " Montesquieu", " Beijing", " Hawking", " Jinping", " Rowling", " Will", " May",
-                                     " I", " API", " iPhone", " kg", " cm", " ls", " à", " é", " ü", " ö", " kcal", " rpm", " v2", " e-mail", " 한", " ", " Dream", " Music")), "eng_word: left alone")
+                                     " I", " API", " iPhone", " kg", " cm", " ls", " ms", " ok", " vs", " am", " pm", " db", " vm", " à", " é", " ü", " ö", " kcal", " rpm", " v2", " e-mail", " 한", " ", " Dream", " Music")), "eng_word: left alone")
 # sentences, piece by piece
 for pieces, want in ((["체", "계를", "习", "得", "하기"], "..KK."),                       # an ideograph inside a Korean word, and the one after it
                      (["손", "놀림을", " continued", "而", "而", "而"], "..EKKK"),          # an English word, then a run of ideographs: all shifted
@@ -201,6 +201,12 @@ expect(walk(["해당 모델의", " portée", "는"], kor_prompt=True) == ".E.", 
 expect(walk(["정리했습니다.", " técnico", "로는"], kor_prompt=True) == ".E.", "walk: Spanish técnico after Korean shifted")
 expect(walk(["12일(화)입니다", ".photos", "\n\n", "다만"], kor_prompt=True) == ".G..", "walk: .photos glued to Hangul shifted")
 expect(walk(["같은", " jev", " 계열", " предел", "에서도"], kor_prompt=True) == ".E.K.", "walk: Cyrillic предел after Korean shifted")
+# 2-letter English function-word leaks in Korean prose ("메모에 so 있어요") while preserving .so and multi-word English
+expect(walk(["메모에", " so", " 있어요"], kor_prompt=True) == ".E.", "walk: 2-letter ' so' after Korean shifted")
+expect(walk(["따로", " so", " 있어"], kor_prompt=True) == ".E.", "walk: 2-letter ' so' before Korean shifted")
+expect(walk(["메모에", "so", "있어요"], kor_prompt=True) == ".G.", "walk: bare glued 'so' after Hangul shifted")
+expect(walk(["라이브러리", ".so", " 파일"], kor_prompt=True) == "...", "walk: .so extension stays unshifted")
+expect(walk(["영어로", " I", " am", " in", " Seoul"], kor_prompt=True) == ".....", "walk: ' in' inside English phrase stays unshifted")
 
 import base64, hashlib, json, struct, subprocess, tempfile
 from pathlib import Path
