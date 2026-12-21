@@ -51,7 +51,7 @@ def kill(h):
 def run(exe, td):
     ck = t.Checker('session-store')
     store = str(Path(td) / 'store')
-    env = {'HIVE_SESSION_STORE': store, 'HIVE_PREFIX_SHARE': '1', 'HIVE_CKPT_DELTA': '1'}  # delta images as in service (HIVE_CKPT_DELTA=1 in its configs)
+    env = {'HIVE_SESSION_STORE': store, 'HIVE_PREFIX_SHARE': '1', 'HIVE_CKPT_DELTA': '1', 'HIVE_STORE_MIN_DELTA': '0'}  # delta images as in service (HIVE_CKPT_DELTA=1 in its configs); write every turn for incremental store assertions
     A = t.tokens(700, 1600)
     # 1. conversation, then SIGKILL
     h = t.Hived(exe, td, env, name='st1')
@@ -245,6 +245,19 @@ def run(exe, td):
     ck.true('many-pack restore had 0 load_fail', st_mp.get('load_fail', -1) == 0 and st_mp.get('loads', 0) >= 1, json.dumps(st_mp))
     open_packs = [p for p in Path(f'/proc/{h.proc.pid}/fd').iterdir() if '.pack' in str(os.readlink(p))]
     ck.true('zero pack fds remain open after load', len(open_packs) == 0, f'open_packs={len(open_packs)}')
+    kill(h)
+    # 8c. HIVE_STORE_MIN_DELTA (default 512): small follow-up turns skip redundant SSD ckpt writes; a turn crossing >= 512 persists
+    md_env = {'HIVE_SESSION_STORE': str(Path(td) / 'store-mindelta'), 'HIVE_PREFIX_SHARE': '1', 'HIVE_CKPT_DELTA': '1'}
+    h = t.Hived(exe, td, md_env, name='st8md')
+    D0 = t.tokens(300, 1650)
+    h.generate('MD', D0, 2); st0 = wait_writes(h, 1)
+    ck.eq('min-delta: first turn writes to disk', st0.get('writes'), 1)
+    D1 = D0 + t.tokens(40, 1651)
+    h.generate('MD', D1, 2); time.sleep(.3)
+    ck.eq('min-delta: +40 turn skips redundant disk write', store_stats(h).get('writes'), 1)
+    D2 = D1 + t.tokens(500, 1652)
+    h.generate('MD', D2, 2); st2 = wait_writes(h, 2)
+    ck.eq('min-delta: +540 cumulative turn writes to disk', st2.get('writes'), 2)
     kill(h)
     # 9. negative control: no store, nothing reused after a restart
     h = t.Hived(exe, td, {'HIVE_PREFIX_SHARE': '1'}, name='st8')
