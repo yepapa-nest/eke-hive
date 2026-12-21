@@ -5859,6 +5859,7 @@ int main(int argc, char** argv) {
       for (auto& [id, V] : sessions) {
         if (V.tokens.empty() && !V.ckpt && !V.live && V.history.empty()) continue;
         V.tokens.clear(); V.history.clear(); V.ckpt.reset(); V.live.reset();
+        V.last_disk_ckpt_pos = 0;
         std::vector<float>().swap(V.ckpt_logits);
         V.img_sig.clear(); V.ckpt_sig.clear(); V.live_sig.clear();
         if constexpr (RtHasTrimSeq<std::remove_reference_t<decltype(rt)>, Seq>) { if (V.seq) rt_trim_seq(rt, *V.seq); }   // KV back to the base (cache untouched)
@@ -5870,11 +5871,11 @@ int main(int argc, char** argv) {
     const size_t n_disk = sstore ? sstore->clear() : 0;  // the session store's copies are reusable state too
     rt.trim_snapshot_pool();
     host_total();
+    publish_stats(true);  // publish before replying so an immediate where/stats sees the flushed state
     fprintf(stderr, "[hived] flush: cleared %zu session(s) · %zu archived · %zu shared snapshot(s) · %zu stored (expert cache kept)\n", n_sess, n_arch, n_snap, n_disk);
     json fr = {{"ok", true}, {"sessions", n_sess}, {"archived", n_arch}, {"snapshots", n_snap}};
     if (sstore) fr["stored"] = n_disk;
     for (int fd : fds) ctl_reply(fd, fr);
-    publish_stats(true);
   };
   // {"op":"drop"}: release specific session(s) from VRAM, host RAM, and optionally the session store.
   // Unlike flush, drop runs even while other sessions are decoding; any requested session currently active/prefilling
@@ -5884,6 +5885,8 @@ int main(int argc, char** argv) {
     { std::lock_guard<std::mutex> lk(mu); todo.swap(drop_q); }
     if (todo.empty()) return;
     bool any_changed = false;
+    std::vector<std::pair<int, json>> replies;
+    replies.reserve(todo.size());
     for (auto& dr : todo) {
       size_t n_vram = 0, n_ram = 0, n_disk = 0, n_deferred = 0;
       std::set<std::string> seen;
@@ -5918,13 +5921,14 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[hived] drop: released %zu vram · %zu ram · %zu disk · %zu deferred (requested %zu)\n",
                 n_vram, n_ram, n_disk, n_deferred, seen.size());
       }
-      ctl_reply(dr.fd, {{"ok", true}, {"dropped", dropped}, {"vram", n_vram}, {"ram", n_ram}, {"disk", n_disk}, {"deferred", n_deferred}});
+      replies.emplace_back(dr.fd, json{{"ok", true}, {"dropped", dropped}, {"vram", n_vram}, {"ram", n_ram}, {"disk", n_disk}, {"deferred", n_deferred}});
     }
     if (any_changed) {
       rt.trim_snapshot_pool();
       host_total();
-      publish_stats(true);
+      publish_stats(true);  // publish before replying so an immediate where/stats sees the dropped state
     }
+    for (auto& [fd, rep] : replies) ctl_reply(fd, rep);
   };
   // {"op":"load"}: attach the images the loader thread read (rules at the loader). Host-side only, so it runs in every power state.
   auto handle_attach = [&] {
