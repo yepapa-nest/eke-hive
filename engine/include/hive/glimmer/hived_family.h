@@ -323,14 +323,23 @@ class Runtime {
 
   bool mtp_batch_enabled() const { return mtp_batch_ && model_.eng().mtp_on(); }
   void set_mtp_batch(bool on) { mtp_batch_ = on && model_.eng().mtp_on(); }
-  int mtp_batch_rows() const { return mtp_batch_enabled() ? 64 : 0; }
+  int mtp_batch_rows() const { return mtp_batch_enabled() ? std::min(1024, opt_.max_batch * 16) : 0; }
+  double batch_prior_slope() const { return 0.008; }
+  // Calibrated log-odds acceptance prior for DFlash-2 softmax probabilities (buckets: <0, 0..1, 1..2, 2..3, 3..4, 4..5, 5..7, >=7).
+  const double* default_mtp_prior() const {
+    static constexpr double kPrior[8] = {0.30, 0.62, 0.81, 0.92, 0.97, 0.99, 0.995, 0.998};
+    return kPrior;
+  }
   long graph_captures() const { return model_.eng().graph_captures(); }
   long graph_eager_runs() const { return 0; }
 
  private:
   void apply_penalties_dev(int M);
+  void apply_penalties_dev_slice(const hive::presence::GpuBatch& pen, int row0, int mc);
   void apply_mask_dev(int M);
+  void apply_mask_dev_slice(const std::vector<float>& rmask, const std::vector<float>* rctx, int row0, int mc);
   void cands(int M, bool argmax_only = false);
+  void cands_slice(int row0, int mc, int total_M, bool argmax_only, bool sync_now = true);
 
   Model& model_;
   ExpertStore& store_;
@@ -339,6 +348,7 @@ class Runtime {
   bool verify_logits_ = true;
   bool verify_full_cands_ = true;
   bool batch_full_cands_ = false;
+  bool last_verify_chunked_ = false;
   bool mtp_batch_ = false;
   bool tree_spec_on_ = true;
   int tree_budget_ = 32;
@@ -350,13 +360,14 @@ class Runtime {
   double ly_progress_ = 0;
   ly::Progress prog_;
 
-  hive::presence::GpuBatch row_pen_;
+  hive::presence::GpuBatch row_pen_, last_row_pen_;
   DevBuf pen_ids_d_, pen_cnts_d_, pen_offs_d_, pen_p_d_, pen_f_d_;
 
   std::vector<int32_t> mask_host_, cond_host_[hive::tmask::kCtxLists];
   std::vector<uint8_t> ctx_host_;
   DevBuf mask_ids_d_, cond_ids_d_[hive::tmask::kCtxLists], mask_pen_d_;
   std::vector<float> row_mask_, row_ctx_[hive::tmask::kCtxLists];
+  std::vector<float> last_row_mask_, last_row_ctx_[hive::tmask::kCtxLists];
   float eng_cap_ = hive::tmask::kCtxMaxShift;
   float para_cap_ = hive::tmask::kCtxParaShift;
 

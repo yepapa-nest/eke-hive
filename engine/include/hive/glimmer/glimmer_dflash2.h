@@ -60,7 +60,9 @@ class GlimmerDFlash2 {
  public:
   GlimmerDFlash2(const std::string& dir, const GlimmerConfig& target_cfg,
                  const k::Nvfp4Mat& target_embed, const k::Nvfp4Mat& target_lm_head,
-                 Blas& blas, cudaStream_t st);
+                 Blas& blas, cudaStream_t st,
+                 const uint8_t* lm_head_mxfp8_q = nullptr, const uint8_t* lm_head_mxfp8_s = nullptr,
+                 bool cache_mxfp8 = false);
   ~GlimmerDFlash2();
 
   const GlimmerDFlash2Config& cfg() const;
@@ -79,7 +81,7 @@ class GlimmerDFlash2 {
   void append_accepted_tree(GlimmerDFlash2State& state, int64_t start, const bf16* capture_buf,
                             const int16_t* acc_nodes_d, int n_keep, bool need_gather, bf16* gather_buf);
 
-  // Graph-capturable batched append across S sequences (tot_rows <= 128).
+  // Graph-capturable batched append across S sequences (S <= 64, tot_rows <= 1024).
   // Call prepare_append_batch() before graph launch, append_batch_gpu() inside the captured graph,
   // and advance_append_batch() after launch.
   void prepare_append_batch(GlimmerDFlash2State* const* states, const int64_t* starts, const int* n_q_arr, int S);
@@ -101,7 +103,7 @@ class GlimmerDFlash2 {
               std::vector<int32_t>& drafts, std::vector<float>& conf,
               const Df2SampleSpec* spec = nullptr, std::vector<hive::spec::Dist>* q_dists = nullptr);
 
-  // Batched proposal for S sequences (each proposes `k` tokens; S * (k + 1) <= 128).
+  // Batched proposal for S sequences (each proposes `k` tokens; S <= 64, S * (k + 1) <= 1024).
   void propose_batch(const GlimmerDFlash2State* const* states, const int32_t* anchors, int S, int k,
                      std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf,
                      const std::vector<Df2SampleSpec>* specs = nullptr,

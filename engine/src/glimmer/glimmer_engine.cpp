@@ -438,6 +438,7 @@ struct GlimmerEngine::Impl {
   bool mlp_w4a16 = false;
   bool prefill_mxfp8 = true;
   bool prefill_mxfp8_cache = false;
+  bool lmhead_mxfp8 = true;
   bool fast_w4a4 = true;
   bool vision_on = true;
   bool host_logits = true;
@@ -778,10 +779,36 @@ struct GlimmerEngine::Impl {
     }
   }
 
+  void run_lm_head(const bf16* h_in, int n_out, bool f16_ready) {
+    HIVE_CHECK(n_out > 0 && n_out <= max_logits_rows, "glimmer: logits rows exceed buffer");
+    if (n_out > 64 && prefill_mxfp8 && lmhead_mxfp8 &&
+        lm_head.mxfp8_q.p != nullptr && lm_head.mxfp8_s.p != nullptr &&
+        (c.hidden % 128) == 0 && (c.vocab % 16) == 0) {
+      const int m_pad = ((n_out + 15) / 16) * 16;
+      auto a256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+      const size_t xq_b = a256((size_t)m_pad * c.hidden);
+      const size_t xs_b = a256(k::mxfp8_swz_bytes(m_pad, c.hidden));
+      if (m_pad <= max_logits_rows && xq_b + xs_b <= w_deq.n) {
+        uint8_t* xq = w_deq.as<uint8_t>();
+        uint8_t* xs = xq + xq_b;
+        k::act_quant_mxfp8_swz(h_in, n_out, m_pad, c.hidden, xq, xs, st);
+        if (blas->gemm_mxfp8(xq, xs, lm_head.mxfp8_q.as<uint8_t>(), lm_head.mxfp8_s.as<uint8_t>(),
+                             nullptr, logits_d.as<float>(), m_pad, c.vocab, c.hidden)) {
+          if (c.output_multiplier != 1.f || c.softcap > 0.f) {
+            k::scale_softcap_f32(logits_d.as<float>(), (size_t)n_out * c.vocab, c.output_multiplier, c.softcap, st);
+          }
+          return;
+        }
+      }
+    }
+    k::nvfp4_w4a16_gemv(lm_head.view(), h_in, c.hidden, n_out, nullptr, logits_d.as<float>(), c.vocab, st,
+                        c.output_multiplier, c.softcap, x_f16.p, f16_ready);
+  }
+
   void run_body_gpu(int S, int tot_rows, int max_q, int max_k, int n_splits_swa, int n_splits_full,
                     const std::vector<GlimmerImage>* images, bool compute_logits, bool last_only,
                     bool do_df2_cap, bool do_df2_batch_append, int df2_ring_cap,
-                    const std::function<void(int)>* layer_cb) {
+                    const std::function<void(int)>* layer_cb, bool keep_final_norm = false) {
     // 1. Token embeddings + optional weightless embed_norm
     k::embed_nvfp4(embed.view(), ids_d.as<int32_t>(), tot_rows, c.normalize_tok_embeddings, c.eps,
                    h_buf.as<bf16>(), c.hidden, st);
@@ -861,7 +888,7 @@ struct GlimmerEngine::Impl {
         next_qkvg_prequant = true;
       } else {
         const bool emit_f16 = can_f16_qkvg && (has_next || (compute_logits && !last_only && (c.vocab > 0)));
-        const bool emit_bf16 = !emit_f16 && (has_next || compute_logits);
+        const bool emit_bf16 = !emit_f16 && (has_next || compute_logits || keep_final_norm);
         k::add_postnorm(h_buf.as<bf16>(), y_buf.as<bf16>(), c.hidden, ly.post_ff_ln.as<bf16>(),
                         tot_rows, c.hidden, c.post_eps, st,
                         next_w, c.eps, emit_bf16 ? hn_buf.as<bf16>() : nullptr, c.hidden,
@@ -886,9 +913,7 @@ struct GlimmerEngine::Impl {
     if (compute_logits) {
       const int n_out = last_only ? 1 : tot_rows;
       const bf16* h_in = last_only ? (hn_buf.as<bf16>() + (size_t)(tot_rows - 1) * c.hidden) : hn_buf.as<bf16>();
-      HIVE_CHECK(n_out <= max_logits_rows, "glimmer: logits rows exceed buffer");
-      k::nvfp4_w4a16_gemv(lm_head.view(), h_in, c.hidden, n_out, nullptr, logits_d.as<float>(), c.vocab, st,
-                          c.output_multiplier, c.softcap, x_f16.p, !last_only && final_f16_ready);
+      run_lm_head(h_in, n_out, !last_only && final_f16_ready);
     }
   }
 
@@ -897,7 +922,7 @@ struct GlimmerEngine::Impl {
   void run_rows(GlimmerSeq* const* seqs, const int* n_q_arr, int S, const int32_t* ids_host,
                 const std::vector<GlimmerImage>* images, bool compute_logits, bool last_only,
                 float* logits_out, const std::function<void(int)>* layer_cb,
-                bool skip_df2_append = false, bool do_trim_swa = false) {
+                bool skip_df2_append = false, bool do_trim_swa = false, bool keep_final_norm = false) {
     int tot_rows = 0, max_q = 0, max_k = 0;
     for (int s = 0; s < S; ++s) {
       tot_rows += n_q_arr[s];
@@ -926,9 +951,9 @@ struct GlimmerEngine::Impl {
     CUDA_CHECK(cudaMemcpyAsync(seqs_f_d.p, h_seqs_f_pin, (size_t)S * sizeof(k::AttnSeq), cudaMemcpyHostToDevice, st));
 
     const bool do_df2 = (df2 != nullptr) && !skip_df2_append;
-    const bool use_df2_batch = do_df2 && (tot_rows <= 128) && (S <= 8);
-    GlimmerDFlash2State* df_states[8] = {};
-    int64_t df_starts[8] = {};
+    const bool use_df2_batch = do_df2 && (tot_rows <= 1024) && (S <= 64);
+    GlimmerDFlash2State* df_states[64] = {};
+    int64_t df_starts[64] = {};
     int df_ring_cap = 0;
     if (use_df2_batch) {
       for (int s = 0; s < S; ++s) {
@@ -941,7 +966,9 @@ struct GlimmerEngine::Impl {
 
     const int n_splits_swa = k::attn_choose_splits(max_q, max_k, c.window, true, S, tot_rows, split_cap_entries);
     const int n_splits_full = k::attn_choose_splits(max_q, max_k, 0, true, S, tot_rows, split_cap_entries);
-    const bool can_graph = graph_on && !last_only && (tot_rows <= 128) && (max_q <= 16) && (!images || images->empty()) && !layer_cb;
+    // Keep CUDA Graphs for latency-sensitive small batches (tot_rows <= 64); larger TensorCore verify steps
+    // vary in tot_rows every step and eager-launch with negligible overhead (<0.2 ms) without cold capture stalls.
+    const bool can_graph = graph_on && !last_only && !keep_final_norm && (tot_rows <= 64) && (max_q <= 16) && (!images || images->empty()) && !layer_cb;
 
     if (can_graph) {
       // attn_paged_bf16 only branches on max_q == 1 vs 2 <= max_q <= 16 when split counts are fixed; canonicalizing
@@ -950,25 +977,28 @@ struct GlimmerEngine::Impl {
       const GraphKey gkey = std::make_tuple(S, tot_rows, graph_max_q, n_splits_swa, n_splits_full,
                                             compute_logits, last_only, use_df2_batch, df_ring_cap);
       auto it = row_graphs.find(gkey);
-      if (it == row_graphs.end()) {
+      if (it == row_graphs.end() && row_graphs.size() < 128) {
         // Warmup & execute THIS step eagerly (populates cuBLAS/cuBLASLt caches + produces outputs)
         run_body_gpu(S, tot_rows, graph_max_q, max_k, n_splits_swa, n_splits_full,
-                     nullptr, compute_logits, last_only, do_df2, use_df2_batch, df_ring_cap, nullptr);
+                     nullptr, compute_logits, last_only, do_df2, use_df2_batch, df_ring_cap, nullptr, keep_final_norm);
         CUDA_CHECK(cudaStreamSynchronize(st));
         GraphEntry ge;
         CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
         run_body_gpu(S, tot_rows, graph_max_q, max_k, n_splits_swa, n_splits_full,
-                     nullptr, compute_logits, last_only, do_df2, use_df2_batch, df_ring_cap, nullptr);
+                     nullptr, compute_logits, last_only, do_df2, use_df2_batch, df_ring_cap, nullptr, keep_final_norm);
         CUDA_CHECK(cudaStreamEndCapture(st, &ge.graph));
         CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
         row_graphs.emplace(gkey, ge);
         ++n_graph_captures;
-      } else {
+      } else if (it != row_graphs.end()) {
         CUDA_CHECK(cudaGraphLaunch(it->second.exec, st));
+      } else {
+        run_body_gpu(S, tot_rows, max_q, max_k, n_splits_swa, n_splits_full,
+                     images, compute_logits, last_only, do_df2, use_df2_batch, df_ring_cap, layer_cb, keep_final_norm);
       }
     } else {
       run_body_gpu(S, tot_rows, max_q, max_k, n_splits_swa, n_splits_full,
-                   images, compute_logits, last_only, do_df2, use_df2_batch, df_ring_cap, layer_cb);
+                   images, compute_logits, last_only, do_df2, use_df2_batch, df_ring_cap, layer_cb, keep_final_norm);
     }
 
     // Commit DFlash-2 state length (or run large prefill append if tot_rows > 128)
@@ -1106,8 +1136,9 @@ struct GlimmerEngine::Impl {
     const int df_ring_cap = do_df2 ? seq.df2.capacity : 0;
 
     const int max_k = (int)(pos0 + B);
-    const int n_splits_swa = k::attn_choose_splits(16, max_k, c.window, true, 1);
-    const int n_splits_full = k::attn_choose_splits(16, max_k, 0, true, 1);
+    const int q_tiles = (B + 15) / 16;
+    const int n_splits_swa = k::attn_choose_splits(16, max_k, c.window, true, 1, B, split_cap_entries);
+    const int n_splits_full = k::attn_choose_splits(16, max_k, 0, true, (max_k > 32768) ? q_tiles : 1, B, split_cap_entries);
     if (graph_on) {
       const TreeGraphKey gkey = std::make_tuple(B, n_splits_swa, n_splits_full, true, do_df2, df_ring_cap);
       auto it = tree_graphs.find(gkey);
@@ -1146,6 +1177,7 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   I.max_chunk = std::clamp(max_chunk, 64, 4096);
   I.mlp_w4a16 = env_on("HIVE_GLIMMER_MLP_W4A16", false);
   I.prefill_mxfp8 = env_on("HIVE_GLIMMER_PREFILL_MXFP8", true);
+  I.lmhead_mxfp8 = env_on("HIVE_GLIMMER_LMHEAD_MXFP8", true);
   I.fast_w4a4 = env_on("HIVE_GLIMMER_FAST_W4A4", true);
   I.vision_on = env_on("HIVE_VISION", true) && env_on("HIVE_GLIMMER_VISION", true);
   I.graph_on = env_on("HIVE_GLIMMER_GRAPH", true);
@@ -1228,6 +1260,37 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
     }
   }
 
+  // Optional persistent MXFP8 weight cache for qkvg/o + lm_head (and shared with DFlash-2 for batched M > 64).
+  // Default: auto-enable when prefill_mxfp8 is active and free VRAM >= 24 GiB (solo GPU headroom).
+  {
+    const int cache_env = env_int("HIVE_GLIMMER_PREFILL_MXFP8_CACHE", -1);
+    size_t free_b = 0, total_b = 0;
+    const bool ok_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+    I.prefill_mxfp8_cache =
+        I.prefill_mxfp8 && (cache_env == 1 || (cache_env < 0 && ok_mem && free_b >= (24ull << 30)));
+    if (I.prefill_mxfp8_cache) {
+      size_t cache_b = 0;
+      auto cache_mat = [&](OwnedNvfp4& W) {
+        if ((W.K % 128) != 0 || (W.N % 16) != 0) return;
+        const size_t q_b = (size_t)W.N * W.K;
+        const size_t s_b = k::mxfp8_swz_bytes(W.N, W.K);
+        W.mxfp8_q.alloc(q_b);
+        W.mxfp8_s.alloc(s_b);
+        k::nvfp4_to_mxfp8_swz(W.view(), W.mxfp8_q.as<uint8_t>(), W.mxfp8_s.as<uint8_t>(), I.st);
+        cache_b += q_b + s_b;
+      };
+      for (auto& ly : I.L) {
+        cache_mat(ly.qkvg);
+        cache_mat(ly.o);
+      }
+      if (I.lmhead_mxfp8) cache_mat(I.lm_head);
+      CUDA_CHECK(cudaStreamSynchronize(I.st));
+      I.w_bytes += cache_b;
+      fprintf(stderr, "glimmer: cached MXFP8 weights for %dL qkvg+o%s (%.1f MiB)\n",
+              I.c.n_layers, I.lmhead_mxfp8 ? "+lm_head" : "", cache_b / 1048576.0);
+    }
+  }
+
   // Optional DFlash-2 assistant
   std::string df_dir = assistant_dir;
   if (df_dir.empty()) {
@@ -1245,7 +1308,11 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
     }
   }
   if (!df_dir.empty() && I.mtp_k_cap > 0) {
-    I.df2 = std::make_unique<GlimmerDFlash2>(df_dir, I.c, I.embed.view(), I.lm_head.view(), *I.blas, I.st);
+    I.df2 = std::make_unique<GlimmerDFlash2>(
+        df_dir, I.c, I.embed.view(), I.lm_head.view(), *I.blas, I.st,
+        I.lm_head.mxfp8_q.p ? I.lm_head.mxfp8_q.as<uint8_t>() : nullptr,
+        I.lm_head.mxfp8_s.p ? I.lm_head.mxfp8_s.as<uint8_t>() : nullptr,
+        I.prefill_mxfp8_cache);
     I.w_bytes += I.df2->weight_bytes();
     fprintf(stderr, "glimmer: DFlash-2 assistant loaded from %s (%.1f MiB, max_k=%d)\n",
             df_dir.c_str(), I.df2->weight_bytes() / 1048576.0, I.mtp_k_cap);
@@ -1333,46 +1400,17 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
       CUDA_CHECK(cudaStreamSynchronize(I.st));
     }
   }
-  const int split_max_rows = std::max(128, I.max_batch * 16);
-  I.split_cap_entries = split_max_rows * 96;
-  I.attn_split_buf.alloc(k::attn_split_bytes(split_max_rows, I.c.heads, I.c.head_dim, 96));
+  const int split_cap_rows = 128;
+  I.split_cap_entries = split_cap_rows * 96;
+  I.attn_split_buf.alloc(k::attn_split_bytes(split_cap_rows, I.c.heads, I.c.head_dim, 96));
 
-  // Optional persistent MXFP8 prefill weight cache for qkvg/o (eliminates 104 dequant launches per prefill chunk).
-  // Default: auto-enable when prefill_mxfp8 is active and free VRAM >= 24 GiB (solo GPU headroom).
-  {
-    const int cache_env = env_int("HIVE_GLIMMER_PREFILL_MXFP8_CACHE", -1);
-    size_t free_b = 0, total_b = 0;
-    const bool ok_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
-    I.prefill_mxfp8_cache =
-        I.prefill_mxfp8 && (cache_env == 1 || (cache_env < 0 && ok_mem && free_b >= (24ull << 30)));
-    if (I.prefill_mxfp8_cache) {
-      size_t cache_b = 0;
-      auto cache_mat = [&](OwnedNvfp4& W) {
-        if ((W.K % 128) != 0 || (W.N % 16) != 0) return;
-        const size_t q_b = (size_t)W.N * W.K;
-        const size_t s_b = k::mxfp8_swz_bytes(W.N, W.K);
-        W.mxfp8_q.alloc(q_b);
-        W.mxfp8_s.alloc(s_b);
-        k::nvfp4_to_mxfp8_swz(W.view(), W.mxfp8_q.as<uint8_t>(), W.mxfp8_s.as<uint8_t>(), I.st);
-        cache_b += q_b + s_b;
-      };
-      for (auto& ly : I.L) {
-        cache_mat(ly.qkvg);
-        cache_mat(ly.o);
-      }
-      CUDA_CHECK(cudaStreamSynchronize(I.st));
-      I.w_bytes += cache_b;
-      fprintf(stderr, "glimmer: cached MXFP8 prefill weights for %dL qkvg+o (%.1f MiB)\n",
-              I.c.n_layers, cache_b / 1048576.0);
-    }
-  }
   if (I.df2) {
     I.df2_cap_buf.alloc((size_t)W_rows * 5 * I.c.hidden * sizeof(bf16));
     I.df2_cap_acc.alloc((size_t)hive::tree::kMaxTreeNodes * 5 * I.c.hidden * sizeof(bf16));
   }
-  I.max_logits_rows = std::max(128, I.max_batch * 16);
+  I.max_logits_rows = std::min(std::max(128, I.max_batch * 16), 256);
   I.logits_d.alloc((size_t)I.max_logits_rows * I.c.vocab * sizeof(float));
-  CUDA_CHECK(cudaHostAlloc(&I.logits_h, (size_t)I.max_logits_rows * I.c.vocab * sizeof(float), cudaHostAllocDefault));
+  CUDA_CHECK(cudaHostAlloc(&I.logits_h, (size_t)std::min(I.max_logits_rows, 128) * I.c.vocab * sizeof(float), cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(&I.h_ids_pin, (size_t)W_rows * sizeof(int32_t), cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(&I.h_seq_of_pin, (size_t)W_rows * sizeof(int32_t), cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(&I.h_pos_pin, (size_t)W_rows * sizeof(int32_t), cudaHostAllocDefault));
@@ -1421,7 +1459,10 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
       CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
       I.tree_graphs.emplace(gk, ge);
     };
-    for (int sp : {1, 4, 8}) pre_tree(32, sp);
+    for (int sp : {1, 4, 8}) {
+      pre_tree(32, sp);
+      pre_tree(16, sp);
+    }
 
     auto pre_row = [&](int S, int tot_rows, int gmq, int sp) {
       if (S > I.max_batch) return;
@@ -1466,7 +1507,13 @@ cudaStream_t GlimmerEngine::stream() const { return p_->st; }
 const float* GlimmerEngine::logits_dev() const { return p_->logits_d.as<float>(); }
 float* GlimmerEngine::logits_dev_mut() { return p_->logits_d.as<float>(); }
 float* GlimmerEngine::logits_host_buf() { return p_->logits_h; }
+int GlimmerEngine::max_logits_rows() const { return p_->max_logits_rows; }
 void GlimmerEngine::set_host_logits(bool on) { p_->host_logits = on; }
+
+void GlimmerEngine::compute_logits_slice(int row0, int count) {
+  if (count <= 0) return;
+  p_->run_lm_head(p_->hn_buf.as<bf16>() + (size_t)row0 * p_->c.hidden, count, false);
+}
 
 bool GlimmerEngine::has_vision() const {
   return p_->vision_on && p_->c.has_vision && (p_->vision != nullptr || p_->ckpt_keep != nullptr);
@@ -1834,13 +1881,15 @@ void GlimmerEngine::decode(GlimmerSeq* const* seqs, const int32_t* ids, int M, f
   p_->run_rows(seqs, n_q.data(), M, ids, nullptr, true, false, logits_host, nullptr);
 }
 
-void GlimmerEngine::verify_batch(GlimmerSeq* const* seqs, const int* M_arr, int S, const int32_t* ids, float* logits_host) {
+void GlimmerEngine::verify_batch(GlimmerSeq* const* seqs, const int* M_arr, int S, const int32_t* ids,
+                                 float* logits_host, bool compute_logits) {
   if (S <= 0) return;
   p_->kv_reclaim_cb = kv_reclaim;
   p_->last_v_seqs.assign(seqs, seqs + S);
   p_->last_v_pos0.resize(S);
   for (int s = 0; s < S; ++s) p_->last_v_pos0[s] = seqs[s]->pos;
-  p_->run_rows(seqs, M_arr, S, ids, nullptr, true, false, logits_host, nullptr);
+  p_->run_rows(seqs, M_arr, S, ids, nullptr, compute_logits, false, compute_logits ? logits_host : nullptr,
+               nullptr, false, false, /*keep_final_norm=*/!compute_logits);
 }
 
 void GlimmerEngine::rollback_batch(const int* n_keep, int S) {

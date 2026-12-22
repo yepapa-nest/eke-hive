@@ -228,6 +228,17 @@ concept RtHasTreeSpec = requires(R& r, S& q, int32_t tok, hive::tree::DraftTree&
   r.commit_tree(q, tree, acc_nodes);
 };
 
+template <class R> concept RtHasBatchPriorSlope = requires(const R& r) { { r.batch_prior_slope() } -> std::convertible_to<double>; };
+template <class R> double rt_batch_prior_slope(const R& r) {
+  if constexpr (RtHasBatchPriorSlope<R>) return r.batch_prior_slope();
+  else return hive::mtpg::kPriorSlope;
+}
+template <class R> concept RtHasDefaultMtpPrior = requires(const R& r) { { r.default_mtp_prior() } -> std::convertible_to<const double*>; };
+template <class R> const double* rt_default_mtp_prior(const R& r) {
+  if constexpr (RtHasDefaultMtpPrior<R>) return r.default_mtp_prior();
+  else return nullptr;
+}
+
 template <class R> concept RtHasVerifyLogits = requires(R& r) { r.set_verify_logits(true); };
 template <class R> void rt_set_verify_logits(R& r, bool on) { if constexpr (RtHasVerifyLogits<R>) r.set_verify_logits(on); }
 // Answer-span token filter (hive/token_mask.h): the runtime's token list (nullptr = none — the request is served unfiltered) and the row flags
@@ -4839,7 +4850,18 @@ int main(int argc, char** argv) {
     rt.set_mtp_batch(mtp_batch);  // a plain flag store each step (engine thread) — mtp_batch_enabled() still requires the startup allocation
     static mtpg::Gate gate_b;
     static const bool gate_b_prior = mtpg::parse_prior(getenv("HIVE_MTP_PRIOR"), gate_b.prior);  // same prior as gate2
-    (void)gate_b_prior;
+    static const bool gate_b_fam_prior = [&] {
+      if (!gate_b_prior) {
+        if (const double* p = rt_default_mtp_prior(rt)) {
+          for (int i = 0; i < mtpg::kBuckets; ++i) gate_b.prior[i] = p[i];
+          return true;
+        }
+      }
+      return false;
+    }();
+    (void)gate_b_fam_prior;
+    gate_b.prior_slope_val = rt_batch_prior_slope(rt);
+    gate_b.draft_batched = RtHasDraftBatch<std::remove_reference_t<decltype(rt)>, Seq, ForwardStats>;
     static long gate_b_epoch = -1;  // same warm-up rule as gate2 (Gate::mark_cold)
     if (mtp_batch && gate_b_epoch != prefill_epoch) { gate_b_epoch = prefill_epoch; gate_b.mark_cold(); }
     static mtpg::Backoff back_b;
@@ -4927,7 +4949,7 @@ int main(int argc, char** argv) {
       const double tv = now_ms();
       sh_draft += tv - td;
       draft_ms += tv - td;
-      if (n_drafts_made > 0) gate_b.observe_draft((tv - td) / n_drafts_made);
+      if (n_drafts_made > 0) gate_b.observe_draft(gate_b.draft_batched ? (tv - td) : ((tv - td) / n_drafts_made));
       bool smp[mtpg::kMaxRows];
       const float* cfp[mtpg::kMaxRows];
       int nd[mtpg::kMaxRows], rem[mtpg::kMaxRows];

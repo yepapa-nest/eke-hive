@@ -95,7 +95,10 @@ class GlimmerEngine {
   void prefill(GlimmerSeq& s, const int32_t* ids, int T, float* logits_host,
                const std::vector<GlimmerImage>* images = nullptr);
   void decode(GlimmerSeq* const* seqs, const int32_t* ids, int M, float* logits_host);
-  void verify_batch(GlimmerSeq* const* seqs, const int* M_arr, int S, const int32_t* ids, float* logits_host);
+  void verify_batch(GlimmerSeq* const* seqs, const int* M_arr, int S, const int32_t* ids, float* logits_host,
+                    bool compute_logits = true);
+  void compute_logits_slice(int row0, int count);
+  int max_logits_rows() const;
   void rollback_batch(const int* n_keep, int S);
 
   // Single-sequence speculative tree verification + in-place KV/DFlash-2 compaction (B <= 64, CUDA-Graphed).

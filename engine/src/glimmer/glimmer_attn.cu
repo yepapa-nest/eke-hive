@@ -16,8 +16,8 @@ namespace {
 
 // ---- Fused Q/K weightless RMSNorm + NeoX split-half RoPE + Paged BF16 KV write -----------------------------------------
 // Warp-per-head vectorized kernel: Grid (rows, ceil((H + Hkv) / 4)), Block 128 (4 warps = 4 heads/CTA, D=128).
-// Each lane t in 0..31 loads two bf16x2 pairs at (2*t) and (64 + 2*t), computes RMSNorm via warp butterfly with zero
-// shared memory and zero barriers, applies NeoX split-half RoPE in registers, and writes 32-bit bf16x2 vectors.
+// Warp 0 computes the 64 (cos, sin) RoPE pairs once per CTA into shared memory (cutting __sincosf calls 4x while
+// keeping 288 CTAs at B=32 to saturate all 188 SMs), then each warp computes RMSNorm via warp butterfly.
 __global__ void __launch_bounds__(128)
 qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_in, bf16* __restrict__ q_out,
                         const bf16* __restrict__ k_in, int ldk_in,
@@ -29,14 +29,29 @@ qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_in, bf16* __restr
                         const AttnSeq* __restrict__ seqs, KvLayout L, int type_layer) {
   constexpr int D = 128;
   constexpr int HALF = 64;
+  __shared__ float2 s_cs[HALF];
   const int r = blockIdx.x;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int blk = (int)blockIdx.y * 4 + warp;
-  if (blk >= H + Hkv) return;
 
   const int d0 = lane << 1;
   const int d1 = d0 + HALF;
+  const int p_row = pos[r];
+
+  if (use_rope) {
+    if (warp == 0) {
+      const float pf = (float)p_row;
+      const float2 fr = *reinterpret_cast<const float2*>(inv_freq + d0);
+      float sn0, cs0, sn1, cs1;
+      __sincosf(pf * fr.x, &sn0, &cs0);
+      __sincosf(pf * fr.y, &sn1, &cs1);
+      s_cs[d0] = make_float2(cs0, sn0);
+      s_cs[d0 + 1] = make_float2(cs1, sn1);
+    }
+    __syncthreads();
+  }
+  if (blk >= H + Hkv) return;
 
   auto load_bf16x2 = [](const bf16* p) -> float2 {
     if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
@@ -69,13 +84,10 @@ qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_in, bf16* __restr
     if (use_rope) {
       const float2 x0 = __bfloat1622float2(nlo_b);
       const float2 x1 = __bfloat1622float2(nhi_b);
-      const float pf = (float)pos[r];
-      const float2 fr = *reinterpret_cast<const float2*>(inv_freq + d0);
-      float sn0, cs0, sn1, cs1;
-      __sincosf(pf * fr.x, &sn0, &cs0);
-      __sincosf(pf * fr.y, &sn1, &cs1);
-      store_bf16x2(qdst + d0, __floats2bfloat162_rn(x0.x * cs0 - x1.x * sn0, x0.y * cs1 - x1.y * sn1));
-      store_bf16x2(qdst + d1, __floats2bfloat162_rn(x1.x * cs0 + x0.x * sn0, x1.y * cs1 + x0.y * sn1));
+      const float2 cs_a = s_cs[d0];
+      const float2 cs_b = s_cs[d0 + 1];
+      store_bf16x2(qdst + d0, __floats2bfloat162_rn(x0.x * cs_a.x - x1.x * cs_a.y, x0.y * cs_b.x - x1.y * cs_b.y));
+      store_bf16x2(qdst + d1, __floats2bfloat162_rn(x1.x * cs_a.x + x0.x * cs_a.y, x1.y * cs_b.x + x0.y * cs_b.y));
     } else {
       store_bf16x2(qdst + d0, nlo_b);
       store_bf16x2(qdst + d1, nhi_b);
@@ -83,7 +95,7 @@ qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_in, bf16* __restr
   } else {
     const int kh = blk - H;
     const int s = seq_of[r];
-    const int p = pos[r];
+    const int p = p_row;
     const int kp = kv_pos ? kv_pos[r] : p;
     const int pg = kp >> 6;
     const int slot = kp & 63;
@@ -112,13 +124,10 @@ qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_in, bf16* __restr
     if (use_rope) {
       const float2 x0 = __bfloat1622float2(nlo_b);
       const float2 x1 = __bfloat1622float2(nhi_b);
-      const float pf = (float)p;
-      const float2 fr = *reinterpret_cast<const float2*>(inv_freq + d0);
-      float sn0, cs0, sn1, cs1;
-      __sincosf(pf * fr.x, &sn0, &cs0);
-      __sincosf(pf * fr.y, &sn1, &cs1);
-      store_bf16x2(k_dst + d0, __floats2bfloat162_rn(x0.x * cs0 - x1.x * sn0, x0.y * cs1 - x1.y * sn1));
-      store_bf16x2(k_dst + d1, __floats2bfloat162_rn(x1.x * cs0 + x0.x * sn0, x1.y * cs1 + x0.y * sn1));
+      const float2 cs_a = s_cs[d0];
+      const float2 cs_b = s_cs[d0 + 1];
+      store_bf16x2(k_dst + d0, __floats2bfloat162_rn(x0.x * cs_a.x - x1.x * cs_a.y, x0.y * cs_b.x - x1.y * cs_b.y));
+      store_bf16x2(k_dst + d1, __floats2bfloat162_rn(x1.x * cs_a.x + x0.x * cs_a.y, x1.y * cs_b.x + x0.y * cs_b.y));
     } else {
       store_bf16x2(k_dst + d0, nlo_b);
       store_bf16x2(k_dst + d1, nhi_b);
@@ -830,21 +839,23 @@ attn_verify_gqa4_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
 
-    const float nA = fmaxf(mA, xA);
-    const float nB = fmaxf(mB, xB);
-    const float scA = (mA == -INFINITY) ? 0.f : gl_exp2f(mA - nA);
-    const float scB = (mB == -INFINITY) ? 0.f : gl_exp2f(mB - nB);
-    mA = nA;
-    mB = nB;
-
-    if (t > t_start) {
-      lA *= scA;
-      lB *= scB;
+    if (xA > mA) {
+      if (mA > -INFINITY) {
+        const float scA = gl_exp2f(mA - xA);
+        lA *= scA;
 #pragma unroll
-      for (int no = 0; no < NO; ++no) {
-        acc[no][0] *= scA; acc[no][1] *= scA;
-        acc[no][2] *= scB; acc[no][3] *= scB;
+        for (int no = 0; no < NO; ++no) { acc[no][0] *= scA; acc[no][1] *= scA; }
       }
+      mA = xA;
+    }
+    if (xB > mB) {
+      if (mB > -INFINITY) {
+        const float scB = gl_exp2f(mB - xB);
+        lB *= scB;
+#pragma unroll
+        for (int no = 0; no < NO; ++no) { acc[no][2] *= scB; acc[no][3] *= scB; }
+      }
+      mB = xB;
     }
 
     uint32_t pA[2][4];
@@ -1107,21 +1118,23 @@ attn_verify_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out, floa
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
 
-    const float nA = fmaxf(mA, xA);
-    const float nB = fmaxf(mB, xB);
-    const float scA = (mA == -INFINITY) ? 0.f : gl_exp2f(mA - nA);
-    const float scB = (mB == -INFINITY) ? 0.f : gl_exp2f(mB - nB);
-    mA = nA;
-    mB = nB;
-
-    if (t > t_start) {
-      lA *= scA;
-      lB *= scB;
+    if (xA > mA) {
+      if (mA > -INFINITY) {
+        const float scA = gl_exp2f(mA - xA);
+        lA *= scA;
 #pragma unroll
-      for (int no = 0; no < NO; ++no) {
-        acc[no][0] *= scA; acc[no][1] *= scA;
-        acc[no][2] *= scB; acc[no][3] *= scB;
+        for (int no = 0; no < NO; ++no) { acc[no][0] *= scA; acc[no][1] *= scA; }
       }
+      mA = xA;
+    }
+    if (xB > mB) {
+      if (mB > -INFINITY) {
+        const float scB = gl_exp2f(mB - xB);
+        lB *= scB;
+#pragma unroll
+        for (int no = 0; no < NO; ++no) { acc[no][2] *= scB; acc[no][3] *= scB; }
+      }
+      mB = xB;
     }
 
     uint32_t pA[2][4];
@@ -1404,21 +1417,23 @@ attn_verify_tree_gqa4_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
 
-    const float nA = fmaxf(mA, xA);
-    const float nB = fmaxf(mB, xB);
-    const float scA = (mA == -INFINITY) ? 0.f : gl_exp2f(mA - nA);
-    const float scB = (mB == -INFINITY) ? 0.f : gl_exp2f(mB - nB);
-    mA = nA;
-    mB = nB;
-
-    if (t > t_start) {
-      lA *= scA;
-      lB *= scB;
+    if (xA > mA) {
+      if (mA > -INFINITY) {
+        const float scA = gl_exp2f(mA - xA);
+        lA *= scA;
 #pragma unroll
-      for (int no = 0; no < NO; ++no) {
-        acc[no][0] *= scA; acc[no][1] *= scA;
-        acc[no][2] *= scB; acc[no][3] *= scB;
+        for (int no = 0; no < NO; ++no) { acc[no][0] *= scA; acc[no][1] *= scA; }
       }
+      mA = xA;
+    }
+    if (xB > mB) {
+      if (mB > -INFINITY) {
+        const float scB = gl_exp2f(mB - xB);
+        lB *= scB;
+#pragma unroll
+        for (int no = 0; no < NO; ++no) { acc[no][2] *= scB; acc[no][3] *= scB; }
+      }
+      mB = xB;
     }
 
     uint32_t pA[2][4];
@@ -1930,6 +1945,9 @@ int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_sp
                        int n_seqs, int total_rows, int split_cap_entries) {
   if (!has_split_buf) return 1;
   const int eff_k = (window > 0) ? std::min(max_k_len, window) : max_k_len;
+  const int cap_sp = (split_cap_entries > 0 && total_rows > 0)
+                         ? std::max(1, std::min(94, split_cap_entries / total_rows))
+                         : 94;
   if (max_q_per_seq > 16) {
     if (split_cap_entries <= 0 || total_rows <= 0 || eff_k < 2048) return 1;
     const int max_mt = (max_q_per_seq + 15) / 16;
@@ -1937,24 +1955,33 @@ int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_sp
     if (base_ctas >= 188) return 1;
     const int target_ctas = (eff_k >= 16384) ? 376 : 188;
     const int want_sp = (target_ctas + base_ctas - 1) / base_ctas;
-    const int max_sp_buf = split_cap_entries / total_rows;
     const int max_sp_work = std::max(1, eff_k / 1024);
-    const int sp = std::min({want_sp, max_sp_buf, max_sp_work, 94});
+    const int sp = std::min({want_sp, cap_sp, max_sp_work, 94});
     return std::max(1, sp);
   }
+  int sp = 1;
   if (max_q_per_seq == 1) {
-    if (eff_k <= 256) return (n_seqs <= 2 && eff_k > 64) ? 2 : 1;
-    if (eff_k <= 512) return (n_seqs <= 2) ? 4 : 1;
+    if (eff_k <= 256) sp = (n_seqs <= 2 && eff_k > 64) ? 2 : 1;
+    else if (eff_k <= 512) sp = (n_seqs <= 2) ? 4 : 1;
+    else if (window > 0) sp = (n_seqs == 1) ? 8 : ((n_seqs <= 8) ? 4 : 1);
+    else if (eff_k <= 2048) sp = (n_seqs == 1) ? 8 : ((n_seqs <= 8) ? 4 : 1);
+    else if (eff_k <= 16384) sp = (n_seqs <= 8) ? 16 : 8;
+    else if (eff_k <= 32768) sp = (n_seqs <= 8) ? 32 : 16;
+    else sp = align_gqa16_tc_splits(eff_k, std::max(1, n_seqs) * 2);
   } else {
-    if (eff_k <= 256) return 1;
-    if (eff_k <= 512) return (n_seqs == 1) ? 4 : ((n_seqs == 2) ? 2 : 1);
+    if (eff_k <= 256) sp = 1;
+    else if (eff_k <= 512) sp = (n_seqs == 1) ? 4 : ((n_seqs == 2) ? 2 : 1);
+    else if (window > 0) sp = (n_seqs == 1) ? 8 : ((n_seqs <= 8) ? 4 : 1);
+    else if (eff_k <= 2048) sp = (n_seqs == 1) ? 8 : ((n_seqs <= 8) ? 4 : 1);
+    else if (eff_k <= 16384) sp = (n_seqs <= 8) ? 16 : 4;
+    else if (eff_k <= 32768) sp = (n_seqs <= 8) ? 32 : 8;
+    else {
+      // Align 1-CTA/SM (96 KiB SMEM) GQA=16 Split-K to full SM waves (e.g. 47 splits on 188 SMs for 32K..64K).
+      const int base_ctas = std::max(1, n_seqs) * 2;
+      sp = align_gqa16_tc_splits(eff_k, base_ctas);
+    }
   }
-  if (window > 0) return (n_seqs == 1) ? 8 : 4;
-  if (eff_k <= 2048) return (n_seqs == 1) ? 8 : 4;
-  if (eff_k <= 16384) return 16;
-  if (eff_k <= 32768) return 32;
-  if (eff_k <= 65536) return 64;
-  return 94;
+  return std::max(1, std::min(sp, cap_sp));
 }
 
 void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& L, int type_layer,

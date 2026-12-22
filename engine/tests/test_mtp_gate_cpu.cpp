@@ -691,6 +691,22 @@ int main() {
     gl.observe_step(17, 45.0);
     EXPECT(near(gl.cost(25), 61.0, 1e-9) && near(gl.cost(35), 81.0, 1e-9), "linear cost across 16->17 exact (%.3f, %.3f)", gl.cost(25), gl.cost(35));
   }
+  // (R8) Batched 1-pass draft cost (draft_batched = true): draft_ms stores total step draft ms (not per-part),
+  //   so a 3 ms draft measured at S=2 must NOT multiply by S=64 (= 192 ms) and shut down batch speculation.
+  {
+    Gate g_ser;
+    g_ser.prior_slope_val = 0.008;
+    g_ser.observe_step(64, 22.0);
+    g_ser.observe_step(320, 48.0);
+    g_ser.observe_draft(1.5);  // serial per-part: 64 * 1.5 = 96 ms
+    EXPECT(!can_profit_batch(g_ser, 64, false, 15, 1024), "serial 64 * 1.5ms draft should be hopeless");
+
+    Gate g_bat = g_ser;
+    g_bat.draft_batched = true;
+    g_bat.n_draft = 0;
+    g_bat.observe_draft(6.0);  // 1-pass batched total draft: 6 ms total for all 64 parts
+    EXPECT(can_profit_batch(g_bat, 64, false, 15, 1024), "batched 6ms total draft at S=64 must stay profitable");
+  }
   if (fails) { fprintf(stderr, "test_mtp_gate_cpu: %d FAILED\n", fails); return 1; }
   fprintf(stderr, "test_mtp_gate_cpu: all passed\n");
   return 0;

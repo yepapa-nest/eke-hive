@@ -17,7 +17,7 @@
 
 namespace hive::mtpg {
 
-constexpr int kMaxRows = 64;           // largest verify row count of any family (Qwen FN: 64 — kDecRows; the others report ≤ 8 through mtp_batch_rows())
+constexpr int kMaxRows = 1024;         // largest verify row count of any family (Glimmer: up to 64x16=1024; Qwen FN: 64; others <= 8)
 constexpr long kStale = 512;           // only slots measured within this many decisions count as "current cost"
 constexpr double kPriorSlope = 0.151;  // per-row increment / T(1) when only one slot is measured (layer-chain measurement above)
 constexpr double kAlpha = 0.2;         // cost EMA
@@ -62,6 +62,8 @@ struct Gate {
   double draft_ms = 0; long n_draft = 0;
   double hit[2][kBuckets] = {}, tried[2][kBuckets] = {};
   double prior[kBuckets] = {0.06, 0.19, 0.36, 0.55, 0.65, 0.75, 0.85, 0.90};  // = prior_p unless HIVE_MTP_PRIOR (parse_prior) replaced it
+  double prior_slope_val = kPriorSlope;  // per-row cost slope prior (override for full-VRAM dense 1-pass families)
+  bool draft_batched = false;            // true when RtHasDraftBatch runs all S parts in one batched pass (draft_ms = total step ms, not per-part)
 
   void tick() { ++clock; }
   // A prefill ran (hived.cpp: prefill_epoch changed — a new request's prompt, a layer-yield run of another one): the next kWarm decisions are cold and their
@@ -100,7 +102,7 @@ struct Gate {
     for (int m = M - 1; m >= 1; --m) if (ok(m)) { if (lo < 0) lo = m; else { lo2 = m; break; } }
     for (int m = M + 1; m <= kMaxRows; ++m) if (ok(m)) { if (hi < 0) hi = m; else { hi2 = m; break; } }
     if (lo > 0 && hi > 0) return t[lo] + (t[hi] - t[lo]) * (M - lo) / (double)(hi - lo);
-    auto prior_slope = [&](int m0) { return kPriorSlope * t[m0] / (1.0 + kPriorSlope * (m0 - 1)); };
+    auto prior_slope = [&](int m0) { return prior_slope_val * t[m0] / (1.0 + prior_slope_val * (m0 - 1)); };
     if (lo > 0) {
       const double s = lo2 > 0 ? std::max(0.0, (t[lo] - t[lo2]) / (lo - lo2)) : prior_slope(lo);
       if (lo2 > 0 && (lo - 1) / 16 != (lo2 - 1) / 16) {
@@ -145,7 +147,7 @@ struct Gate {
     for (int m = M - 1; m >= 2; --m) if (ok(m)) { if (lo < 0) lo = m; else { lo2 = m; break; } }
     for (int m = M + 1; m <= kMaxRows; ++m) if (ok(m)) { if (hi < 0) hi = m; else { hi2 = m; break; } }
     if (lo > 0 && hi > 0) return t[lo] + (t[hi] - t[lo]) * (M - lo) / (double)(hi - lo);
-    auto prior_slope = [&](int m0) { return kPriorSlope * t[m0] / (1.0 + kPriorSlope * (m0 - 1)); };  // same prior slope as cost() (when one slot is measured)
+    auto prior_slope = [&](int m0) { return prior_slope_val * t[m0] / (1.0 + prior_slope_val * (m0 - 1)); };  // same prior slope as cost() (when one slot is measured)
     if (lo > 0) {
       const double s = lo2 > 0 ? std::max(0.0, (t[lo] - t[lo2]) / (lo - lo2)) : prior_slope(lo);
       if (lo2 > 0 && (lo - 1) / 16 != (lo2 - 1) / 16) {
@@ -167,7 +169,7 @@ struct Gate {
       return std::max(0.25 * t[hi], t[hi] - s * (hi - M));
     }
     const double t1 = cost(1);
-    return t1 > 0 ? t1 * (1.0 + kPriorSlope * (M - 1)) : -1;
+    return t1 > 0 ? t1 * (1.0 + prior_slope_val * (M - 1)) : -1;
   }
   // There are verify slots but none is fresh (no verification for kStale decisions) — is this a window where one re-measurement (k = 1) is allowed (see the comment above choose_k)?
   bool probe_due() const {
@@ -419,6 +421,7 @@ inline bool can_profit_batch(const Gate& g, int S, bool sampled, int max_k, int 
   double pmax = 0;
   for (int b = 0; b < kBuckets; ++b) if (!any || g.tried[si][b] > 0) pmax = std::max(pmax, (g.hit[si][b] + kPriorW * g.prior[b]) / (g.tried[si][b] + kPriorW));
   const double D = g.n_draft > 0 ? g.draft_ms : 0.0;
+  const double draft_total = g.draft_batched ? D : (S * D);
   double e = S;
   int k[kMaxRows] = {};
   for (int K = 1; S + K <= max_rows; ++K) {  // with equal p, the part with the largest marginal gain = the part with the fewest drafts (round robin)
@@ -428,7 +431,7 @@ inline bool can_profit_batch(const Gate& g, int S, bool sampled, int max_k, int 
     ++k[s];
     e += std::pow(pmax, k[s]);
     const double tv = g.cost(S + K);
-    if (tv > 0 && e / (S * D + tv) > S / tS) return true;
+    if (tv > 0 && e / (draft_total + tv) > S / tS) return true;
   }
   return false;
 }

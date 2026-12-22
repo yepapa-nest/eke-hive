@@ -22,6 +22,8 @@ namespace {
 struct DfNvfp4 {
   DevBuf packed;
   DevBuf scales;
+  DevBuf mxfp8_q;
+  DevBuf mxfp8_s;
   int N = 0, K = 0;
   float scale2 = 1.f;
   int n_segs = 1;
@@ -919,6 +921,96 @@ __global__ void df_grouped_conv_vec_k(const bf16* __restrict__ x, const bf16* __
   }
 }
 
+// Single-pass 1-CTA-per-row exact Top-16 over [M, V] fp32 logits for high-batch DFlash-2 (M >= 48).
+// Eliminates intermediate part_ids/part_vals global traffic and stage-2 launch overhead (STACK:0, LOCAL:0).
+__global__ void __launch_bounds__(256)
+df_topk16_single_row_k(const float* __restrict__ logits, int V,
+                       int32_t* __restrict__ out_ids, float* __restrict__ out_vals) {
+  constexpr int K = 16;
+  const int m = blockIdx.x;
+  const float* row = logits + (size_t)m * V;
+
+  __shared__ float s_vals[8];
+  __shared__ int32_t s_ids[8];
+
+  float tv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  int32_t ti[4] = {0, 0, 0, 0};
+  auto push_cand = [&](float v, int32_t i) {
+    if (v > tv[3]) {
+      tv[3] = v; ti[3] = i;
+      if (tv[3] > tv[2]) { float fv = tv[2]; int32_t fi = ti[2]; tv[2] = tv[3]; ti[2] = ti[3]; tv[3] = fv; ti[3] = fi; }
+      if (tv[2] > tv[1]) { float fv = tv[1]; int32_t fi = ti[1]; tv[1] = tv[2]; ti[1] = ti[2]; tv[2] = fv; ti[2] = fi; }
+      if (tv[1] > tv[0]) { float fv = tv[0]; int32_t fi = ti[0]; tv[0] = tv[1]; ti[0] = ti[1]; tv[1] = fv; ti[1] = fi; }
+    }
+  };
+
+  auto scan_row = [&](float upper_val, int32_t upper_id, bool bounded) {
+    tv[0] = tv[1] = tv[2] = tv[3] = -INFINITY;
+    ti[0] = ti[1] = ti[2] = ti[3] = 0;
+    auto accept = [&](float v, int32_t idx) {
+      if (!bounded || v < upper_val || (v == upper_val && idx > upper_id)) push_cand(v, idx);
+    };
+    if ((V & 3) == 0) {
+      const float4* row4 = reinterpret_cast<const float4*>(row);
+      const int V4 = V >> 2;
+      for (int i4 = threadIdx.x; i4 < V4; i4 += blockDim.x) {
+        const float4 v4 = __ldg(row4 + i4);
+        const int base = i4 << 2;
+        accept(v4.x, base);
+        accept(v4.y, base + 1);
+        accept(v4.z, base + 2);
+        accept(v4.w, base + 3);
+      }
+    } else {
+      for (int i = threadIdx.x; i < V; i += blockDim.x) accept(row[i], i);
+    }
+  };
+
+  scan_row(INFINITY, -1, false);
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  int cur = 0;
+  for (int k = 0; k < K; ++k) {
+    float v = (cur < 4) ? tv[cur] : -INFINITY;
+    int32_t id = (cur < 4) ? ti[cur] : -1;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, v, off);
+      const int32_t oi = __shfl_xor_sync(0xffffffffu, id, off);
+      if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+    }
+    if (lane == 0) {
+      s_vals[warp] = v;
+      s_ids[warp] = id;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      float bv = s_vals[0];
+      int32_t bi = s_ids[0];
+#pragma unroll
+      for (int w = 1; w < 8; ++w) {
+        const float ov = s_vals[w];
+        const int32_t oi = s_ids[w];
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+      }
+      s_vals[0] = bv;
+      s_ids[0] = bi;
+      out_ids[(size_t)m * K + k] = bi;
+      out_vals[(size_t)m * K + k] = bv;
+    }
+    __syncthreads();
+    const float win_val = s_vals[0];
+    const int32_t win_id = s_ids[0];
+    if (cur < 4 && ti[cur] == win_id) {
+      ++cur;
+      if (cur == 4 && k + 1 < K) {
+        scan_row(win_val, win_id, true);
+        cur = 0;
+      }
+    }
+  }
+}
+
 // Per-row Top-16 over [M, V] fp32 logits (float4 vectorized + warp-shuffle 2-stage: 32 barriers vs 144/160!).
 __global__ void __launch_bounds__(128)
 df_topk16_stage1_k(const float* __restrict__ logits, int V,
@@ -1190,11 +1282,14 @@ struct GlimmerDFlash2::Impl {
   GlimmerConfig tc;
   k::Nvfp4Mat target_embed;
   k::Nvfp4Mat target_lm_head;
+  const uint8_t* lm_head_mxfp8_q = nullptr;
+  const uint8_t* lm_head_mxfp8_s = nullptr;
   Blas& blas;
   cudaStream_t st;
   size_t w_bytes = 0;
   bool graph_on = true;
   bool prefill_mxfp8 = true;
+  bool cache_mxfp8 = false;
 
   DfNvfp4 fc;
   DfNvfp4 ctx_kv_all;  // concatenated 5-layer [K0, V0, K1, V1, ..., K4, V4] [10240, 6656]
@@ -1203,8 +1298,9 @@ struct GlimmerDFlash2::Impl {
   std::array<DfLayer, 5> L;
   DevBuf sel_proj, pred_cb, succ_cb;
 
-  static constexpr int kMaxDraftRows = 128;
-  static constexpr int kMaxBatch = 8;
+  static constexpr int kMaxDraftRows = 1024;
+  static constexpr int kMaxBatch = 64;
+  static constexpr int kLogitsChunk = 256;
   static constexpr int kMaxAttnSplits = 8;
   DevBuf w_deq;
   DevBuf x_f16;
@@ -1251,8 +1347,16 @@ struct GlimmerDFlash2::Impl {
   }
 
   Impl(const std::string& dir, const GlimmerConfig& tcfg, const k::Nvfp4Mat& emb, const k::Nvfp4Mat& head,
-       Blas& b, cudaStream_t s)
-      : c(GlimmerDFlash2Config::load(dir)), tc(tcfg), target_embed(emb), target_lm_head(head), blas(b), st(s) {
+       Blas& b, cudaStream_t s, const uint8_t* lm_q, const uint8_t* lm_s, bool want_cache_mxfp8)
+      : c(GlimmerDFlash2Config::load(dir)),
+        tc(tcfg),
+        target_embed(emb),
+        target_lm_head(head),
+        lm_head_mxfp8_q(lm_q),
+        lm_head_mxfp8_s(lm_s),
+        blas(b),
+        st(s),
+        cache_mxfp8(want_cache_mxfp8) {
     HIVE_CHECK(c.n_layers == 5 && c.hidden == tc.hidden && c.head_dim == 128 && c.selector_top_k == 16,
                "glimmer-dflash2: unexpected assistant architecture dims");
     graph_on = env_on_df("HIVE_GLIMMER_GRAPH", true);
@@ -1332,7 +1436,33 @@ struct GlimmerDFlash2::Impl {
     ctx_proj.alloc((size_t)max_ctx * c.hidden * sizeof(bf16));
     ctx_norm.alloc((size_t)max_ctx * c.hidden * sizeof(bf16));
     ctx_kv.alloc((size_t)max_ctx * 5 * 2 * c.kv_dim() * sizeof(bf16));
-    df_split_buf.alloc((size_t)kMaxDraftRows * c.heads * kMaxAttnSplits * (c.head_dim + 2) * sizeof(float));
+    // Split-K attention in run_propose_gpu is only active for S <= 4 (tot_rows <= 64).
+    df_split_buf.alloc((size_t)64 * c.heads * kMaxAttnSplits * (c.head_dim + 2) * sizeof(float));
+
+    // Optional persistent MXFP8 weight cache for batched DFlash-2 (M > 64) when VRAM headroom is abundant.
+    if (prefill_mxfp8 && cache_mxfp8) {
+      size_t cb = 0;
+      auto cache_mat = [&](DfNvfp4& W) {
+        if ((W.K % 128) != 0 || (W.N % 16) != 0) return;
+        const size_t qb = (size_t)W.N * W.K;
+        const size_t sb = k::mxfp8_swz_bytes(W.N, W.K);
+        W.mxfp8_q.alloc(qb);
+        W.mxfp8_s.alloc(sb);
+        k::nvfp4_to_mxfp8_swz(W.view(), W.mxfp8_q.as<uint8_t>(), W.mxfp8_s.as<uint8_t>(), st);
+        cb += qb + sb;
+      };
+      for (auto& ly : L) {
+        cache_mat(ly.qkv);
+        cache_mat(ly.o);
+        cache_mat(ly.gu);
+        cache_mat(ly.down);
+      }
+      cache_mat(fc);
+      cache_mat(ctx_kv_all);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      w_bytes += cb;
+      fprintf(stderr, "glimmer-dflash2: cached MXFP8 weights for batched drafts (%.1f MiB)\n", cb / 1048576.0);
+    }
 
     ids_d.alloc((size_t)kMaxDraftRows * sizeof(int32_t));
     h_blk.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
@@ -1349,9 +1479,9 @@ struct GlimmerDFlash2::Impl {
     y_blk.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
 
     prop_h.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
-    logits_d.alloc((size_t)kMaxDraftRows * c.vocab * sizeof(float));
-    part_ids_d.alloc((size_t)kMaxDraftRows * 64 * 16 * sizeof(int32_t));
-    part_vals_d.alloc((size_t)kMaxDraftRows * 64 * 16 * sizeof(float));
+    logits_d.alloc((size_t)kLogitsChunk * c.vocab * sizeof(float));
+    part_ids_d.alloc((size_t)64 * 64 * 16 * sizeof(int32_t));
+    part_vals_d.alloc((size_t)64 * 64 * 16 * sizeof(float));
     cand_ids_d.alloc((size_t)kMaxDraftRows * 16 * sizeof(int32_t));
     unary_d.alloc((size_t)kMaxDraftRows * 16 * sizeof(float));
     proj_h_d.alloc((size_t)kMaxDraftRows * c.selector_rank * sizeof(bf16));
@@ -1386,15 +1516,27 @@ struct GlimmerDFlash2::Impl {
     }
   }
 
-  void matmul_nvfp4_mat(const k::Nvfp4Mat& W, const bf16* x, int M, bf16* y, bool x_f16_ready = false) {
+  void matmul_nvfp4_mat(const k::Nvfp4Mat& W, const bf16* x, int M, bf16* y, bool x_f16_ready = false,
+                        const uint8_t* w_mxfp8_q = nullptr, const uint8_t* w_mxfp8_s = nullptr) {
     // Direct SM120 NVFP4 W4A16 TensorCore GEMV reads 0.5625 B/param (eliminates 6,951x dequant + BF16 GEMM on batched drafts!)
     if (M <= 64) {
       k::nvfp4_w4a16_gemv(W, x, W.K, M, y, nullptr, W.N, st, 1.f, 0.f, x_f16.p, x_f16_ready);
       return;
     }
-    // Prefill append (M > 64): convert NVFP4 -> MXFP8 once and run SM120 cuBLASLt MXFP8 (chunked along M inside w_deq).
+    // High-batch / prefill append (M > 64): SM120 cuBLASLt MXFP8 (zero weight dequant when cached!).
     if (prefill_mxfp8 && (W.K % 128) == 0 && (W.N % 16) == 0) {
       auto a256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+      if (w_mxfp8_q != nullptr && w_mxfp8_s != nullptr) {
+        const int M_pad = ((M + 15) / 16) * 16;
+        const size_t xq_b = a256((size_t)M_pad * W.K);
+        const size_t xs_b = a256(k::mxfp8_swz_bytes(M_pad, W.K));
+        if (xq_b + xs_b <= w_deq.n) {
+          uint8_t* xq = w_deq.as<uint8_t>();
+          uint8_t* xs = xq + xq_b;
+          k::act_quant_mxfp8_swz(x, M, M_pad, W.K, xq, xs, st);
+          if (blas.gemm_mxfp8(xq, xs, w_mxfp8_q, w_mxfp8_s, y, nullptr, M_pad, W.N, W.K)) return;
+        }
+      }
       const size_t wq_b = a256((size_t)W.N * W.K);
       const size_t ws_b = a256(k::mxfp8_swz_bytes(W.N, W.K));
       const size_t min_x = a256((size_t)16 * W.K) + a256(k::mxfp8_swz_bytes(16, W.K));
@@ -1458,7 +1600,9 @@ struct GlimmerDFlash2::Impl {
   }
 
   void matmul_nvfp4(const DfNvfp4& W, const bf16* x, int M, bf16* y, bool x_f16_ready = false) {
-    matmul_nvfp4_mat(W.view(), x, M, y, x_f16_ready);
+    matmul_nvfp4_mat(W.view(), x, M, y, x_f16_ready,
+                     W.mxfp8_q.p ? W.mxfp8_q.as<uint8_t>() : nullptr,
+                     W.mxfp8_s.p ? W.mxfp8_s.as<uint8_t>() : nullptr);
   }
 
   void run_propose_gpu(int S, int k, int ring_cap) {
@@ -1539,15 +1683,46 @@ struct GlimmerDFlash2::Impl {
         h_norm.as<bf16>(), prop_h.as<bf16>(), prop_f16 ? x_f16.as<__half>() : nullptr,
         S, k, prop_pad, blk_rows, c.hidden);
 
-    // Target lm_head with draft_config unary transform (output_multiplier=1.0, softcap=0.0 for Muse Glimmer 1.5!)
-    k::nvfp4_w4a16_gemv(target_lm_head, prop_h.as<bf16>(), c.hidden, prop_rows,
-                        nullptr, logits_d.as<float>(), c.vocab, st, c.output_multiplier, c.softcap,
-                        x_f16.p, prop_f16);
-    df_topk16_stage1_k<<<dim3(64, prop_rows), 128, 0, st>>>(
-        logits_d.as<float>(), c.vocab, part_ids_d.as<int32_t>(), part_vals_d.as<float>());
-    df_topk16_stage2_k<<<prop_rows, 256, 0, st>>>(
-        part_ids_d.as<int32_t>(), part_vals_d.as<float>(), prop_rows,
-        cand_ids_d.as<int32_t>(), unary_d.as<float>());
+    // Target lm_head + exact Top-16 in kLogitsChunk (256) row chunks (caps logits_d at 206 MiB even at c=64!).
+    // For mc > 64 with shared MXFP8 lm_head cache, run 1-pass cuBLASLt MXFP8 FP32 GEMM instead of looping 64-row W4A16.
+    auto run_lm_head_chunk = [&](const bf16* x_in, int mc, bool f16_ok) {
+      if (mc > 64 && prefill_mxfp8 && lm_head_mxfp8_q != nullptr && lm_head_mxfp8_s != nullptr &&
+          (c.hidden % 128) == 0 && (c.vocab % 16) == 0) {
+        const int mc_pad = ((mc + 15) / 16) * 16;
+        auto a256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+        const size_t xq_b = a256((size_t)mc_pad * c.hidden);
+        const size_t xs_b = a256(k::mxfp8_swz_bytes(mc_pad, c.hidden));
+        if (mc_pad <= kLogitsChunk && xq_b + xs_b <= w_deq.n) {
+          uint8_t* xq = w_deq.as<uint8_t>();
+          uint8_t* xs = xq + xq_b;
+          k::act_quant_mxfp8_swz(x_in, mc, mc_pad, c.hidden, xq, xs, st);
+          if (blas.gemm_mxfp8(xq, xs, lm_head_mxfp8_q, lm_head_mxfp8_s, nullptr, logits_d.as<float>(),
+                              mc_pad, c.vocab, c.hidden)) {
+            if (c.output_multiplier != 1.f || c.softcap > 0.f) {
+              k::scale_softcap_f32(logits_d.as<float>(), (size_t)mc * c.vocab, c.output_multiplier, c.softcap, st);
+            }
+            return;
+          }
+        }
+      }
+      k::nvfp4_w4a16_gemv(target_lm_head, x_in, c.hidden, mc,
+                          nullptr, logits_d.as<float>(), c.vocab, st, c.output_multiplier, c.softcap,
+                          x_f16.p, f16_ok);
+    };
+    for (int r0 = 0; r0 < prop_rows; r0 += kLogitsChunk) {
+      const int mc = std::min(kLogitsChunk, prop_rows - r0);
+      run_lm_head_chunk(prop_h.as<bf16>() + (size_t)r0 * c.hidden, mc, prop_f16 && r0 == 0);
+      int32_t* cid_dst = cand_ids_d.as<int32_t>() + (size_t)r0 * 16;
+      float* un_dst = unary_d.as<float>() + (size_t)r0 * 16;
+      if (mc >= 48) {
+        df_topk16_single_row_k<<<mc, 256, 0, st>>>(logits_d.as<float>(), c.vocab, cid_dst, un_dst);
+      } else {
+        df_topk16_stage1_k<<<dim3(64, mc), 128, 0, st>>>(
+            logits_d.as<float>(), c.vocab, part_ids_d.as<int32_t>(), part_vals_d.as<float>());
+        df_topk16_stage2_k<<<mc, 256, 0, st>>>(
+            part_ids_d.as<int32_t>(), part_vals_d.as<float>(), mc, cid_dst, un_dst);
+      }
+    }
 
     blas.gemm_bf16(prop_h.as<bf16>(), sel_proj.as<bf16>(), proj_h_d.as<bf16>(), prop_rows, c.selector_rank, c.hidden);
     df_score_edges_k<<<dim3(prop_rows, 16), c.selector_rank, 0, st>>>(
@@ -1560,8 +1735,11 @@ struct GlimmerDFlash2::Impl {
 
 GlimmerDFlash2::GlimmerDFlash2(const std::string& dir, const GlimmerConfig& target_cfg,
                                const k::Nvfp4Mat& target_embed, const k::Nvfp4Mat& target_lm_head,
-                               Blas& blas, cudaStream_t st)
-    : p_(std::make_unique<Impl>(dir, target_cfg, target_embed, target_lm_head, blas, st)) {}
+                               Blas& blas, cudaStream_t st,
+                               const uint8_t* lm_head_mxfp8_q, const uint8_t* lm_head_mxfp8_s,
+                               bool cache_mxfp8)
+    : p_(std::make_unique<Impl>(dir, target_cfg, target_embed, target_lm_head, blas, st,
+                                lm_head_mxfp8_q, lm_head_mxfp8_s, cache_mxfp8)) {}
 GlimmerDFlash2::~GlimmerDFlash2() = default;
 const GlimmerDFlash2Config& GlimmerDFlash2::cfg() const { return p_->c; }
 size_t GlimmerDFlash2::weight_bytes() const { return p_->w_bytes; }
@@ -1749,10 +1927,10 @@ void GlimmerDFlash2::propose_batch(const GlimmerDFlash2State* const* states, con
   CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
   CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
-  if (I.graph_on) {
+  if (I.graph_on && S <= 16) {
     const auto gkey = std::make_tuple(S, k, ring_cap);
     auto it = I.propose_graphs.find(gkey);
-    if (it == I.propose_graphs.end()) {
+    if (it == I.propose_graphs.end() && I.propose_graphs.size() < 64) {
       // Warmup once eagerly so cuBLAS initializes any workspace/plans outside capture
       I.run_propose_gpu(S, k, ring_cap);
       CUDA_CHECK(cudaStreamSynchronize(I.st));
@@ -1763,8 +1941,10 @@ void GlimmerDFlash2::propose_batch(const GlimmerDFlash2State* const* states, con
       CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
       I.propose_graphs.emplace(gkey, ge);
       ++I.n_graph_captures;
-    } else {
+    } else if (it != I.propose_graphs.end()) {
       CUDA_CHECK(cudaGraphLaunch(it->second.exec, I.st));
+    } else {
+      I.run_propose_gpu(S, k, ring_cap);
     }
   } else {
     I.run_propose_gpu(S, k, ring_cap);
@@ -1924,13 +2104,45 @@ bool GlimmerDFlash2::propose_tree(const GlimmerDFlash2State& state, int32_t anch
   }();
   const float eff_temp = (temperature > 0.f) ? std::clamp(temperature * 1.6f, 1.25f, base_tree_temp) : base_tree_temp;
 
-  const int neural_budget = (suffix && !suffix->empty() && budget >= 24) ? (budget - std::min<int>((int)suffix->size(), 8)) : budget;
+  // Optional adaptive tree budget (HIVE_GLIMMER_TREE_ADAPTIVE=1): when DFlash-2's top-1 spine already has high
+  // expected acceptance length (>= HIVE_GLIMMER_TREE_ADAPT_E, default 7.5), shrink verify tree to B=16 so verification
+  // takes the faster M<=16 nostall16 + single-tile path without wasting FLOPs on unused side branches (100% lossless).
+  static const bool adapt_budget = env_on_df("HIVE_GLIMMER_TREE_ADAPTIVE", false);
+  static const float adapt_e_thresh = [] {
+    const char* v = getenv("HIVE_GLIMMER_TREE_ADAPT_E");
+    return (v && *v) ? std::max(1.f, (float)std::atof(v)) : 7.5f;
+  }();
+  int eff_budget = budget;
+  if (adapt_budget && budget >= 24 && k >= 8) {
+    int prev_c = 0;
+    float surv = 1.f;
+    float e_chain = 0.f;
+    const float inv_t_check = (temperature > 0.f) ? (1.f / temperature) : 1.f;
+    for (int step = 0; step < k; ++step) {
+      const float* sc = I.h_stage->scores + ((size_t)step * 16 + prev_c) * 16;
+      float mx = sc[0];
+      int best_c = 0;
+      for (int c = 1; c < 16; ++c) {
+        if (sc[c] > mx) { mx = sc[c]; best_c = c; }
+      }
+      float sum = 0.f;
+      for (int c = 0; c < 16; ++c) sum += std::exp((sc[c] - mx) * inv_t_check);
+      const float p_top = (sum > 0.f) ? (1.f / sum) : 0.f;
+      surv *= p_top;
+      e_chain += surv;
+      prev_c = best_c;
+      if (surv < 0.01f) break;
+    }
+    if (e_chain >= adapt_e_thresh) eff_budget = 16;
+  }
+
+  const int neural_budget = (suffix && !suffix->empty() && eff_budget >= 24) ? (eff_budget - std::min<int>((int)suffix->size(), 8)) : eff_budget;
   out_tree = hive::tree::build_dflash2_tree(anchor, I.h_stage->cands, I.h_stage->scores, k, 16,
                                             neural_budget, eff_temp, max_branch, min_prob,
                                             temperature, rng,
                                             (temperature > 0.f) ? spine_min_prob : 0.f, min_spine_depth);
   if (suffix && !suffix->empty()) {
-    hive::tree::merge_suffix_branch(out_tree, *suffix, budget);
+    hive::tree::merge_suffix_branch(out_tree, *suffix, eff_budget);
   }
   return out_tree.size() >= 2;
 }

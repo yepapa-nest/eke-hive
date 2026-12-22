@@ -27,11 +27,9 @@ bool env_on_or(const char* name, bool def) {
 }
 
 int batch_draft_k(int S, int k_max, int env_cap) {
+  (void)S;
   if (env_cap > 0) return std::min(k_max, env_cap);
-  if (S <= 1) return k_max;
-  if (S == 2) return std::min(k_max, 7);
-  if (S <= 4) return std::min(k_max, 4);
-  return std::min(k_max, 3);
+  return k_max;
 }
 
 // Convert DFlash-2 draft probabilities p in [0, 1] to log-odds log(p / (1 - p)) matching hive::mtpg::bucket().
@@ -60,7 +58,7 @@ Model::Model(const std::string& ckpt, int, int64_t max_ctx) {
 
 Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOptions& opt)
     : model_(model), store_(store), opt_(opt) {
-  opt_.max_batch = std::clamp(opt_.max_batch, 1, 8);
+  opt_.max_batch = std::clamp(opt_.max_batch, 1, 64);
   opt_.max_chunk = std::clamp(opt_.max_chunk, 64, model_.eng().max_chunk());
   opt_.sampler_cands = std::max(1, env_int_or("HIVE_GLIMMER_CANDS", std::min(opt_.sampler_cands, 256)));
   mtp_batch_ = env_on_or("HIVE_MTP_BATCH", true) && model_.eng().mtp_on() && opt_.max_batch >= 2;
@@ -140,6 +138,7 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   }
 
   rows_cap_ = std::max(128, opt_.max_batch * 16);
+  const int chunk_cap = std::min(rows_cap_, model_.eng().max_logits_rows());
   const int NC = std::max(1, opt_.sampler_cands);
   const size_t cand_words = 3 * (size_t)rows_cap_ + 2 * (size_t)rows_cap_ * NC + 1;
   CUDA_CHECK(cudaHostAlloc(&cand_it_h_, (size_t)rows_cap_ * sizeof(float), cudaHostAllocDefault));
@@ -153,10 +152,11 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   cand_sum_h_ = cand_max_h_ + rows_cap_;
   cand_idx_h_ = next_h_ + 3 * rows_cap_;
   cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + (size_t)rows_cap_ * NC);
-  cand_results_.alloc(cand_words * sizeof(int32_t));
-  const size_t part_ws_b = (k::argmax_sumexp_part_floats(rows_cap_) * sizeof(float) + 255u) & ~size_t(255u);
-  cand_ws_.alloc(std::max(hive::k::sample_cands_ws_bytes(rows_cap_),
-                          part_ws_b + hive::k::topk_select_ws_bytes(rows_cap_)));
+  const size_t dev_cand_words = 3 * (size_t)chunk_cap + 2 * (size_t)chunk_cap * NC + 1;
+  cand_results_.alloc(dev_cand_words * sizeof(int32_t));
+  const size_t part_ws_b = (k::argmax_sumexp_part_floats(chunk_cap) * sizeof(float) + 255u) & ~size_t(255u);
+  cand_ws_.alloc(std::max(hive::k::sample_cands_ws_bytes(chunk_cap),
+                          part_ws_b + hive::k::topk_select_ws_bytes(chunk_cap)));
 
   for (int i = 0; i < 2; ++i) {
     CUDA_CHECK(cudaHostAlloc(&pin_buf_[i], kPinChunk, cudaHostAllocDefault));
@@ -566,88 +566,111 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   if (!same_lineage_inplace) try_store_vram_prefix(s);
 }
 
-void Runtime::apply_penalties_dev(int) {
-  if (row_pen_.empty()) return;
+void Runtime::apply_penalties_dev_slice(const hive::presence::GpuBatch& pen, int row0, int mc) {
+  if (pen.empty() || mc <= 0) return;
   const int V = model_.eng().cfg().vocab;
+  const int row_hi = row0 + mc;
   cudaStream_t st = model_.eng().stream();
-  if (!row_pen_.base_ids.empty()) {
-    const size_t ib = row_pen_.base_ids.size() * sizeof(int32_t);
-    const size_t db = row_pen_.base_deltas.size() * sizeof(float);
-    if (pen_ids_d_.n < ib) pen_ids_d_.alloc(ib);
-    if (pen_p_d_.n < db) pen_p_d_.alloc(db);
-    CUDA_CHECK(cudaMemcpyAsync(pen_ids_d_.p, row_pen_.base_ids.data(), ib, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(pen_p_d_.p, row_pen_.base_deltas.data(), db, cudaMemcpyHostToDevice, st));
-    for (const auto& sq : row_pen_.seqs) {
-      k::apply_seq_penalties_f32(model_.eng().logits_dev_mut(), V, sq.row_begin, sq.row_end,
-                                 pen_ids_d_.as<int32_t>() + sq.off, pen_p_d_.as<float>() + sq.off, sq.count, st);
+  if (!pen.base_ids.empty()) {
+    bool any_sq = false;
+    for (const auto& sq : pen.seqs) {
+      if (sq.row_end > row0 && sq.row_begin < row_hi) { any_sq = true; break; }
+    }
+    if (any_sq) {
+      const size_t ib = pen.base_ids.size() * sizeof(int32_t);
+      const size_t db = pen.base_deltas.size() * sizeof(float);
+      if (pen_ids_d_.n < ib) pen_ids_d_.alloc(ib);
+      if (pen_p_d_.n < db) pen_p_d_.alloc(db);
+      CUDA_CHECK(cudaMemcpyAsync(pen_ids_d_.p, pen.base_ids.data(), ib, cudaMemcpyHostToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(pen_p_d_.p, pen.base_deltas.data(), db, cudaMemcpyHostToDevice, st));
+      for (const auto& sq : pen.seqs) {
+        const int b = std::max(sq.row_begin, row0) - row0;
+        const int e = std::min(sq.row_end, row_hi) - row0;
+        if (b < e) {
+          k::apply_seq_penalties_f32(model_.eng().logits_dev_mut(), V, b, e,
+                                     pen_ids_d_.as<int32_t>() + sq.off, pen_p_d_.as<float>() + sq.off, sq.count, st);
+        }
+      }
     }
   }
-  if (!row_pen_.extra_rows.empty()) {
-    const int n = (int)row_pen_.extra_rows.size();
-    const size_t ib = (size_t)n * sizeof(int32_t);
-    const size_t db = (size_t)n * sizeof(float);
-    if (pen_offs_d_.n < ib) pen_offs_d_.alloc(ib);
-    if (pen_cnts_d_.n < ib) pen_cnts_d_.alloc(ib);
-    if (pen_f_d_.n < db) pen_f_d_.alloc(db);
-    CUDA_CHECK(cudaMemcpyAsync(pen_offs_d_.p, row_pen_.extra_rows.data(), ib, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(pen_cnts_d_.p, row_pen_.extra_toks.data(), ib, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(pen_f_d_.p, row_pen_.extra_deltas.data(), db, cudaMemcpyHostToDevice, st));
-    k::apply_extra_penalties_f32(model_.eng().logits_dev_mut(), V,
-                                 pen_offs_d_.as<int32_t>(), pen_cnts_d_.as<int32_t>(),
-                                 pen_f_d_.as<float>(), n, st);
+  if (!pen.extra_rows.empty()) {
+    std::vector<int32_t> er, et;
+    std::vector<float> ed;
+    for (size_t i = 0; i < pen.extra_rows.size(); ++i) {
+      const int r = pen.extra_rows[i];
+      if (r >= row0 && r < row_hi) {
+        er.push_back(r - row0);
+        et.push_back(pen.extra_toks[i]);
+        ed.push_back(pen.extra_deltas[i]);
+      }
+    }
+    if (!er.empty()) {
+      const int n = (int)er.size();
+      const size_t ib = (size_t)n * sizeof(int32_t);
+      const size_t db = (size_t)n * sizeof(float);
+      if (pen_offs_d_.n < ib) pen_offs_d_.alloc(ib);
+      if (pen_cnts_d_.n < ib) pen_cnts_d_.alloc(ib);
+      if (pen_f_d_.n < db) pen_f_d_.alloc(db);
+      CUDA_CHECK(cudaMemcpyAsync(pen_offs_d_.p, er.data(), ib, cudaMemcpyHostToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(pen_cnts_d_.p, et.data(), ib, cudaMemcpyHostToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(pen_f_d_.p, ed.data(), db, cudaMemcpyHostToDevice, st));
+      k::apply_extra_penalties_f32(model_.eng().logits_dev_mut(), V,
+                                   pen_offs_d_.as<int32_t>(), pen_cnts_d_.as<int32_t>(),
+                                   pen_f_d_.as<float>(), n, st);
+    }
   }
+}
+
+void Runtime::apply_penalties_dev(int M) {
+  apply_penalties_dev_slice(row_pen_, 0, M);
   row_pen_.clear();
 }
 
-void Runtime::apply_mask_dev(int rows) {
-  auto clear_all = [&] {
-    row_mask_.clear();
-    for (auto& v : row_ctx_) v.clear();
-  };
-  if (mask_host_.empty() || rows <= 0) {
-    clear_all();
-    return;
-  }
+void Runtime::apply_mask_dev_slice(const std::vector<float>& rmask, const std::vector<float>* rctx, int row0, int mc) {
+  if (mask_host_.empty() || mc <= 0) return;
   const int n_slots = 1 + hive::tmask::kCtxLists;
   bool active_slot[1 + hive::tmask::kCtxLists] = {};
   bool any = false;
   auto check_vec = [&](const std::vector<float>& v, int n_ids) -> bool {
     if (n_ids <= 0 || v.empty()) return false;
-    const int lim = std::min(rows, (int)v.size());
-    for (int r = 0; r < lim; ++r) if (v[r] != 0.f) return true;
+    const int hi = std::min(row0 + mc, (int)v.size());
+    for (int r = row0; r < hi; ++r) if (v[r] != 0.f) return true;
     return false;
   };
-  if (check_vec(row_mask_, (int)mask_host_.size())) { active_slot[0] = true; any = true; }
+  if (check_vec(rmask, (int)mask_host_.size())) { active_slot[0] = true; any = true; }
   for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
-    if (check_vec(row_ctx_[k], (int)cond_host_[k].size())) { active_slot[1 + k] = true; any = true; }
+    if (check_vec(rctx[k], (int)cond_host_[k].size())) { active_slot[1 + k] = true; any = true; }
   }
-  if (!any) {
-    clear_all();
-    return;
-  }
-  std::vector<float> flat((size_t)n_slots * rows, 0.f);
-  for (int r = 0; r < std::min(rows, (int)row_mask_.size()); ++r) flat[r] = row_mask_[r];
+  if (!any) return;
+  std::vector<float> flat((size_t)n_slots * mc, 0.f);
+  for (int i = 0; i < mc && row0 + i < (int)rmask.size(); ++i) flat[i] = rmask[row0 + i];
   for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
-    for (int r = 0; r < std::min(rows, (int)row_ctx_[k].size()); ++r) flat[(size_t)(1 + k) * rows + r] = row_ctx_[k][r];
+    for (int i = 0; i < mc && row0 + i < (int)rctx[k].size(); ++i) flat[(size_t)(1 + k) * mc + i] = rctx[k][row0 + i];
   }
   const size_t fb = flat.size() * sizeof(float);
-  if (mask_pen_d_.n < fb) mask_pen_d_.alloc(std::max(fb, (size_t)rows_cap_ * n_slots * sizeof(float)));
+  if (mask_pen_d_.n < fb) mask_pen_d_.alloc(std::max(fb, (size_t)model_.eng().max_logits_rows() * n_slots * sizeof(float)));
   cudaStream_t st = model_.eng().stream();
   CUDA_CHECK(cudaMemcpyAsync(mask_pen_d_.p, flat.data(), fb, cudaMemcpyHostToDevice, st));
   const int V = model_.eng().cfg().vocab;
   float* lg = model_.eng().logits_dev_mut();
   const float* pd = mask_pen_d_.as<float>();
-  if (active_slot[0]) k::mask_logits_f32(lg, rows, V, pd, mask_ids_d_.as<int32_t>(), (int)mask_host_.size(), st);
+  if (active_slot[0]) k::mask_logits_f32(lg, mc, V, pd, mask_ids_d_.as<int32_t>(), (int)mask_host_.size(), st);
   for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
     if (active_slot[1 + k]) {
-      k::mask_logits_f32(lg, rows, V, pd + (size_t)(1 + k) * rows, cond_ids_d_[k].as<int32_t>(), (int)cond_host_[k].size(), st);
+      k::mask_logits_f32(lg, mc, V, pd + (size_t)(1 + k) * mc, cond_ids_d_[k].as<int32_t>(), (int)cond_host_[k].size(), st);
     }
   }
-  clear_all();
 }
 
-void Runtime::cands(int M, bool argmax_only) {
-  HIVE_CHECK(M > 0 && M <= rows_cap_, "glimmer: candidate row count out of range");
+void Runtime::apply_mask_dev(int rows) {
+  apply_mask_dev_slice(row_mask_, row_ctx_, 0, rows);
+  row_mask_.clear();
+  for (auto& v : row_ctx_) v.clear();
+}
+
+void Runtime::cands_slice(int row0, int mc, int total_M, bool argmax_only, bool sync_now) {
+  HIVE_CHECK(mc > 0 && mc <= model_.eng().max_logits_rows() && row0 + mc <= rows_cap_,
+             "glimmer: candidate slice out of range");
   const int V = model_.eng().cfg().vocab;
   const int NC = opt_.sampler_cands;
   cudaStream_t st = model_.eng().stream();
@@ -655,54 +678,86 @@ void Runtime::cands(int M, bool argmax_only) {
   static const bool fast = env_on_or("HIVE_CANDS_FAST", true);
   const bool softcapped = model_.eng().cfg().softcap > 0.f;
 
-  const size_t count = (size_t)M * std::max(1, NC);
+  const size_t count = (size_t)mc * std::max(1, NC);
   const bool full = (NC > 0) && !argmax_only;
   int32_t* next = cand_results_.as<int32_t>();
-  float* mx = reinterpret_cast<float*>(next + M);
-  float* sum = mx + M;
-  int32_t* idx = next + 3 * M;
+  float* mx = reinterpret_cast<float*>(next + mc);
+  float* sum = mx + mc;
+  int32_t* idx = next + 3 * mc;
   float* val = reinterpret_cast<float*>(idx + count);
   int32_t* fallback = idx + 2 * count;
 
-  cand_max_h_ = reinterpret_cast<float*>(next_h_ + M);
-  cand_sum_h_ = cand_max_h_ + M;
-  cand_idx_h_ = next_h_ + 3 * M;
-  cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + count);
-
-  if (full && std::memcmp(cand_it_shadow_.data(), cand_it_h_, (size_t)M * sizeof(float)) != 0) {
-    std::memcpy(cand_it_shadow_.data(), cand_it_h_, (size_t)M * sizeof(float));
-    CUDA_CHECK(cudaMemcpyAsync(cand_it_dev_.p, cand_it_h_, (size_t)M * sizeof(float), cudaMemcpyHostToDevice, st));
+  if (row0 == 0) {
+    cand_max_h_ = reinterpret_cast<float*>(next_h_ + total_M);
+    cand_sum_h_ = cand_max_h_ + total_M;
+    cand_idx_h_ = next_h_ + 3 * total_M;
+    cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + (size_t)total_M * std::max(1, NC));
   }
 
-  const size_t words = 3 * (size_t)M + 2 * count;
+  if (full && std::memcmp(cand_it_shadow_.data() + row0, cand_it_h_ + row0, (size_t)mc * sizeof(float)) != 0) {
+    std::memcpy(cand_it_shadow_.data() + row0, cand_it_h_ + row0, (size_t)mc * sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(cand_it_dev_.as<float>() + row0, cand_it_h_ + row0,
+                               (size_t)mc * sizeof(float), cudaMemcpyHostToDevice, st));
+  }
+
+  const float* it_d = cand_it_d_ + row0;
+  const size_t words = 3 * (size_t)mc + 2 * count;
   const bool fused = fast && V >= 4096 && NC <= 2048 && (!full || !softcapped);
+  const int chunk_cap = std::min(rows_cap_, model_.eng().max_logits_rows());
 
   auto select = [&] {
-    const size_t part_b = (k::argmax_sumexp_part_floats(rows_cap_) * sizeof(float) + 255u) & ~size_t(255u);
+    const size_t part_b = (k::argmax_sumexp_part_floats(chunk_cap) * sizeof(float) + 255u) & ~size_t(255u);
     void* tk_ws = (cand_ws_.n > part_b) ? (cand_ws_.as<uint8_t>() + part_b) : nullptr;
     const size_t tk_ws_b = (cand_ws_.n > part_b) ? (cand_ws_.n - part_b) : 0;
-    hive::k::topk_select_rows_t_ws(dl, M, nullptr, V, NC, V, idx, NC, tk_ws, tk_ws_b, st);
-    hive::k::gather_vals(dl, idx, M, NC, V, val, st);
+    hive::k::topk_select_rows_t_ws(dl, mc, nullptr, V, NC, V, idx, NC, tk_ws, tk_ws_b, st);
+    hive::k::gather_vals(dl, idx, mc, NC, V, val, st);
   };
   if (fused) {
-    hive::k::sample_cands_fast(dl, M, V, NC, cand_it_d_, argmax_only, cand_ws_.p, cand_ws_.n,
+    hive::k::sample_cands_fast(dl, mc, V, NC, it_d, argmax_only, cand_ws_.p, cand_ws_.n,
                                next, mx, sum, idx, val, fallback, st);
   } else if (full) {
-    // Softcapped logits (tanh at 30.0) saturate near the cap and overflow fixed-bin histogram top-K, causing a
-    // second synchronize + fallback pass. Run fused 1-pass float4 argmax+max+sumexp + CUB radix top-K directly.
-    k::argmax_sumexp(dl, M, V, cand_ws_.as<float>(), next, mx, sum, st, cand_it_d_);
+    k::argmax_sumexp(dl, mc, V, cand_ws_.as<float>(), next, mx, sum, st, it_d);
     select();
   } else {
-    hive::k::argmax_rows(dl, M, V, next, st);
+    hive::k::argmax_rows(dl, mc, V, next, st);
   }
-  const size_t copy_words = full ? (words + (size_t)fused) : (size_t)M;
-  CUDA_CHECK(cudaMemcpyAsync(next_h_, next, copy_words * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-  CUDA_CHECK(cudaStreamSynchronize(st));
-  if (fused && full && next_h_[words] != 0) {
-    select();
-    CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, idx, 2 * count * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+
+  if (row0 == 0 && mc == total_M) {
+    const size_t copy_words = full ? (words + (size_t)fused) : (size_t)mc;
+    CUDA_CHECK(cudaMemcpyAsync(next_h_, next, copy_words * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    if (fused && full && next_h_[words] != 0) {
+      select();
+      CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, idx, 2 * count * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaStreamSynchronize(st));
+    }
+    return;
+  }
+
+  CUDA_CHECK(cudaMemcpyAsync(next_h_ + row0, next, (size_t)mc * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+  if (full) {
+    CUDA_CHECK(cudaMemcpyAsync(cand_max_h_ + row0, mx, (size_t)mc * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(cand_sum_h_ + row0, sum, (size_t)mc * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_ + (size_t)row0 * NC, idx, count * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(cand_val_h_ + (size_t)row0 * NC, val, count * sizeof(float), cudaMemcpyDeviceToHost, st));
+  }
+  int32_t fb_flag = 0;
+  if (fused && full) {
+    CUDA_CHECK(cudaMemcpyAsync(&fb_flag, fallback, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    if (fb_flag != 0) {
+      select();
+      CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_ + (size_t)row0 * NC, idx, count * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+      CUDA_CHECK(cudaMemcpyAsync(cand_val_h_ + (size_t)row0 * NC, val, count * sizeof(float), cudaMemcpyDeviceToHost, st));
+      if (sync_now) CUDA_CHECK(cudaStreamSynchronize(st));
+    }
+  } else if (sync_now) {
     CUDA_CHECK(cudaStreamSynchronize(st));
   }
+}
+
+void Runtime::cands(int M, bool argmax_only) {
+  cands_slice(0, M, M, argmax_only);
 }
 
 int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images,
@@ -825,7 +880,18 @@ void Runtime::mtp_draft_batch_sampled(std::vector<Seq*>& seqs, const std::vector
 
 float* Runtime::verify_row(int row) {
   const int V = model_.eng().cfg().vocab;
-  float* dst = model_.eng().logits_host_buf() + (size_t)row * V;
+  if (last_verify_chunked_) {
+    // Recompute single row from cached final_norm activations when tot > max_logits_rows (c=17..64 rare tail miss).
+    model_.eng().compute_logits_slice(row, 1);
+    apply_penalties_dev_slice(last_row_pen_, row, 1);
+    apply_mask_dev_slice(last_row_mask_, last_row_ctx_, row, 1);
+    float* dst = model_.eng().logits_host_buf();
+    CUDA_CHECK(cudaMemcpyAsync(dst, model_.eng().logits_dev(), (size_t)V * sizeof(float),
+                               cudaMemcpyDeviceToHost, model_.eng().stream()));
+    CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
+    return dst;
+  }
+  float* dst = model_.eng().logits_host_buf() + (size_t)(row % 128) * V;
   CUDA_CHECK(cudaMemcpyAsync(dst, model_.eng().logits_dev() + (size_t)row * V,
                              (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, model_.eng().stream()));
   CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
@@ -868,23 +934,46 @@ std::span<float> Runtime::forward_verify_batch_view(std::vector<VerifyPart>& par
   for (int i = 0; i < S; ++i) flat_ids.insert(flat_ids.end(), parts[i].ids, parts[i].ids + parts[i].M);
 
   model_.eng().set_host_logits(false);
-  model_.eng().verify_batch(raw.data(), M_arr.data(), S, flat_ids.data(), nullptr);
+  const int chunk_lim = model_.eng().max_logits_rows();
+  const bool chunked = (tot > chunk_lim);
+  last_verify_chunked_ = chunked;
+  model_.eng().verify_batch(raw.data(), M_arr.data(), S, flat_ids.data(), nullptr, /*compute_logits=*/!chunked);
   const bool mtp = model_.eng().mtp_on();
   for (int i = 0; i < S; ++i) {
     parts[i].seq->tokens.insert(parts[i].seq->tokens.end(), parts[i].ids, parts[i].ids + parts[i].M);
     parts[i].seq->mtp_hidden_valid = mtp;
   }
-  apply_penalties_dev(tot);
-  apply_mask_dev(tot);
-  cands(tot, !verify_full_cands_);
 
   std::span<float> out;
-  if (verify_logits_) {
-    float* h = model_.eng().logits_host_buf();
-    CUDA_CHECK(cudaMemcpyAsync(h, model_.eng().logits_dev(), (size_t)tot * V * sizeof(float),
-                               cudaMemcpyDeviceToHost, model_.eng().stream()));
-    CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
-    out = std::span<float>(h, (size_t)tot * V);
+  if (!chunked) {
+    apply_penalties_dev(tot);
+    apply_mask_dev(tot);
+    cands(tot, !verify_full_cands_);
+    if (verify_logits_) {
+      HIVE_CHECK(tot <= 128, "glimmer: full verify_logits copy exceeds 128-row host staging");
+      float* h = model_.eng().logits_host_buf();
+      CUDA_CHECK(cudaMemcpyAsync(h, model_.eng().logits_dev(), (size_t)tot * V * sizeof(float),
+                                 cudaMemcpyDeviceToHost, model_.eng().stream()));
+      CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
+      out = std::span<float>(h, (size_t)tot * V);
+    }
+  } else {
+    last_row_pen_ = std::move(row_pen_);
+    row_pen_.clear();
+    last_row_mask_ = std::move(row_mask_);
+    row_mask_.clear();
+    for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+      last_row_ctx_[k] = std::move(row_ctx_[k]);
+      row_ctx_[k].clear();
+    }
+    HIVE_CHECK(!verify_logits_, "glimmer: chunked verify_batch (>256 rows) requires lazy rows mode");
+    for (int r0 = 0; r0 < tot; r0 += chunk_lim) {
+      const int mc = std::min(chunk_lim, tot - r0);
+      model_.eng().compute_logits_slice(r0, mc);
+      apply_penalties_dev_slice(last_row_pen_, r0, mc);
+      apply_mask_dev_slice(last_row_mask_, last_row_ctx_, r0, mc);
+      cands_slice(r0, mc, tot, !verify_full_cands_, /*sync_now=*/(r0 + mc >= tot));
+    }
   }
   if (stats) {
     stats->row_hit.assign(tot, 0);
@@ -919,6 +1008,7 @@ void Runtime::forward_verify_tree(Seq& seq, const hive::tree::DraftTree& tree,
   const int B = tree.size();
   const int V = model_.eng().cfg().vocab;
   model_.eng().set_host_logits(false);
+  last_verify_chunked_ = false;
   model_.eng().verify_tree(seq, tree, nullptr);
   seq.mtp_hidden_valid = model_.eng().mtp_on();
   apply_penalties_dev(B);
