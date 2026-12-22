@@ -99,6 +99,15 @@ Measured with `--effort low --seed 20261001` on 177 automated tasks (`350 W`), 1
 
 ---
 
+## Reasoning Strength, Native Logprobs, DeepConf & Confidence-Triggered RAG
+
+- **Continuous `reasoning_strength`**: `server/families/glimmer.py` maps standard presets (`low=1`, `medium=32`, `high=256`, `xhigh=512`) and also accepts continuous integer `reasoning_strength` values (`1..1024`) via request body (`reasoning_strength` / `chat_template_kwargs.reasoning_strength`) or the `X-Hive-Effort` HTTP header (on both `/v1/chat/completions` and `/v1/messages`).
+- **Native Top-K `logprobs` & DeepConf Token Confidence (`engine/include/hive/conf_state.h`, `hived.cpp`)**: when `logprobs=true`, `top_logprobs > 0`, `deepconf`, or `rag_assist` is requested, the daemon computes per-token log-probabilities and DeepConf token confidence ($C_i = -\frac{1}{k}\sum_{j=1}^{k} \log P_i(j)$) directly from the existing `hive::sampling::Cands` top-K buffer (with full-logits fallback), tracking sliding-window group confidence, `min_group`, and `bottom10_group` across plain decode, 32-node tree verification, and batched decode. When neither logprobs nor confidence is requested, runtime overhead is zero.
+- **Parallel Best-of-N DeepConf (`deepconf` request object)**: `/v1/chat/completions` accepts `"deepconf": {"n": 2..8, "mode": "vote"|"verify"|"synthesize", "conf_k": 20, "conf_window": 256, "early_stop_pct": 0.15, "keep_top_pct": 0.5}`. For `n >= 5`, a two-stage warmup calibrates the confidence threshold and enables online early stopping (`conf_stop`) on low-confidence traces; surviving traces are combined via confidence-weighted voting (`vote`) or a Glimmer self-verifier/synthesizer pass (`verify`/`synthesize`).
+- **Confidence-Triggered Local RAG (`rag_assist` request object)**: `/v1/chat/completions` accepts `"rag_assist": {"url": "http://127.0.0.1:8095", "conf_threshold": 11.0, "top_k": 4}`. When the initial trace's `min_group` confidence falls below `conf_threshold`, the server queries the local retrieval service and re-runs with retrieved passages placed right before the question (inside Glimmer's 2,048-token SWA recency window).
+
+---
+
 ## Quick Start
 
 ```bash

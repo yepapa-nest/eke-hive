@@ -83,6 +83,7 @@
 #include "hive/json_mask.h"
 #include "hive/loop_guard.h"
 #include "hive/suffix_draft.h"
+#include "hive/conf_state.h"
 #include "hive/tree_spec.h"
 #include "hive/tool_mask.h"
 #include "hive/vram_limit.h"
@@ -2251,6 +2252,8 @@ int main(int argc, char** argv) {
     hive::jsonmask::State jmask;  // JSON / JSON-Schema constraint (request "json_mask", hive/json_mask.h): active outside thinking blocks
     hive::presence::State pres;   // presence_penalty & frequency_penalty (hive/presence.h): applied at every row this request samples
     bool dev_penalized = false;   // true when the logits / candidates in hand already carry device-applied penalties
+    hive::conf::State conf;       // optional logprobs and Meta DeepConf online confidence tracking (off by default)
+    hive::conf::TokenStats pending_ts;  // confidence/logprob snapshot for pending_tok from speculative verify
     long mtp_steps = 0, mtp_drafted = 0, mtp_accepted = 0;
     std::vector<int32_t> stop_ids;
     std::string finish = "length";
@@ -2366,6 +2369,18 @@ int main(int argc, char** argv) {
       done["think_tokens"] = A.think_n;   // an uncapped thinking request: the count only
     }
     if (A.sfx_steps > 0) done["suffix_draft"] = {{"steps", A.sfx_steps}, {"drafted", A.sfx_drafted}, {"accepted", A.sfx_accepted}};
+    if (A.conf.on && A.conf.count > 0) {
+      done["conf"] = {
+          {"mean", A.conf.mean_conf()},
+          {"min_group", A.conf.min_group()},
+          {"bottom10", A.conf.bottom10_group()},
+          {"last_group", A.conf.last_group_conf},
+          {"count", A.conf.count},
+          {"k", A.conf.conf_k},
+          {"window", A.conf.window},
+          {"stopped", A.finish == "conf_stop"},
+      };
+    }
     if (A.lguard.triggered()) {
       json lg = json::object();
       if (A.lguard.think_escaped_period > 0) {
@@ -2824,6 +2839,30 @@ int main(int argc, char** argv) {
       const auto ifp = q.find("frequency_penalty");
       if (ifp != q.end() && ifp->is_number() && std::isfinite(ifp->get<double>()) && ifp->get<double>() != 0.0)
         A->pres.fp = (float)std::max(-2.0, std::min(2.0, ifp->get<double>()));
+    }
+    {  // Optional token logprobs and DeepConf online confidence tracking (hive/conf_state.h)
+      const bool want_lp = q.contains("logprobs") && q["logprobs"].is_boolean() && q["logprobs"].get<bool>();
+      const int top_lp = q.contains("top_logprobs") && q["top_logprobs"].is_number_integer()
+                             ? (int)std::clamp<int64_t>(q["top_logprobs"].get<int64_t>(), 0, 20)
+                             : 0;
+      const int ck = q.contains("conf_k") && q["conf_k"].is_number_integer()
+                         ? (int)std::clamp<int64_t>(q["conf_k"].get<int64_t>(), 0, 64)
+                         : 0;
+      const float cstop = q.contains("conf_stop_threshold") && q["conf_stop_threshold"].is_number() &&
+                                  std::isfinite(q["conf_stop_threshold"].get<double>())
+                              ? (float)std::max(0.0, q["conf_stop_threshold"].get<double>())
+                              : 0.f;
+      if (want_lp || top_lp > 0 || ck > 0 || cstop > 0.f) {
+        A->conf.on = true;
+        A->conf.emit_lp = want_lp || top_lp > 0;
+        A->conf.top_logprobs = top_lp;
+        A->conf.conf_k = ck > 0 ? ck : 20;
+        if (q.contains("conf_window") && q["conf_window"].is_number_integer())
+          A->conf.window = (int)std::clamp<int64_t>(q["conf_window"].get<int64_t>(), 1, 4096);
+        A->conf.stop_threshold = cstop;
+        if (q.contains("conf_min_tokens") && q["conf_min_tokens"].is_number_integer())
+          A->conf.min_tokens = (int)std::clamp<int64_t>(q["conf_min_tokens"].get<int64_t>(), 1, 8192);
+      }
     }
     {  // Answer-span token penalty (hive/token_mask.h): "token_mask": true + "mask_penalty" (Δ, default ∞) + "mask_think_end" (</think> id) · "mask_think_start" (<think>, optional) ·
        //   "mask_in_think" (the prompt ends inside an open thinking span). Absorption rules: anything but a boolean true, or a runtime without a list
@@ -4162,7 +4201,7 @@ int main(int argc, char** argv) {
   // One decode step: sample per row -> send -> stop check -> forward_batch -> clean up finished requests. Also called between prefill chunks so
     // other users do not stall.
     // Emit one token (send, stop and limit checks). Returns whether decoding can continue.
-  auto emit = [&](Active& A, int32_t tok) -> bool {
+  auto emit = [&](Active& A, int32_t tok, const hive::conf::TokenStats* ts = nullptr) -> bool {
     ++A.n;
     A.mstate.feed(tok);
     A.tool.feed(tok);
@@ -4172,9 +4211,25 @@ int main(int argc, char** argv) {
       if (A.in_think) { if (tok == A.think_end) A.in_think = false; else ++A.think_n; }
       else if (tok == A.think_start) A.in_think = true;
     }
+    bool conf_stopped = false;
+    if (A.conf.on && ts && ts->valid) {
+      A.conf.feed(ts->conf);
+      conf_stopped = A.conf.should_stop();
+    }
     const bool stop = std::find(A.stop_ids.begin(), A.stop_ids.end(), tok) != A.stop_ids.end();
-    if (!send_json(A.r.fd, {{"id", tok}})) { A.client_ok = false; return false; }
+    json ev = {{"id", tok}};
+    if (A.conf.on && A.conf.emit_lp && ts && ts->valid) {
+      ev["lp"] = ts->lp;
+      ev["c"] = ts->conf;
+      if (!ts->top.empty()) {
+        json arr = json::array();
+        for (const auto& p : ts->top) arr.push_back({p.id, p.lp});
+        ev["tlp"] = std::move(arr);
+      }
+    }
+    if (!send_json(A.r.fd, ev)) { A.client_ok = false; return false; }
     if (stop) { A.finish = "stop"; return false; }
+    if (conf_stopped) { A.finish = "conf_stop"; return false; }
     if (loop_guard_on()) {
       const int lg_act = A.lguard.feed(tok, A.n, A.in_think, A.think_end >= 0);
       if (lg_act == 1) {
@@ -4217,7 +4272,13 @@ int main(int argc, char** argv) {
       if (!A->client_ok || A->cancel->load() || A->n >= A->max_tokens) { if (A->cancel->load()) A->finish = "cancel"; continue; }
       if (prio_class(A->prio) > best_prio) { ++A->held_steps; continue; }
       int32_t tok;
-      if (A->pending_tok >= 0) tok = A->pending_tok;   // (speculative verification sampled it from its masked row)
+      hive::conf::TokenStats cur_ts;
+      const bool had_pending = A->pending_tok >= 0;
+      if (had_pending) {
+        tok = A->pending_tok;   // (speculative verification sampled it from its masked row)
+        if (A->conf.on && A->pending_ts.valid) cur_ts = std::move(A->pending_ts);
+        A->pending_ts.valid = false;
+      }
       else if (A->tool.in_span() && !A->logits.empty()) tok = A->tool.sample(A->logits.data(), (int)A->logits.size(), A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
       else if (A->jmask.active() && !A->logits.empty()) tok = A->jmask.sample(A->logits.data(), (int)A->logits.size(), A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
       else if (A->mstate.row() != 0.f && !A->dev_masked && !A->logits.empty()) {   // a row the device did not mask (after a prefill): the host masks it
@@ -4235,6 +4296,9 @@ int main(int argc, char** argv) {
       } else if (A->pres.active() && !A->dev_penalized && !fake_head) tok = hive::presence::sample(A->cands, A->logits, A->pres, A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
       else tok = fake_head ? sample(A->logits, A->temperature, A->top_p, A->top_k, A->min_p, A->rng)
                              : sample_cands(A->cands, A->logits, A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
+      if (A->conf.on && !had_pending) {
+        A->conf.compute(A->cands, A->logits.empty() ? nullptr : A->logits.data(), (int)A->logits.size(), tok, A->temperature, cur_ts);
+      }
       A->dev_masked = false;
       A->dev_penalized = false;
       A->pending_tok = -1;
@@ -4253,7 +4317,7 @@ int main(int argc, char** argv) {
         tok = A->think_end;
         A->lguard.force_think_end = false;
       }
-      if (!emit(*A, tok)) continue;
+      if (!emit(*A, tok, cur_ts.valid ? &cur_ts : nullptr)) continue;
       stepping.push_back(A.get());
       step_seqs.push_back(A->S->seq.get());
       step_ids.push_back(tok);
@@ -4344,12 +4408,13 @@ int main(int argc, char** argv) {
               ForwardStats ds_t{};
               for (int i = 0; i < B; ++i) rt_t.row_inv_temp()[i] = A.temperature > 0.f ? 1.f / A.temperature : 1.f;
               bool lazy_tree = false;
+              const bool tree_full_cands = A.temperature > 0.f || A.conf.on;
               if constexpr (RtHasLazyRows<std::remove_reference_t<decltype(rt_t)>>) {
                 const bool cands_decide = A.temperature <= 0.f || A.top_k <= rt_t.n_cands();
                 lazy_tree = cands_decide;
-                if (lazy_tree) rt_set_verify_mode(rt_t, false, A.temperature > 0.f);
+                if (lazy_tree) rt_set_verify_mode(rt_t, false, tree_full_cands);
               }
-              if (!lazy_tree) rt_set_verify_logits(rt_t, A.temperature > 0.f);
+              if (!lazy_tree) rt_set_verify_logits(rt_t, tree_full_cands);
               if constexpr (tree_can_mask) {
                 if (A.mstate.on) {
                   std::vector<hive::tmask::State> mst((size_t)B);
@@ -4417,7 +4482,14 @@ int main(int argc, char** argv) {
               bool cont = true;
               for (int i = 0; i < vr.n_accepted_drafts; ++i) {
                 ++n_keep;
-                cont = emit(A, vr.emitted_tokens[i]);
+                hive::conf::TokenStats dts;
+                if (A.conf.on && i < (int)vr.accepted_nodes.size()) {
+                  const int ni = vr.accepted_nodes[(size_t)i];
+                  snapshot_cands(rt_t, ni, rc_t);
+                  const float* rp = trows.empty() ? tlazy_ptr[(size_t)ni] : (trows.data() + (size_t)ni * V);
+                  A.conf.compute(rc_t, rp, rp ? V : 0, vr.emitted_tokens[i], A.temperature, dts);
+                }
+                cont = emit(A, vr.emitted_tokens[i], dts.valid ? &dts : nullptr);
                 if (!cont) break;
               }
               if ((int)vr.accepted_nodes.size() > n_keep) vr.accepted_nodes.resize(n_keep);
@@ -4425,6 +4497,13 @@ int main(int argc, char** argv) {
               for (int i = 0; i < n_keep; ++i) A.S->tokens.push_back(dtree.tok[vr.accepted_nodes[i]]);
               A.S->last_used = now_ms();
               A.pending_tok = cont ? vr.bonus_tok : -1;
+              A.pending_ts.valid = false;
+              if (cont && A.conf.on && !vr.accepted_nodes.empty()) {
+                const int bni = vr.accepted_nodes.back();
+                snapshot_cands(rt_t, bni, rc_t);
+                const float* rp = trows.empty() ? tlazy_ptr[(size_t)bni] : (trows.data() + (size_t)bni * V);
+                A.conf.compute(rc_t, rp, rp ? V : 0, vr.bonus_tok, A.temperature, A.pending_ts);
+              }
               A.logits.clear();
               const int max_dep = std::max(1, dtree.max_depth());
               ++A.mtp_steps; A.mtp_drafted += max_dep; A.mtp_accepted += n_keep - 1;
@@ -5078,7 +5157,7 @@ int main(int argc, char** argv) {
                             RtHasBatchLazyRows<Runtime> && !fake_head && rt.n_cands() > 0;
       for (Active* X : stepping) {
         const bool constrained = (!dev_pen_d && X->pres.active()) || X->tool.on || X->jmask.on;
-        any_sampled_d |= X->temperature > 0.f || constrained;   // host penalty and grammar constraints read the full row
+        any_sampled_d |= X->temperature > 0.f || constrained || X->conf.on;   // host penalty, grammar, or confidence needs full candidates
         if (constrained || (X->temperature > 0.f && X->top_k > rt.n_cands())) can_lazy_batch = false;
       }
       // Skip full rows x vocab D2H transfer for both greedy and candidates-only sampled batches (RtHasBatchLazyRows):

@@ -4789,12 +4789,294 @@ def prerender_match(session: str, prompt: str, ends) -> dict:
     return out
 
 
+def _extract_vote_answer(text: str) -> str:
+    """Extract normalized final answer key for DeepConf weighted majority voting."""
+    s = (text or "").strip()
+    m = re.search(r"FINAL_ANSWER\s*:\s*([^\n]+)", s, flags=re.I)
+    if m:
+        return m.group(1).strip().rstrip(".").lower()
+    m = re.search(r"\\boxed\{([^{}]+)\}", s)
+    if m:
+        return m.group(1).strip().lower()
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    return (lines[-1][:120].lower() if lines else "")
+
+
+class _SubRequest:
+    """Internal ASGI-like request wrapper for parallel DeepConf / RAG-assist sub-calls."""
+    def __init__(self, payload: dict, parent_request: Request, endpoint: str = "/v1/chat/completions"):
+        self._payload = payload
+        self.headers = getattr(parent_request, "headers", None)
+        self.hive_endpoint = endpoint
+        self._parent = parent_request
+
+    async def json(self):
+        return self._payload
+
+    async def is_disconnected(self):
+        if hasattr(self._parent, "is_disconnected"):
+            return await self._parent.is_disconnected()
+        return False
+
+
+def _local_rag_search_sync(rag_url: str, query: str, top_k: int = 4, timeout: float = 4.0) -> tuple[list[dict], float]:
+    import urllib.request
+    t0 = time.perf_counter()
+    url = rag_url.rstrip("/") + "/search"
+    data = json.dumps({"query": query, "top_k": top_k}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        out = json.loads(resp.read().decode("utf-8"))
+    return list(out.get("hits") or []), (time.perf_counter() - t0) * 1000.0
+
+
+async def _run_deepconf_completion(body: dict, request: Request):
+    """DeepConf parallel test-time scaling (vote / verify / synthesize) over batched ephemeral rollouts."""
+    dc = body.get("deepconf") if isinstance(body.get("deepconf"), dict) else {}
+    n = max(2, min(8, int(_num(dc.get("n"), 4))))
+    mode = str(dc.get("mode") or "vote").strip().lower()
+    if mode not in ("vote", "verify", "synthesize"):
+        mode = "vote"
+    conf_k = max(1, min(64, int(_num(dc.get("conf_k"), 20))))
+    conf_win = max(16, min(4096, int(_num(dc.get("conf_window"), 256))))
+    keep_top_pct = max(0.25, min(1.0, float(_num(dc.get("keep_top_pct"), 0.5))))
+    early_stop_pct = max(0.0, min(0.5, float(_num(dc.get("early_stop_pct"), 0.15))))
+    explicit_stop = float(_num(dc.get("conf_stop_threshold"), 0.0))
+    min_tok = max(16, min(4096, int(_num(dc.get("conf_min_tokens"), 128))))
+    base_seed = int(_num(body.get("seed"), 0)) or int(time.time() * 1000) % 1000000
+
+    base = {k: v for k, v in body.items() if k not in ("deepconf", "rag_assist", "stream")}
+    base["store"] = False  # ephemeral rollouts share the prefix cache without retaining N session slots
+    base["conf_k"] = conf_k
+    base["conf_window"] = conf_win
+    base["conf_min_tokens"] = min_tok
+    if float(_num(base.get("temperature"), 1.0)) <= 0.0:
+        base["temperature"] = 0.8  # diversity across parallel rollouts
+
+    async def _one(idx: int, stop_thr: float) -> dict | None:
+        p = dict(base)
+        p["seed"] = base_seed + idx * 9973
+        if stop_thr > 0.0:
+            p["conf_stop_threshold"] = stop_thr
+        res = await chat(_SubRequest(p, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+        return res if isinstance(res, dict) and res.get("choices") else None
+
+    # For n <= 4, fire all traces in one parallel batch (optimal wall-clock latency on c4).
+    # For n >= 5 without explicit stop threshold, calibrate stop threshold on 2 warmup traces first.
+    raw_results: list[dict | None] = []
+    calibrated_thr = explicit_stop
+    if n >= 5 and explicit_stop <= 0.0 and early_stop_pct > 0.0:
+        warm = await asyncio.gather(*(_one(i, 0.0) for i in range(2)))
+        raw_results.extend(warm)
+        warm_scores = sorted(
+            float(((r.get("hive") or {}).get("conf") or {}).get("min_group") or 0.0)
+            for r in warm if r
+        )
+        if warm_scores:
+            calibrated_thr = max(0.0, warm_scores[0] * (1.0 - early_stop_pct))
+        rest = await asyncio.gather(*(_one(i, calibrated_thr) for i in range(2, n)))
+        raw_results.extend(rest)
+    else:
+        raw_results = list(await asyncio.gather(*(_one(i, explicit_stop) for i in range(n))))
+
+    traces: list[dict] = []
+    for idx, r in enumerate(raw_results):
+        if not r:
+            continue
+        ch = (r.get("choices") or [{}])[0]
+        msg = ch.get("message") or {}
+        cinfo = (r.get("hive") or {}).get("conf") or {}
+        score = float(cinfo.get("min_group") or cinfo.get("mean") or 0.0)
+        traces.append({
+            "idx": idx,
+            "resp": r,
+            "content": str(msg.get("content") or "").strip(),
+            "finish": str(ch.get("finish_reason") or ""),
+            "stopped_early": bool(cinfo.get("stopped")) or ch.get("finish_reason") == "conf_stop",
+            "min_group": score,
+            "mean": float(cinfo.get("mean") or 0.0),
+            "bottom10": float(cinfo.get("bottom10") or 0.0),
+            "answer_key": _extract_vote_answer(str(msg.get("content") or "")),
+            "completion_tokens": int((r.get("usage") or {}).get("completion_tokens") or 0),
+        })
+
+    if not traces:
+        return JSONResponse({"error": {"message": "deepconf: all parallel rollouts failed", "type": "server_error"}}, status_code=502)
+
+    completed = [t for t in traces if not t["stopped_early"] and t["content"]]
+    pool = completed if completed else traces
+    pool.sort(key=lambda t: (t["min_group"], t["bottom10"], t["mean"]), reverse=True)
+    keep_n = max(1, int(math.ceil(len(pool) * keep_top_pct)))
+    kept = pool[:keep_n]
+
+    chosen = kept[0]["resp"]
+    selected_idx = kept[0]["idx"]
+    synth_used = False
+
+    if mode == "vote":
+        votes: dict[str, float] = {}
+        best_for_key: dict[str, dict] = {}
+        for t in kept:
+            k = t["answer_key"]
+            if not k:
+                continue
+            w = max(0.01, t["min_group"])
+            votes[k] = votes.get(k, 0.0) + w
+            if k not in best_for_key or t["min_group"] > best_for_key[k]["min_group"]:
+                best_for_key[k] = t
+        if votes:
+            win_key = max(votes.items(), key=lambda kv: kv[1])[0]
+            chosen = best_for_key[win_key]["resp"]
+            selected_idx = best_for_key[win_key]["idx"]
+    elif len(kept) >= 2:
+        # Generative Self-Verifier / Synthesizer using the model's own judge strength
+        top_cands = kept[:3]
+        orig_q = ""
+        for m in reversed(body.get("messages") or []):
+            if isinstance(m, dict) and m.get("role") == "user":
+                c = m.get("content")
+                orig_q = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)[:2000]
+                break
+        cand_blocks = "\n\n".join(
+            f"### Candidate {i + 1} (confidence={t['min_group']:.2f}):\n{t['content'][:4500]}"
+            for i, t in enumerate(top_cands)
+        )
+        synth_prompt = (
+            "You are a rigorous verifier and synthesizer. Compare the candidate solutions below for the original task, "
+            "identify any subtle bugs, edge-case flaws, or factual errors, and produce the single most accurate, complete final answer "
+            "following the exact output format required by the original task.\n\n"
+            f"Original Task:\n{orig_q}\n\n{cand_blocks}"
+        )
+        sp = {k: v for k, v in base.items() if k not in ("messages", "conf_k", "conf_window", "conf_min_tokens", "conf_stop_threshold")}
+        sp["messages"] = [{"role": "user", "content": synth_prompt}]
+        sp["seed"] = base_seed + 77777
+        sres = await chat(_SubRequest(sp, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+        if isinstance(sres, dict) and sres.get("choices"):
+            chosen = sres
+            synth_used = True
+
+    out = dict(chosen)
+    out["deepconf"] = {
+        "n": n,
+        "mode": mode,
+        "kept": len(kept),
+        "stopped_early": sum(1 for t in traces if t["stopped_early"]),
+        "calibrated_threshold": round(calibrated_thr, 3),
+        "selected_idx": selected_idx,
+        "synthesized": synth_used,
+        "total_rollout_tokens": sum(t["completion_tokens"] for t in traces),
+        "traces": [
+            {
+                "idx": t["idx"],
+                "min_group": round(t["min_group"], 3),
+                "mean": round(t["mean"], 3),
+                "stopped_early": t["stopped_early"],
+                "tokens": t["completion_tokens"],
+                "answer_key": t["answer_key"][:48],
+            }
+            for t in traces
+        ],
+    }
+    return out
+
+
+async def _run_rag_assist_completion(body: dict, request: Request):
+    """Confidence-triggered local Hybrid RAG retrieval (C-6) with SWA-2048 recency placement."""
+    ra = body.get("rag_assist") if isinstance(body.get("rag_assist"), dict) else {}
+    rag_url = str(ra.get("url") or os.environ.get("HIVE_LOCAL_RAG_URL") or "http://127.0.0.1:8095").strip()
+    conf_thr = float(_num(ra.get("conf_threshold"), 0.0))
+    top_k = max(1, min(10, int(_num(ra.get("top_k"), 4))))
+
+    # Extract last user query text
+    orig_msgs = list(body.get("messages") or [])
+    last_user_idx = -1
+    query = ""
+    for i in range(len(orig_msgs) - 1, -1, -1):
+        m = orig_msgs[i]
+        if isinstance(m, dict) and m.get("role") == "user":
+            last_user_idx = i
+            c = m.get("content")
+            if isinstance(c, str):
+                query = c.strip()
+            elif isinstance(c, list):
+                query = " ".join(str(p.get("text") or "") for p in c if isinstance(p, dict) and p.get("type") == "text").strip()
+            break
+
+    base = {k: v for k, v in body.items() if k not in ("rag_assist", "stream")}
+    first_res = None
+    first_min_conf = None
+    need_rag = conf_thr <= 0.0
+
+    if conf_thr > 0.0:
+        p1 = dict(base, conf_k=20, conf_window=64, store=False)
+        first_res = await chat(_SubRequest(p1, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+        if isinstance(first_res, dict) and first_res.get("choices"):
+            cinfo = (first_res.get("hive") or {}).get("conf") or {}
+            first_min_conf = float(cinfo.get("min_group") or cinfo.get("mean") or 0.0)
+            content1 = str(((first_res.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            need_rag = (not content1) or (first_min_conf < conf_thr)
+        else:
+            need_rag = True
+
+    if not need_rag or not query or last_user_idx < 0:
+        if isinstance(first_res, dict):
+            out = dict(first_res)
+            out["rag_assist"] = {"triggered": False, "first_min_conf": round(first_min_conf, 3) if first_min_conf is not None else None, "rag_ms": 0.0, "hits": 0}
+            return out
+        return await chat(_SubRequest(base, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+
+    loop = asyncio.get_running_loop()
+    try:
+        hits, rag_ms = await loop.run_in_executor(None, _local_rag_search_sync, rag_url, query, top_k)
+    except Exception:
+        hits, rag_ms = [], 0.0
+
+    if not hits:
+        if isinstance(first_res, dict):
+            out = dict(first_res)
+            out["rag_assist"] = {"triggered": False, "first_min_conf": round(first_min_conf, 3) if first_min_conf is not None else None, "rag_ms": round(rag_ms, 2), "hits": 0}
+            return out
+        return await chat(_SubRequest(base, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+
+    ctx = "\n\n".join(f"[{h.get('source', 'ref')} | {h.get('title', '')}]\n{str(h.get('text') or '')[:1400]}" for h in hits)
+    aug_msgs = [dict(m) if isinstance(m, dict) else m for m in orig_msgs]
+    # SWA-2048 Recency placement: place retrieved facts immediately before the question inside the last 2K window.
+    aug_msgs[last_user_idx]["content"] = (
+        f"[Verified Local Reference Context]\n{ctx}\n\n"
+        f"Answer the following question accurately and concisely based on the verified reference context above:\n{query}"
+    )
+    p2 = dict(base, messages=aug_msgs)
+    second_res = await chat(_SubRequest(p2, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+    if isinstance(second_res, dict):
+        out = dict(second_res)
+        out["rag_assist"] = {
+            "triggered": True,
+            "first_min_conf": round(first_min_conf, 3) if first_min_conf is not None else None,
+            "rag_ms": round(rag_ms, 2),
+            "hits": len(hits),
+            "sources": [str(h.get("title") or "")[:80] for h in hits],
+        }
+        return out
+    return second_res
+
+
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
     t_recv = time.time() * 1000.0
     body, bad = await read_body(request)
     if bad is not None:
         return bad
+    # Optional X-Hive-Effort header override (e.g., for CLI/Anthropic callers requesting xhigh)
+    req_hdrs = getattr(request, "headers", None)
+    if req_hdrs is not None:
+        hdr_eff = (req_hdrs.get("x-hive-effort") or req_hdrs.get("X-Hive-Effort") or "").strip().lower()
+        if hdr_eff and not body.get("reasoning_effort"):
+            body = dict(body, reasoning_effort=hdr_eff)
+    # Optional DeepConf parallel test-time scaling (B-3/B-4) and confidence-triggered RAG assist (C-6)
+    if not body.get("stream") and isinstance(body.get("deepconf"), dict):
+        return await _run_deepconf_completion(body, request)
+    if not body.get("stream") and isinstance(body.get("rag_assist"), dict):
+        return await _run_rag_assist_completion(body, request)
     endpoint = getattr(request, "hive_endpoint", "/v1/chat/completions")
     messages = body.get("messages", [])
     # HIVE_CUT_LEAK_STRIP (off = unchanged): once here, so the prompt, boundary hints, the hint cache and read-ahead all see the same
@@ -4979,6 +5261,26 @@ async def chat(request: Request):
         **({"ephemeral": True} if ephemeral else {}),
         **({"priority": prio} if (prio := request_priority(body)) else {}),
     }
+    # Optional token logprobs and Meta DeepConf confidence tracking
+    want_lp = bool(body.get("logprobs"))
+    top_lp = int(_num(body.get("top_logprobs"), 0)) if body.get("top_logprobs") is not None else 0
+    top_lp = max(0, min(20, top_lp))
+    conf_k = int(_num(body.get("conf_k"), 0)) if body.get("conf_k") is not None else 0
+    conf_win = int(_num(body.get("conf_window"), 0)) if body.get("conf_window") is not None else 0
+    conf_stop = float(_num(body.get("conf_stop_threshold"), 0.0)) if body.get("conf_stop_threshold") is not None else 0.0
+    conf_min_tok = int(_num(body.get("conf_min_tokens"), 0)) if body.get("conf_min_tokens") is not None else 0
+    if want_lp or top_lp > 0 or conf_k > 0 or conf_stop > 0.0:
+        if want_lp:
+            sampling["logprobs"] = True
+        if top_lp > 0:
+            sampling["top_logprobs"] = top_lp
+        sampling["conf_k"] = max(1, min(64, conf_k if conf_k > 0 else 20))
+        if conf_win > 0:
+            sampling["conf_window"] = max(1, min(4096, conf_win))
+        if conf_stop > 0.0:
+            sampling["conf_stop_threshold"] = conf_stop
+        if conf_min_tok > 0:
+            sampling["conf_min_tokens"] = max(1, min(8192, conf_min_tok))
     think_cap = think_cap_from_request(body) if thinking_mode == "thinking" else None
     if think_cap is not None:
         t_start, t_end = think_token_ids()
@@ -5226,6 +5528,24 @@ async def chat(request: Request):
                         gen_ids.append(msg["id"])
                         gen_raw += raw
                         gen_cum.append(len(gen_raw))
+                        if "lp" in msg:
+                            lp_entry = {
+                                "token": raw,
+                                "logprob": float(msg["lp"]),
+                                "bytes": list(raw.encode("utf-8")),
+                            }
+                            if "c" in msg:
+                                lp_entry["conf"] = float(msg["c"])
+                            if isinstance(msg.get("tlp"), list):
+                                top_entries = []
+                                for tid, tlp in msg["tlp"]:
+                                    try:
+                                        ttxt = TOK.decode([int(tid)], skip_special_tokens=False)
+                                    except Exception:
+                                        ttxt = ""
+                                    top_entries.append({"token": ttxt, "logprob": float(tlp), "bytes": list(ttxt.encode("utf-8"))})
+                                lp_entry["top_logprobs"] = top_entries
+                            yield ("logprob", lp_entry)
                         if stage_text is not None and (stage_text.feed(raw) or generated == 1):  # the first id ends the prefill stage
                             stage_update(rid, stage=stage_text.stage, **({"tool_name": stage_text.tool} if stage_text.tool else {}))
                         if tok_think and msg["id"] == _tok_think_start:
@@ -5330,13 +5650,15 @@ async def chat(request: Request):
                 release_session()
 
     async def complete_once():
-        text_parts, think_parts, body_parts, done = [], [], [], {}
+        text_parts, think_parts, body_parts, lp_content, done = [], [], [], [], {}
         in_tok_think = False
         async with aclosing(run()) as source:
             async for kind, val in source:
                 if hasattr(request, 'is_disconnected') and await request.is_disconnected():
                     return JSONResponse({'error': {'message': 'client disconnected'}}, status_code=499)
-                if kind == "delta":
+                if kind == "logprob":
+                    lp_content.append(val)
+                elif kind == "delta":
                     text_parts.append(val)
                     if tok_think:
                         (think_parts if in_tok_think else body_parts).append(val)
@@ -5403,12 +5725,15 @@ async def chat(request: Request):
         return {
             "id": rid, "object": "chat.completion", "created": created, "model": "hive",
             **({"hanja_filter_served": bool(done.get("token_mask"))} if hanja_mode[0] == "on" else {}),
-            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if message.get("tool_calls") else ("stop" if done.get("finish") == "stop" else "length"),
+            "choices": [{"index": 0, "message": message,
+                         **({"logprobs": {"content": lp_content}} if lp_content else {}),
+                         "finish_reason": "tool_calls" if message.get("tool_calls") else ("stop" if done.get("finish") == "stop" else ("conf_stop" if done.get("finish") == "conf_stop" else "length")),
                          # D11: the matched stop string (vLLM's choices[].stop_reason convention) — only when one matched (default response shape unchanged)
                          **({"stop_reason": done["stop_sequence"]} if done.get("stop_sequence") else {})}],
             "usage": openai_usage(len(ids), done),
             "hive": {k: done.get(k) for k in ("prefill_ms", "decode_ms", "cached_prefix", "decode_hit", "decode_cpu", "decode_dma_rows", "cpu_wait_ms", "cpu_span_ms", "timing_scope", "batch_rows", "mtp_steps", "mtp_drafted", "mtp_accepted", "restore_ms")
-                     + (("think_cap", "think_tokens", "think_forced") if "think_forced" in done else ())},  # only requests with a thinking cap
+                     + (("think_cap", "think_tokens", "think_forced") if "think_forced" in done else ())
+                     + (("conf",) if "conf" in done else ())},
         }
 
     if not stream:

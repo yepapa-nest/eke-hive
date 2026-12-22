@@ -189,6 +189,10 @@ def nothink_mode() -> str:
 
 
 def effort_from_request(body: dict) -> tuple[str, str]:
+    raw_strength = body.get("reasoning_strength")
+    if isinstance(raw_strength, (int, float)) and not isinstance(raw_strength, bool):
+        n = max(1, min(1024, int(raw_strength)))
+        return "thinking", f"strength:{n}"
     raw = body.get("reasoning_effort")
     if raw is None:
         r = body.get("reasoning")
@@ -205,6 +209,12 @@ def effort_from_request(body: dict) -> tuple[str, str]:
             raw = "low"
     if isinstance(raw, str):
         s = raw.strip().lower()
+        if s.startswith("strength:") and s[9:].isdigit():
+            n = max(1, min(1024, int(s[9:])))
+            return "thinking", f"strength:{n}"
+        if s.isdigit():
+            n = max(1, min(1024, int(s)))
+            return "thinking", f"strength:{n}"
         if s in ("none", "off", "disabled", "minimal", "low"):
             return "thinking", "low"
         if s in ("med", "medium"):
@@ -268,7 +278,12 @@ def encode_messages(
     **kwargs,
 ):
     del thinking_mode
-    effort = reasoning_effort if reasoning_effort in _VALID_EFFORTS else _DEFAULT_EFFORT
+    custom_strength: int | None = None
+    if isinstance(reasoning_effort, str) and reasoning_effort.startswith("strength:") and reasoning_effort[9:].isdigit():
+        custom_strength = max(1, min(1024, int(reasoning_effort[9:])))
+        effort = "medium" if custom_strength <= 64 else ("high" if custom_strength <= 256 else "xhigh")
+    else:
+        effort = reasoning_effort if reasoning_effort in _VALID_EFFORTS else _DEFAULT_EFFORT
     eff_tools = list(tools) if tools else []
     cleaned_msgs: list[dict] = []
     for m in messages:
@@ -280,6 +295,13 @@ def encode_messages(
             if nm.get("role") == "system" and not (nm.get("content") or ""):
                 continue
         cleaned_msgs.append(nm)
+    if custom_strength is not None:
+        line = f"Reasoning strength: {custom_strength}."
+        if cleaned_msgs and cleaned_msgs[0].get("role") in ("system", "developer") and isinstance(cleaned_msgs[0].get("content"), str):
+            if "reasoning strength:" not in cleaned_msgs[0]["content"].lower():
+                cleaned_msgs[0] = dict(cleaned_msgs[0], content=(cleaned_msgs[0]["content"].rstrip() + "\n\n" + line).strip())
+        else:
+            cleaned_msgs.insert(0, {"role": "system", "content": line})
     norm_msgs, media = _normalize_messages(cleaned_msgs)
     tpl_kwargs: dict[str, Any] = {
         "tokenize": False,
