@@ -298,6 +298,7 @@ void Runtime::try_store_vram_prefix(const Seq& s) const {
 
 void Runtime::set_kv_reclaim(std::function<bool()> f) {
   model_.eng().kv_reclaim = [this, upstream = std::move(f)]() -> bool {
+    if (model_.eng().reclaim_excess_swa()) return true;
     if (evict_one_vram_prefix()) return true;
     return upstream ? upstream() : false;
   };

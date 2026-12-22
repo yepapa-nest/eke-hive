@@ -429,6 +429,25 @@ def test_glimmer_rewinds_prerender_and_lead_only():
         hs.FAMILY, hs.ENC, hs.TOK, glimmer.TOK, hs.TURN_PRERENDER = prev
 
 
+def test_glimmer_dynamic_swa_keep_contract() -> None:
+    eng_src = open(os.path.join(ROOT, "engine", "src", "glimmer", "glimmer_engine.cpp"), encoding="utf-8").read()
+    rt_src = open(os.path.join(ROOT, "engine", "src", "glimmer", "glimmer_runtime.cpp"), encoding="utf-8").read()
+    for needle in (
+        'env_int("HIVE_GLIMMER_SWA_KEEP_MAX", 0)',
+        'env_int("HIVE_GLIMMER_SWA_KEEP_FREE_MB", 6144)',
+        "effective_swa_keep_pages",
+        "bool GlimmerEngine::reclaim_excess_swa()",
+        "owner->unregister_seq(*this);",
+        "register_seq(s);",
+    ):
+        assert needle in eng_src, f"missing dynamic SWA keep contract in glimmer_engine.cpp: {needle}"
+    reclaim_body = rt_src[rt_src.index("void Runtime::set_kv_reclaim") :]
+    assert "model_.eng().reclaim_excess_swa()" in reclaim_body, "kv_reclaim must reclaim excess SWA pages first"
+    idx_swa = reclaim_body.index("reclaim_excess_swa()")
+    idx_pfx = reclaim_body.index("evict_one_vram_prefix()")
+    assert idx_swa < idx_pfx, "excess SWA pages must be reclaimed before evicting VRAM prefix cache"
+
+
 if __name__ == "__main__":
     test_effort_mapping()
     test_parse_channels_and_tools()
@@ -439,4 +458,5 @@ if __name__ == "__main__":
     test_launcher_dry_run()
     test_template_cache_glimmer_parity()
     test_glimmer_rewinds_prerender_and_lead_only()
+    test_glimmer_dynamic_swa_keep_contract()
     print("test_glimmer_cpu: PASS")

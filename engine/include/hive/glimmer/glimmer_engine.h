@@ -78,6 +78,9 @@ class GlimmerEngine {
   void init_seq(GlimmerSeq& s, int64_t cap);
   void reset_seq(GlimmerSeq& s);
   void release_kv(GlimmerSeq& s);
+  void register_seq(GlimmerSeq& s);
+  void unregister_seq(GlimmerSeq& s);
+  bool reclaim_excess_swa();
   bool rewind(GlimmerSeq& s, int64_t n);
   bool capture_vram_prefix(const GlimmerSeq& s, VramPrefixBlob& out, size_t max_entry_bytes);
   void restore_vram_prefix(GlimmerSeq& s, const VramPrefixBlob& blob);

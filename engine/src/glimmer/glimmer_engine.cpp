@@ -338,8 +338,11 @@ struct PagePool {
 }  // namespace
 
 GlimmerSeq::~GlimmerSeq() {
-  if (owner && !owner_alive.expired() && (!pages_s.empty() || !pages_f.empty())) {
-    owner->release_kv(*this);
+  if (owner && !owner_alive.expired()) {
+    owner->unregister_seq(*this);
+    if (!pages_s.empty() || !pages_f.empty()) {
+      owner->release_kv(*this);
+    }
   }
 }
 
@@ -358,6 +361,10 @@ GlimmerSeq::GlimmerSeq(GlimmerSeq&& o) noexcept
       broken(o.broken),
       owner(o.owner),
       owner_alive(std::move(o.owner_alive)) {
+  if (owner && !owner_alive.expired()) {
+    owner->unregister_seq(o);
+    owner->register_seq(*this);
+  }
   o.pos = 0;
   o.swa_lo = 0;
   o.owner = nullptr;
@@ -365,8 +372,11 @@ GlimmerSeq::GlimmerSeq(GlimmerSeq&& o) noexcept
 
 GlimmerSeq& GlimmerSeq::operator=(GlimmerSeq&& o) noexcept {
   if (this != &o) {
-    if (owner && !owner_alive.expired() && (!pages_s.empty() || !pages_f.empty())) {
-      owner->release_kv(*this);
+    if (owner && !owner_alive.expired()) {
+      owner->unregister_seq(*this);
+      if (!pages_s.empty() || !pages_f.empty()) {
+        owner->release_kv(*this);
+      }
     }
     pos = o.pos;
     tokens = std::move(o.tokens);
@@ -382,6 +392,10 @@ GlimmerSeq& GlimmerSeq::operator=(GlimmerSeq&& o) noexcept {
     broken = o.broken;
     owner = o.owner;
     owner_alive = std::move(o.owner_alive);
+    if (owner && !owner_alive.expired()) {
+      owner->unregister_seq(o);
+      owner->register_seq(*this);
+    }
     o.pos = 0;
     o.swa_lo = 0;
     o.owner = nullptr;
@@ -448,7 +462,10 @@ struct GlimmerEngine::Impl {
   int max_batch = 8;
   int max_chunk = 1024;
   int split_cap_entries = 0;
-  int swa_keep_pages = 64;  // keep 4,096 extra sliding tokens behind window for live rewind
+  int swa_keep_pages = 64;        // minimum sliding pages kept behind window for live rewind (4,096 tokens)
+  int swa_keep_max_pages = 0;     // optional extended sliding-window rewind horizon when VRAM free >= swa_keep_free_bytes
+  size_t swa_keep_free_bytes = 6144ull << 20;  // free VRAM floor required before holding extended SWA pages
+  std::vector<GlimmerSeq*> live_seqs;          // tracked live sequences for pressure-triggered SWA reclaim
   int mtp_k_cap = 15;
   size_t pool_keep_bytes = 256ull << 20;  // warm free-page cache cap before cudaFree trim
   size_t vram_reserve_bytes = 0;          // optional HIVE_CACHE_RESERVE_MB headroom kept free for sibling co-resident engines
@@ -579,10 +596,18 @@ struct GlimmerEngine::Impl {
     pool_f.trim_free(keep_f, st, synced);
   }
 
-  void trim_old_swa(GlimmerSeq& s) {
-    const int64_t keep_from = std::max<int64_t>(0, s.pos - c.window - (int64_t)swa_keep_pages * k::kPage);
+  int effective_swa_keep_pages(bool force_min) const {
+    if (force_min || swa_keep_max_pages <= swa_keep_pages) return swa_keep_pages;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return swa_keep_pages;
+    return (free_b >= vram_reserve_bytes + swa_keep_free_bytes) ? swa_keep_max_pages : swa_keep_pages;
+  }
+
+  bool trim_old_swa(GlimmerSeq& s, bool force_min = false) {
+    const int keep_pg = effective_swa_keep_pages(force_min);
+    const int64_t keep_from = std::max<int64_t>(0, s.pos - c.window - (int64_t)keep_pg * k::kPage);
     const int64_t new_lo = (keep_from / k::kPage) * k::kPage;
-    if (new_lo <= s.swa_lo) return;
+    if (new_lo <= s.swa_lo) return false;
     const int64_t p0 = s.swa_lo / k::kPage;
     const int64_t p1 = std::min<int64_t>(new_lo / k::kPage, (int64_t)s.pages_s.size());
     bool changed = false;
@@ -594,9 +619,10 @@ struct GlimmerEngine::Impl {
       }
     }
     s.swa_lo = new_lo;
-    if (changed && !s.pages_s.empty()) {
+    if (changed && !s.pages_s.empty() && s.tab_s.p) {
       CUDA_CHECK(cudaMemcpyAsync(s.tab_s.p, s.pages_s.data(), s.pages_s.size() * sizeof(bf16*), cudaMemcpyHostToDevice, st));
     }
+    return changed;
   }
 
   bool mxfp8_ws_ptrs(const OwnedNvfp4& W, int M, int& M_pad, uint8_t*& wq, uint8_t*& ws, uint8_t*& xq, uint8_t*& xs) const {
@@ -1184,6 +1210,8 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   I.w4a4_mode = std::clamp(env_int("HIVE_GLIMMER_W4A4_MODE", 2), 0, 2);
   I.nostall_max_m = std::clamp(env_int("HIVE_GLIMMER_NOSTALL_MAX_M", 16), 0, 32);
   I.swa_keep_pages = std::max(0, env_int("HIVE_GLIMMER_SWA_KEEP", 64));
+  I.swa_keep_max_pages = std::max(0, env_int("HIVE_GLIMMER_SWA_KEEP_MAX", 0));
+  I.swa_keep_free_bytes = (size_t)std::max(0, env_int("HIVE_GLIMMER_SWA_KEEP_FREE_MB", 6144)) << 20;
   I.pool_keep_bytes = (size_t)std::max(0, env_int("HIVE_GLIMMER_POOL_KEEP_MB", 256)) << 20;
   I.vram_reserve_bytes = hive::cache_reserve_bytes();
   I.mtp_k_cap = dflash2_max_drafts();
@@ -1531,9 +1559,43 @@ void GlimmerEngine::ensure_vision() {
 bool GlimmerEngine::mtp_on() const { return p_->df2 != nullptr && p_->mtp_k_cap > 0; }
 int GlimmerEngine::mtp_k() const { return mtp_on() ? p_->mtp_k_cap : 0; }
 
+void GlimmerEngine::register_seq(GlimmerSeq& s) {
+  auto& v = p_->live_seqs;
+  if (std::find(v.begin(), v.end(), &s) == v.end()) v.push_back(&s);
+}
+
+void GlimmerEngine::unregister_seq(GlimmerSeq& s) {
+  auto& v = p_->live_seqs;
+  v.erase(std::remove(v.begin(), v.end(), &s), v.end());
+}
+
+bool GlimmerEngine::reclaim_excess_swa() {
+  Impl& I = *p_;
+  if (I.swa_keep_max_pages <= I.swa_keep_pages) return false;
+  GlimmerSeq* victim = nullptr;
+  int64_t best_excess = 0;
+  for (GlimmerSeq* s : I.live_seqs) {
+    if (!s || s->broken || s->pos <= 0 || s->pages_s.empty()) continue;
+    const int64_t min_lo =
+        (std::max<int64_t>(0, s->pos - I.c.window - (int64_t)I.swa_keep_pages * k::kPage) / k::kPage) * k::kPage;
+    if (min_lo <= s->swa_lo) continue;
+    const int64_t excess = (min_lo - s->swa_lo) / k::kPage;
+    if (excess > best_excess) {
+      best_excess = excess;
+      victim = s;
+    }
+  }
+  if (!victim) return false;
+  CUDA_CHECK(cudaStreamSynchronize(I.st));
+  const bool freed = I.trim_old_swa(*victim, true);
+  if (freed) I.trim_pools();
+  return freed;
+}
+
 void GlimmerEngine::init_seq(GlimmerSeq& s, int64_t cap) {
   s.owner = this;
   s.owner_alive = p_->alive_tok;
+  register_seq(s);
   s.pos = 0;
   s.swa_lo = 0;
   s.tokens.clear();
