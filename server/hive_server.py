@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import atexit
+from collections import deque
 import concurrent.futures
 from contextlib import aclosing, asynccontextmanager, suppress
 import hashlib
@@ -4819,15 +4820,125 @@ class _SubRequest:
         return False
 
 
-def _local_rag_search_sync(rag_url: str, query: str, top_k: int = 4, timeout: float = 4.0) -> tuple[list[dict], float]:
+def _local_rag_search_sync(
+    rag_url: str,
+    query: str,
+    top_k: int = 4,
+    min_score: float = 0.0,
+    timeout: float = 2.5,
+) -> tuple[list[dict], float]:
     import urllib.request
     t0 = time.perf_counter()
     url = rag_url.rstrip("/") + "/search"
-    data = json.dumps({"query": query, "top_k": top_k}, ensure_ascii=False).encode("utf-8")
+    payload: dict = {"query": query, "top_k": top_k}
+    if min_score > 0.0:
+        payload["min_score"] = min_score
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         out = json.loads(resp.read().decode("utf-8"))
     return list(out.get("hits") or []), (time.perf_counter() - t0) * 1000.0
+
+
+def _extract_rag_query(messages: list) -> tuple[int, str]:
+    """Return (last_user_idx, clean_query) only when the final message is a user turn (never during tool continuations)."""
+    if not messages:
+        return -1, ""
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return -1, ""
+    c = last.get("content")
+    if isinstance(c, str):
+        text = c.strip()
+    elif isinstance(c, list):
+        text = " ".join(
+            str(p.get("text") or "") for p in c if isinstance(p, dict) and p.get("type") == "text"
+        ).strip()
+    else:
+        text = ""
+    if not text:
+        return -1, ""
+    # Trim appended system/turn-state metadata blocks so retrieval queries reflect the user's question.
+    for marker in ("\n[Turn state", "\n[Account owner", "\n[Current time", "\n<system-reminder>", "\n[Static Local Reference"):
+        pos = text.find(marker)
+        if pos >= 0:
+            text = text[:pos].strip()
+    if len(text) < 8:
+        return -1, ""
+    return len(messages) - 1, text[:400]
+
+
+def _resolve_rag_assist(body: dict, request: Request) -> dict | None:
+    """Resolve effective hybrid RAG config from body, X-Hive-Rag header, or HIVE_LOCAL_RAG_DEFAULT env."""
+    if body.get("rag_assist") is False:
+        return None
+    ra = body.get("rag_assist") if isinstance(body.get("rag_assist"), dict) else None
+    req_hdrs = getattr(request, "headers", None)
+    hdr_mode = ""
+    if req_hdrs is not None:
+        hdr_mode = (req_hdrs.get("x-hive-rag") or req_hdrs.get("X-Hive-Rag") or "").strip().lower()
+    env_mode = os.environ.get("HIVE_LOCAL_RAG_DEFAULT", "off").strip().lower()
+    rag_url = str(
+        (ra.get("url") if ra else None) or os.environ.get("HIVE_LOCAL_RAG_URL") or "http://127.0.0.1:8095"
+    ).strip()
+    env_thr = float(_num(os.environ.get("HIVE_LOCAL_RAG_CONF_THRESHOLD"), 7.6))
+    env_min = float(_num(os.environ.get("HIVE_LOCAL_RAG_MIN_SCORE"), 0.65))
+    env_topk = max(1, min(10, int(_num(os.environ.get("HIVE_LOCAL_RAG_TOP_K"), 4))))
+    env_timeout = max(0.5, min(10.0, float(_num(os.environ.get("HIVE_LOCAL_RAG_TIMEOUT_S"), 2.5))))
+
+    if ra is not None:
+        mode = str(ra.get("mode") or "").strip().lower()
+        conf_thr = float(_num(ra.get("conf_threshold"), 0.0 if mode == "pre" else env_thr))
+        if not mode:
+            mode = "conf" if conf_thr > 0.0 else "pre"
+        if mode in ("off", "none", "false", "0"):
+            return None
+        # Explicit body dict preserves caller's min_score (default 0.0 for explicit API callers unless set)
+        min_score = float(_num(ra.get("min_score"), 0.0))
+        top_k = max(1, min(10, int(_num(ra.get("top_k"), env_topk))))
+        timeout = max(0.5, min(10.0, float(_num(ra.get("timeout"), env_timeout))))
+        return {"mode": mode, "url": rag_url, "conf_threshold": conf_thr, "min_score": min_score, "top_k": top_k, "timeout": timeout, "explicit": True}
+
+    mode = hdr_mode or env_mode
+    if mode not in ("pre", "conf"):
+        return None
+    if not rag_url:
+        return None
+    # Guard warmups / tiny probes (e.g., max_tokens=1) from invoking retrieval
+    mt = int(_num(body.get("max_tokens") or body.get("max_completion_tokens"), 0))
+    if 0 < mt <= 4:
+        return None
+    # Use the same calibrated similarity gate (default 0.65) in both pre and conf modes so casual chat stays unpolluted
+    min_score = env_min
+    return {
+        "mode": mode,
+        "url": rag_url,
+        "conf_threshold": env_thr if mode == "conf" else 0.0,
+        "min_score": min_score,
+        "top_k": env_topk,
+        "timeout": env_timeout,
+        "explicit": False,
+    }
+
+
+def _inject_static_rag_context(orig_msgs: list, last_user_idx: int, hits: list[dict]) -> list:
+    """Place static local reference passages right before the last user turn (SWA-2048 recency window; preserves earlier KV prefix)."""
+    ctx = "\n\n".join(
+        f"[{h.get('source', 'ref')} | {h.get('title', '')}]\n{str(h.get('text') or '')[:1400]}"
+        for h in hits
+    )
+    header = (
+        "[Static Local Reference Context — offline encyclopedia/technical docs; "
+        "use web_search tools for live or realtime information such as weather, prices, or current news]\n"
+        f"{ctx}"
+    )
+    aug_msgs = [dict(m) if isinstance(m, dict) else m for m in orig_msgs]
+    cur = aug_msgs[last_user_idx].get("content")
+    if isinstance(cur, list):
+        aug_msgs[last_user_idx]["content"] = [{"type": "text", "text": header}] + list(cur)
+    else:
+        aug_msgs[last_user_idx]["content"] = f"{header}\n\n{str(cur or '')}"
+    return aug_msgs
 
 
 async def _run_deepconf_completion(body: dict, request: Request):
@@ -4980,76 +5091,74 @@ async def _run_deepconf_completion(body: dict, request: Request):
     return out
 
 
-async def _run_rag_assist_completion(body: dict, request: Request):
-    """Confidence-triggered local Hybrid RAG retrieval (C-6) with SWA-2048 recency placement."""
-    ra = body.get("rag_assist") if isinstance(body.get("rag_assist"), dict) else {}
-    rag_url = str(ra.get("url") or os.environ.get("HIVE_LOCAL_RAG_URL") or "http://127.0.0.1:8095").strip()
-    conf_thr = float(_num(ra.get("conf_threshold"), 0.0))
-    top_k = max(1, min(10, int(_num(ra.get("top_k"), 4))))
-
-    # Extract last user query text
-    orig_msgs = list(body.get("messages") or [])
-    last_user_idx = -1
-    query = ""
-    for i in range(len(orig_msgs) - 1, -1, -1):
-        m = orig_msgs[i]
-        if isinstance(m, dict) and m.get("role") == "user":
-            last_user_idx = i
-            c = m.get("content")
-            if isinstance(c, str):
-                query = c.strip()
-            elif isinstance(c, list):
-                query = " ".join(str(p.get("text") or "") for p in c if isinstance(p, dict) and p.get("type") == "text").strip()
-            break
-
+async def _run_rag_assist_completion(body: dict, request: Request, rag_cfg: dict | None = None):
+    """Non-streaming hybrid local RAG (C-5 pre-retrieval or C-6 confidence-triggered) with SWA-2048 recency placement."""
+    cfg = rag_cfg or _resolve_rag_assist(body, request)
     base = {k: v for k, v in body.items() if k not in ("rag_assist", "stream")}
+    base["rag_assist"] = False
+    if not cfg:
+        return await chat(_SubRequest(base, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+
+    rag_url = cfg["url"]
+    conf_thr = cfg["conf_threshold"]
+    min_score = cfg["min_score"]
+    top_k = cfg["top_k"]
+    timeout = cfg["timeout"]
+
+    orig_msgs = list(body.get("messages") or [])
+    last_user_idx, query = _extract_rag_query(orig_msgs)
+    if last_user_idx < 0 or not query:
+        return await chat(_SubRequest(base, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+
     first_res = None
     first_min_conf = None
-    need_rag = conf_thr <= 0.0
+    need_rag = cfg["mode"] == "pre" or conf_thr <= 0.0
 
-    if conf_thr > 0.0:
+    if not need_rag:
         p1 = dict(base, conf_k=20, conf_window=64, store=False)
         first_res = await chat(_SubRequest(p1, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
         if isinstance(first_res, dict) and first_res.get("choices"):
-            cinfo = (first_res.get("hive") or {}).get("conf") or {}
-            first_min_conf = float(cinfo.get("min_group") or cinfo.get("mean") or 0.0)
-            content1 = str(((first_res.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-            need_rag = (not content1) or (first_min_conf < conf_thr)
+            msg1 = (first_res.get("choices") or [{}])[0].get("message") or {}
+            # Do not interrupt or redo turns that already decided to call tools
+            if msg1.get("tool_calls"):
+                need_rag = False
+            else:
+                cinfo = (first_res.get("hive") or {}).get("conf") or {}
+                first_min_conf = float(cinfo.get("min_group") or cinfo.get("mean") or 0.0)
+                content1 = str(msg1.get("content") or "").strip()
+                need_rag = (not content1) or (first_min_conf < conf_thr)
         else:
             need_rag = True
 
-    if not need_rag or not query or last_user_idx < 0:
+    if not need_rag:
         if isinstance(first_res, dict):
             out = dict(first_res)
-            out["rag_assist"] = {"triggered": False, "first_min_conf": round(first_min_conf, 3) if first_min_conf is not None else None, "rag_ms": 0.0, "hits": 0}
+            if cfg.get("explicit"):
+                out["rag_assist"] = {"triggered": False, "first_min_conf": round(first_min_conf, 3) if first_min_conf is not None else None, "rag_ms": 0.0, "hits": 0}
             return out
         return await chat(_SubRequest(base, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
 
     loop = asyncio.get_running_loop()
     try:
-        hits, rag_ms = await loop.run_in_executor(None, _local_rag_search_sync, rag_url, query, top_k)
+        hits, rag_ms = await loop.run_in_executor(None, _local_rag_search_sync, rag_url, query, top_k, min_score, timeout)
     except Exception:
         hits, rag_ms = [], 0.0
 
     if not hits:
         if isinstance(first_res, dict):
             out = dict(first_res)
-            out["rag_assist"] = {"triggered": False, "first_min_conf": round(first_min_conf, 3) if first_min_conf is not None else None, "rag_ms": round(rag_ms, 2), "hits": 0}
+            if cfg.get("explicit"):
+                out["rag_assist"] = {"triggered": False, "first_min_conf": round(first_min_conf, 3) if first_min_conf is not None else None, "rag_ms": round(rag_ms, 2), "hits": 0}
             return out
         return await chat(_SubRequest(base, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
 
-    ctx = "\n\n".join(f"[{h.get('source', 'ref')} | {h.get('title', '')}]\n{str(h.get('text') or '')[:1400]}" for h in hits)
-    aug_msgs = [dict(m) if isinstance(m, dict) else m for m in orig_msgs]
-    # SWA-2048 Recency placement: place retrieved facts immediately before the question inside the last 2K window.
-    aug_msgs[last_user_idx]["content"] = (
-        f"[Verified Local Reference Context]\n{ctx}\n\n"
-        f"Answer the following question accurately and concisely based on the verified reference context above:\n{query}"
-    )
+    aug_msgs = _inject_static_rag_context(orig_msgs, last_user_idx, hits)
     p2 = dict(base, messages=aug_msgs)
     second_res = await chat(_SubRequest(p2, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
     if isinstance(second_res, dict):
         out = dict(second_res)
         out["rag_assist"] = {
+            "mode": cfg["mode"],
             "triggered": True,
             "first_min_conf": round(first_min_conf, 3) if first_min_conf is not None else None,
             "rag_ms": round(rag_ms, 2),
@@ -5072,11 +5181,29 @@ async def chat(request: Request):
         hdr_eff = (req_hdrs.get("x-hive-effort") or req_hdrs.get("X-Hive-Effort") or "").strip().lower()
         if hdr_eff and not body.get("reasoning_effort"):
             body = dict(body, reasoning_effort=hdr_eff)
-    # Optional DeepConf parallel test-time scaling (B-3/B-4) and confidence-triggered RAG assist (C-6)
+    # Optional DeepConf parallel test-time scaling (B-3/B-4) and hybrid local RAG (C-5 pre / C-6 conf)
     if not body.get("stream") and isinstance(body.get("deepconf"), dict):
         return await _run_deepconf_completion(body, request)
-    if not body.get("stream") and isinstance(body.get("rag_assist"), dict):
-        return await _run_rag_assist_completion(body, request)
+    rag_cfg = _resolve_rag_assist(body, request)
+    rag_stream_conf: dict | None = None
+    rag_pre_meta: dict | None = None
+    if rag_cfg is not None:
+        if not body.get("stream"):
+            return await _run_rag_assist_completion(body, request, rag_cfg)
+        last_u_idx, rag_q = _extract_rag_query(list(body.get("messages") or []))
+        if last_u_idx >= 0 and rag_q:
+            if rag_cfg["mode"] == "pre":
+                try:
+                    _hits, _rms = await asyncio.get_running_loop().run_in_executor(
+                        None, _local_rag_search_sync, rag_cfg["url"], rag_q, rag_cfg["top_k"], rag_cfg["min_score"], rag_cfg["timeout"]
+                    )
+                except Exception:
+                    _hits, _rms = [], 0.0
+                if _hits:
+                    body = dict(body, messages=_inject_static_rag_context(list(body.get("messages") or []), last_u_idx, _hits))
+                    rag_pre_meta = {"mode": "pre", "triggered": True, "rag_ms": round(_rms, 2), "hits": len(_hits)}
+            elif rag_cfg["mode"] == "conf" and rag_cfg["conf_threshold"] > 0.0:
+                rag_stream_conf = dict(rag_cfg, last_user_idx=last_u_idx, query=rag_q)
     endpoint = getattr(request, "hive_endpoint", "/v1/chat/completions")
     messages = body.get("messages", [])
     # HIVE_CUT_LEAK_STRIP (off = unchanged): once here, so the prompt, boundary hints, the hint cache and read-ahead all see the same
@@ -5269,14 +5396,16 @@ async def chat(request: Request):
     conf_win = int(_num(body.get("conf_window"), 0)) if body.get("conf_window") is not None else 0
     conf_stop = float(_num(body.get("conf_stop_threshold"), 0.0)) if body.get("conf_stop_threshold") is not None else 0.0
     conf_min_tok = int(_num(body.get("conf_min_tokens"), 0)) if body.get("conf_min_tokens") is not None else 0
-    if want_lp or top_lp > 0 or conf_k > 0 or conf_stop > 0.0:
-        if want_lp:
+    if want_lp or top_lp > 0 or conf_k > 0 or conf_stop > 0.0 or rag_stream_conf is not None:
+        if want_lp or rag_stream_conf is not None:
             sampling["logprobs"] = True
         if top_lp > 0:
             sampling["top_logprobs"] = top_lp
         sampling["conf_k"] = max(1, min(64, conf_k if conf_k > 0 else 20))
         if conf_win > 0:
             sampling["conf_window"] = max(1, min(4096, conf_win))
+        elif rag_stream_conf is not None:
+            sampling["conf_window"] = 64
         if conf_stop > 0.0:
             sampling["conf_stop_threshold"] = conf_stop
         if conf_min_tok > 0:
@@ -5383,7 +5512,8 @@ async def chat(request: Request):
                **({"prefix_extra": 1} if prefix_extra else {}),
                # allowed tool names: how many apply · mask_applied = the daemon constrained a tool-name span · allowed_violation = a returned call outside the list
                **({"allowed_tools_n": len(allowed_names), "mask_applied": False, "allowed_violation": False} if allowed_names else {}),
-               **({"cut_leaks_stripped": cut_leaks} if cut_leaks else {})}  # HIVE_CUT_LEAK_STRIP: preambles rendered empty in this prompt
+               **({"cut_leaks_stripped": cut_leaks} if cut_leaks else {}),
+               **({"rag_assist": rag_pre_meta} if rag_pre_meta else {})}  # HIVE_CUT_LEAK_STRIP: preambles rendered empty in this prompt
 
     def note_allowed(called: list):
         """allowed_violation of the request record: a call that came back outside the list (no reject, no resample: the client decides)."""
@@ -5788,10 +5918,51 @@ async def chat(request: Request):
                 return []
             deltas = tstream.feed(piece)
             return [f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'tool_calls': deltas}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"] if deltas else []
+        rag_conf_win = deque(maxlen=64) if rag_stream_conf is not None else None
+        rag_conf_checked = False
+        rag_retry_hits: list[dict] | None = None
         try:
             yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
             source = run()
             async for kind, val in source:
+                if kind == "logprob":
+                    if (
+                        rag_stream_conf is not None
+                        and rag_conf_win is not None
+                        and not rag_conf_checked
+                        and not emitted_content
+                        and not in_tool
+                        and isinstance(val, dict)
+                        and "conf" in val
+                    ):
+                        rag_conf_win.append(float(val["conf"]))
+                        if len(rag_conf_win) == 64:
+                            avg_c = sum(rag_conf_win) / 64.0
+                            if avg_c < rag_stream_conf["conf_threshold"]:
+                                rag_conf_checked = True
+                                try:
+                                    _hits, _rms = await loop.run_in_executor(
+                                        None,
+                                        _local_rag_search_sync,
+                                        rag_stream_conf["url"],
+                                        rag_stream_conf["query"],
+                                        rag_stream_conf["top_k"],
+                                        rag_stream_conf["min_score"],
+                                        rag_stream_conf["timeout"],
+                                    )
+                                except Exception:
+                                    _hits, _rms = [], 0.0
+                                if _hits:
+                                    req_rec["rag_assist"] = {
+                                        "mode": "conf_stream",
+                                        "triggered": True,
+                                        "min_conf": round(avg_c, 3),
+                                        "rag_ms": round(_rms, 2),
+                                        "hits": len(_hits),
+                                    }
+                                    rag_retry_hits = _hits
+                                    break
+                    continue
                 if kind == "retool":
                     # broken tool block (retry_tool_block): nothing of it went out unless calls were already streamed (those cannot be taken
                     #   back — keep the original then). Drop it and feed the new tail through the same path (content, tool block).
@@ -5951,6 +6122,21 @@ async def chat(request: Request):
         finally:
             if 'source' in locals(): await source.aclose()
             release_session()
+        if rag_retry_hits and rag_stream_conf is not None:
+            aug_msgs = _inject_static_rag_context(list(body.get("messages") or []), rag_stream_conf["last_user_idx"], rag_retry_hits)
+            p2 = dict(body, messages=aug_msgs, rag_assist=False)
+            resp2 = await chat(_SubRequest(p2, request, endpoint))
+            if isinstance(resp2, StreamingResponse):
+                skipped_role = False
+                async for chunk in resp2.body_iterator:
+                    if not skipped_role and isinstance(chunk, str) and '"role": "assistant"' in chunk and '"delta": {"role": "assistant"}' in chunk:
+                        skipped_role = True
+                        continue
+                    yield chunk
+                return
+            yield f"data: {json.dumps({'error': {'message': 'rag retry failed', 'type': 'server_error'}})}\n\n"
+            yield "data: [DONE]\n\n"
+            return
         finish = "stop" if done.get("finish") == "stop" else "length"
         if buf:
             if adapter_family() and hasattr(ENC, "strip_stream_tail"):
