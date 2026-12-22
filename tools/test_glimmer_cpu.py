@@ -368,6 +368,67 @@ def test_template_cache_glimmer_parity():
         hs.FAMILY, hs.ENC, hs.TOK, glimmer.TOK = prev
 
 
+def test_glimmer_rewinds_prerender_and_lead_only():
+    import asyncio
+    import hive_server as hs
+
+    class _LeadTok:
+        def apply_chat_template(self, msgs, **kw):
+            out = ["<|bos|><|start|>developer<|message|>hdr<|eot|>"]
+            for m in msgs:
+                out.append(f"<|start|>{m.get('role')}<|message|>{m.get('content') or ''}<|eot|>")
+            if kw.get("add_generation_prompt"):
+                out.append("<|start|>assistant")
+            return "".join(out)
+
+    assert glimmer.REWINDS is True
+    prev = (hs.FAMILY, hs.ENC, hs.TOK, glimmer.TOK, hs.TURN_PRERENDER)
+    try:
+        hs.FAMILY = "muse_glimmer"
+        hs.ENC = glimmer
+        hs.TOK = _LeadTok()
+        glimmer.TOK = hs.TOK
+        hs.TURN_PRERENDER = True
+
+        assert hs.rewinding_family() is True
+
+        # Rewinding families must not schedule "<sid>~next" turn-prerender tasks.
+        async def _check_no_prerender():
+            before = len(hs.PRERENDER_TASKS)
+            hs.schedule_prerender(
+                [{"role": "user", "content": "hi"}],
+                None,
+                "thinking",
+                "high",
+                "sess-rw",
+                " to=self<|message|>thought<|eom|><|start|>assistant to=user<|message|>answer",
+                "test-client",
+            )
+            assert len(hs.PRERENDER_TASKS) == before
+
+        asyncio.run(_check_no_prerender())
+
+        # boundary_hints_start(..., lead_only=True) must probe only fixed leading blocks, skipping turn ends.
+        msgs = [
+            {"role": "system", "content": "System instructions."},
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "q2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "q3"},
+        ]
+        prompt, _ = hs.encode_prompt(msgs, None, "thinking", "high")
+        st_full = hs.boundary_hints_start(msgs, None, "thinking", "high", prompt, gen_cut=False, lead_only=False)
+        st_lead = hs.boundary_hints_start(msgs, None, "thinking", "high", prompt, gen_cut=False, lead_only=True)
+        # st layout: (prompt, gen, j_done, plan, cache, ftools, n_lead, pending)
+        assert st_full[6] == 1 and len(st_full[3]) == 3, f"expected 1 lead + 2 turn ends, got {st_full[6]}/{len(st_full[3])}"
+        assert st_lead[6] == 1 and len(st_lead[3]) == 1, f"expected lead_only=1 probe, got {st_lead[6]}/{len(st_lead[3])}"
+        hs.render_probes_drop(st_full[-1])
+        hs.render_probes_drop(st_lead[-1])
+    finally:
+        hs.FAMILY, hs.ENC, hs.TOK, glimmer.TOK, hs.TURN_PRERENDER = prev
+
+
 if __name__ == "__main__":
     test_effort_mapping()
     test_parse_channels_and_tools()
@@ -377,4 +438,5 @@ if __name__ == "__main__":
     test_streaming_no_tag_leaks()
     test_launcher_dry_run()
     test_template_cache_glimmer_parity()
+    test_glimmer_rewinds_prerender_and_lead_only()
     print("test_glimmer_cpu: PASS")

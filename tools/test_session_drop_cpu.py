@@ -150,6 +150,20 @@ class SessionDropServerTests(unittest.TestCase):
         self.assertEqual(res["sessions"], [])
         mock_ctrl.assert_not_awaited()
 
+    def test_ephemeral_skips_lead_snapshot_contract(self):
+        hived_src = (ROOT / "engine" / "src" / "hived.cpp").read_text(encoding="utf-8")
+        self.assertIn(
+            'if (prefix_share && !A->ephemeral && !fake_head && (!has_images || image_ckpt) && q.contains("lead")',
+            hived_src,
+            "hived.cpp must guard lead boundary snapshots with !A->ephemeral",
+        )
+        srv_src = (ROOT / "server" / "hive_server.py").read_text(encoding="utf-8")
+        self.assertIn(
+            '**({"lead": lead_at} if not ephemeral and hints and lead_at and env_on("HIVE_PREFIX_LEAD") else {})',
+            srv_src,
+            "hive_server.py must not send lead on ephemeral requests",
+        )
+
     def test_session_store_drop_ckpt_cpp(self):
         with tempfile.TemporaryDirectory(prefix="hive-drop-store-") as td:
             src = Path(td) / "test_drop.cpp"

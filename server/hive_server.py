@@ -2870,12 +2870,16 @@ def render_probes_start(messages: list, prompt: str, jobs: list, tools, thinking
     else:
         miss_idx = list(range(len(jobs)))
     futs, fd = [], -1
-    if len(miss_idx) > 1 and RENDER_POOL.usable():
+    max_cut = max((jobs[i][0] for i in miss_idx), default=0)
+    # Skip subprocess pool IPC (~65 ms) for tiny leading-block probe batches (<=2 short jobs, cut <= 4):
+    # rendering them inline takes <1 ms and populates TEMPLATE_CACHE for instant hits on subsequent turns.
+    use_pool = (len(miss_idx) > 2 or (len(miss_idx) > 1 and max_cut > 4)) and RENDER_POOL.usable()
+    if use_pool:
         ex = RENDER_POOL.executor()
         try:
             if ex is not None:
                 import pickle
-                blob = pickle.dumps((messages, prompt, tools, thinking_mode, effort), protocol=pickle.HIGHEST_PROTOCOL)
+                blob = pickle.dumps((messages[:max_cut], prompt, tools, thinking_mode, effort), protocol=pickle.HIGHEST_PROTOCOL)
                 fd = os.memfd_create("hive-hints", 0)
                 view = memoryview(blob)
                 while view:
@@ -2955,9 +2959,10 @@ def boundary_hints(messages: list[dict], tools, thinking_mode: str, effort, prom
     return boundary_hints_finish(boundary_hints_start(messages, tools, thinking_mode, effort, prompt, gen_cut), ids, ends)
 
 
-def boundary_hints_start(messages: list[dict], tools, thinking_mode: str, effort, prompt: str, gen_cut: bool = False):
+def boundary_hints_start(messages: list[dict], tools, thinking_mode: str, effort, prompt: str, gen_cut: bool = False,
+                         lead_only: bool = False):
     """First half of boundary_hints: the boundaries to probe, their probe-cache lookups and every render still needed (started in
-    RENDER_POOL when it is used). Needs no tokenization."""
+    RENDER_POOL when it is used). Needs no tokenization. lead_only=True probes only the fixed leading block (skipping turn ends)."""
 
     probes = []
     n = 0
@@ -2991,9 +2996,10 @@ def boundary_hints_start(messages: list[dict], tools, thinking_mode: str, effort
             probes.append(messages[:m])
         u = m
     n_lead = len(probes)  # the probes so far end the conversation's fixed leading block (HintList.lead)
-    turn_ends = [k for k in range(len(messages) - 1) if messages[k].get("role") == "assistant"]
-    for k in turn_ends[-HINT_TURNS:]:
-        probes.append(messages[: k + 1])
+    if not lead_only:
+        turn_ends = [k for k in range(len(messages) - 1) if messages[k].get("role") == "assistant"]
+        for k in turn_ends[-HINT_TURNS:]:
+            probes.append(messages[: k + 1])
     jobs: list = []  # every template render this request needs, as (cut, suffix) = messages[:cut] + suffix, rendered together below
     j_done = -1
     if gen_cut and messages:
@@ -4742,7 +4748,9 @@ async def turn_prerender(session: str, plan, basis: tuple = ("", "")) -> None:
 
 
 def schedule_prerender(messages, tools, thinking_mode, effort, session: str, raw_text: str, client: str = "") -> None:
-    if not TURN_PRERENDER or session in PRERENDER_OFF:
+    # Rewinding families do not persist per-turn S->ckpt/history, so an auxiliary "<sid>~next" session cannot
+    # resume from parent-ckpt and would re-prefill the whole conversation from a shared prefix.
+    if not TURN_PRERENDER or rewinding_family() or session in PRERENDER_OFF:
         return
     async def go():
         info: dict = {}
@@ -5193,17 +5201,38 @@ async def chat(request: Request):
         last_u_idx, rag_q = _extract_rag_query(list(body.get("messages") or []))
         if last_u_idx >= 0 and rag_q:
             if rag_cfg["mode"] == "pre":
+                _rag_err = None
                 try:
                     _hits, _rms = await asyncio.get_running_loop().run_in_executor(
                         None, _local_rag_search_sync, rag_cfg["url"], rag_q, rag_cfg["top_k"], rag_cfg["min_score"], rag_cfg["timeout"]
                     )
-                except Exception:
-                    _hits, _rms = [], 0.0
+                except Exception as _e:
+                    _hits, _rms, _rag_err = [], 0.0, str(_e)[:120]
                 if _hits:
                     body = dict(body, messages=_inject_static_rag_context(list(body.get("messages") or []), last_u_idx, _hits))
-                    rag_pre_meta = {"mode": "pre", "triggered": True, "rag_ms": round(_rms, 2), "hits": len(_hits)}
+                    rag_pre_meta = {
+                        "mode": "pre",
+                        "triggered": True,
+                        "rag_ms": round(_rms, 2),
+                        "hits": len(_hits),
+                        "top_score": round(float(_hits[0].get("score") or 0.0), 4),
+                    }
+                else:
+                    rag_pre_meta = {
+                        "mode": "pre",
+                        "triggered": False,
+                        "rag_ms": round(_rms, 2),
+                        "hits": 0,
+                        **({"error": _rag_err} if _rag_err else {}),
+                    }
             elif rag_cfg["mode"] == "conf" and rag_cfg["conf_threshold"] > 0.0:
                 rag_stream_conf = dict(rag_cfg, last_user_idx=last_u_idx, query=rag_q)
+        else:
+            rag_pre_meta = {
+                "mode": "conf_stream" if rag_cfg["mode"] == "conf" else rag_cfg["mode"],
+                "triggered": False,
+                "skipped": "not_user_turn",
+            }
     endpoint = getattr(request, "hive_endpoint", "/v1/chat/completions")
     messages = body.get("messages", [])
     # HIVE_CUT_LEAK_STRIP (off = unchanged): once here, so the prompt, boundary hints, the hint cache and read-ahead all see the same
@@ -5237,6 +5266,9 @@ async def chat(request: Request):
                 #   computed: the probes re-render the history and grew with it (measured 2026-10-18, Gemma: 4.7 ms at 500 prompt tokens,
                 #   61.5 ms at 3,000 — most of a 60-turn conversation's growing first-token time). First turns keep their system-block hint.
                 rewinds = rewinding_family() and has_turns
+                # On rewinding families with history, hived discards turn-end hints and only uses the fixed leading
+                # boundary (HIVE_PREFIX_LEAD) for compaction/cold-warmup recovery, so probe only lead when needed.
+                lead_only = rewinds and env_on("HIVE_PREFIX_LEAD") and not ephemeral
                 # generation-suffix hints for every text request of a family that cannot rewind: a first turn without a conversation key is
                 #   followed by a request of the same session too (the 2026-10-18 background job above — its second prompt continued at the
                 #   end of the last message). A rewinding family continues such a request from its live state, so a first turn keeps only its
@@ -5249,8 +5281,9 @@ async def chat(request: Request):
                     media_tok = bool(media) and MEDIATOK.usable()
                 except Exception:  # noqa: BLE001
                     media_tok = False
-                hint_job = (boundary_hints_start(messages, tools, thinking_mode, effort, prompt, gen_cut=not rewinding_family())
-                            if env_on("HIVE_PREFIX_SHARE") and (not media or media_tok) and not rewinds else None)
+                hint_job = (boundary_hints_start(messages, tools, thinking_mode, effort, prompt,
+                                                 gen_cut=not rewinding_family(), lead_only=lead_only)
+                            if env_on("HIVE_PREFIX_SHARE") and (not media or media_tok) and (not rewinds or lead_only) else None)
                 t2h = time.perf_counter()
                 spans = None
                 try:
@@ -5384,7 +5417,7 @@ async def chat(request: Request):
         # the conversation already has a turn: the daemon keeps a boundary snapshot on a long re-read (hived "history")
         **({"history": True} if hints and has_turns else {}),
         # HIVE_PREFIX_LEAD: the end of the fixed leading block (HintList.lead) — hived saves a kept snapshot there when this read passes it
-        **({"lead": lead_at} if hints and lead_at and env_on("HIVE_PREFIX_LEAD") else {}),
+        **({"lead": lead_at} if not ephemeral and hints and lead_at and env_on("HIVE_PREFIX_LEAD") else {}),
         **({"ephemeral": True} if ephemeral else {}),
         **({"priority": prio} if (prio := request_priority(body)) else {}),
     }
@@ -5920,6 +5953,8 @@ async def chat(request: Request):
             return [f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'tool_calls': deltas}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"] if deltas else []
         rag_conf_win = deque(maxlen=64) if rag_stream_conf is not None else None
         rag_conf_checked = False
+        rag_conf_seen = 0
+        rag_conf_min = 1e9
         rag_retry_hits: list[dict] | None = None
         try:
             yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
@@ -5936,10 +5971,14 @@ async def chat(request: Request):
                         and "conf" in val
                     ):
                         rag_conf_win.append(float(val["conf"]))
+                        rag_conf_seen += 1
                         if len(rag_conf_win) == 64:
                             avg_c = sum(rag_conf_win) / 64.0
+                            if avg_c < rag_conf_min:
+                                rag_conf_min = avg_c
                             if avg_c < rag_stream_conf["conf_threshold"]:
                                 rag_conf_checked = True
+                                _rag_err = None
                                 try:
                                     _hits, _rms = await loop.run_in_executor(
                                         None,
@@ -5950,8 +5989,8 @@ async def chat(request: Request):
                                         rag_stream_conf["min_score"],
                                         rag_stream_conf["timeout"],
                                     )
-                                except Exception:
-                                    _hits, _rms = [], 0.0
+                                except Exception as _e:
+                                    _hits, _rms, _rag_err = [], 0.0, str(_e)[:120]
                                 if _hits:
                                     req_rec["rag_assist"] = {
                                         "mode": "conf_stream",
@@ -5959,9 +5998,19 @@ async def chat(request: Request):
                                         "min_conf": round(avg_c, 3),
                                         "rag_ms": round(_rms, 2),
                                         "hits": len(_hits),
+                                        "top_score": round(float(_hits[0].get("score") or 0.0), 4),
                                     }
                                     rag_retry_hits = _hits
                                     break
+                                req_rec["rag_assist"] = {
+                                    "mode": "conf_stream",
+                                    "triggered": False,
+                                    "checked": True,
+                                    "min_conf": round(avg_c, 3),
+                                    "rag_ms": round(_rms, 2),
+                                    "hits": 0,
+                                    **({"error": _rag_err} if _rag_err else {}),
+                                }
                     continue
                 if kind == "retool":
                     # broken tool block (retry_tool_block): nothing of it went out unless calls were already streamed (those cannot be taken
@@ -6120,6 +6169,14 @@ async def chat(request: Request):
         except asyncio.CancelledError:
             raise
         finally:
+            if rag_stream_conf is not None and "rag_assist" not in req_rec:
+                req_rec["rag_assist"] = {
+                    "mode": "conf_stream",
+                    "triggered": False,
+                    "checked": False,
+                    "min_conf": round(rag_conf_min, 3) if rag_conf_min < 1e8 else None,
+                    "tokens_seen": rag_conf_seen,
+                }
             if 'source' in locals(): await source.aclose()
             release_session()
         if rag_retry_hits and rag_stream_conf is not None:

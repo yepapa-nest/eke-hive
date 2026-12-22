@@ -3563,7 +3563,8 @@ int main(int argc, char** argv) {
     // Keep the one-time lead snapshot even for sliding-window rewinding families (e.g. Glimmer), because once a
     // conversation grows past its sliding-window rewind horizon, live rewind can no longer reach back to lead on
     // compaction or deep mid-prompt edits. hint_ok() ensures an already-saved lead is never re-cut on subsequent turns.
-    if (prefix_share && !fake_head && (!has_images || image_ckpt) && q.contains("lead") && q["lead"].is_number_integer()) {
+    // Ephemeral one-shot requests never undergo compaction or follow-up turns, so they must not force kept lead snapshots.
+    if (prefix_share && !A->ephemeral && !fake_head && (!has_images || image_ckpt) && q.contains("lead") && q["lead"].is_number_integer()) {
       const int64_t ld = q["lead"].get<int64_t>();
       if (ld > (int64_t)common && ld < (int64_t)ids.size() - 16 && ld >= (hint_min_tokens >= 0 ? hint_min_tokens : ckpt_min_tokens)) {
         if (!std::binary_search(hints.begin(), hints.end(), (size_t)ld)) hints.insert(std::lower_bound(hints.begin(), hints.end(), (size_t)ld), (size_t)ld);

@@ -23,7 +23,7 @@ from typing import Any
 
 TOK = None
 FAMILY = "muse_glimmer"
-REWINDS = False
+REWINDS = True
 
 THINK_START = " to=self<|message|>"
 THINK_END = "<|eom|><|start|>assistant to=user<|message|>"
