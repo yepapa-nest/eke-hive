@@ -11,9 +11,25 @@
 #include <random>
 #include <vector>
 
+#include "hive/dfork_pmi.h"
 #include "hive/spec_sample.h"
+#include "hive/spec_ze.h"
 
 namespace hive::tree {
+
+inline std::atomic<int>& hidraft_override_flag() {
+  static std::atomic<int> v{-1};
+  return v;
+}
+
+inline bool hidraft_enabled() {
+  static const bool env_val = [] {
+    const char* v = std::getenv("HIVE_GLIMMER_HIDRAFT");
+    return !(v && std::strcmp(v, "0") == 0);
+  }();
+  const int ov = hidraft_override_flag().load(std::memory_order_relaxed);
+  return ov < 0 ? env_val : (ov > 0);
+}
 
 constexpr int kMaxTreeNodes = 64;
 
@@ -113,18 +129,44 @@ inline int merge_suffix_branch(DraftTree& tree, const std::vector<int32_t>& sfx,
   return added;
 }
 
+// Build a linear suffix-burst DraftTree (anchor + up to cap-1 sequential suffix tokens).
+inline DraftTree build_linear_chain_tree(int32_t anchor, const std::vector<int32_t>& drafts,
+                                         int budget = kMaxTreeNodes) {
+  DraftTree tree;
+  tree.reset(anchor);
+  const int cap = std::clamp(budget, 2, kMaxTreeNodes);
+  int cur = 0;
+  for (int32_t t : drafts) {
+    cur = tree.add_child(cur, t, cap);
+    if (cur < 0) break;
+  }
+  return tree;
+}
+
+// Optional Zero-Entropy (ZE) and DForkTree PMI controls for build_dflash2_tree.
+struct TreeBuildOpts {
+  bool use_ze = false;
+  uint64_t ze_seed = 0;
+  int64_t ze_abs_pos = 0;
+  float ze_beta = 1.0f;
+  const hive::pmi::PmiTable* pmi = nullptr;
+  int32_t prev2 = -1;
+  int32_t prev1 = -1;
+};
+
 // Build an optimal DDTree / Sequoia-style draft tree directly from DFlash-2 candidate matrix:
 //   cands:  [k, K] candidate token IDs per draft step (K = 16 for Muse Glimmer 1.5 DFlash-2)
 //   scores: [k, K, K] bigram transition scores scores[step][prev_cand_idx][cur_cand_idx]
 //           (for step == 0, prev_cand_idx == 0 corresponds to the anchor token).
-// Expands nodes in descending cumulative path probability order up to `budget` total nodes (including root 0).
+// Expands nodes in descending cumulative path probability (or ZE log-weight) order up to `budget` total nodes.
 inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const float* scores,
                                     int k, int K, int budget, float temperature = 1.f,
                                     int max_branch = 4, float min_prob = 0.015f,
                                     float sample_temp = 0.f, std::mt19937_64* sample_rng = nullptr,
                                     float spine_min_prob = 0.f, int min_spine_depth = 4,
                                     float min_expand_prob = 0.f,
-                                    float* out_e16 = nullptr, float* out_etot = nullptr) {
+                                    float* out_e16 = nullptr, float* out_etot = nullptr,
+                                    const TreeBuildOpts* ext = nullptr) {
   DraftTree tree;
   tree.reset(anchor);
   if (out_e16) *out_e16 = 1.f;
@@ -134,11 +176,20 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
   float e16_acc = 1.f;
   float etot_acc = 1.f;
   const float inv_t = (temperature > 0.f) ? (1.f / temperature) : 1.f;
-  const bool do_sample = (sample_temp > 0.f && sample_rng != nullptr);
-  const float inv_st = do_sample ? (1.f / sample_temp) : 1.f;
+  const bool use_ze = (ext != nullptr && ext->use_ze && sample_temp > 0.f);
+  const bool do_sample = (!use_ze && sample_temp > 0.f && sample_rng != nullptr);
+  const float inv_st = (sample_temp > 0.f) ? (1.f / sample_temp) : 1.f;
+  const hive::pmi::PmiTable* pmi = (ext && ext->pmi && ext->pmi->valid()) ? ext->pmi : nullptr;
 
-  // Compute softmax transition distribution for (step, prev_c) at given inverse temperature.
-  auto row_probs_t = [&](int step, int prev_c, float it, float* out_p, int* order) {
+  // Per-node trigram context (prev2, prev1) for DForkTree PMI rescoring.
+  std::vector<int32_t> n_prev2(cap, -1);
+  std::vector<int32_t> n_prev1(cap, -1);
+  n_prev2[0] = (ext != nullptr) ? ext->prev1 : -1;
+  n_prev1[0] = anchor;
+
+  // Compute softmax transition distribution for (step, prev_c) at given inverse temperature, with optional PMI rescore.
+  auto row_probs_t = [&](int step, int prev_c, float it, int par_node, bool on_spine, float* out_p, int* order) {
+    const int32_t* row_ids = cands + (size_t)step * K;
     const float* sc = scores + ((size_t)step * K + prev_c) * K;
     float mx = sc[0];
     for (int c = 1; c < K; ++c) mx = std::max(mx, sc[c]);
@@ -150,10 +201,13 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     }
     const float inv_s = (sum > 0.f) ? (1.f / sum) : 0.f;
     for (int c = 0; c < K; ++c) out_p[c] *= inv_s;
+    if (pmi && par_node >= 0 && par_node < cap) {
+      pmi->rescore_row(row_ids, out_p, K, n_prev2[par_node], n_prev1[par_node], on_spine);
+    }
     std::sort(order, order + K, [&](int a, int b) { return out_p[a] > out_p[b]; });
   };
-  auto row_probs = [&](int step, int prev_c, float* out_p, int* order) {
-    row_probs_t(step, prev_c, inv_t, out_p, order);
+  auto row_probs = [&](int step, int prev_c, int par_node, bool on_spine, float* out_p, int* order) {
+    row_probs_t(step, prev_c, inv_t, par_node, on_spine, out_p, order);
   };
 
   struct Frontier {
@@ -166,12 +220,25 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
   };
 
   std::priority_queue<Frontier> pq;
-  auto push_children = [&](int par_node, float par_prob, int step, int prev_c, int skip_cand) {
+  auto push_children = [&](int par_node, float par_prob, int step, int prev_c, int skip_cand, bool on_spine) {
     if (step >= k) return;
     float probs[32];
     int order[32];
     const int k_clamped = std::min(K, 32);
-    row_probs(step, prev_c, probs, order);
+    if (use_ze) {
+      // ZE mode: weight children by LSE-normalized exponential-race weights exp(ze_lw) at (ze_seed, ze_abs_pos + step).
+      row_probs_t(step, prev_c, inv_st, par_node, on_spine, probs, order);
+      float ze_lw[32];
+      hive::ze::row_log_weights(cands + (size_t)step * K, probs, k_clamped,
+                                ext->ze_seed, ext->ze_abs_pos + (int64_t)step, ext->ze_beta, ze_lw);
+      for (int c = 0; c < k_clamped; ++c) {
+        probs[c] = std::isfinite(ze_lw[c]) ? std::exp(ze_lw[c]) : 0.f;
+        order[c] = c;
+      }
+      std::sort(order, order + k_clamped, [&](int a, int b) { return probs[a] > probs[b]; });
+    } else {
+      row_probs(step, prev_c, par_node, on_spine, probs, order);
+    }
     const int root_lim = (spine_min_prob > 0.f) ? std::max(max_branch, 6) : std::max(max_branch, 4);
     const int lim = std::min(k_clamped, (step == 0) ? root_lim : max_branch);
     int pushed = 0;
@@ -186,6 +253,54 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     }
   };
 
+  // ZE mode: pure global best-first expansion maximizing sum_{v in T} exp(log_reach[v]) up to `cap` nodes.
+  // Because verify_tree_ze accepts ANY node matching the target exponential-race winner at that depth,
+  // allocating all `cap` nodes by descending log_reach + ze_lw is provably optimal for expected accepted length.
+  if (use_ze) {
+    struct ZeFrontier {
+      float log_reach;
+      int par_node;
+      int step;
+      int cand_idx;
+      int32_t token;
+      bool operator<(const ZeFrontier& o) const { return log_reach < o.log_reach; }
+    };
+    std::priority_queue<ZeFrontier> zpq;
+    auto push_ze = [&](int par_node, float par_lr, int step, int prev_c, bool on_spine) {
+      if (step >= k) return;
+      float probs[32];
+      int order[32];
+      const int k_clamped = std::min(K, 32);
+      row_probs_t(step, prev_c, inv_st, par_node, on_spine, probs, order);
+      float ze_lw[32];
+      hive::ze::row_log_weights(cands + (size_t)step * K, probs, k_clamped,
+                                ext->ze_seed, ext->ze_abs_pos + (int64_t)step, ext->ze_beta, ze_lw);
+      for (int c = 0; c < k_clamped; ++c) {
+        if (!std::isfinite(ze_lw[c])) continue;
+        zpq.push({par_lr + ze_lw[c], par_node, step, c, cands[(size_t)step * K + c]});
+      }
+    };
+    push_ze(0, 0.0f, 0, 0, true);
+    while (!zpq.empty() && tree.size() < cap) {
+      const ZeFrontier f = zpq.top();
+      zpq.pop();
+      if (tree.find_child(f.par_node, f.token) >= 0) continue;
+      const int nid = tree.add_child(f.par_node, f.token, cap);
+      if (nid < 0) break;
+      n_prev2[nid] = n_prev1[f.par_node];
+      n_prev1[nid] = f.token;
+      const float rprob = std::exp(f.log_reach);
+      etot_acc += rprob;
+      if (nid < 16) e16_acc += rprob;
+      if (f.step + 1 < k) {
+        push_ze(nid, f.log_reach, f.step + 1, f.cand_idx, false);
+      }
+    }
+    if (out_e16) *out_e16 = e16_acc;
+    if (out_etot) *out_etot = etot_acc;
+    return tree;
+  }
+
   // Phase 1: Seed the primary spine first so high-confidence 10..15-token runs are never truncated; when
   // spine_min_prob > 0 and cumulative survival drops below spine_min_prob past min_spine_depth, stop extending
   // unreachable dead tail nodes and reallocate those nodes to early high-probability side forks in Phase 2.
@@ -199,9 +314,25 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       if (spine_min_prob > 0.f && step >= std::max(1, min_spine_depth) && cur_prob < spine_min_prob) break;
       float probs[32];
       int order[32];
-      row_probs_t(step, prev_c, do_sample ? inv_st : inv_t, probs, order);
+      row_probs_t(step, prev_c, (do_sample || use_ze) ? inv_st : inv_t, cur_node, true, probs, order);
       int chosen_c = order[0];
-      if (do_sample) {
+      float chosen_p = probs[chosen_c];
+      if (use_ze) {
+        float ze_lw[32];
+        const int k_clamped = std::min(K, 32);
+        hive::ze::row_log_weights(cands + (size_t)step * K, probs, k_clamped,
+                                  ext->ze_seed, ext->ze_abs_pos + (int64_t)step, ext->ze_beta, ze_lw);
+        int best_ze = order[0];
+        float best_lw = -std::numeric_limits<float>::infinity();
+        for (int c = 0; c < k_clamped; ++c) {
+          if (ze_lw[c] > best_lw) {
+            best_lw = ze_lw[c];
+            best_ze = c;
+          }
+        }
+        chosen_c = best_ze;
+        chosen_p = std::isfinite(best_lw) ? std::exp(best_lw) : 0.f;
+      } else if (do_sample) {
         const double u = uni(*sample_rng);
         double cdf = 0.0;
         chosen_c = K - 1;
@@ -209,6 +340,7 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
           cdf += probs[c];
           if (u < cdf) { chosen_c = c; break; }
         }
+        chosen_p = probs[chosen_c];
         auto& qd = tree.node_q[cur_node];
         qd.dense = false;
         qd.kept.clear();
@@ -220,12 +352,14 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       const int32_t chosen_tok = cands[(size_t)step * K + chosen_c];
       float fprobs[32];
       int forder[32];
-      if (do_sample && std::fabs(inv_st - inv_t) > 1e-5f) row_probs(step, prev_c, fprobs, forder);
-      const float step_fork_p = (do_sample && std::fabs(inv_st - inv_t) > 1e-5f) ? fprobs[chosen_c] : probs[chosen_c];
-      push_children(cur_node, fork_prob, step, prev_c, chosen_c);
+      if (do_sample && std::fabs(inv_st - inv_t) > 1e-5f) row_probs(step, prev_c, cur_node, true, fprobs, forder);
+      const float step_fork_p = use_ze ? chosen_p : ((do_sample && std::fabs(inv_st - inv_t) > 1e-5f) ? fprobs[chosen_c] : probs[chosen_c]);
+      push_children(cur_node, fork_prob, step, prev_c, chosen_c, false);
       const int nxt = tree.add_child(cur_node, chosen_tok, cap);
       if (nxt < 0) break;
-      cur_prob *= probs[chosen_c];
+      n_prev2[nxt] = n_prev1[cur_node];
+      n_prev1[nxt] = chosen_tok;
+      cur_prob *= chosen_p;
       fork_prob *= step_fork_p;
       etot_acc += fork_prob;
       if (nxt < 16) e16_acc += fork_prob;
@@ -241,10 +375,12 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     if (tree.find_child(f.par_node, f.token) >= 0) continue;
     const int nid = tree.add_child(f.par_node, f.token, cap);
     if (nid < 0) break;
+    n_prev2[nid] = n_prev1[f.par_node];
+    n_prev1[nid] = f.token;
     etot_acc += f.path_prob;
     if (nid < 16) e16_acc += f.path_prob;
     if (f.step + 1 < k) {
-      push_children(nid, f.path_prob, f.step + 1, f.cand_idx, -1);
+      push_children(nid, f.path_prob, f.step + 1, f.cand_idx, -1, false);
     }
   }
   if (out_e16) *out_e16 = e16_acc;
@@ -284,6 +420,36 @@ struct VerifyResult {
   int32_t bonus_tok = -1;               // final token predicted from accepted_nodes.back()
   int n_accepted_drafts = 0;            // == accepted_nodes.size() - 1
 };
+
+// 100% mathematically lossless Zero-Entropy (ZE) tree verification via Exponential Racing.
+// At each visited node `cur` at absolute position `base_pos + tree.depth[cur]`, draws the exact deterministic
+// winner of P_cur under (seed, abs_pos). Output tokens are 100% identical to plain exp_race decoding regardless
+// of draft tree topology, PMI rescoring, or suffix branches.
+inline VerifyResult verify_tree_ze(const DraftTree& tree, uint64_t seed, int64_t base_pos,
+                                   const std::function<hive::spec::Dist(int)>& dist_row,
+                                   const std::function<const float*(int)>& lazy_logits) {
+  VerifyResult res;
+  res.accepted_nodes.push_back(0);
+  int cur = 0;
+  while (true) {
+    hive::spec::Dist p = dist_row(cur);
+    if (p.dense && !p.logits() && !p.cands.valid) p.row = lazy_logits(cur);
+    const int64_t abs_pos = base_pos + (int64_t)tree.depth[cur];
+    const int32_t win = hive::ze::exp_race_draw_lazy(p, seed, abs_pos, [&] { return lazy_logits(cur); });
+    const int child = tree.find_child(cur, win);
+    if (child >= 0) {
+      res.accepted_nodes.push_back((int16_t)child);
+      res.emitted_tokens.push_back(win);
+      ++res.n_accepted_drafts;
+      cur = child;
+    } else {
+      res.bonus_tok = win;
+      res.emitted_tokens.push_back(win);
+      break;
+    }
+  }
+  return res;
+}
 
 // 100% bit-exact greedy tree verification.
 // `argmax_row(node_idx)` returns argmax token of target distribution at `node_idx`.

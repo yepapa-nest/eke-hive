@@ -1992,9 +1992,10 @@ void GlimmerEngine::rollback_batch(const int* n_keep, int S) {
 }
 
 bool GlimmerEngine::mtp_draft_tree(GlimmerSeq& s, int32_t tok, int k, int budget, float temperature,
-                                   std::mt19937_64* rng, const std::vector<int32_t>* suffix, hive::tree::DraftTree& out_tree) {
+                                   std::mt19937_64* rng, const std::vector<int32_t>* suffix, hive::tree::DraftTree& out_tree,
+                                   const hive::tree::TreeBuildOpts* opts) {
   HIVE_CHECK(p_->df2 != nullptr, "glimmer: mtp_draft_tree called without DFlash-2");
-  return p_->df2->propose_tree(s.df2, tok, std::min(k, p_->mtp_k_cap), budget, temperature, rng, suffix, out_tree);
+  return p_->df2->propose_tree(s.df2, tok, std::min(k, p_->mtp_k_cap), budget, temperature, rng, suffix, out_tree, opts);
 }
 
 void GlimmerEngine::verify_tree(GlimmerSeq& s, const hive::tree::DraftTree& tree, float* logits_host) {

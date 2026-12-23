@@ -319,7 +319,8 @@ class Runtime {
   bool tree_spec_enabled() const { return tree_spec_on_ && model_.eng().mtp_on(); }
   int tree_budget() const { return tree_budget_; }
   bool mtp_draft_tree(Seq& seq, int32_t tok, const std::vector<int32_t>* sfx, int budget, int max_depth,
-                      float temp, std::mt19937_64* rng, hive::tree::DraftTree& tree, ForwardStats* stats);
+                      float temp, std::mt19937_64* rng, hive::tree::DraftTree& tree, ForwardStats* stats,
+                      const hive::tree::TreeBuildOpts* opts = nullptr);
   void forward_verify_tree(Seq& seq, const hive::tree::DraftTree& tree, std::vector<float>& logits_rows, ForwardStats* stats);
   void commit_tree(Seq& seq, const hive::tree::DraftTree& tree, const std::vector<int16_t>& acc_nodes);
 

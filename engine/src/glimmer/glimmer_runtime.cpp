@@ -1000,10 +1000,11 @@ void Runtime::rollback_batch(const std::vector<int>& n_keep) {
 }
 
 bool Runtime::mtp_draft_tree(Seq& seq, int32_t tok, const std::vector<int32_t>* sfx, int budget, int max_depth,
-                             float temp, std::mt19937_64* rng, hive::tree::DraftTree& tree, ForwardStats* stats) {
+                             float temp, std::mt19937_64* rng, hive::tree::DraftTree& tree, ForwardStats* stats,
+                             const hive::tree::TreeBuildOpts* opts) {
   const double t0 = hive::mono_ms();
   const int k = std::min(max_depth, mtp_block());
-  const bool ok = model_.eng().mtp_draft_tree(seq, tok, k, budget, temp, rng, sfx, tree);
+  const bool ok = model_.eng().mtp_draft_tree(seq, tok, k, budget, temp, rng, sfx, tree, opts);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
   return ok;
 }

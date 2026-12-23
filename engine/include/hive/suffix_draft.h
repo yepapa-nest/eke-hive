@@ -8,12 +8,42 @@
 //   the full model, so outputs are 100% bit-exact identical to greedy decoding.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace hive::suffix {
+
+inline std::atomic<int>& v5_override_flag() {
+  static std::atomic<int> v{-1};
+  return v;
+}
+
+inline std::atomic<int>& burst_override_flag() {
+  static std::atomic<int> v{-1};
+  return v;
+}
+
+inline bool v5_enabled() {
+  static const bool env_val = [] {
+    const char* v = std::getenv("HIVE_SUFFIX_V5");
+    return !(v && std::strcmp(v, "0") == 0);
+  }();
+  const int ov = v5_override_flag().load(std::memory_order_relaxed);
+  return ov < 0 ? env_val : (ov > 0);
+}
+
+inline bool burst_enabled() {
+  static const bool env_val = [] {
+    const char* v = std::getenv("HIVE_SUFFIX_BURST");
+    return !(v && std::strcmp(v, "0") == 0);
+  }();
+  const int ov = burst_override_flag().load(std::memory_order_relaxed);
+  return ov < 0 ? env_val : (ov > 0);
+}
 
 inline bool enabled() {
   static const bool on = [] {
@@ -144,6 +174,216 @@ struct AdaptiveState {
       if (ema_acc < 0.30) skip = 4;
     }
   }
+};
+
+// SuffixDrafterV5: incremental Suffix Automaton (SAM) over full prompt + generated history
+// with cursor lock-on and M=32 burst trigger. Zero external dependencies, O(1) amortized extend/query.
+struct V5Result {
+  int match_len = 0;       // longest matched suffix length (0 on miss)
+  int64_t match_pos = -1;  // matched occurrence end index in tokens (continuation starts at match_pos + 1)
+  bool locked = false;     // true when served via cursor lock-on
+  bool burst = false;      // true when strong enough to run pure suffix burst (up to 31 drafts, skipping DFlash-2)
+};
+
+class V5Drafter {
+ public:
+  static constexpr int kMaxWindow = 262144;
+  static constexpr int kMinBurstMatch = 12;
+  static constexpr int kMinBurstAvail = 8;
+
+  struct State {
+    int len = 0;
+    int link = -1;
+    int64_t last_pos = -1;  // latest end position in the indexed token window (relative to base_off_)
+    std::vector<std::pair<int32_t, int>> next;
+
+    int find(int32_t tok) const {
+      for (const auto& kv : next) {
+        if (kv.first == tok) return kv.second;
+      }
+      return -1;
+    }
+    void set(int32_t tok, int st) {
+      for (auto& kv : next) {
+        if (kv.first == tok) {
+          kv.second = st;
+          return;
+        }
+      }
+      next.push_back({tok, st});
+    }
+  };
+
+  void reset() {
+    st_.clear();
+    st_.reserve(256);
+    st_.push_back(State{0, -1, -1, {}});
+    last_ = 0;
+    base_off_ = 0;
+    indexed_len_ = 0;
+    tail_tok_ = -1;
+    lock_pos_ = -1;
+    lock_streak_ = 0;
+  }
+
+  // Synchronize incremental SAM with committed token history `tokens[0..L-1]`.
+  void sync(const std::vector<int32_t>& tokens) {
+    const int64_t n = (int64_t)tokens.size();
+    if (st_.empty()) reset();
+    // Detect rewind, truncation, or boundary divergence -> clean rebuild on recent kMaxWindow tokens.
+    const bool shrunk = (n < indexed_len_);
+    const bool tail_mismatch = (indexed_len_ > 0 && indexed_len_ <= n && tokens[(size_t)(indexed_len_ - 1)] != tail_tok_);
+    const bool window_overflow = (n - base_off_ > kMaxWindow + 16384);
+    if (shrunk || tail_mismatch || window_overflow) {
+      reset();
+      base_off_ = std::max<int64_t>(0, n - kMaxWindow);
+      indexed_len_ = base_off_;
+      st_.reserve((size_t)(n - base_off_) * 2 + 16);
+    }
+    for (int64_t i = indexed_len_; i < n; ++i) {
+      extend(tokens[(size_t)i], i - base_off_);
+    }
+    indexed_len_ = n;
+    tail_tok_ = (n > 0) ? tokens[(size_t)(n - 1)] : -1;
+  }
+
+  // Update cursor lock-on state after verification commits accepted tokens and selects next bonus token.
+  // `new_len` is `tokens.size()` AFTER pushing accepted tokens; `bonus_tok` is the pending token for the next step.
+  void on_commit(const std::vector<int32_t>& tokens, int64_t prev_match_pos, int n_accepted_drafts,
+                 int32_t bonus_tok, bool was_suffix_burst) {
+    if (prev_match_pos >= 0 && n_accepted_drafts > 0) {
+      const int64_t next_pos = prev_match_pos + n_accepted_drafts + 1;
+      if (next_pos >= 0 && next_pos < (int64_t)tokens.size() && tokens[(size_t)next_pos] == bonus_tok) {
+        lock_pos_ = next_pos;
+        lock_streak_ = std::min(64, lock_streak_ + 1);
+        return;
+      }
+    }
+    if (was_suffix_burst && n_accepted_drafts == 0) {
+      lock_pos_ = -1;
+      lock_streak_ = 0;
+    } else if (lock_pos_ >= 0) {
+      const int64_t cand = lock_pos_ + n_accepted_drafts + 1;
+      if (cand >= 0 && cand < (int64_t)tokens.size() && tokens[(size_t)cand] == bonus_tok) {
+        lock_pos_ = cand;
+        lock_streak_ = std::min(64, lock_streak_ + 1);
+      } else {
+        lock_pos_ = -1;
+        lock_streak_ = 0;
+      }
+    }
+  }
+
+  void clear_lock() {
+    lock_pos_ = -1;
+    lock_streak_ = 0;
+  }
+
+  // Propose up to `max_k` continuation tokens after `[...tokens, cur_tok]`.
+  V5Result draft(const std::vector<int32_t>& tokens, int32_t cur_tok, int max_k,
+                 std::vector<int32_t>& out_drafts, std::vector<float>& out_conf,
+                 int min_m = -1, int min_yield = 2) {
+    out_drafts.clear();
+    out_conf.clear();
+    V5Result res;
+    if (max_k <= 0) return res;
+    const int64_t hlen = (int64_t)tokens.size();
+    const int mm = (min_m > 0) ? min_m : std::min(min_match(), 6);
+    if (hlen < mm) return res;
+
+    sync(tokens);
+
+    // 1. Fast path: cursor lock-on (zero-scan continuation when validated bonus token stayed on track).
+    if (lock_pos_ >= 0 && lock_pos_ < hlen - 1 && tokens[(size_t)lock_pos_] == cur_tok) {
+      const int avail = (int)std::min<int64_t>(max_k, hlen - (lock_pos_ + 1));
+      if (avail >= std::min(max_k, min_yield)) {
+        out_drafts.resize(avail);
+        out_conf.resize(avail, 4.5f);
+        for (int i = 0; i < avail; ++i) out_drafts[i] = tokens[(size_t)(lock_pos_ + 1 + i)];
+        res.match_len = std::max(kMinBurstMatch, mm + lock_streak_ * 4);
+        res.match_pos = lock_pos_;
+        res.locked = true;
+        res.burst = (avail >= kMinBurstAvail);
+        return res;
+      }
+      clear_lock();
+    }
+
+    // 2. Read-only O(1) amortized SAM query for the longest previous occurrence of [...tokens, cur_tok].
+    int p = last_;
+    while (p != -1 && st_[p].find(cur_tok) < 0) p = st_[p].link;
+    if (p == -1) return res;
+    const int nxt = st_[p].find(cur_tok);
+    const int mlen = st_[p].len + 1;
+    if (mlen < mm) return res;
+
+    const int64_t prev_end = base_off_ + st_[nxt].last_pos;
+    if (prev_end < 0 || prev_end >= hlen - 1) return res;
+    if (tokens[(size_t)prev_end] != cur_tok) return res;
+
+    // Verify at least min(mlen, 8) trailing tokens match exactly (guards against stale last_pos edge cases).
+    const int chk = std::min<int>({mlen - 1, 8, (int)prev_end, (int)hlen});
+    for (int j = 1; j <= chk; ++j) {
+      if (tokens[(size_t)(prev_end - j)] != tokens[(size_t)(hlen - j)]) return res;
+    }
+
+    const int avail = (int)std::min<int64_t>(max_k, hlen - (prev_end + 1));
+    if (avail < std::min(max_k, min_yield)) return res;
+
+    out_drafts.resize(avail);
+    const float conf_logit = mlen >= 16 ? 4.5f : (mlen >= 10 ? 4.0f : 3.5f);
+    out_conf.resize(avail, conf_logit);
+    for (int i = 0; i < avail; ++i) out_drafts[i] = tokens[(size_t)(prev_end + 1 + i)];
+
+    res.match_len = mlen;
+    res.match_pos = prev_end;
+    res.locked = false;
+    res.burst = (mlen >= kMinBurstMatch && avail >= kMinBurstAvail);
+    return res;
+  }
+
+ private:
+  void extend(int32_t c, int64_t rel_pos) {
+    const int cur = (int)st_.size();
+    st_.push_back(State{st_[last_].len + 1, 0, rel_pos, {}});
+    int p = last_;
+    while (p != -1 && st_[p].find(c) < 0) {
+      st_[p].set(c, cur);
+      p = st_[p].link;
+    }
+    if (p == -1) {
+      st_[cur].link = 0;
+    } else {
+      const int q = st_[p].find(c);
+      if (st_[p].len + 1 == st_[q].len) {
+        st_[cur].link = q;
+      } else {
+        const int clone = (int)st_.size();
+        st_.push_back(State{st_[p].len + 1, st_[q].link, st_[q].last_pos, st_[q].next});
+        while (p != -1 && st_[p].find(c) == q) {
+          st_[p].set(c, clone);
+          p = st_[p].link;
+        }
+        st_[q].link = clone;
+        st_[cur].link = clone;
+      }
+    }
+    // Propagate latest occurrence up a bounded number of suffix links so repeated patterns prefer most-recent match.
+    int u = st_[cur].link;
+    for (int hop = 0; hop < 8 && u > 0; ++hop) {
+      st_[u].last_pos = rel_pos;
+      u = st_[u].link;
+    }
+    last_ = cur;
+  }
+
+  std::vector<State> st_;
+  int last_ = 0;
+  int64_t base_off_ = 0;
+  int64_t indexed_len_ = 0;
+  int32_t tail_tok_ = -1;
+  int64_t lock_pos_ = -1;
+  int lock_streak_ = 0;
 };
 
 }  // namespace hive::suffix

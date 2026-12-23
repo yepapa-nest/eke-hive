@@ -27,6 +27,48 @@ const char* dflash2_dir();
 int dflash2_max_drafts();
 std::string dflash2_cache_identity();
 
+struct HiDraftStore {
+  static constexpr int kPageTok = 64;
+  static constexpr int kTopPages = 23;
+  static constexpr int kMaxFarTok = kTopPages * kPageTok;  // 1472
+  static constexpr int kLocalTok = 512;                    // 1472 + 512 = 1984 <= 2048 window
+  static constexpr int kMinLen = 4096;
+  static constexpr int kQRing = 8;
+  static constexpr int kLayers = 5;
+  static constexpr int kKvDim = 1024;
+  static constexpr size_t kPageLayerElems = (size_t)kPageTok * kKvDim;
+  static constexpr size_t kPageElems = (size_t)kLayers * kPageLayerElems;
+
+  struct Page {
+    std::vector<uint16_t> k_raw;  // [5, 64, 1024] bf16 pre-RoPE k_norm(K)
+    std::vector<uint16_t> v;      // [5, 64, 1024] bf16 V
+    std::array<float, kKvDim> k_mean{};
+    bool valid = false;
+  };
+
+  int max_pages = 4096;  // up to 262,144 tokens (~5 GiB host RAM cap per session)
+  std::vector<Page> pages;
+  std::vector<uint16_t> partial_k;  // [5, 64, 1024] bf16
+  std::vector<uint16_t> partial_v;  // [5, 64, 1024] bf16
+  int64_t partial_page = -1;
+  int partial_fill = 0;
+
+  std::array<std::array<float, kKvDim>, kQRing> q_ring{};
+  int q_count = 0;
+  int q_head = 0;
+
+  std::vector<int32_t> last_selected;
+  int64_t last_scored_len = -1;
+  uint64_t version = 1;
+
+  HiDraftStore();
+  void reset();
+  void truncate_to(int64_t target);
+  void ingest_rows(int64_t pos0, int rows, const uint16_t* raw_k, const uint16_t* raw_v);
+  void push_q(const float* q_summary);
+  int select_pages(int64_t cur_len, std::vector<int32_t>& out_pages);
+};
+
 struct GlimmerDFlash2State {
   static constexpr int kLayers = 5;
   static constexpr int kRingExtra = 2048;  // headroom for live turn rewind + tree verify rollback (power-of-2 capacity=4096)
@@ -36,9 +78,14 @@ struct GlimmerDFlash2State {
   int kv_dim = 1024;
   int64_t length = 0;
   int64_t valid_lo = 0;  // earliest valid position in ring buffer (0 normally; set on deep rewind > kRingExtra)
+  std::unique_ptr<HiDraftStore> hidraft;
 
   void alloc(int window, int kvd);
-  void reset() { length = 0; valid_lo = 0; }
+  void reset() {
+    length = 0;
+    valid_lo = 0;
+    if (hidraft) hidraft->reset();
+  }
   void truncate(int64_t committed);
   void rewind_to(int64_t target);
   size_t vram_bytes() const {
@@ -94,8 +141,9 @@ class GlimmerDFlash2 {
   void compact_ring_kv(GlimmerDFlash2State& state, int64_t pos0, const int16_t* acc_nodes_d, int n_keep);
 
   // Build a multi-branch DDTree (budget <= 64) from the exact DFlash-2 candidate/score lattice + optional suffix branch.
-  bool propose_tree(const GlimmerDFlash2State& state, int32_t anchor, int k_req, int budget, float temperature,
-                    std::mt19937_64* rng, const std::vector<int32_t>* suffix, hive::tree::DraftTree& out_tree);
+  bool propose_tree(GlimmerDFlash2State& state, int32_t anchor, int k_req, int budget, float temperature,
+                    std::mt19937_64* rng, const std::vector<int32_t>* suffix, hive::tree::DraftTree& out_tree,
+                    const hive::tree::TreeBuildOpts* opts = nullptr);
 
   // Propose up to `k` (<= 15) draft tokens for one sequence from `anchor` token.
   // If spec != nullptr and spec->temperature > 0, fills `q_dists` with sparse top-16 proposal distributions.

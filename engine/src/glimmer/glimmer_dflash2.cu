@@ -208,13 +208,15 @@ __global__ void df_gather_acc_cap_k(const bf16* __restrict__ src, const int16_t*
 }
 
 // Warp-per-head fused 5-layer K RMSNorm + NeoX RoPE + Ring KV write for single-sequence context append.
+// Optional raw_k_out/raw_v_out ([5, rows, kv_dim] bf16) captures pre-RoPE k_norm(K) and V for HiDraft pages.
 // Grid: (rows, (5 * kv_heads + 3) / 4), Block: 128 (4 warps = 4 heads/CTA, zero SMEM, zero barriers!).
 // kv_all_in layout: [rows, 5 * 2 * kv_dim] where layer l occupies [2*l*kv_dim .. (2*l+2)*kv_dim).
 __global__ void __launch_bounds__(128)
 df_head_norm_rope_ring_all5_k(const bf16* __restrict__ kv_all_in, const bf16* __restrict__ k_norms_all,
                               bf16* const* __restrict__ ring_k_ptrs, bf16* const* __restrict__ ring_v_ptrs,
                               int rows, int kv_heads, int64_t start_pos,
-                              int ring_cap, float eps, const float* __restrict__ inv_freq) {
+                              int ring_cap, float eps, const float* __restrict__ inv_freq,
+                              bf16* __restrict__ raw_k_out = nullptr, bf16* __restrict__ raw_v_out = nullptr) {
   constexpr int D = 128;
   constexpr int HALF = 64;
   const int r = blockIdx.x;
@@ -239,8 +241,10 @@ df_head_norm_rope_ring_all5_k(const bf16* __restrict__ kv_all_in, const bf16* __
 
   bf16* rk = ring_k_ptrs[l];
   bf16* rv = ring_v_ptrs[l];
-  *reinterpret_cast<uint32_t*>(rv + dst_off + d0) = *reinterpret_cast<const uint32_t*>(v_row + d0);
-  *reinterpret_cast<uint32_t*>(rv + dst_off + d1) = *reinterpret_cast<const uint32_t*>(v_row + d1);
+  const uint32_t v_lo = *reinterpret_cast<const uint32_t*>(v_row + d0);
+  const uint32_t v_hi = *reinterpret_cast<const uint32_t*>(v_row + d1);
+  *reinterpret_cast<uint32_t*>(rv + dst_off + d0) = v_lo;
+  *reinterpret_cast<uint32_t*>(rv + dst_off + d1) = v_hi;
 
   const float2 klo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(k_row + d0));
   const float2 khi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(k_row + d1));
@@ -257,6 +261,14 @@ df_head_norm_rope_ring_all5_k(const bf16* __restrict__ kv_all_in, const bf16* __
   const float a0 = nlo.x * wlo.x, a1 = nlo.y * wlo.y;
   const float b0 = nhi.x * whi.x, b1 = nhi.y * whi.y;
 
+  if (raw_k_out && raw_v_out) {
+    const size_t raw_off = (((size_t)l * rows + r) * kv_heads + kh) * D;
+    *reinterpret_cast<__nv_bfloat162*>(raw_k_out + raw_off + d0) = __floats2bfloat162_rn(a0, a1);
+    *reinterpret_cast<__nv_bfloat162*>(raw_k_out + raw_off + d1) = __floats2bfloat162_rn(b0, b1);
+    *reinterpret_cast<uint32_t*>(raw_v_out + raw_off + d0) = v_lo;
+    *reinterpret_cast<uint32_t*>(raw_v_out + raw_off + d1) = v_hi;
+  }
+
   const float pf = (float)pos;
   const float2 fr = *reinterpret_cast<const float2*>(inv_freq + d0);
   float sn0, cs0, sn1, cs1;
@@ -264,6 +276,43 @@ df_head_norm_rope_ring_all5_k(const bf16* __restrict__ kv_all_in, const bf16* __
   __sincosf(pf * fr.y, &sn1, &cs1);
   *reinterpret_cast<__nv_bfloat162*>(rk + dst_off + d0) = __floats2bfloat162_rn(a0 * cs0 - b0 * sn0, a1 * cs1 - b1 * sn1);
   *reinterpret_cast<__nv_bfloat162*>(rk + dst_off + d1) = __floats2bfloat162_rn(b0 * cs0 + a0 * sn0, b1 * cs1 + a1 * sn1);
+}
+
+// Re-positioning NeoX RoPE kernel for HiDraft selected far pages (arXiv:2612.14420 Section 3.1).
+// Applies contiguous positions [base_pos[0] - kLocalTok - n_far .. base_pos[0] - kLocalTok - 1] to
+// pre-RoPE k_norm(K) across all 5 DFlash-2 layers. Fixed grid for CUDA Graph compatibility.
+__global__ void __launch_bounds__(128)
+df_hidraft_rope_k(const bf16* __restrict__ k_raw, bf16* __restrict__ k_rope,
+                  const int64_t* __restrict__ base_pos, const int32_t* __restrict__ n_far_ptr,
+                  int max_far, int local_tok, int kv_heads, const float* __restrict__ inv_freq) {
+  constexpr int D = 128;
+  constexpr int HALF = 64;
+  const int r = blockIdx.x;
+  const int n_far = n_far_ptr[0];
+  if (r >= n_far) return;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int lkh = (int)blockIdx.y * 4 + warp;
+  if (lkh >= 5 * kv_heads) return;
+
+  const int l = lkh / kv_heads;
+  const int kh = lkh - l * kv_heads;
+  const int d0 = lane << 1;
+  const int d1 = d0 + HALF;
+  const size_t off = (((size_t)l * max_far + r) * kv_heads + kh) * D;
+
+  const float2 klo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(k_raw + off + d0));
+  const float2 khi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(k_raw + off + d1));
+  const int64_t far_base = base_pos[0] - (int64_t)local_tok - (int64_t)n_far;
+  const float pf = (float)(far_base + r);
+  const float2 fr = *reinterpret_cast<const float2*>(inv_freq + d0);
+  float sn0, cs0, sn1, cs1;
+  __sincosf(pf * fr.x, &sn0, &cs0);
+  __sincosf(pf * fr.y, &sn1, &cs1);
+  *reinterpret_cast<__nv_bfloat162*>(k_rope + off + d0) =
+      __floats2bfloat162_rn(klo.x * cs0 - khi.x * sn0, klo.y * cs1 - khi.y * sn1);
+  *reinterpret_cast<__nv_bfloat162*>(k_rope + off + d1) =
+      __floats2bfloat162_rn(khi.x * cs0 + klo.x * sn0, khi.y * cs1 + klo.y * sn1);
 }
 
 // Warp-per-head device-indirect batched 5-layer context ring KV append (graph-capturable across S sequences).
@@ -328,12 +377,14 @@ df_head_norm_rope_ring_batch_all5_k(const bf16* __restrict__ kv_all_in, const bf
 }
 
 // Warp-per-head barrier-free Q/K RMSNorm + NeoX RoPE + QKV split (Grid: (tot_rows, (heads + kv_heads + 3)/4), Block: 128).
+// Optional q_tap_out ([kv_heads, 128] f32) accumulates GQA-averaged pre-RoPE q_norm(Q) for row 0 (HiDraft scoring).
 __global__ void __launch_bounds__(128)
 df_qk_norm_rope_split_k(const bf16* __restrict__ qkv, int ld_qkv,
                         bf16* __restrict__ q_out, bf16* __restrict__ k_out, bf16* __restrict__ v_out,
                         const bf16* __restrict__ q_norm_w, const bf16* __restrict__ k_norm_w,
                         const int64_t* __restrict__ base_pos, int S, int block_rows,
-                        int heads, int kv_heads, float eps, const float* __restrict__ inv_freq) {
+                        int heads, int kv_heads, float eps, const float* __restrict__ inv_freq,
+                        float* __restrict__ q_tap_out = nullptr) {
   constexpr int D = 128;
   constexpr int HALF = 64;
   const int row = blockIdx.x;
@@ -372,6 +423,15 @@ df_qk_norm_rope_split_k(const bf16* __restrict__ qkv, int ld_qkv,
     const float2 nhi = __bfloat1622float2(__floats2bfloat162_rn(qhi.x * rs, qhi.y * rs));
     const float a0 = nlo.x * wlo.x, a1 = nlo.y * wlo.y;
     const float b0 = nhi.x * whi.x, b1 = nhi.y * whi.y;
+    if (q_tap_out && row == 0) {
+      const int kh = blk / (heads / kv_heads);
+      const float w = 1.f / (float)(heads / kv_heads);
+      float* qt = q_tap_out + (size_t)kh * D;
+      atomicAdd(qt + d0, a0 * w);
+      atomicAdd(qt + d0 + 1, a1 * w);
+      atomicAdd(qt + d1, b0 * w);
+      atomicAdd(qt + d1 + 1, b1 * w);
+    }
     *reinterpret_cast<__nv_bfloat162*>(qd + d0) = __floats2bfloat162_rn(a0 * cs0 - b0 * sn0, a1 * cs1 - b1 * sn1);
     *reinterpret_cast<__nv_bfloat162*>(qd + d1) = __floats2bfloat162_rn(b0 * cs0 + a0 * sn0, b1 * cs1 + a1 * sn1);
   } else {
@@ -401,15 +461,18 @@ df_qk_norm_rope_split_k(const bf16* __restrict__ qkv, int ld_qkv,
 }
 
 // SM120 BF16 TensorCore Shared-KV Split-K DFlash-2 Block Attention (32Q / 8KV = GQA 4:1, D=128, block_rows <= 16).
+// HIDRAFT=true prepends selected far-page K/V tiles (re-positioned RoPE) ahead of the local 512-token ring tail.
 // Grid: (S, kv_heads, n_splits), Block: 128 (4 warps = all 4 Q heads of the KV head x all block_rows <= 16 queries!).
-// Split-K expands CTA count from 8 (4.2% of 188 SMs at S=1) to 64 CTAs across all S=1..8 with a graph-invariant grid.
+template <bool HIDRAFT = false>
 __global__ void __launch_bounds__(128, 2)
 df_block_attn_tc_k(const bf16* __restrict__ q, const bf16* __restrict__ k_blk, const bf16* __restrict__ v_blk,
                    const bf16* const* __restrict__ ring_k, const bf16* const* __restrict__ ring_v,
                    const int64_t* __restrict__ ctx_len, const int64_t* __restrict__ ctx_valid_lo,
                    int ring_cap, int window,
                    int S, int block_rows, int heads, int kv_heads, float scale_log2e,
-                   int n_splits, float* __restrict__ split_buf, bf16* __restrict__ out) {
+                   int n_splits, float* __restrict__ split_buf, bf16* __restrict__ out,
+                   const bf16* __restrict__ hi_k = nullptr, const bf16* __restrict__ hi_v = nullptr,
+                   const int32_t* __restrict__ hi_n_far_ptr = nullptr, int hi_local_tok = 512) {
   constexpr int HD = 128;
   constexpr int GQA = 4;
   constexpr int MQ = 16;
@@ -446,12 +509,19 @@ df_block_attn_tc_k(const bf16* __restrict__ q, const bf16* __restrict__ k_blk, c
 
   const int64_t L = ctx_len[s];
   const int64_t vlo = ctx_valid_lo[s];
+  const int n_far = (HIDRAFT && s == 0 && hi_n_far_ptr) ? hi_n_far_ptr[0] : 0;
+  const int n_far_tiles = HIDRAFT ? (n_far / KT) : 0;
   const int64_t q_pos_min = L;
   const int64_t q_pos_max = L + block_rows - 1;
-  const int64_t ctx_lo_min = min(L, max(vlo, q_pos_min - (int64_t)(window - 1)));
-  const int64_t ctx_lo_max = min(L, max(vlo, q_pos_max - (int64_t)(window - 1)));
+  const int64_t ctx_lo_min = (HIDRAFT && n_far > 0)
+                                 ? min(L, max(vlo, L - (int64_t)hi_local_tok))
+                                 : min(L, max(vlo, q_pos_min - (int64_t)(window - 1)));
+  const int64_t ctx_lo_max = (HIDRAFT && n_far > 0)
+                                 ? ctx_lo_min
+                                 : min(L, max(vlo, q_pos_max - (int64_t)(window - 1)));
   const int64_t ctx_n = L - ctx_lo_min;
-  const int n_ctx_tiles = (int)((ctx_n + KT - 1) / KT);
+  const int n_local_tiles = (int)((ctx_n + KT - 1) / KT);
+  const int n_ctx_tiles = n_far_tiles + n_local_tiles;
   const int total_tiles = n_ctx_tiles + 1;  // last tile = bidirectional current block [0, block_rows)
   const int tiles_per_sp = (total_tiles + n_splits - 1) / n_splits;
   const int t_start = sp * tiles_per_sp;
@@ -477,8 +547,22 @@ df_block_attn_tc_k(const bf16* __restrict__ q, const bf16* __restrict__ k_blk, c
 
   auto load_tile = [&](int t, bool is_v) {
     bf16* dst_base = is_v ? sV : sK;
-    if (t < n_ctx_tiles) {
-      const int64_t j0 = ctx_lo_min + (int64_t)t * KT;
+    if (HIDRAFT && t < n_far_tiles) {
+      const int j0 = t * KT;
+      const bf16* src_hi = is_v ? hi_v : hi_k;
+      for (int x = tid; x < KT * kVec; x += NT) {
+        const int kk = x / kVec;
+        const int cv = x % kVec;
+        const int j = j0 + kk;
+        bf16* dst = dst_base + kk * KS + cv * 8;
+        if (j < n_far) {
+          df_cp_async16(dst, src_hi + (size_t)j * kv_stride + kv_head_off + cv * 8);
+        } else {
+          *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    } else if (t < n_ctx_tiles) {
+      const int64_t j0 = ctx_lo_min + (int64_t)(t - n_far_tiles) * KT;
       const bf16* src_ring = is_v ? rv : rk;
       for (int x = tid; x < KT * kVec; x += NT) {
         const int kk = x / kVec;
@@ -523,8 +607,8 @@ df_block_attn_tc_k(const bf16* __restrict__ q, const bf16* __restrict__ k_blk, c
   const int v_ld_row = lane & 15;
   const int v_ld_col = (lane >> 4) * 8;
 
-  const int64_t loA = max(vlo, (L + rowA) - (int64_t)(window - 1));
-  const int64_t loB = max(vlo, (L + rowB) - (int64_t)(window - 1));
+  const int64_t loA = (HIDRAFT && n_far > 0) ? ctx_lo_min : max(vlo, (L + rowA) - (int64_t)(window - 1));
+  const int64_t loB = (HIDRAFT && n_far > 0) ? ctx_lo_min : max(vlo, (L + rowB) - (int64_t)(window - 1));
 
   for (int t = t_start; t < t_end; ++t) {
     df_cp_async_wait<0>();
@@ -547,9 +631,10 @@ df_block_attn_tc_k(const bf16* __restrict__ q, const bf16* __restrict__ k_blk, c
       }
     }
 
+    const bool is_far_tile = (HIDRAFT && t < n_far_tiles);
     const bool is_blk_tile = (t == n_ctx_tiles);
-    const int64_t j0 = ctx_lo_min + (int64_t)t * KT;
-    const bool full_vis = (!is_blk_tile) && (j0 >= ctx_lo_max) && (j0 + KT <= L);
+    const int64_t j0 = ctx_lo_min + (int64_t)(t - n_far_tiles) * KT;
+    const bool full_vis = is_far_tile || ((!is_blk_tile) && (j0 >= ctx_lo_max) && (j0 + KT <= L));
     float xA = -INFINITY, xB = -INFINITY;
 #pragma unroll
     for (int nt = 0; nt < NQ; ++nt) {
@@ -1241,6 +1326,200 @@ std::string dflash2_cache_identity() {
   return id;
 }
 
+namespace {
+inline float bf16_u16_to_f32(uint16_t b) {
+  uint32_t u = (uint32_t)b << 16;
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+}  // namespace
+
+HiDraftStore::HiDraftStore() {
+  const char* v = getenv("HIVE_GLIMMER_HIDRAFT_MAX_PAGES");
+  if (v && *v) max_pages = std::clamp(atoi(v), 64, 16384);
+  partial_k.resize(kPageElems);
+  partial_v.resize(kPageElems);
+}
+
+void HiDraftStore::reset() {
+  pages.clear();
+  partial_page = -1;
+  partial_fill = 0;
+  q_count = 0;
+  q_head = 0;
+  last_selected.clear();
+  last_scored_len = -1;
+  ++version;
+}
+
+void HiDraftStore::truncate_to(int64_t target) {
+  if (target <= 0) {
+    reset();
+    return;
+  }
+  const int64_t keep_pages = target / kPageTok;
+  if ((int64_t)pages.size() > keep_pages) {
+    pages.resize((size_t)keep_pages);
+  }
+  const int rem = (int)(target % kPageTok);
+  if (partial_page > keep_pages) {
+    partial_page = -1;
+    partial_fill = 0;
+  } else if (partial_page == keep_pages && partial_fill > rem) {
+    partial_fill = rem;
+  }
+  last_selected.clear();
+  last_scored_len = -1;
+  ++version;
+}
+
+void HiDraftStore::ingest_rows(int64_t pos0, int rows, const uint16_t* raw_k, const uint16_t* raw_v) {
+  if (rows <= 0 || !raw_k || !raw_v) return;
+  auto commit_page = [&](int64_t pid, const uint16_t* pk, const uint16_t* pv) {
+    if (pid < 0 || pid >= max_pages) return;
+    if ((int64_t)pages.size() <= pid) pages.resize((size_t)pid + 1);
+    Page& pg = pages[(size_t)pid];
+    pg.k_raw.assign(pk, pk + kPageElems);
+    pg.v.assign(pv, pv + kPageElems);
+    pg.k_mean.fill(0.f);
+    // Compute layer-0 mean pre-RoPE k_norm(K) over 64 tokens for semantic page scoring.
+    for (int t = 0; t < kPageTok; ++t) {
+      const uint16_t* row = pk + (size_t)t * kKvDim;
+      for (int d = 0; d < kKvDim; ++d) pg.k_mean[d] += bf16_u16_to_f32(row[d]);
+    }
+    const float inv = 1.f / (float)kPageTok;
+    for (int d = 0; d < kKvDim; ++d) pg.k_mean[d] *= inv;
+    pg.valid = true;
+    ++version;
+  };
+
+  int r = 0;
+  while (r < rows) {
+    const int64_t pos = pos0 + r;
+    const int64_t pid = pos / kPageTok;
+    const int off = (int)(pos % kPageTok);
+    const int take = std::min(rows - r, kPageTok - off);
+    if (pid >= max_pages) break;
+
+    if (off == 0 && take == kPageTok) {
+      // Fast aligned full-page ingest directly from [5, rows, kv_dim] into Page.
+      if ((int64_t)pages.size() <= pid) pages.resize((size_t)pid + 1);
+      Page& pg = pages[(size_t)pid];
+      pg.k_raw.resize(kPageElems);
+      pg.v.resize(kPageElems);
+      for (int l = 0; l < kLayers; ++l) {
+        const size_t src_off = ((size_t)l * rows + r) * kKvDim;
+        const size_t dst_off = (size_t)l * kPageLayerElems;
+        memcpy(pg.k_raw.data() + dst_off, raw_k + src_off, kPageLayerElems * sizeof(uint16_t));
+        memcpy(pg.v.data() + dst_off, raw_v + src_off, kPageLayerElems * sizeof(uint16_t));
+      }
+      pg.k_mean.fill(0.f);
+      for (int t = 0; t < kPageTok; ++t) {
+        const uint16_t* row = pg.k_raw.data() + (size_t)t * kKvDim;
+        for (int d = 0; d < kKvDim; ++d) pg.k_mean[d] += bf16_u16_to_f32(row[d]);
+      }
+      const float inv = 1.f / (float)kPageTok;
+      for (int d = 0; d < kKvDim; ++d) pg.k_mean[d] *= inv;
+      pg.valid = true;
+      if (partial_page == pid) {
+        partial_page = -1;
+        partial_fill = 0;
+      }
+      ++version;
+    } else {
+      if (partial_page != pid) {
+        partial_page = pid;
+        partial_fill = (off == 0) ? 0 : -1;  // only complete pages started cleanly at offset 0
+      }
+      if (partial_fill == off) {
+        for (int l = 0; l < kLayers; ++l) {
+          const size_t src_off = ((size_t)l * rows + r) * kKvDim;
+          const size_t dst_off = ((size_t)l * kPageTok + off) * kKvDim;
+          memcpy(partial_k.data() + dst_off, raw_k + src_off, (size_t)take * kKvDim * sizeof(uint16_t));
+          memcpy(partial_v.data() + dst_off, raw_v + src_off, (size_t)take * kKvDim * sizeof(uint16_t));
+        }
+        partial_fill += take;
+        if (partial_fill == kPageTok) {
+          commit_page(pid, partial_k.data(), partial_v.data());
+          partial_page = -1;
+          partial_fill = 0;
+        }
+      }
+    }
+    r += take;
+  }
+}
+
+void HiDraftStore::push_q(const float* q_summary) {
+  if (!q_summary) return;
+  memcpy(q_ring[q_head].data(), q_summary, kKvDim * sizeof(float));
+  q_head = (q_head + 1) % kQRing;
+  if (q_count < kQRing) ++q_count;
+}
+
+int HiDraftStore::select_pages(int64_t cur_len, std::vector<int32_t>& out_pages) {
+  out_pages.clear();
+  if (cur_len < kMinLen) return 0;
+  const int64_t local_start = std::max<int64_t>(0, cur_len - kLocalTok);
+  const int32_t far_limit = (int32_t)std::min<int64_t>((int64_t)pages.size(), local_start / kPageTok);
+  if (far_limit <= 0) return 0;
+
+  // Reuse recent selection for up to 64 generated tokens (~8-12 steps) unless far_limit shrank.
+  if (!last_selected.empty() && last_scored_len >= 0 && cur_len >= last_scored_len &&
+      (cur_len - last_scored_len) < 64 && last_selected.back() < far_limit) {
+    out_pages = last_selected;
+    return (int)out_pages.size();
+  }
+
+  std::array<float, kKvDim> q{};
+  if (q_count > 0) {
+    const float inv = 1.f / (float)q_count;
+    for (int i = 0; i < q_count; ++i) {
+      for (int d = 0; d < kKvDim; ++d) q[d] += q_ring[i][d] * inv;
+    }
+  } else {
+    // Fallback before first Q tap: use the most recent valid page's K-mean.
+    int32_t last_v = -1;
+    for (int32_t p = (int32_t)pages.size() - 1; p >= 0; --p) {
+      if (pages[p].valid) { last_v = p; break; }
+    }
+    if (last_v < 0) return 0;
+    q = pages[last_v].k_mean;
+  }
+
+  struct Cand {
+    float score;
+    int32_t pid;
+  };
+  std::vector<Cand> cands;
+  cands.reserve((size_t)far_limit);
+  for (int32_t p = 0; p < far_limit; ++p) {
+    if (!pages[p].valid) continue;
+    const auto& km = pages[p].k_mean;
+    float dot = 0.f;
+    for (int d = 0; d < kKvDim; ++d) dot += q[d] * km[d];
+    cands.push_back({dot, p});
+  }
+  if (cands.empty()) return 0;
+
+  const int n_sel = std::min<int>((int)cands.size(), kTopPages);
+  if ((int)cands.size() > n_sel) {
+    std::partial_sort(cands.begin(), cands.begin() + n_sel, cands.end(),
+                      [](const Cand& a, const Cand& b) {
+                        return a.score != b.score ? a.score > b.score : a.pid > b.pid;
+                      });
+    cands.resize((size_t)n_sel);
+  }
+  // Restore original ascending position order (arXiv:2612.14420 Section 3.1 re-positioning).
+  out_pages.resize((size_t)n_sel);
+  for (int i = 0; i < n_sel; ++i) out_pages[i] = cands[i].pid;
+  std::sort(out_pages.begin(), out_pages.end());
+  last_selected = out_pages;
+  last_scored_len = cur_len;
+  return n_sel;
+}
+
 void GlimmerDFlash2State::alloc(int window, int kvd) {
   kv_dim = kvd;
   capacity = window + kRingExtra;
@@ -1251,6 +1530,7 @@ void GlimmerDFlash2State::alloc(int window, int kvd) {
     key[l].alloc(bytes);
     value[l].alloc(bytes);
   }
+  if (hidraft) hidraft->reset();
 }
 
 void GlimmerDFlash2State::truncate(int64_t committed) {
@@ -1258,12 +1538,14 @@ void GlimmerDFlash2State::truncate(int64_t committed) {
              "glimmer-dflash2: rollback exceeds ring extra headroom");
   length = committed;
   if (valid_lo > length) valid_lo = length;
+  if (hidraft) hidraft->truncate_to(committed);
 }
 
 void GlimmerDFlash2State::rewind_to(int64_t target) {
   if (target <= 0) {
     length = 0;
     valid_lo = 0;
+    if (hidraft) hidraft->reset();
     return;
   }
   if (target > length) return;
@@ -1275,6 +1557,7 @@ void GlimmerDFlash2State::rewind_to(int64_t target) {
     length = target;
     valid_lo = target;
   }
+  if (hidraft) hidraft->truncate_to(target);
 }
 
 struct GlimmerDFlash2::Impl {
@@ -1311,6 +1594,16 @@ struct GlimmerDFlash2::Impl {
   DevBuf prop_h, logits_d, part_ids_d, part_vals_d, cand_ids_d, unary_d, proj_h_d, anchors_d, scores_d;
   DevBuf base_pos_d, valid_lo_d, ring_k_ptrs_d, ring_v_ptrs_d;
   DevBuf app_row_seq_d, app_row_pos_d, app_row_slot_d, app_ring_k_ptrs_d, app_ring_v_ptrs_d;
+  // HiDraft shared GPU staging buffers (43.1 MiB fixed across all sessions) + append raw-KV tap.
+  DevBuf raw_k_d, raw_v_d;
+  DevBuf hi_k_raw_d, hi_k_rope_d, hi_v_d, hi_n_far_d, q_tap_d;
+  uint16_t* h_raw_k_pin = nullptr;
+  uint16_t* h_raw_v_pin = nullptr;
+  uint16_t* h_hi_k_pin = nullptr;
+  uint16_t* h_hi_v_pin = nullptr;
+  const GlimmerDFlash2State* hi_staged_owner = nullptr;
+  uint64_t hi_staged_ver = 0;
+  std::vector<int32_t> hi_staged_pages;
   long n_graph_captures = 0;
 
   struct HostStage {
@@ -1328,6 +1621,8 @@ struct GlimmerDFlash2::Impl {
     int64_t app_row_slot[kMaxDraftRows];
     bf16* app_ring_k[5 * kMaxBatch];
     bf16* app_ring_v[5 * kMaxBatch];
+    int32_t hi_n_far;
+    float q_tap[HiDraftStore::kKvDim];
   };
   HostStage* h_stage = nullptr;
 
@@ -1335,7 +1630,7 @@ struct GlimmerDFlash2::Impl {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
   };
-  std::map<std::tuple<int, int, int>, GraphEntry> propose_graphs;  // (S, k, ring_cap)
+  std::map<std::tuple<int, int, int, int>, GraphEntry> propose_graphs;  // (S, k, ring_cap, hidraft_on)
 
   ~Impl() {
     for (auto& [key, g] : propose_graphs) {
@@ -1344,6 +1639,10 @@ struct GlimmerDFlash2::Impl {
     }
     propose_graphs.clear();
     if (h_stage) cudaFreeHost(h_stage);
+    if (h_raw_k_pin) cudaFreeHost(h_raw_k_pin);
+    if (h_raw_v_pin) cudaFreeHost(h_raw_v_pin);
+    if (h_hi_k_pin) cudaFreeHost(h_hi_k_pin);
+    if (h_hi_v_pin) cudaFreeHost(h_hi_v_pin);
   }
 
   Impl(const std::string& dir, const GlimmerConfig& tcfg, const k::Nvfp4Mat& emb, const k::Nvfp4Mat& head,
@@ -1499,6 +1798,21 @@ struct GlimmerDFlash2::Impl {
     app_ring_v_ptrs_d.alloc((size_t)5 * kMaxBatch * sizeof(bf16*));
     CUDA_CHECK(cudaHostAlloc(&h_stage, sizeof(HostStage), cudaHostAllocDefault));
 
+    // HiDraft staging buffers: raw capture [5, max_ctx, kv_dim] + far staging [5, kMaxFarTok, kv_dim]
+    const size_t raw_cap_bytes = (size_t)5 * max_ctx * c.kv_dim() * sizeof(bf16);
+    const size_t hi_stage_bytes = (size_t)5 * HiDraftStore::kMaxFarTok * c.kv_dim() * sizeof(bf16);
+    raw_k_d.alloc(raw_cap_bytes);
+    raw_v_d.alloc(raw_cap_bytes);
+    hi_k_raw_d.alloc(hi_stage_bytes);
+    hi_k_rope_d.alloc(hi_stage_bytes);
+    hi_v_d.alloc(hi_stage_bytes);
+    hi_n_far_d.alloc(sizeof(int32_t));
+    q_tap_d.alloc((size_t)HiDraftStore::kKvDim * sizeof(float));
+    CUDA_CHECK(cudaHostAlloc(&h_raw_k_pin, raw_cap_bytes, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_raw_v_pin, raw_cap_bytes, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_hi_k_pin, hi_stage_bytes, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_hi_v_pin, hi_stage_bytes, cudaHostAllocDefault));
+
     // Pre-warm cuBLAS BF16 GEMM plans for multi-batch DFlash-2 draft shapes (S=1..4, M=16/32/48/64)
     // so live concurrent sessions never hit a one-time cuBLAS heuristic JIT stall mid-decode.
     if (env_on_df("HIVE_WARMUP", true)) {
@@ -1605,7 +1919,7 @@ struct GlimmerDFlash2::Impl {
                      W.mxfp8_s.p ? W.mxfp8_s.as<uint8_t>() : nullptr);
   }
 
-  void run_propose_gpu(int S, int k, int ring_cap) {
+  void run_propose_gpu(int S, int k, int ring_cap, bool use_hidraft = false, bool tap_q = false) {
     const int blk_rows = k + 1;
     const int tot_rows = S * blk_rows;
     const int prop_rows = S * k;
@@ -1614,6 +1928,16 @@ struct GlimmerDFlash2::Impl {
     const bool use_f16 = (tot_rows >= 3 && tot_rows <= 64 && (c.hidden % 256) == 0);
     const int tot_pad_f16 = use_f16 ? k::w4a16_f16_mpad(tot_rows) : tot_rows;
     const size_t tot_h8 = (size_t)tot_pad_f16 * (c.hidden >> 3);
+
+    if (use_hidraft && S == 1) {
+      df_hidraft_rope_k<<<dim3(HiDraftStore::kMaxFarTok, (5 * c.kv_heads + 3) / 4), 128, 0, st>>>(
+          hi_k_raw_d.as<bf16>(), hi_k_rope_d.as<bf16>(),
+          base_pos_d.as<int64_t>(), hi_n_far_d.as<int32_t>(),
+          HiDraftStore::kMaxFarTok, HiDraftStore::kLocalTok, c.kv_heads, inv_freq_d.as<float>());
+    }
+    if (tap_q && S == 1) {
+      CUDA_CHECK(cudaMemsetAsync(q_tap_d.p, 0, (size_t)HiDraftStore::kKvDim * sizeof(float), st));
+    }
 
     k::embed_nvfp4(target_embed, ids_d.as<int32_t>(), tot_rows, false, tc.eps, h_blk.as<bf16>(), c.hidden, st);
     // Initial layer 0 input_layernorm (subsequent layers fuse conv_finish + add_res + next_rmsnorm!)
@@ -1633,16 +1957,28 @@ struct GlimmerDFlash2::Impl {
       df_qk_norm_rope_split_k<<<dim3(tot_rows, (c.heads + c.kv_heads + 3) / 4), 128, 0, st>>>(
           qkv_blk.as<bf16>(), ld_qkv, q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
           ly.q_norm.as<bf16>(), ly.k_norm.as<bf16>(),
-          base_pos_d.as<int64_t>(), S, blk_rows, c.heads, c.kv_heads, c.eps, inv_freq_d.as<float>());
+          base_pos_d.as<int64_t>(), S, blk_rows, c.heads, c.kv_heads, c.eps, inv_freq_d.as<float>(),
+          (tap_q && S == 1 && l == 0) ? q_tap_d.as<float>() : nullptr);
 
       // Shared-KV Split-K TensorCore ring + bidirectional block attention (64 CTAs across S=1..8!)
       const int n_splits = (S == 1) ? 8 : ((S == 2) ? 4 : ((S <= 4) ? 2 : 1));
       const bool o_f16 = use_f16 && (n_splits > 1) && ((c.q_dim() % 256) == 0);
-      df_block_attn_tc_k<<<dim3(S, c.kv_heads, n_splits), 128, 0, st>>>(
-          q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
-          ring_k_ptrs_d.as<const bf16*>() + l * S, ring_v_ptrs_d.as<const bf16*>() + l * S,
-          base_pos_d.as<int64_t>(), valid_lo_d.as<int64_t>(), ring_cap, c.window,
-          S, blk_rows, c.heads, c.kv_heads, scale_log2e, n_splits, df_split_buf.as<float>(), o_blk.as<bf16>());
+      if (use_hidraft && S == 1) {
+        const size_t hi_l_off = (size_t)l * HiDraftStore::kMaxFarTok * c.kv_dim();
+        df_block_attn_tc_k<true><<<dim3(S, c.kv_heads, n_splits), 128, 0, st>>>(
+            q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
+            ring_k_ptrs_d.as<const bf16*>() + l * S, ring_v_ptrs_d.as<const bf16*>() + l * S,
+            base_pos_d.as<int64_t>(), valid_lo_d.as<int64_t>(), ring_cap, c.window,
+            S, blk_rows, c.heads, c.kv_heads, scale_log2e, n_splits, df_split_buf.as<float>(), o_blk.as<bf16>(),
+            hi_k_rope_d.as<bf16>() + hi_l_off, hi_v_d.as<bf16>() + hi_l_off,
+            hi_n_far_d.as<int32_t>(), HiDraftStore::kLocalTok);
+      } else {
+        df_block_attn_tc_k<false><<<dim3(S, c.kv_heads, n_splits), 128, 0, st>>>(
+            q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
+            ring_k_ptrs_d.as<const bf16*>() + l * S, ring_v_ptrs_d.as<const bf16*>() + l * S,
+            base_pos_d.as<int64_t>(), valid_lo_d.as<int64_t>(), ring_cap, c.window,
+            S, blk_rows, c.heads, c.kv_heads, scale_log2e, n_splits, df_split_buf.as<float>(), o_blk.as<bf16>());
+      }
       if (n_splits > 1) {
         const int r_rows = o_f16 ? tot_pad_f16 : tot_rows;
         df_attn_reduce_k<<<dim3(r_rows, c.heads), 128, 0, st>>>(
@@ -1764,10 +2100,7 @@ void GlimmerDFlash2::capture_layer(bf16* capture_buf, int slot, const bf16* h, i
 void GlimmerDFlash2::append(GlimmerDFlash2State& state, int64_t start, const bf16* capture_buf, int rows) {
   if (rows <= 0) return;
   Impl& I = *p_;
-  const int keep = std::min(rows, I.c.window);
-  const int skip = rows - keep;
-  const int64_t pos0 = start + skip;
-  const bf16* src = capture_buf + (size_t)skip * (5 * I.c.hidden);
+  const bool want_hi = hive::tree::hidraft_enabled();
 
   for (int l = 0; l < 5; ++l) {
     I.h_stage->app_ring_k[l] = state.key[l].as<bf16>();
@@ -1776,16 +2109,51 @@ void GlimmerDFlash2::append(GlimmerDFlash2State& state, int64_t start, const bf1
   CUDA_CHECK(cudaMemcpyAsync(I.app_ring_k_ptrs_d.p, I.h_stage->app_ring_k, 5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
   CUDA_CHECK(cudaMemcpyAsync(I.app_ring_v_ptrs_d.p, I.h_stage->app_ring_v, 5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
-  I.matmul_nvfp4(I.fc, src, keep, I.ctx_proj.as<bf16>());
-  const bool kv_f16 = (keep >= 3 && keep <= 64 && (I.c.hidden % 256) == 0);
-  k::rmsnorm(I.ctx_proj.as<bf16>(), I.c.hidden, I.hidden_norm.as<bf16>(), keep, I.c.hidden, I.c.eps,
-             kv_f16 ? nullptr : I.ctx_norm.as<bf16>(), I.c.hidden, I.st,
-             kv_f16 ? I.x_f16.p : nullptr, kv_f16 ? k::w4a16_f16_mpad(keep) : 0);
-  I.matmul_nvfp4(I.ctx_kv_all, I.ctx_norm.as<bf16>(), keep, I.ctx_kv.as<bf16>(), kv_f16);
-  df_head_norm_rope_ring_all5_k<<<dim3(keep, (5 * I.c.kv_heads + 3) / 4), 128, 0, I.st>>>(
-      I.ctx_kv.as<bf16>(), I.k_norms_all.as<bf16>(),
-      I.app_ring_k_ptrs_d.as<bf16*>(), I.app_ring_v_ptrs_d.as<bf16*>(),
-      keep, I.c.kv_heads, pos0, state.capacity, I.c.eps, I.inv_freq_d.as<float>());
+  if (!want_hi) {
+    const int keep = std::min(rows, I.c.window);
+    const int skip = rows - keep;
+    const int64_t pos0 = start + skip;
+    const bf16* src = capture_buf + (size_t)skip * (5 * I.c.hidden);
+
+    I.matmul_nvfp4(I.fc, src, keep, I.ctx_proj.as<bf16>());
+    const bool kv_f16 = (keep >= 3 && keep <= 64 && (I.c.hidden % 256) == 0);
+    k::rmsnorm(I.ctx_proj.as<bf16>(), I.c.hidden, I.hidden_norm.as<bf16>(), keep, I.c.hidden, I.c.eps,
+               kv_f16 ? nullptr : I.ctx_norm.as<bf16>(), I.c.hidden, I.st,
+               kv_f16 ? I.x_f16.p : nullptr, kv_f16 ? k::w4a16_f16_mpad(keep) : 0);
+    I.matmul_nvfp4(I.ctx_kv_all, I.ctx_norm.as<bf16>(), keep, I.ctx_kv.as<bf16>(), kv_f16);
+    df_head_norm_rope_ring_all5_k<<<dim3(keep, (5 * I.c.kv_heads + 3) / 4), 128, 0, I.st>>>(
+        I.ctx_kv.as<bf16>(), I.k_norms_all.as<bf16>(),
+        I.app_ring_k_ptrs_d.as<bf16*>(), I.app_ring_v_ptrs_d.as<bf16*>(),
+        keep, I.c.kv_heads, pos0, state.capacity, I.c.eps, I.inv_freq_d.as<float>());
+    state.length = start + rows;
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+
+  if (!state.hidraft) state.hidraft = std::make_unique<HiDraftStore>();
+  // Tile across full chunk in `window` (2048) slices so every prompt & generated page enters HiDraftStore.
+  for (int off = 0; off < rows; off += I.c.window) {
+    const int chunk = std::min(I.c.window, rows - off);
+    const int64_t pos0 = start + off;
+    const bf16* src = capture_buf + (size_t)off * (5 * I.c.hidden);
+
+    I.matmul_nvfp4(I.fc, src, chunk, I.ctx_proj.as<bf16>());
+    const bool kv_f16 = (chunk >= 3 && chunk <= 64 && (I.c.hidden % 256) == 0);
+    k::rmsnorm(I.ctx_proj.as<bf16>(), I.c.hidden, I.hidden_norm.as<bf16>(), chunk, I.c.hidden, I.c.eps,
+               kv_f16 ? nullptr : I.ctx_norm.as<bf16>(), I.c.hidden, I.st,
+               kv_f16 ? I.x_f16.p : nullptr, kv_f16 ? k::w4a16_f16_mpad(chunk) : 0);
+    I.matmul_nvfp4(I.ctx_kv_all, I.ctx_norm.as<bf16>(), chunk, I.ctx_kv.as<bf16>(), kv_f16);
+    df_head_norm_rope_ring_all5_k<<<dim3(chunk, (5 * I.c.kv_heads + 3) / 4), 128, 0, I.st>>>(
+        I.ctx_kv.as<bf16>(), I.k_norms_all.as<bf16>(),
+        I.app_ring_k_ptrs_d.as<bf16*>(), I.app_ring_v_ptrs_d.as<bf16*>(),
+        chunk, I.c.kv_heads, pos0, state.capacity, I.c.eps, I.inv_freq_d.as<float>(),
+        I.raw_k_d.as<bf16>(), I.raw_v_d.as<bf16>());
+    const size_t copy_bytes = (size_t)5 * chunk * I.c.kv_dim() * sizeof(bf16);
+    CUDA_CHECK(cudaMemcpyAsync(I.h_raw_k_pin, I.raw_k_d.p, copy_bytes, cudaMemcpyDeviceToHost, I.st));
+    CUDA_CHECK(cudaMemcpyAsync(I.h_raw_v_pin, I.raw_v_d.p, copy_bytes, cudaMemcpyDeviceToHost, I.st));
+    CUDA_CHECK(cudaStreamSynchronize(I.st));
+    state.hidraft->ingest_rows(pos0, chunk, I.h_raw_k_pin, I.h_raw_v_pin);
+  }
   state.length = start + rows;
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1928,15 +2296,15 @@ void GlimmerDFlash2::propose_batch(const GlimmerDFlash2State* const* states, con
   CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
   if (I.graph_on && S <= 16) {
-    const auto gkey = std::make_tuple(S, k, ring_cap);
+    const auto gkey = std::make_tuple(S, k, ring_cap, 0);
     auto it = I.propose_graphs.find(gkey);
     if (it == I.propose_graphs.end() && I.propose_graphs.size() < 64) {
       // Warmup once eagerly so cuBLAS initializes any workspace/plans outside capture
-      I.run_propose_gpu(S, k, ring_cap);
+      I.run_propose_gpu(S, k, ring_cap, false, false);
       CUDA_CHECK(cudaStreamSynchronize(I.st));
       Impl::GraphEntry ge;
       CUDA_CHECK(cudaStreamBeginCapture(I.st, cudaStreamCaptureModeRelaxed));
-      I.run_propose_gpu(S, k, ring_cap);
+      I.run_propose_gpu(S, k, ring_cap, false, false);
       CUDA_CHECK(cudaStreamEndCapture(I.st, &ge.graph));
       CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
       I.propose_graphs.emplace(gkey, ge);
@@ -1944,10 +2312,10 @@ void GlimmerDFlash2::propose_batch(const GlimmerDFlash2State* const* states, con
     } else if (it != I.propose_graphs.end()) {
       CUDA_CHECK(cudaGraphLaunch(it->second.exec, I.st));
     } else {
-      I.run_propose_gpu(S, k, ring_cap);
+      I.run_propose_gpu(S, k, ring_cap, false, false);
     }
   } else {
-    I.run_propose_gpu(S, k, ring_cap);
+    I.run_propose_gpu(S, k, ring_cap, false, false);
   }
 
   CUDA_CHECK(cudaMemcpyAsync(I.h_stage->cands, I.cand_ids_d.p, (size_t)prop_rows * 16 * 4, cudaMemcpyDeviceToHost, I.st));
@@ -2034,13 +2402,54 @@ int GlimmerDFlash2::propose(const GlimmerDFlash2State& state, int32_t anchor, in
   return (int)drafts.size();
 }
 
-bool GlimmerDFlash2::propose_tree(const GlimmerDFlash2State& state, int32_t anchor, int k_req, int budget,
+bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, int k_req, int budget,
                                   float temperature, std::mt19937_64* rng, const std::vector<int32_t>* suffix,
-                                  hive::tree::DraftTree& out_tree) {
+                                  hive::tree::DraftTree& out_tree, const hive::tree::TreeBuildOpts* opts) {
   Impl& I = *p_;
   const int k = std::clamp(k_req, 1, I.c.block_size - 1);
   const int blk_rows = k + 1;
   const int ring_cap = state.capacity;
+
+  // HiDraft (arXiv:2612.14420): select up to 23 top distant 64-token pages when seq length >= 4096.
+  bool use_hidraft = false;
+  const bool want_hi = hive::tree::hidraft_enabled() && state.hidraft != nullptr;
+  const bool tap_q = want_hi && state.length >= 2048;
+  if (want_hi && state.length >= HiDraftStore::kMinLen) {
+    std::vector<int32_t> sel_pages;
+    const int n_sel = state.hidraft->select_pages(state.length, sel_pages);
+    if (n_sel > 0) {
+      const int n_far = n_sel * HiDraftStore::kPageTok;
+      const bool cache_hit = (I.hi_staged_owner == &state && I.hi_staged_ver == state.hidraft->version &&
+                              I.hi_staged_pages == sel_pages);
+      if (!cache_hit) {
+        for (int l = 0; l < 5; ++l) {
+          uint16_t* dk_l = I.h_hi_k_pin + (size_t)l * HiDraftStore::kMaxFarTok * HiDraftStore::kKvDim;
+          uint16_t* dv_l = I.h_hi_v_pin + (size_t)l * HiDraftStore::kMaxFarTok * HiDraftStore::kKvDim;
+          for (int i = 0; i < n_sel; ++i) {
+            const auto& pg = state.hidraft->pages[(size_t)sel_pages[i]];
+            const size_t src_off = (size_t)l * HiDraftStore::kPageLayerElems;
+            const size_t dst_off = (size_t)i * HiDraftStore::kPageLayerElems;
+            memcpy(dk_l + dst_off, pg.k_raw.data() + src_off, HiDraftStore::kPageLayerElems * sizeof(uint16_t));
+            memcpy(dv_l + dst_off, pg.v.data() + src_off, HiDraftStore::kPageLayerElems * sizeof(uint16_t));
+          }
+        }
+        const size_t layer_copy_bytes = (size_t)n_sel * HiDraftStore::kPageLayerElems * sizeof(uint16_t);
+        for (int l = 0; l < 5; ++l) {
+          const size_t l_off = (size_t)l * HiDraftStore::kMaxFarTok * HiDraftStore::kKvDim;
+          CUDA_CHECK(cudaMemcpyAsync(I.hi_k_raw_d.as<uint16_t>() + l_off, I.h_hi_k_pin + l_off,
+                                     layer_copy_bytes, cudaMemcpyHostToDevice, I.st));
+          CUDA_CHECK(cudaMemcpyAsync(I.hi_v_d.as<uint16_t>() + l_off, I.h_hi_v_pin + l_off,
+                                     layer_copy_bytes, cudaMemcpyHostToDevice, I.st));
+        }
+        I.hi_staged_owner = &state;
+        I.hi_staged_ver = state.hidraft->version;
+        I.hi_staged_pages = sel_pages;
+      }
+      I.h_stage->hi_n_far = n_far;
+      CUDA_CHECK(cudaMemcpyAsync(I.hi_n_far_d.p, &I.h_stage->hi_n_far, sizeof(int32_t), cudaMemcpyHostToDevice, I.st));
+      use_hidraft = true;
+    }
+  }
 
   I.h_stage->ids[0] = anchor;
   for (int i = 1; i < blk_rows; ++i) I.h_stage->ids[i] = I.c.mask_token_id;
@@ -2058,15 +2467,16 @@ bool GlimmerDFlash2::propose_tree(const GlimmerDFlash2State& state, int32_t anch
   CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
   CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
+  const int hi_mode = (use_hidraft ? 2 : 0) | (tap_q ? 1 : 0);
   if (I.graph_on) {
-    const auto gkey = std::make_tuple(1, k, ring_cap);
+    const auto gkey = std::make_tuple(1, k, ring_cap, hi_mode);
     auto it = I.propose_graphs.find(gkey);
     if (it == I.propose_graphs.end()) {
-      I.run_propose_gpu(1, k, ring_cap);
+      I.run_propose_gpu(1, k, ring_cap, use_hidraft, tap_q);
       CUDA_CHECK(cudaStreamSynchronize(I.st));
       Impl::GraphEntry ge;
       CUDA_CHECK(cudaStreamBeginCapture(I.st, cudaStreamCaptureModeRelaxed));
-      I.run_propose_gpu(1, k, ring_cap);
+      I.run_propose_gpu(1, k, ring_cap, use_hidraft, tap_q);
       CUDA_CHECK(cudaStreamEndCapture(I.st, &ge.graph));
       CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
       I.propose_graphs.emplace(gkey, ge);
@@ -2075,12 +2485,18 @@ bool GlimmerDFlash2::propose_tree(const GlimmerDFlash2State& state, int32_t anch
       CUDA_CHECK(cudaGraphLaunch(it->second.exec, I.st));
     }
   } else {
-    I.run_propose_gpu(1, k, ring_cap);
+    I.run_propose_gpu(1, k, ring_cap, use_hidraft, tap_q);
   }
 
   CUDA_CHECK(cudaMemcpyAsync(I.h_stage->cands, I.cand_ids_d.p, (size_t)k * 16 * 4, cudaMemcpyDeviceToHost, I.st));
   CUDA_CHECK(cudaMemcpyAsync(I.h_stage->scores, I.scores_d.p, (size_t)k * 16 * 16 * 4, cudaMemcpyDeviceToHost, I.st));
+  if (tap_q) {
+    CUDA_CHECK(cudaMemcpyAsync(I.h_stage->q_tap, I.q_tap_d.p, (size_t)HiDraftStore::kKvDim * sizeof(float), cudaMemcpyDeviceToHost, I.st));
+  }
   CUDA_CHECK(cudaStreamSynchronize(I.st));
+  if (tap_q && state.hidraft) {
+    state.hidraft->push_q(I.h_stage->q_tap);
+  }
 
   static const float base_tree_temp = [] {
     const char* v = getenv("HIVE_GLIMMER_TREE_TEMP");
@@ -2147,7 +2563,7 @@ bool GlimmerDFlash2::propose_tree(const GlimmerDFlash2State& state, int32_t anch
                                             neural_budget, eff_temp, max_branch, min_prob,
                                             temperature, rng,
                                             (temperature > 0.f) ? spine_min_prob : 0.f, min_spine_depth,
-                                            min_exp, &e16, &etot);
+                                            min_exp, &e16, &etot, opts);
   if (temperature > 0.f && tree_prune_gain > 0.f && out_tree.size() > 16 && (suffix == nullptr || suffix->empty())) {
     // Under T>0 stochastic sampling, only drop the second 16-node verify tile (M=16 -> 32 cliff) on high-entropy
     // steps (e16 < 2.8 expected tokens) when nodes 16..31 add < tree_prune_gain absolute expected tokens.

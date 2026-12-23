@@ -109,7 +109,8 @@ class GlimmerEngine {
 
   // Single-sequence speculative tree verification + in-place KV/DFlash-2 compaction (B <= 64, CUDA-Graphed).
   bool mtp_draft_tree(GlimmerSeq& s, int32_t tok, int k, int budget, float temperature,
-                      std::mt19937_64* rng, const std::vector<int32_t>* suffix, hive::tree::DraftTree& out_tree);
+                      std::mt19937_64* rng, const std::vector<int32_t>* suffix, hive::tree::DraftTree& out_tree,
+                      const hive::tree::TreeBuildOpts* opts = nullptr);
   void verify_tree(GlimmerSeq& s, const hive::tree::DraftTree& tree, float* logits_host);
   void commit_tree(GlimmerSeq& s, const hive::tree::DraftTree& tree, const std::vector<int16_t>& acc_nodes);
 

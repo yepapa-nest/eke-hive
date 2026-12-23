@@ -2028,6 +2028,31 @@ int main(int argc, char** argv) {
           g_loop_guard_override.store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
         }
         out["loop_guard"] = g_loop_guard_override.load();
+        if (j.contains("tree_ze") && j["tree_ze"].is_number()) {
+          const double v = j["tree_ze"].get<double>();
+          hive::ze::override_flag().store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["tree_ze"] = hive::ze::override_flag().load();
+        if (j.contains("suffix_v5") && j["suffix_v5"].is_number()) {
+          const double v = j["suffix_v5"].get<double>();
+          hive::suffix::v5_override_flag().store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["suffix_v5"] = hive::suffix::v5_override_flag().load();
+        if (j.contains("suffix_burst") && j["suffix_burst"].is_number()) {
+          const double v = j["suffix_burst"].get<double>();
+          hive::suffix::burst_override_flag().store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["suffix_burst"] = hive::suffix::burst_override_flag().load();
+        if (j.contains("hidraft") && j["hidraft"].is_number()) {
+          const double v = j["hidraft"].get<double>();
+          hive::tree::hidraft_override_flag().store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["hidraft"] = hive::tree::hidraft_override_flag().load();
+        if (j.contains("tree_pmi") && j["tree_pmi"].is_number()) {
+          const double v = j["tree_pmi"].get<double>();
+          hive::pmi::override_flag().store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["tree_pmi"] = hive::pmi::override_flag().load();
         send_json(fd, out);
         finish_socket(fd); incoming.erase(fd);
         continue;
@@ -2250,6 +2275,9 @@ int main(int argc, char** argv) {
     bool think_count = false;   // no cap, but the server named the thinking span (think_end_id): think_n is counted and reported (done.think_tokens)
     int sfx_steps = 0, sfx_drafted = 0, sfx_accepted = 0;   // verify steps whose drafts were a copied continuation (hive/suffix_draft.h)
     hive::suffix::AdaptiveState sfx_adapt;                 // per-request suffix acceptance EMA and miss backoff
+    hive::suffix::V5Drafter sfx_v5;                        // incremental SAM + cursor lock-on suffix drafter
+    uint64_t ze_seed = 0;
+    bool ze_seed_set = false;
     hive::loopguard::State lguard;                         // HIVE_LOOP_GUARD: exact periodic repetition loop detector
     int prio = 0;            // the request's "priority" (lower runs first, default 0) — decode_step steps only the best priority present
     long held_steps = 0;     // decode steps this request sat out for a better-priority request
@@ -4409,18 +4437,61 @@ int main(int argc, char** argv) {
           int max_d = std::min({rt_t.mtp_block(), mtp_max, A.max_tokens - A.n});
           if (A.think_cap > 0 && A.in_think) max_d = std::min(max_d, std::max(0, A.think_cap - A.think_n));
           const int budget = std::clamp(rt_t.tree_budget(), 2, hive::tree::kMaxTreeNodes);
+          int max_burst = std::min({budget - 1, A.max_tokens - A.n, 31});
+          if (A.think_cap > 0 && A.in_think) max_burst = std::min(max_burst, std::max(0, A.think_cap - A.think_n));
           if (max_d >= 1 && budget >= 2) {
             const double td_t = now_ms();
+            const bool use_ze = (A.temperature > 0.f && hive::ze::enabled());
+            if (use_ze && !A.ze_seed_set) {
+              A.ze_seed = hive::ze::splitmix64(A.rng());
+              A.ze_seed_set = true;
+            }
+            const bool use_v5 = hive::suffix::v5_enabled();
+            const bool sfx_adapt_t = suffix_adaptive_on();
             std::vector<int32_t> sfx_toks;
             std::vector<float> sfx_conf;
+            hive::suffix::V5Result sfx_res{};
             if (hive::suffix::enabled()) {
-              hive::suffix::draft(A.S->tokens, tok, max_d, sfx_toks, sfx_conf);
+              if (use_v5) {
+                const int smax = hive::suffix::burst_enabled() ? std::max(max_d, max_burst) : max_d;
+                sfx_res = A.sfx_v5.draft(A.S->tokens, tok, smax, sfx_toks, sfx_conf);
+              } else {
+                hive::suffix::draft(A.S->tokens, tok, max_d, sfx_toks, sfx_conf);
+              }
             }
             hive::tree::DraftTree dtree;
             ForwardStats dst_t{};
-            const bool drafted_ok = rt_t.mtp_draft_tree(seq, tok, sfx_toks.empty() ? nullptr : &sfx_toks,
-                                                        budget, max_d, A.temperature,
-                                                        A.temperature > 0.f ? &A.rng : nullptr, dtree, &dst_t);
+            bool did_sfx_burst = false;
+            bool drafted_ok = false;
+            const bool can_burst = use_v5 && hive::suffix::burst_enabled() && sfx_res.burst && !sfx_toks.empty() &&
+                                   (!sfx_adapt_t || A.sfx_adapt.should_try()) &&
+                                   (A.temperature <= 0.f || sfx_res.locked || A.sfx_adapt.ema_acc >= 0.70);
+            if (can_burst) {
+              dtree = hive::tree::build_linear_chain_tree(tok, sfx_toks, budget);
+              did_sfx_burst = (dtree.size() >= 2);
+              drafted_ok = did_sfx_burst;
+            } else {
+              if ((int)sfx_toks.size() > max_d) sfx_toks.resize((size_t)max_d);
+              hive::tree::TreeBuildOpts tb_opts{};
+              tb_opts.use_ze = use_ze;
+              tb_opts.ze_seed = A.ze_seed;
+              tb_opts.ze_abs_pos = seq.pos;
+              tb_opts.ze_beta = hive::ze::default_beta();
+              tb_opts.pmi = hive::pmi::active_table();
+              if (!A.S->tokens.empty()) tb_opts.prev1 = A.S->tokens.back();
+              if (A.S->tokens.size() >= 2) tb_opts.prev2 = A.S->tokens[A.S->tokens.size() - 2];
+              if constexpr (requires { rt_t.mtp_draft_tree(seq, tok, sfx_toks.empty() ? nullptr : &sfx_toks,
+                                                           budget, max_d, A.temperature,
+                                                           A.temperature > 0.f ? &A.rng : nullptr, dtree, &dst_t, &tb_opts); }) {
+                drafted_ok = rt_t.mtp_draft_tree(seq, tok, sfx_toks.empty() ? nullptr : &sfx_toks,
+                                                 budget, max_d, A.temperature,
+                                                 A.temperature > 0.f ? &A.rng : nullptr, dtree, &dst_t, &tb_opts);
+              } else {
+                drafted_ok = rt_t.mtp_draft_tree(seq, tok, sfx_toks.empty() ? nullptr : &sfx_toks,
+                                                 budget, max_d, A.temperature,
+                                                 A.temperature > 0.f ? &A.rng : nullptr, dtree, &dst_t);
+              }
+            }
             if (drafted_ok && dtree.size() >= 2) {
               const double tv_t = now_ms();
               sh_draft += tv_t - td_t;
@@ -4485,6 +4556,20 @@ int main(int argc, char** argv) {
                   const float* rp = ensure_trow(ni);
                   return sample_cands(rc_t, rp, rp ? V : 0, 0.f, 1.f, 0, 0.f, A.rng);
                 });
+              } else if (use_ze) {
+                vr = hive::tree::verify_tree_ze(
+                    dtree, A.ze_seed, seq.pos,
+                    [&](int ni) -> hive::spec::Dist {
+                      snapshot_cands(rt_t, ni, rc_t);
+                      const float* rp = trows.empty() ? tlazy_ptr[ni] : (trows.data() + (size_t)ni * V);
+                      hive::spec::Dist p = hive::spec::dist_cands(rc_t, rp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+                      if (!p.valid() && !rp && lazy_tree) {
+                        rp = ensure_trow(ni);
+                        p = hive::spec::dist_cands(rc_t, rp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+                      }
+                      return p;
+                    },
+                    ensure_trow);
               } else {
                 vr = hive::tree::verify_tree_sampled(
                     dtree,
@@ -4519,6 +4604,14 @@ int main(int argc, char** argv) {
               if ((int)vr.accepted_nodes.size() > n_keep) vr.accepted_nodes.resize(n_keep);
               rt_t.commit_tree(seq, dtree, vr.accepted_nodes);
               for (int i = 0; i < n_keep; ++i) A.S->tokens.push_back(dtree.tok[vr.accepted_nodes[i]]);
+              if (use_v5) {
+                A.sfx_v5.on_commit(A.S->tokens, sfx_res.match_pos, n_keep - 1, vr.bonus_tok, did_sfx_burst);
+              }
+              if (did_sfx_burst) {
+                const int bd = std::max(1, dtree.size() - 1);
+                ++A.sfx_steps; A.sfx_drafted += bd; A.sfx_accepted += n_keep - 1;
+                if (sfx_adapt_t) A.sfx_adapt.observe(bd, n_keep - 1);
+              }
               A.S->last_used = now_ms();
               A.pending_tok = cont ? vr.bonus_tok : -1;
               A.pending_ts.valid = false;
@@ -4537,9 +4630,10 @@ int main(int argc, char** argv) {
               tot_routed += ds_t.n_routed; tot_hit += ds_t.n_hit; tot_cpu += ds_t.n_cpu; tot_streamed += ds_t.n_streamed;
               decode_dma_rows += ds_t.n_dma_rows;
               if (trace_mtp) {
-                fprintf(stderr, "[tree] pos %lld draft %.1f ms · verify %d nodes %.1f ms · accepted %d/%d (sfx %zu)%s\n",
+                fprintf(stderr, "[tree] pos %lld draft %.1f ms · verify %d nodes %.1f ms · accepted %d/%d (sfx %zu%s)%s\n",
                         (long long)seq.pos, tv_t - td_t, B, now_ms() - tv_t, n_keep - 1, max_dep,
-                        sfx_toks.size(), A.temperature > 0.f ? " · sampled" : "");
+                        sfx_toks.size(), did_sfx_burst ? " burst" : "",
+                        A.temperature > 0.f ? (use_ze ? " · ze" : " · sampled") : "");
               }
               for (size_t i = 0; i < active.size();) {
                 Active& X = *active[i];

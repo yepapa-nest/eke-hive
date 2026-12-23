@@ -12,8 +12,12 @@ import time
 
 ROOT=Path(__file__).resolve().parents[1]
 COMMON=r'''
+#include "hive/dfork_pmi.h"
 #include "hive/host_image.h"
 #include "hive/socket_writer.h"
+#include "hive/spec_ze.h"
+#include "hive/suffix_draft.h"
+#include "hive/tree_spec.h"
 #include "nlohmann/json.hpp"
 #include <fcntl.h>
 #include <sys/un.h>
