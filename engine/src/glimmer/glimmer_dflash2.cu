@@ -2136,11 +2136,26 @@ bool GlimmerDFlash2::propose_tree(const GlimmerDFlash2State& state, int32_t anch
     if (e_chain >= adapt_e_thresh) eff_budget = 16;
   }
 
+  static const float tree_prune_gain = [] {
+    const char* v = getenv("HIVE_GLIMMER_TREE_PRUNE");
+    return (v && *v) ? std::max(0.f, (float)atof(v)) : 0.f;
+  }();
   const int neural_budget = (suffix && !suffix->empty() && eff_budget >= 24) ? (eff_budget - std::min<int>((int)suffix->size(), 8)) : eff_budget;
+  float e16 = 1.f, etot = 1.f;
+  const float min_exp = (tree_prune_gain > 0.f && temperature > 0.f) ? (0.5f * min_prob) : 0.f;
   out_tree = hive::tree::build_dflash2_tree(anchor, I.h_stage->cands, I.h_stage->scores, k, 16,
                                             neural_budget, eff_temp, max_branch, min_prob,
                                             temperature, rng,
-                                            (temperature > 0.f) ? spine_min_prob : 0.f, min_spine_depth);
+                                            (temperature > 0.f) ? spine_min_prob : 0.f, min_spine_depth,
+                                            min_exp, &e16, &etot);
+  if (temperature > 0.f && tree_prune_gain > 0.f && out_tree.size() > 16 && (suffix == nullptr || suffix->empty())) {
+    // Under T>0 stochastic sampling, only drop the second 16-node verify tile (M=16 -> 32 cliff) on high-entropy
+    // steps (e16 < 2.8 expected tokens) when nodes 16..31 add < tree_prune_gain absolute expected tokens.
+    // Leaves T=0 greedy and high-acceptance (e16 >= 2.8) long-context speculation 100% untouched.
+    if (e16 < 2.8f && (etot - e16) < tree_prune_gain) {
+      out_tree.truncate(16);
+    }
+  }
   if (suffix && !suffix->empty()) {
     hive::tree::merge_suffix_branch(out_tree, *suffix, eff_budget);
   }

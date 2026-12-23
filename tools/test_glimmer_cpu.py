@@ -356,6 +356,10 @@ def test_template_cache_glimmer_parity():
             def encode(self, s, add_special_tokens=False):
                 if s == " to=user<|message|>":
                     return [328, 76976, 200023]
+                if s == " to=commentary<|message|>":
+                    return [328, 91234, 200023]
+                if s == "<atem:function_calls>":
+                    return [150001, 150002]
                 if s == "<|eom|>":
                     return [200007]
                 return []
@@ -363,7 +367,34 @@ def test_template_cache_glimmer_parity():
         hs._GLIMMER_MASK_SPAN_IDS = None
         assert hs.hanja_filter_mode({"hanja_filter": True, "hanja_penalty": 5}, None) == ("on", 5.0)
         sp = hs.glimmer_mask_span_fields()
-        assert sp == {"mask_think_end_seq": [328, 76976, 200023], "mask_in_think": True, "mask_think_start": 200007}
+        assert sp == {
+            "mask_think_end_seq": [328, 76976, 200023],
+            "mask_think_end_seq2": [328, 91234, 200023],
+            "mask_think_start_seq": [150001, 150002],
+            "mask_in_think": True,
+            "mask_think_start": 200007,
+        }
+
+        # List-of-text-blocks content (/v1/messages & multimodal text blocks) must hit TemplateCache cleanly
+        hs.TOK = ftok
+        glimmer.TOK = ftok
+        tc_list = hs.TemplateCache()
+        list_a = [
+            {"role": "system", "content": [{"type": "text", "text": "System block."}]},
+            {"role": "user", "content": [{"type": "text", "text": "First list question"}]},
+        ]
+        list_b = [
+            {"role": "system", "content": [{"type": "text", "text": "System block."}]},
+            {"role": "user", "content": [{"type": "text", "text": "Second list question"}]},
+        ]
+        full_la, _ = hs._encode_prompt_full(list_a, tools, "thinking", "high")
+        tc_list.observe(list_a, tools, "thinking", "high", full_la, [])
+        got_lb = tc_list.render(list_b, tools, "thinking", "high", store=True)
+        full_lb, _ = hs._encode_prompt_full(list_b, tools, "thinking", "high")
+        assert got_lb is not None and got_lb[0] == full_lb and tc_list.hits == 1
+        # Image block must still reject TemplateCache
+        img_msg = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}
+        assert not hs.TemplateCache._is_plain_msg(img_msg)
     finally:
         hs.FAMILY, hs.ENC, hs.TOK, glimmer.TOK = prev
 
@@ -441,11 +472,53 @@ def test_glimmer_dynamic_swa_keep_contract() -> None:
         "register_seq(s);",
     ):
         assert needle in eng_src, f"missing dynamic SWA keep contract in glimmer_engine.cpp: {needle}"
-    reclaim_body = rt_src[rt_src.index("void Runtime::set_kv_reclaim") :]
-    assert "model_.eng().reclaim_excess_swa()" in reclaim_body, "kv_reclaim must reclaim excess SWA pages first"
-    idx_swa = reclaim_body.index("reclaim_excess_swa()")
-    idx_pfx = reclaim_body.index("evict_one_vram_prefix()")
+    light_body = rt_src[rt_src.index("bool Runtime::reclaim_light_vram") :]
+    assert "model_.eng().reclaim_excess_swa()" in light_body, "reclaim_light_vram must reclaim excess SWA pages first"
+    idx_swa = light_body.index("reclaim_excess_swa()")
+    idx_pfx = light_body.index("evict_one_vram_prefix()")
     assert idx_swa < idx_pfx, "excess SWA pages must be reclaimed before evicting VRAM prefix cache"
+    reclaim_body = rt_src[rt_src.index("void Runtime::set_kv_reclaim") :]
+    assert "reclaim_light_vram()" in reclaim_body, "set_kv_reclaim must delegate light reclaim first"
+    hived_src = open(os.path.join(ROOT, "engine", "src", "hived.cpp"), encoding="utf-8").read()
+    assert "rt_reclaim_light(rt)" in hived_src, "idle KV reclaim must attempt light reclaim before host eviction"
+    assert "L.vram_bytes = rt_seq_vram_bytes<" in hived_src, "op:where must report real per-session VRAM bytes"
+
+
+def test_hint_cache_date_clock_and_rag_query_distill() -> None:
+    import hive_server as hs
+
+    class _ClockTok:
+        chat_template = "{{ strftime_now('%Y-%m-%d') }} {{ messages[0]['content'] }}"
+
+    prev_tok = hs.TOK
+    try:
+        hc = hs.HintProbeCache()
+        hs.TOK = _ClockTok()
+        assert hc.usable() is False, "strftime_now templates stay out of HintProbeCache (handled by date-keyed TemplateCache)"
+    finally:
+        hs.TOK = prev_tok
+
+    # Superseded conversation head tracking
+    cs = hs.ConvSessions()
+    assert cs.note("room-x", "aaaa1111bbbb2222") is None
+    assert cs.note("room-x", "cccc3333dddd4444") == "aaaa1111bbbb2222"
+    assert cs.pop_key_all("room-x") == ["cccc3333dddd4444", "aaaa1111bbbb2222"]
+
+    # RAG query distillation & CoT enrichment
+    long_prompt = (
+        "[Current time: 2026-12-23 14:00 KST]\n"
+        "[\uc815\uae30\uc870\uc0ac: \uacfc\ud559 \ube0c\ub9ac\ud551]\n"
+        "\ucd08\uc804\ub3c4\uccb4 \ub9c8\uc774\uc2a4\ub108 \ud6a8\uacfc\uc640 \ub7f0\ub358 \ubc29\uc815\uc2dd\uc758 \ubb3c\ub9ac\uc801 \uc6d0\ub9ac\ub294 \ubb34\uc5c7\uc778\uac00\uc694?\n"
+        "\ucd9c\ub825 \ud615\uc2dd: \ub9c8\ud06c\ub2e4\uc6b4 \ud45c\uc640 \ubd88\ub9bf \uc911\uc2ec\uc73c\ub85c 3\uc904 \uc774\ub0b4\ub85c \uac04\uacb0\ud558\uac8c \uc791\uc131\ud558\uc138\uc694.\n"
+        "\uc8fc\uc758 \uc0ac\ud56d: \ucd9c\ucc98\ub97c \ubc18\ub4dc\uc2dc \uba85\uc2dc\ud558\uace0 \ubd88\ud544\uc694\ud55c \uc11c\ub860\uc744 \uc0dd\ub7b5\ud558\uc138\uc694."
+    )
+    idx, q = hs._extract_rag_query([{"role": "user", "content": long_prompt}])
+    assert idx == 0 and "\ub9c8\uc774\uc2a4\ub108 \ud6a8\uacfc" in q and "\ucd9c\ub825 \ud615\uc2dd" not in q and "[Current time" not in q
+    enriched = hs._enrich_rag_query_from_cot(
+        "\uadf8 \ud504\ub85c\ud1a0\ucf5c \ud45c\uc900 \ubc88\ud638\uc640 \ud575\uc2ec \ubcc0\uacbd\uc810\uc774 \ubb50\uc57c?",
+        " to=self<|message|>The user is asking about 'RFC 9114' HTTP/3 QUIC transport framing.",
+    )
+    assert "RFC 9114" in enriched
 
 
 if __name__ == "__main__":
@@ -459,4 +532,5 @@ if __name__ == "__main__":
     test_template_cache_glimmer_parity()
     test_glimmer_rewinds_prerender_and_lead_only()
     test_glimmer_dynamic_swa_keep_contract()
+    test_hint_cache_date_clock_and_rag_query_distill()
     print("test_glimmer_cpu: PASS")

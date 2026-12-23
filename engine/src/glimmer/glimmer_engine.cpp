@@ -425,16 +425,22 @@ void GlimmerSeq::save_plan(std::vector<Piece>& out, std::vector<std::vector<uint
       out.push_back({nullptr, pages_s[p], (size_t)rows * tb_s, false});
     }
   }
-  // Small metadata piece: [pos, save_swa_lo, df2.length]
-  hold.emplace_back(24);
-  int64_t meta[3] = {pos, save_swa_lo, df2.length};
-  memcpy(hold.back().data(), meta, 24);
-  out.push_back({hold.back().data(), nullptr, 24, false});
-  // If DFlash-2 ring KV is active, also save valid ring slice
+  // Small metadata piece: [pos, save_swa_lo, df2.length] (24 B for BF16 KV; 32 B with format tag 1 when HIVE_GLIMMER_KV_FP8=1)
+  const bool fp8_kv = (owner != nullptr && owner->kv_fp8());
+  const size_t meta_b = fp8_kv ? 32u : 24u;
+  hold.emplace_back(meta_b);
+  int64_t meta[4] = {pos, save_swa_lo, df2.length, 1};
+  memcpy(hold.back().data(), meta, meta_b);
+  out.push_back({hold.back().data(), nullptr, meta_b, false});
+  // If DFlash-2 ring KV is active, save only populated ring rows [0..df2.length) when the ring has not wrapped yet.
   if (df2.capacity > 0 && df2.length > 0) {
+    const size_t row_b = (size_t)df2.kv_dim * sizeof(bf16);
+    const size_t used_b = (df2.length < df2.capacity)
+                              ? std::min(df2.key[0].n, (size_t)df2.length * row_b)
+                              : df2.key[0].n;
     for (int l = 0; l < GlimmerDFlash2State::kLayers; ++l) {
-      out.push_back({nullptr, df2.key[l].p, df2.key[l].n, false});
-      out.push_back({nullptr, df2.value[l].p, df2.value[l].n, false});
+      out.push_back({nullptr, df2.key[l].p, std::min(used_b, df2.key[l].n), false});
+      out.push_back({nullptr, df2.value[l].p, std::min(used_b, df2.value[l].n), false});
     }
   }
 }
@@ -450,6 +456,7 @@ struct GlimmerEngine::Impl {
   std::unique_ptr<GlimmerDFlash2> df2;
 
   bool mlp_w4a16 = false;
+  bool kv_fp8 = false;
   bool prefill_mxfp8 = true;
   bool prefill_mxfp8_cache = false;
   bool lmhead_mxfp8 = true;
@@ -1202,6 +1209,7 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   I.max_batch = std::max(1, max_batch);
   I.max_chunk = std::clamp(max_chunk, 64, 4096);
   I.mlp_w4a16 = env_on("HIVE_GLIMMER_MLP_W4A16", false);
+  I.kv_fp8 = env_on("HIVE_GLIMMER_KV_FP8", false);
   I.prefill_mxfp8 = env_on("HIVE_GLIMMER_PREFILL_MXFP8", true);
   I.lmhead_mxfp8 = env_on("HIVE_GLIMMER_LMHEAD_MXFP8", true);
   I.fast_w4a4 = env_on("HIVE_GLIMMER_FAST_W4A4", true);
@@ -1220,8 +1228,8 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   I.blas = std::make_unique<Blas>(I.st);
   I.lt = std::make_unique<hive::q27::lowp::Lt>(I.st);
 
-  I.lay_s = {I.c.n_sliding, I.c.kv_heads, I.c.head_dim};
-  I.lay_f = {I.c.n_full, I.c.kv_heads, I.c.head_dim};
+  I.lay_s = {I.c.n_sliding, I.c.kv_heads, I.c.head_dim, false};
+  I.lay_f = {I.c.n_full, I.c.kv_heads, I.c.head_dim, I.kv_fp8};
   I.pool_s.page_bytes = I.lay_s.page_bytes();
   I.pool_f.page_bytes = I.lay_f.page_bytes();
   I.pool_s.vram_reserve = I.vram_reserve_bytes;
@@ -1527,6 +1535,7 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
 GlimmerEngine::~GlimmerEngine() = default;
 const GlimmerConfig& GlimmerEngine::cfg() const { return p_->c; }
 int GlimmerEngine::max_chunk() const { return p_->max_chunk; }
+bool GlimmerEngine::kv_fp8() const { return p_->kv_fp8; }
 size_t GlimmerEngine::weight_bytes() const { return p_->w_bytes; }
 long GlimmerEngine::graph_captures() const {
   return p_->n_graph_captures + (p_->df2 ? p_->df2->graph_captures() : 0);
@@ -1590,6 +1599,14 @@ bool GlimmerEngine::reclaim_excess_swa() {
   const bool freed = I.trim_old_swa(*victim, true);
   if (freed) I.trim_pools();
   return freed;
+}
+
+size_t GlimmerEngine::seq_vram_bytes(const GlimmerSeq& s) const {
+  size_t n_f = 0, n_s = 0;
+  for (const bf16* pg : s.pages_f) if (pg) ++n_f;
+  for (const bf16* pg : s.pages_s) if (pg) ++n_s;
+  return n_f * p_->pool_f.page_bytes + n_s * p_->pool_s.page_bytes +
+         s.tab_f.n + s.tab_s.n + (p_->df2 ? s.df2.vram_bytes() : 0);
 }
 
 void GlimmerEngine::init_seq(GlimmerSeq& s, int64_t cap) {
@@ -1699,20 +1716,27 @@ bool GlimmerEngine::capture_vram_prefix(const GlimmerSeq& s, VramPrefixBlob& out
   const int64_t n_s = n_f;
   const size_t pf_b = p_->pool_f.page_bytes;
   const size_t ps_b = p_->pool_s.page_bytes;
-  const bool has_df2 = (p_->df2 != nullptr && s.df2.capacity > 0);
+  const bool has_df2 = (p_->df2 != nullptr && s.df2.capacity > 0 && s.df2.length > 0);
+  const size_t df2_row_b = (size_t)s.df2.kv_dim * sizeof(bf16);
+  const size_t df2_slice_b = has_df2
+                                 ? ((s.df2.length < s.df2.capacity)
+                                        ? std::min(s.df2.key[0].n, (size_t)s.df2.length * df2_row_b)
+                                        : s.df2.key[0].n)
+                                 : 0;
   size_t tot = (size_t)n_f * pf_b + (size_t)std::max<int64_t>(0, n_s - p_lo) * ps_b;
   if (has_df2) {
-    for (int l = 0; l < GlimmerDFlash2State::kLayers; ++l) tot += s.df2.key[l].n + s.df2.value[l].n;
+    tot += (size_t)GlimmerDFlash2State::kLayers * 2 * df2_slice_b;
   }
   if (tot == 0 || tot > max_entry_bytes) return false;
   size_t free_b = 0, total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
-  if (free_b < p_->vram_reserve_bytes + tot + (4ull << 30)) return false;
+  if (free_b < p_->vram_reserve_bytes + tot + (1536ull << 20)) return false;
 
   out.pos = s.pos;
   out.swa_lo = save_swa_lo;
   out.df2_len = s.df2.length;
   out.df2_valid_lo = s.df2.valid_lo;
+  out.df2_slice_bytes = df2_slice_b;
   out.has_df2 = has_df2;
   out.data.alloc(tot);
 
@@ -1743,12 +1767,12 @@ bool GlimmerEngine::capture_vram_prefix(const GlimmerSeq& s, VramPrefixBlob& out
   };
   copy_pages_d2d(s.pages_f, 0, n_f, pf_b);
   copy_pages_d2d(s.pages_s, p_lo, n_s, ps_b);
-  if (has_df2) {
+  if (has_df2 && df2_slice_b > 0) {
     for (int l = 0; l < GlimmerDFlash2State::kLayers; ++l) {
-      CUDA_CHECK(cudaMemcpyAsync(dst + off, s.df2.key[l].p, s.df2.key[l].n, cudaMemcpyDeviceToDevice, p_->st));
-      off += s.df2.key[l].n;
-      CUDA_CHECK(cudaMemcpyAsync(dst + off, s.df2.value[l].p, s.df2.value[l].n, cudaMemcpyDeviceToDevice, p_->st));
-      off += s.df2.value[l].n;
+      CUDA_CHECK(cudaMemcpyAsync(dst + off, s.df2.key[l].p, df2_slice_b, cudaMemcpyDeviceToDevice, p_->st));
+      off += df2_slice_b;
+      CUDA_CHECK(cudaMemcpyAsync(dst + off, s.df2.value[l].p, df2_slice_b, cudaMemcpyDeviceToDevice, p_->st));
+      off += df2_slice_b;
     }
   }
   return true;
@@ -1800,11 +1824,12 @@ void GlimmerEngine::restore_vram_prefix(GlimmerSeq& s, const VramPrefixBlob& blo
   restore_pages_d2d(s.pages_f, 0, n_f, pf_b);
   restore_pages_d2d(s.pages_s, p_lo, n_s, ps_b);
   if (p_->df2 && blob.has_df2) {
+    const size_t cb = (blob.df2_slice_bytes > 0) ? std::min(blob.df2_slice_bytes, s.df2.key[0].n) : s.df2.key[0].n;
     for (int l = 0; l < GlimmerDFlash2State::kLayers; ++l) {
-      CUDA_CHECK(cudaMemcpyAsync(s.df2.key[l].p, src + off, s.df2.key[l].n, cudaMemcpyDeviceToDevice, p_->st));
-      off += s.df2.key[l].n;
-      CUDA_CHECK(cudaMemcpyAsync(s.df2.value[l].p, src + off, s.df2.value[l].n, cudaMemcpyDeviceToDevice, p_->st));
-      off += s.df2.value[l].n;
+      CUDA_CHECK(cudaMemcpyAsync(s.df2.key[l].p, src + off, cb, cudaMemcpyDeviceToDevice, p_->st));
+      off += cb;
+      CUDA_CHECK(cudaMemcpyAsync(s.df2.value[l].p, src + off, cb, cudaMemcpyDeviceToDevice, p_->st));
+      off += cb;
     }
     s.df2.length = blob.df2_len;
     s.df2.valid_lo = blob.df2_valid_lo;
@@ -1885,13 +1910,14 @@ const void* GlimmerEngine::kv_alloc_base(const void* dev_ptr) const {
 
 void GlimmerEngine::load_views(GlimmerSeq& s, const std::vector<std::pair<const uint8_t*, size_t>>& views,
                                const std::function<void(void*, const uint8_t*, size_t)>& h2d) {
+  const size_t want_meta = p_->kv_fp8 ? 32u : 24u;
   const int df2_pieces = (p_->df2 ? GlimmerDFlash2State::kLayers * 2 : 0);
   const bool has_df2 = (df2_pieces > 0 && views.size() > (size_t)df2_pieces &&
-                        views[views.size() - 1 - df2_pieces].second == 24);
+                        views[views.size() - 1 - df2_pieces].second == want_meta);
   const int meta_idx = (int)views.size() - 1 - (has_df2 ? df2_pieces : 0);
-  HIVE_CHECK(meta_idx >= 0 && views[meta_idx].second == 24, "glimmer: corrupt session image metadata");
-  int64_t meta[3] = {};
-  memcpy(meta, views[meta_idx].first, 24);
+  HIVE_CHECK(meta_idx >= 0 && views[meta_idx].second == want_meta, "glimmer: incompatible or corrupt session image metadata");
+  int64_t meta[4] = {};
+  memcpy(meta, views[meta_idx].first, want_meta);
   load_image_pieces(s, meta[0], meta[1], meta[2], has_df2, false,
                     [&](int piece_idx, void* dst) { h2d(dst, views[piece_idx].first, views[piece_idx].second); });
 }

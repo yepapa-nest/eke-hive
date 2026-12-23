@@ -501,26 +501,35 @@ _GLIMMER_MASK_SPAN_IDS = None
 
 
 def glimmer_mask_span_fields() -> dict:
-    """Multi-token answer-channel header (' to=user<|message|>') and closing '<|eom|>' token for Muse Glimmer 1.5."""
+    """Multi-token answer-channel headers (' to=user<|message|>', ' to=commentary<|message|>'), tool-call re-entry
+    ('<atem:function_calls>'), and closing '<|eom|>' token for Muse Glimmer 1.5."""
     global _GLIMMER_MASK_SPAN_IDS
     if TOK is None:
         return {}
     if _GLIMMER_MASK_SPAN_IDS is None or _GLIMMER_MASK_SPAN_IDS[0] is not TOK:
-        end_seq, eom_id = [], None
+        end_seq, end_seq2, start_seq, eom_id = [], [], [], None
         try:
-            es = list(TOK.encode(" to=user<|message|>", add_special_tokens=False))
-            if 1 <= len(es) <= 8 and all(isinstance(x, int) and x >= 0 for x in es):
-                end_seq = es
-            em = list(TOK.encode("<|eom|>", add_special_tokens=False))
-            if len(em) == 1 and isinstance(em[0], int) and em[0] >= 0:
+            def _enc_seq(txt: str) -> list[int]:
+                seq = list(TOK.encode(txt, add_special_tokens=False))
+                return seq if 1 <= len(seq) <= 8 and all(isinstance(x, int) and x >= 0 for x in seq) else []
+
+            end_seq = _enc_seq(" to=user<|message|>")
+            end_seq2 = _enc_seq(" to=commentary<|message|>")
+            start_seq = _enc_seq("<atem:function_calls>")
+            em = _enc_seq("<|eom|>")
+            if len(em) == 1:
                 eom_id = em[0]
         except Exception:  # noqa: BLE001
-            end_seq, eom_id = [], None
-        _GLIMMER_MASK_SPAN_IDS = (TOK, end_seq, eom_id)
-    _, end_seq, eom_id = _GLIMMER_MASK_SPAN_IDS
+            end_seq, end_seq2, start_seq, eom_id = [], [], [], None
+        _GLIMMER_MASK_SPAN_IDS = (TOK, end_seq, end_seq2, start_seq, eom_id)
+    _, end_seq, end_seq2, start_seq, eom_id = _GLIMMER_MASK_SPAN_IDS
     if not end_seq:
         return {}
     out = {"mask_think_end_seq": list(end_seq), "mask_in_think": True}
+    if end_seq2:
+        out["mask_think_end_seq2"] = list(end_seq2)
+    if start_seq:
+        out["mask_think_start_seq"] = list(start_seq)
     if eom_id is not None:
         out["mask_think_start"] = eom_id
     return out
@@ -1309,6 +1318,29 @@ class TemplateCache:
         return True
 
     @staticmethod
+    def _plain_content_key(c):
+        """Return a hashable type-exact key for plain text content (None, str, or list of text blocks), or False if non-plain/media."""
+        if c is None:
+            return (0, None)
+        if isinstance(c, str):
+            if "<image>" in c or "</image>" in c:
+                return False
+            return (1, c)
+        if isinstance(c, list):
+            parts = []
+            for p in c:
+                if not isinstance(p, dict) or p.get("type") != "text":
+                    return False
+                txt = p.get("text")
+                if not isinstance(txt, str) or "<image>" in txt or "</image>" in txt:
+                    return False
+                if any(k not in ("type", "text", "cache_control") for k in p):
+                    return False
+                parts.append(txt)
+            return (2, tuple(parts))
+        return False
+
+    @staticmethod
     def _is_plain_msg(m) -> bool:
         if not isinstance(m, dict):
             return False
@@ -1316,18 +1348,14 @@ class TemplateCache:
             return False
         if m.get("task") is not None or m.get("response_format") is not None or m.get("content_blocks") is not None:
             return False
-        c = m.get("content")
-        if c is not None:
-            if not isinstance(c, str) or "<image>" in c or "</image>" in c:
-                return False
-        return True
+        return TemplateCache._plain_content_key(m.get("content")) is not False
 
     @staticmethod
     def _msg_sig(m: dict) -> int:
-        c = m.get("content")
+        ck = TemplateCache._plain_content_key(m.get("content"))
         rc = m.get("reasoning_content")
         tcs = m.get("tool_calls")
-        return hash((m.get("role"), c if isinstance(c, str) else None, len(tcs) if isinstance(tcs, list) else 0,
+        return hash((m.get("role"), ck if ck is not False else None, len(tcs) if isinstance(tcs, list) else 0,
                      m.get("tool_call_id"), rc if isinstance(rc, str) else None, bool(m.get("tools"))))
 
     @staticmethod
@@ -1408,7 +1436,7 @@ class TemplateCache:
         glim = self._is_glimmer()
         eff_drop = thinking_mode == "thinking" and not has_tools and not hf
         last_u = self._last_user_idx(messages) if eff_drop else n
-        for P in range(n - 1, max(0, n - 24), -1):
+        for P in range(n - 1, max(0, n - 96), -1):
             if eff_drop and P > last_u:
                 continue
             prev, nxt = messages[P - 1], messages[P]
@@ -4358,6 +4386,7 @@ class ConvSessions:
     def __init__(self, cap: int = 4096):
         self.cap = cap
         self.entries: OrderedDict = OrderedDict()  # hashed key -> (session, epoch s)
+        self.superseded: dict[str, list[str]] = {}  # hashed key -> superseded old sids awaiting drop
         self.lock = threading.Lock()
         self.path: str | None = None
         self.timer: threading.Timer | None = None
@@ -4369,7 +4398,8 @@ class ConvSessions:
     def load(self, path: str) -> None:
         self.path = path
         try:
-            d = json.load(open(path))
+            with open(path) as f:
+                d = json.load(f)
             rows = [r for r in d.get("entries") or [] if isinstance(r, list) and len(r) == 3 and all(isinstance(x, str) for x in r[:2])]
         except Exception:  # noqa: BLE001 — no file yet / unreadable: learnt again from the next requests
             return
@@ -4377,20 +4407,34 @@ class ConvSessions:
             for hk, sid, ts in sorted(rows, key=lambda r: r[2] if isinstance(r[2], (int, float)) else 0)[-self.cap:]:
                 self.entries[hk] = (sid, ts)
 
-    def note(self, key: str, session: str) -> None:
+    def note(self, key: str, session: str) -> str | None:
         if not key or not session:
-            return
+            return None
         hk = self._h(key)
+        evicted_old: str | None = None
         with self.lock:
-            changed = self.entries.get(hk, (None,))[0] != session
+            old_sid = self.entries.get(hk, (None,))[0]
+            changed = old_sid != session
             self.entries[hk] = (session, round(time.time()))
             self.entries.move_to_end(hk)
+            if changed and old_sid is not None:
+                # Only treat old_sid as superseded when no other active conversation key still points to it.
+                still_used = any(s == old_sid for k2, (s, _t) in self.entries.items() if k2 != hk)
+                if not still_used:
+                    evicted_old = old_sid
+                    prev = self.superseded.setdefault(hk, [])
+                    if old_sid not in prev:
+                        prev.append(old_sid)
+                        if len(prev) > 8:
+                            del prev[:-8]
             while len(self.entries) > self.cap:
-                self.entries.popitem(last=False)
+                old_hk, _ = self.entries.popitem(last=False)
+                self.superseded.pop(old_hk, None)
             if changed and self.path and self.timer is None:
                 self.timer = threading.Timer(self.SAVE_DELAY_S, self.save)
                 self.timer.daemon = True
                 self.timer.start()
+        return evicted_old
 
     def get(self, key: str) -> str | None:
         with self.lock:
@@ -4403,11 +4447,26 @@ class ConvSessions:
         hk = self._h(key)
         with self.lock:
             e = self.entries.pop(hk, None)
+            self.superseded.pop(hk, None)
             if e is not None and self.path and self.timer is None:
                 self.timer = threading.Timer(self.SAVE_DELAY_S, self.save)
                 self.timer.daemon = True
                 self.timer.start()
         return e[0] if e else None
+
+    def pop_key_all(self, key: str) -> list[str]:
+        if not key:
+            return []
+        hk = self._h(key)
+        with self.lock:
+            e = self.entries.pop(hk, None)
+            sup = self.superseded.pop(hk, [])
+            if e is not None and self.path and self.timer is None:
+                self.timer = threading.Timer(self.SAVE_DELAY_S, self.save)
+                self.timer.daemon = True
+                self.timer.start()
+        out = ([e[0]] if e else []) + [s for s in sup if not e or s != e[0]]
+        return out
 
     def pop_sid(self, sid: str) -> int:
         if not sid:
@@ -4416,6 +4475,12 @@ class ConvSessions:
             dead = [hk for hk, (s, _ts) in self.entries.items() if s == sid]
             for hk in dead:
                 self.entries.pop(hk, None)
+            for hk in list(self.superseded):
+                lst = [x for x in self.superseded[hk] if x != sid]
+                if lst:
+                    self.superseded[hk] = lst
+                else:
+                    self.superseded.pop(hk, None)
             if dead and self.path and self.timer is None:
                 self.timer = threading.Timer(self.SAVE_DELAY_S, self.save)
                 self.timer.daemon = True
@@ -4518,9 +4583,9 @@ async def _drop_sessions(keys: list[str], sessions: list[str], *, disk: bool = T
         if not isinstance(k, str) or not k.strip():
             continue
         k = k.strip()
-        mapped = CONV_SESSIONS.pop_key(k)
-        if mapped:
-            sids.add(mapped)
+        mapped_all = CONV_SESSIONS.pop_key_all(k)
+        if mapped_all:
+            sids.update(mapped_all)
         elif _HEX_SID_RE.fullmatch(k):
             sids.add(k)
             CONV_SESSIONS.pop_sid(k)
@@ -4541,6 +4606,21 @@ async def _drop_sessions(keys: list[str], sessions: list[str], *, disk: bool = T
         err = res.get("error") if isinstance(res, dict) else "bad daemon reply"
         return JSONResponse({"ok": False, "error": err}, status_code=503 if "shutting down" in str(err) else 500)
     return {**res, "sessions": sid_list}
+
+
+async def _drop_superseded_head_sid(old_sid: str) -> None:
+    """Reclaim a conversation's superseded head session when its system/leading message changes."""
+    if not old_sid or os.environ.get("HIVE_DROP_SUPERSEDED_HEAD", "1") == "0":
+        return
+    if INFLIGHT.get(old_sid, 0) > 0 or any(v > 0 and k.startswith(old_sid + "~") for k, v in INFLIGHT.items()):
+        return
+    _cleanup_server_session_state([old_sid])
+    try:
+        res = await asyncio.wait_for(DAEMON.control("drop", sessions=[old_sid], disk=True), timeout=5.0)
+        if isinstance(res, dict) and res.get("ok"):
+            CONV_SESSIONS.pop_sid(old_sid)
+    except Exception:  # noqa: BLE001 — best-effort cleanup (e.g. unit-test stubs that do not implement 'drop')
+        pass
 
 
 @app.post("/v1/hive/cache/drop")
@@ -4848,6 +4928,19 @@ def _local_rag_search_sync(
     return list(out.get("hits") or []), (time.perf_counter() - t0) * 1000.0
 
 
+_RAG_LEAD_TAG_RE = re.compile(r"^(?:\[[^\]\n]{2,140}\]\s*)+")
+_RAG_META_LINE_RE = re.compile(
+    r"^(?:\ucd9c\ub825\s*\ud615\uc2dd|\uc751\ub2f5\s*\ud615\uc2dd|\uc791\uc131\s*\uaddc\uce59|\uc8fc\uc758\s*\uc0ac\ud56d|\ucc38\uace0\s*\uc0ac\ud56d|\uc544\ub798\s*(?:\ud615\uc2dd|\uaddc\uce59|\uc9c0\uce68)|\ub9c8\ud06c\ub2e4\uc6b4\s*\ud45c|\ubd88\ub9bf\s*\uc911\uc2ec|output\s*format|instructions?\s*:)",
+    re.I,
+)
+_RAG_COT_META_STOP = frozenset({
+    "user", "assistant", "system", "question", "answer", "think", "thinking", "check", "need", "should",
+    "first", "second", "about", "what", "which", "where", "when", "therefore", "however", "because",
+    "\uc0ac\uc6a9\uc790", "\uc9c8\ubb38", "\ub2f5\ubcc0", "\uc0dd\uac01", "\ud655\uc778", "\uc815\ub9ac", "\uba3c\uc800", "\ub2e4\uc74c", "\uacbd\uc6b0", "\ub300\ud55c", "\uad00\ub828", "\uae30\uc900", "\ub0b4\uc6a9", "\uc124\uba85", "\uc694\uccad",
+})
+_RAG_COT_ENTITY_RE = re.compile(r"(?:\bRFC[\s\-]?\d{3,5}\b|\b[A-Z][A-Za-z0-9\-]{2,}\b|[\uac00-\ud7a3]{2,10})")
+
+
 def _extract_rag_query(messages: list) -> tuple[int, str]:
     """Return (last_user_idx, clean_query) only when the final message is a user turn (never during tool continuations)."""
     if not messages:
@@ -4871,9 +4964,65 @@ def _extract_rag_query(messages: list) -> tuple[int, str]:
         pos = text.find(marker)
         if pos >= 0:
             text = text[:pos].strip()
+    stripped_lead = _RAG_LEAD_TAG_RE.sub("", text).strip()
+    if len(stripped_lead) >= 8:
+        text = stripped_lead
+    # Strip formatting/meta-instruction lines on multi-line prompts, and distill >180-char prompts to core question/entity lines.
+    if "\n" in text:
+        raw_lines = [re.sub(r"^(?:[-*•]+|\d+[.)])\s*", "", ln.strip()) for ln in text.splitlines()]
+        cands = [ln for ln in raw_lines if len(ln) >= 4 and not _RAG_META_LINE_RE.search(ln) and not ln.startswith("```")]
+        if cands:
+            joined_clean = "\n".join(cands)
+            if len(joined_clean) <= 180:
+                if len(joined_clean) >= 8:
+                    text = " ".join(cands)
+            else:
+                scored = []
+                for idx, ln in enumerate(cands):
+                    sc = (3.0 if ("?" in ln or "\ubb34\uc5c7" in ln or "\uc5bc\ub9c8" in ln or "\uc6d0\ub9ac" in ln or "\ucc28\uc774" in ln) else 0.0)
+                    sc += (1.5 if idx == 0 else (0.8 if idx == len(cands) - 1 else 0.0))
+                    sc += min(2.0, 0.35 * len(re.findall(r"[A-Z]{2,}|\d{2,}|['\"][^'\"]+['\"]", ln)))
+                    scored.append((sc, idx, ln))
+                scored.sort(key=lambda x: (-x[0], x[1]))
+                picked = []
+                tot = 0
+                for _sc, _idx, ln in sorted(scored[:3], key=lambda x: x[1]):
+                    if tot + len(ln) > 220 and picked:
+                        break
+                    picked.append(ln)
+                    tot += len(ln) + 1
+                if picked and len(" ".join(picked)) >= 8:
+                    text = " ".join(picked)
     if len(text) < 8:
         return -1, ""
-    return len(messages) - 1, text[:400]
+    return len(messages) - 1, text[:320]
+
+
+def _enrich_rag_query_from_cot(base_query: str, cot_text: str) -> str:
+    """Append up to 3 novel high-signal entity terms from the active CoT uncertainty window (DRAGIN/SeaKR)."""
+    if not base_query or not cot_text or len(base_query) > 140:
+        return base_query
+    win = re.sub(r"<\|[^|>]+?\|>", " ", cot_text[-520:])
+    q_low = base_query.lower()
+    extras: list[str] = []
+    for qm in re.findall(r"['\"]([^'\"\n]{2,40})['\"]", win):
+        qt = qm.strip()
+        if len(qt) >= 2 and qt.lower() not in q_low and qt.lower() not in _RAG_COT_META_STOP and qt not in extras:
+            extras.append(qt)
+            if len(extras) >= 3:
+                break
+    if len(extras) < 3:
+        for em in _RAG_COT_ENTITY_RE.findall(win):
+            et = em.strip()
+            el = et.lower()
+            if len(et) < 2 or el in q_low or el in _RAG_COT_META_STOP or et in extras:
+                continue
+            extras.append(et)
+            if len(extras) >= 3:
+                break
+    if not extras:
+        return base_query
+    return (base_query + " " + " ".join(extras))[:320]
 
 
 def _resolve_rag_assist(body: dict, request: Request) -> dict | None:
@@ -5385,7 +5534,9 @@ async def chat(request: Request):
                 hints = [h for h in hints if h <= seen_at or len(ids) - h <= GEN_TAIL_MAX]
     prefix_extra = prefix_extra or first_tail
     if conv_key and not ephemeral:  # session cache location: the conversation's session (the base one — the "~k" split below is per request, not the conversation's)
-        CONV_SESSIONS.note(conv_key, session)
+        _old_head_sid = CONV_SESSIONS.note(conv_key, session)
+        if _old_head_sid:
+            await _drop_superseded_head_sid(_old_head_sid)
     if INFLIGHT.get(session, 0) > 0:  # concurrent request in the same conversation (regenerate, two tabs, parallel bench) — separate session
         # B8: a per-request "~<uuid>" session would fill the daemon session pool and archived budget with single-use
         #   sessions and push real conversations out of the LRU. Use fixed per-conversation auxiliary slots (~1, ~2, ...,
@@ -5979,12 +6130,13 @@ async def chat(request: Request):
                             if avg_c < rag_stream_conf["conf_threshold"]:
                                 rag_conf_checked = True
                                 _rag_err = None
+                                _eff_q = _enrich_rag_query_from_cot(rag_stream_conf["query"], gen_text)
                                 try:
                                     _hits, _rms = await loop.run_in_executor(
                                         None,
                                         _local_rag_search_sync,
                                         rag_stream_conf["url"],
-                                        rag_stream_conf["query"],
+                                        _eff_q,
                                         rag_stream_conf["top_k"],
                                         rag_stream_conf["min_score"],
                                         rag_stream_conf["timeout"],

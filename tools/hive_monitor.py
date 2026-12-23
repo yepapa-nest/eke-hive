@@ -397,7 +397,14 @@ class Parser:
                 hist_add(b["verify_ms_hist"], pp["ms"])
             else:
                 b["prof_other_n"] += 1
-        if not line or line[0] not in "[c":
+        if not line:
+            self._unparsed(b, line)
+            return
+        if line.startswith("glimmer: "):
+            if "⚠️" in line:
+                b["warnings"] += 1
+            return
+        if line[0] not in "[c":
             self._unparsed(b, line)
             return
         head = line[:16]
@@ -587,7 +594,7 @@ class Parser:
             elif "⚠️" in line:
                 b["warnings"] += 1
             return
-        elif head.startswith(("[decode-split", "[prefill-prof", "[store]", "[model]", "[hive]",
+        elif head.startswith(("[decode-split", "[prefill-prof", "[store]", "[model]", "[hive]", "[glimmer]", "[qwen4]", "[gemma4]",
                               "[pregate-stat", "[engram-digest]", "[devmem]")):  # diagnostic lines with no report field (were counted as unparsed)
             if "⚠️" in line:
                 b["warnings"] += 1

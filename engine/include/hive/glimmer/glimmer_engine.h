@@ -64,6 +64,7 @@ struct VramPrefixBlob {
   int64_t swa_lo = 0;
   int64_t df2_len = 0;
   int64_t df2_valid_lo = 0;
+  size_t df2_slice_bytes = 0;
   bool has_df2 = false;
   DevBuf data;
 };
@@ -75,12 +76,14 @@ class GlimmerEngine {
 
   const GlimmerConfig& cfg() const;
   int max_chunk() const;
+  bool kv_fp8() const;
   void init_seq(GlimmerSeq& s, int64_t cap);
   void reset_seq(GlimmerSeq& s);
   void release_kv(GlimmerSeq& s);
   void register_seq(GlimmerSeq& s);
   void unregister_seq(GlimmerSeq& s);
   bool reclaim_excess_swa();
+  size_t seq_vram_bytes(const GlimmerSeq& s) const;
   bool rewind(GlimmerSeq& s, int64_t n);
   bool capture_vram_prefix(const GlimmerSeq& s, VramPrefixBlob& out, size_t max_entry_bytes);
   void restore_vram_prefix(GlimmerSeq& s, const VramPrefixBlob& blob);

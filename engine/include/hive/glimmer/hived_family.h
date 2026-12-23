@@ -205,6 +205,8 @@ class Runtime {
   bool rewind(Seq& s, size_t n) const;
   void trim_seq(Seq& s) const { reset_seq(s); model_.eng().release_kv(s); }
   void set_kv_reclaim(std::function<bool()> f);
+  bool reclaim_light_vram();
+  size_t seq_vram_bytes(const Seq& s) const { return model_.eng().seq_vram_bytes(s); }
   bool kv_reclaimable(const Seq& s) const { return !s.pages_f.empty() || !s.pages_s.empty() || s.df2.vram_bytes() > 0; }
   void save_image(const Seq& s, SeqImage& img, const SeqImage* base = nullptr) const;
   void load_image(Seq& s, const SeqImage& img) const;

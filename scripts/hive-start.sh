@@ -186,7 +186,18 @@ if [ -n "${HIVE_DOCKER_RESTART:-}" ]; then
     *) echo "invalid HIVE_DOCKER_RESTART='$HIVE_DOCKER_RESTART' (expected no | always | unless-stopped | on-failure[:N])" >&2; exit 1 ;;
   esac
 fi
-docker run -d --name "$HIVE_CONTAINER" "${RESTART_ARGS[@]}" "${GPU_ARGS[@]}" -u "$(id -u):$(id -g)" -e HOME=/tmp "${HIVE_ENV_ARGS[@]}" \
+TZ_ARGS=()
+host_tz=${TZ:-}
+if [ -z "$host_tz" ] && [ -r /etc/timezone ]; then
+  IFS= read -r host_tz < /etc/timezone || host_tz=
+fi
+if [ -z "$host_tz" ] && [ -L /etc/localtime ]; then
+  lt_target=$(readlink -f /etc/localtime 2>/dev/null || readlink /etc/localtime 2>/dev/null || true)
+  case "$lt_target" in */zoneinfo/*) host_tz=${lt_target#*zoneinfo/} ;; esac
+fi
+[ -n "$host_tz" ] && TZ_ARGS+=(-e "TZ=$host_tz")
+[ -e /etc/localtime ] && TZ_ARGS+=(-v /etc/localtime:/etc/localtime:ro)
+docker run -d --name "$HIVE_CONTAINER" "${RESTART_ARGS[@]}" "${GPU_ARGS[@]}" -u "$(id -u):$(id -g)" -e HOME=/tmp "${TZ_ARGS[@]}" "${HIVE_ENV_ARGS[@]}" \
   --ulimit memlock=-1:-1 --cap-add SYS_NICE --security-opt seccomp=unconfined --network host \
   -v "$HIVE_CKPT":"$HIVE_CKPT_MOUNT":ro "${FAMILY_MOUNTS[@]}" -v "$HIVE_ROOT":/hive -v "$HIVE_STATE_DIR":/out -w /hive/engine \
   --entrypoint bash "$HIVE_IMAGE" /hive/scripts/hive-entrypoint.sh \

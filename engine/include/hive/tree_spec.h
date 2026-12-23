@@ -30,6 +30,20 @@ struct DraftTree {
   // enables exact hybrid SpecInfer (min(1, p/q0) on ch[0]) + Residual Sequoia on ch[1..m-1].
   std::vector<hive::spec::Dist> node_q;
 
+  // Truncate tree in place to at most `max_nodes` topological prefix nodes (parent[i] < i guarantees connectivity).
+  void truncate(int max_nodes) {
+    if (max_nodes < 2 || max_nodes >= size()) return;
+    tok.resize((size_t)max_nodes);
+    parent.resize((size_t)max_nodes);
+    depth.resize((size_t)max_nodes);
+    anc_mask.resize((size_t)max_nodes);
+    node_q.resize((size_t)max_nodes);
+    children.resize((size_t)max_nodes);
+    for (auto& ch : children) {
+      ch.erase(std::remove_if(ch.begin(), ch.end(), [max_nodes](int16_t c) { return (int)c >= max_nodes; }), ch.end());
+    }
+  }
+
   void reset(int32_t anchor) {
     tok.clear();
     parent.clear();
@@ -108,11 +122,17 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
                                     int k, int K, int budget, float temperature = 1.f,
                                     int max_branch = 4, float min_prob = 0.015f,
                                     float sample_temp = 0.f, std::mt19937_64* sample_rng = nullptr,
-                                    float spine_min_prob = 0.f, int min_spine_depth = 4) {
+                                    float spine_min_prob = 0.f, int min_spine_depth = 4,
+                                    float min_expand_prob = 0.f,
+                                    float* out_e16 = nullptr, float* out_etot = nullptr) {
   DraftTree tree;
   tree.reset(anchor);
+  if (out_e16) *out_e16 = 1.f;
+  if (out_etot) *out_etot = 1.f;
   const int cap = std::clamp(budget, 2, kMaxTreeNodes);
   if (k <= 0 || K <= 0 || !cands || !scores) return tree;
+  float e16_acc = 1.f;
+  float etot_acc = 1.f;
   const float inv_t = (temperature > 0.f) ? (1.f / temperature) : 1.f;
   const bool do_sample = (sample_temp > 0.f && sample_rng != nullptr);
   const float inv_st = do_sample ? (1.f / sample_temp) : 1.f;
@@ -159,6 +179,7 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       const int c = order[r];
       if (c == skip_cand) continue;
       const float cp = par_prob * probs[c];
+      if (min_expand_prob > 0.f && cp < min_expand_prob) break;
       if (pushed > 0 && cp < min_prob) break;
       pq.push({cp, par_node, step, c, cands[(size_t)step * K + c]});
       ++pushed;
@@ -206,6 +227,8 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       if (nxt < 0) break;
       cur_prob *= probs[chosen_c];
       fork_prob *= step_fork_p;
+      etot_acc += fork_prob;
+      if (nxt < 16) e16_acc += fork_prob;
       cur_node = nxt;
       prev_c = chosen_c;
     }
@@ -218,10 +241,14 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     if (tree.find_child(f.par_node, f.token) >= 0) continue;
     const int nid = tree.add_child(f.par_node, f.token, cap);
     if (nid < 0) break;
+    etot_acc += f.path_prob;
+    if (nid < 16) e16_acc += f.path_prob;
     if (f.step + 1 < k) {
       push_children(nid, f.path_prob, f.step + 1, f.cand_idx, -1);
     }
   }
+  if (out_e16) *out_e16 = e16_acc;
+  if (out_etot) *out_etot = etot_acc;
   return tree;
 }
 

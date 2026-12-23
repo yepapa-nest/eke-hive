@@ -8,11 +8,72 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <cuda_fp8.h>
 
 #include "hive/warp_reduce.cuh"
 
 namespace hive::glimmer::k {
 namespace {
+
+// Per-32-element group-scaled FP8 E4M3 KV head store (128B E4M3 + 16B FP32 scales = 144B / head, 43.75% smaller than BF16).
+// Called collaboratively by all 32 lanes of a warp holding lo_b (elems 2*lane..2*lane+1) and hi_b (elems 64+2*lane..64+2*lane+1).
+__device__ __forceinline__ void gl_store_fp8_128(bf16* head_base, int lane, __nv_bfloat162 lo_b, __nv_bfloat162 hi_b) {
+  const float2 f0 = __bfloat1622float2(lo_b);
+  const float2 f1 = __bfloat1622float2(hi_b);
+  float amax0 = fmaxf(fabsf(f0.x), fabsf(f0.y));
+  float amax1 = fmaxf(fabsf(f1.x), fabsf(f1.y));
+  // Half-warp butterfly (xor 8,4,2,1 stays strictly inside lanes 0..15 and 16..31 = 32 elements each).
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1) {
+    amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, o));
+    amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, o));
+  }
+  const float sc0 = (amax0 > 0.f) ? (amax0 * (1.f / 448.f)) : 1.f;
+  const float sc1 = (amax1 > 0.f) ? (amax1 * (1.f / 448.f)) : 1.f;
+  const float inv0 = (amax0 > 0.f) ? (448.f / amax0) : 1.f;
+  const float inv1 = (amax1 > 0.f) ? (448.f / amax1) : 1.f;
+
+  uint8_t* u8 = reinterpret_cast<uint8_t*>(head_base);
+  const __nv_fp8x2_storage_t q0 = __nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv0, f0.y * inv0), __NV_SATFINITE, __NV_E4M3);
+  const __nv_fp8x2_storage_t q1 = __nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv1, f1.y * inv1), __NV_SATFINITE, __NV_E4M3);
+  *reinterpret_cast<uint16_t*>(u8 + (lane << 1)) = q0;
+  *reinterpret_cast<uint16_t*>(u8 + 64 + (lane << 1)) = q1;
+  float* scales = reinterpret_cast<float*>(u8 + 128);
+  if (lane == 0) {
+    scales[0] = sc0;
+    scales[2] = sc1;
+  } else if (lane == 16) {
+    scales[1] = sc0;
+    scales[3] = sc1;
+  }
+}
+
+// Vectorized 8-element FP8 E4M3 -> BF16 dequantizing load into shared memory (c8 = 0, 8, ..., 120).
+__device__ __forceinline__ void gl_load_fp8_8(bf16* dst8, const bf16* head_base, int c8) {
+  const uint8_t* u8 = reinterpret_cast<const uint8_t*>(head_base);
+  const uint2 raw = *reinterpret_cast<const uint2*>(u8 + c8);
+  const float sc = reinterpret_cast<const float*>(u8 + 128)[c8 >> 5];
+  const uint16_t p0 = static_cast<uint16_t>(raw.x & 0xffffu);
+  const uint16_t p1 = static_cast<uint16_t>(raw.x >> 16);
+  const uint16_t p2 = static_cast<uint16_t>(raw.y & 0xffffu);
+  const uint16_t p3 = static_cast<uint16_t>(raw.y >> 16);
+  const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2(p0, __NV_E4M3);
+  const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2(p1, __NV_E4M3);
+  const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(p2, __NV_E4M3);
+  const __half2_raw h3 = __nv_cvt_fp8x2_to_halfraw2(p3, __NV_E4M3);
+  const float2 f0 = __half22float2(__half2(h0));
+  const float2 f1 = __half22float2(__half2(h1));
+  const float2 f2 = __half22float2(__half2(h2));
+  const float2 f3 = __half22float2(__half2(h3));
+  __nv_bfloat162 o[4];
+  o[0] = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
+  o[1] = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
+  o[2] = __floats2bfloat162_rn(f2.x * sc, f2.y * sc);
+  o[3] = __floats2bfloat162_rn(f3.x * sc, f3.y * sc);
+  *reinterpret_cast<uint4*>(dst8) = *reinterpret_cast<const uint4*>(o);
+}
 
 // ---- Fused Q/K weightless RMSNorm + NeoX split-half RoPE + Paged BF16 KV write -----------------------------------------
 // Warp-per-head vectorized kernel: Grid (rows, ceil((H + Hkv) / 4)), Block 128 (4 warps = 4 heads/CTA, D=128).
@@ -100,12 +161,17 @@ qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_in, bf16* __restr
     const int pg = kp >> 6;
     const int slot = kp & 63;
     bf16* page_base = const_cast<bf16*>(seqs[s].pages[pg]);
-    bf16* k_dst = page_base + L.k_off_elems(slot, type_layer) + (size_t)kh * D;
-    bf16* v_dst = page_base + L.v_off_elems(slot, type_layer) + (size_t)kh * D;
+    const size_t head_el = (size_t)L.head_elems();
+    bf16* k_dst = page_base + L.k_off_elems(slot, type_layer) + (size_t)kh * head_el;
+    bf16* v_dst = page_base + L.v_off_elems(slot, type_layer) + (size_t)kh * head_el;
 
     const bf16* kr = k_in + (size_t)r * ldk_in + (size_t)kh * D;
     const bf16* vr = v_in + (size_t)r * ldv_in + (size_t)kh * D;
-    if ((reinterpret_cast<uintptr_t>(vr) & 3u) == 0u) {
+    if (L.fp8) {
+      const float2 vv0 = load_bf16x2(vr + d0);
+      const float2 vv1 = load_bf16x2(vr + d1);
+      gl_store_fp8_128(v_dst, lane, __floats2bfloat162_rn(vv0.x, vv0.y), __floats2bfloat162_rn(vv1.x, vv1.y));
+    } else if ((reinterpret_cast<uintptr_t>(vr) & 3u) == 0u) {
       *reinterpret_cast<uint32_t*>(v_dst + d0) = *reinterpret_cast<const uint32_t*>(vr + d0);
       *reinterpret_cast<uint32_t*>(v_dst + d1) = *reinterpret_cast<const uint32_t*>(vr + d1);
     } else {
@@ -121,16 +187,21 @@ qk_norm_rope_kv_write_k(const bf16* __restrict__ q_in, int ldq_in, bf16* __restr
     const float rs = rsqrtf(sq * (1.f / 128.f) + eps);
     const __nv_bfloat162 nlo_b = __floats2bfloat162_rn(vlo.x * rs, vlo.y * rs);
     const __nv_bfloat162 nhi_b = __floats2bfloat162_rn(vhi.x * rs, vhi.y * rs);
+    __nv_bfloat162 klo_out = nlo_b;
+    __nv_bfloat162 khi_out = nhi_b;
     if (use_rope) {
       const float2 x0 = __bfloat1622float2(nlo_b);
       const float2 x1 = __bfloat1622float2(nhi_b);
       const float2 cs_a = s_cs[d0];
       const float2 cs_b = s_cs[d0 + 1];
-      store_bf16x2(k_dst + d0, __floats2bfloat162_rn(x0.x * cs_a.x - x1.x * cs_a.y, x0.y * cs_b.x - x1.y * cs_b.y));
-      store_bf16x2(k_dst + d1, __floats2bfloat162_rn(x1.x * cs_a.x + x0.x * cs_a.y, x1.y * cs_b.x + x0.y * cs_b.y));
+      klo_out = __floats2bfloat162_rn(x0.x * cs_a.x - x1.x * cs_a.y, x0.y * cs_b.x - x1.y * cs_b.y);
+      khi_out = __floats2bfloat162_rn(x1.x * cs_a.x + x0.x * cs_a.y, x1.y * cs_b.x + x0.y * cs_b.y);
+    }
+    if (L.fp8) {
+      gl_store_fp8_128(k_dst, lane, klo_out, khi_out);
     } else {
-      store_bf16x2(k_dst + d0, nlo_b);
-      store_bf16x2(k_dst + d1, nhi_b);
+      store_bf16x2(k_dst + d0, klo_out);
+      store_bf16x2(k_dst + d1, khi_out);
     }
   }
 }
@@ -196,7 +267,7 @@ attn_decode_gqa16_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out, f
   float l_val = 0.f;
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
 
-  const size_t k_head_off = (size_t)kv_h * D;
+  const size_t k_head_off = (size_t)kv_h * (size_t)L.head_elems();
 
   for (int j0 = j_start; j0 < j_end; j0 += K_TILE) {
     const int n_cur = min(K_TILE, j_end - j0);
@@ -208,8 +279,9 @@ attn_decode_gqa16_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out, f
       const int j = j0 + kt;
       const bf16* pg = sq.pages[j / kPage];
       const int slot = j % kPage;
-      *reinterpret_cast<uint4*>(&sK[kt][c8]) =
-          *reinterpret_cast<const uint4*>(pg + L.k_off_elems(slot, type_layer) + k_head_off + c8);
+      const bf16* src = pg + L.k_off_elems(slot, type_layer) + k_head_off;
+      if (L.fp8) gl_load_fp8_8(&sK[kt][c8], src, c8);
+      else *reinterpret_cast<uint4*>(&sK[kt][c8]) = *reinterpret_cast<const uint4*>(src + c8);
     } else if (tid >= 256 && (tid - 256) < n_cur * 16) {
       const int u = tid - 256;
       const int kt = u >> 4;
@@ -217,8 +289,9 @@ attn_decode_gqa16_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out, f
       const int j = j0 + kt;
       const bf16* pg = sq.pages[j / kPage];
       const int slot = j % kPage;
-      *reinterpret_cast<uint4*>(&sV[kt][c8]) =
-          *reinterpret_cast<const uint4*>(pg + L.v_off_elems(slot, type_layer) + k_head_off + c8);
+      const bf16* src = pg + L.v_off_elems(slot, type_layer) + k_head_off;
+      if (L.fp8) gl_load_fp8_8(&sV[kt][c8], src, c8);
+      else *reinterpret_cast<uint4*>(&sV[kt][c8]) = *reinterpret_cast<const uint4*>(src + c8);
     }
     __syncthreads();
 
@@ -348,7 +421,7 @@ __device__ __forceinline__ uint32_t gl_pack_bf16x2(float a, float b) {
 //   - Overlaps K[t+2]+V[t+2] HBM prefetch behind the full QK + softmax + PV compute of tile t+1
 //   - Bit-exact rescale skip whenever x <= m_prev (avoids 64 fp32 muls + 2 exp2f on ~95% of long-context tiles)
 //   - SPLIT_K=true saturates all 188 SMs for incremental cache-hit prefills (17 <= M <= 1024 on long contexts).
-template <bool SPLIT_K>
+template <bool SPLIT_K, bool KV_FP8 = false>
 __global__ void __launch_bounds__(512, 1)
 attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, float* __restrict__ split_buf,
                   int H, KvLayout L, int type_layer, const AttnSeq* __restrict__ seqs,
@@ -361,6 +434,7 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, float* __r
   constexpr int NO = HD / 8;    // 16
   constexpr int kVec = HD / 8;  // 16
   constexpr int kStageElems = KT * HD;  // 4096 bf16 = 8 KiB
+  constexpr size_t kHeadEl = KV_FP8 ? 72 : 128;
 
   extern __shared__ __align__(128) bf16 smem[];
   bf16* sQ = smem;                               // 16 * 16 * 128 = 64 KiB
@@ -388,8 +462,6 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, float* __r
   const int rowB = gq + 8;
 
   const size_t q_stride = (size_t)H * HD;
-  const size_t kv_head_off = (size_t)kv_h * HD;
-  const size_t v_delta = (size_t)L.Hkv * L.D;
 
   const int q_pos_min = sq.q_pos0 + r0;
   const int q_pos_max = sq.q_pos0 + min(sq.n_q - 1, r0 + MQ - 1);
@@ -438,34 +510,39 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, float* __r
   }
   gl_cp_async_commit();
 
-  const int kk = tid >> 4;   // 0..31 (512 threads = 32 rows x 16 uint4 vectors in 1 shot)
-  const int cv_tid = tid & 15;
-  const size_t k_extra = kv_head_off + cv_tid * 8;
-  const size_t v_extra = v_delta + k_extra;
-  const int swz_kv = gl_swz128(kk, cv_tid * 8);
-
   auto load_kv_pair = [&](int t, int stage) {
     const int j0 = t * KT;
-    bf16* dst_k = sK_base + stage * kStageElems + swz_kv;
-    bf16* dst_v = sV_base + stage * kStageElems + swz_kv;
-    const int j = j0 + kk;
+    const int kk_i = tid >> 4;
+    const int c8 = (tid & 15) << 3;
+    const int swz = gl_swz128(kk_i, c8);
+    bf16* dst_k = sK_base + stage * kStageElems + swz;
+    bf16* dst_v = sV_base + stage * kStageElems + swz;
+    const int j = j0 + kk_i;
     if (j < j_max_excl && j >= j_min) {
       const bf16* pg = sq.pages[j0 >> 6];
-      const size_t off = L.k_off_elems((j0 & 63) + kk, type_layer);
-      gl_cp_async16(dst_k, pg + off + k_extra);
-      gl_cp_async16(dst_v, pg + off + v_extra);
+      const uint32_t slot_h = (uint32_t)(((j0 & 63) + kk_i) * L.n_layers + type_layer) * (uint32_t)(2 * L.Hkv) + (uint32_t)kv_h;
+      const bf16* pk = pg + (size_t)slot_h * kHeadEl;
+      const bf16* pv = pk + (size_t)L.Hkv * kHeadEl;
+      if constexpr (KV_FP8) {
+        gl_load_fp8_8(dst_k, pk, c8);
+        gl_load_fp8_8(dst_v, pv, c8);
+      } else {
+        gl_cp_async16(dst_k, pk + c8);
+        gl_cp_async16(dst_v, pv + c8);
+      }
     } else {
       *reinterpret_cast<uint4*>(dst_k) = make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(dst_v) = make_uint4(0u, 0u, 0u, 0u);
     }
-    gl_cp_async_commit();
+    if constexpr (!KV_FP8) gl_cp_async_commit();
   };
 
   if (t_start < t_end) {
     load_kv_pair(t_start, 0);
     if (t_start + 1 < t_end) {
       load_kv_pair(t_start + 1, 1);
-      gl_cp_async_wait<1>();
+      if constexpr (!KV_FP8) gl_cp_async_wait<1>();
+      else gl_cp_async_wait<0>();
     } else {
       gl_cp_async_wait<0>();
     }
@@ -622,7 +699,7 @@ attn_prefill_tc_k(const bf16* __restrict__ q, bf16* __restrict__ out, float* __r
     }
 
     if (t + 1 < t_end) {
-      gl_cp_async_wait<0>();
+      if constexpr (!KV_FP8) gl_cp_async_wait<0>();
       __syncthreads();
       if (t + 2 < t_end) load_kv_pair(t + 2, cur);
     }
@@ -720,9 +797,10 @@ attn_verify_gqa4_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
   const int rowB = gq + 8;
   const int qh = kv_h * GQA + qgrp * 4 + warp;
 
+  const size_t head_el = (size_t)L.head_elems();
   const size_t q_stride = (size_t)H * HD;
-  const size_t kv_head_off = (size_t)kv_h * HD;
-  const size_t v_delta = (size_t)L.Hkv * L.D;
+  const size_t kv_head_off = (size_t)kv_h * head_el;
+  const size_t v_delta = (size_t)L.Hkv * head_el;
 
   for (int x = tid; x < 4 * MQ * kVec; x += NT) {
     const int w = x >> 8;
@@ -758,12 +836,13 @@ attn_verify_gqa4_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
       if (j < j_max_excl) {
         const bf16* pg = sq.pages[j >> 6];
         const size_t base_off = L.k_off_elems(j & 63, type_layer) + (is_v ? v_delta : 0) + kv_head_off;
-        gl_cp_async16(dst, pg + base_off + cv * 8);
+        if (L.fp8) gl_load_fp8_8(dst, pg + base_off, cv * 8);
+        else gl_cp_async16(dst, pg + base_off + cv * 8);
       } else {
         *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
       }
     }
-    gl_cp_async_commit();
+    if (!L.fp8) gl_cp_async_commit();
   };
 
   if (t_start < t_end) load_kv(t_start, false);
@@ -965,6 +1044,7 @@ attn_verify_gqa4_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
 // ---- SM120 BF16 Tensor Core GQA-16x Shared-KV Multi-Query Verify Split-K Attention (long global: eff_k > 32768) ---------
 // Grid: (n_seqs, Hkv, n_splits), Block: 512 (16 warps = all 16 Q heads sharing 1 KV head per CTA), 87 KiB dynamic smem.
 // Loads K and V once per KV head across all 16 Q heads x up to 16 verify queries (256x reuse; 4x less HBM than 4-head).
+template <bool KV_FP8 = false>
 __global__ void __launch_bounds__(512, 1)
 attn_verify_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out, float* __restrict__ split_buf,
                         int H, KvLayout L, int type_layer, const AttnSeq* __restrict__ seqs,
@@ -978,6 +1058,7 @@ attn_verify_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out, floa
   constexpr int QS = HD + 8;    // 136
   constexpr int KS = HD + 8;
   constexpr int kVec = HD / 8;  // 16
+  constexpr size_t kHeadEl = KV_FP8 ? 72 : 128;
 
   extern __shared__ __align__(128) bf16 smem[];
   bf16* sQ = smem;                     // 16 * 16 * 136 = 69,632 B
@@ -1003,8 +1084,8 @@ attn_verify_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out, floa
   const int qh = kv_h * GQA + warp;
 
   const size_t q_stride = (size_t)H * HD;
-  const size_t kv_head_off = (size_t)kv_h * HD;
-  const size_t v_delta = (size_t)L.Hkv * L.D;
+  const size_t kv_head_off = (size_t)kv_h * kHeadEl;
+  const size_t v_delta = (size_t)L.Hkv * kHeadEl;
 
   for (int x = tid; x < GQA * MQ * kVec; x += 512) {
     const int w = x >> 8;
@@ -1038,11 +1119,12 @@ attn_verify_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out, floa
     if (j < j_max_excl) {
       const bf16* pg = sq.pages[j >> 6];
       const size_t base_off = L.k_off_elems(j & 63, type_layer) + (is_v ? v_delta : 0) + kv_head_off;
-      gl_cp_async16(dst, pg + base_off + cv_tid * 8);
+      if constexpr (KV_FP8) gl_load_fp8_8(dst, pg + base_off, cv_tid * 8);
+      else gl_cp_async16(dst, pg + base_off + cv_tid * 8);
     } else {
       *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
     }
-    gl_cp_async_commit();
+    if constexpr (!KV_FP8) gl_cp_async_commit();
   };
 
   if (t_start < t_end) load_kv(t_start, false);
@@ -1291,9 +1373,10 @@ attn_verify_tree_gqa4_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__
   const int qh0 = kv_h * 16 + grp * GQA;
   const int qh = qh0 + warp;
 
+  const size_t head_el = (size_t)L.head_elems();
   const size_t q_stride = (size_t)H * HD;
-  const size_t kv_head_off = (size_t)kv_h * HD;
-  const size_t v_delta = (size_t)L.Hkv * HD;
+  const size_t kv_head_off = (size_t)kv_h * head_el;
+  const size_t v_delta = (size_t)L.Hkv * head_el;
 
   for (int x = tid; x < GQA * MQ * kVec; x += NT) {
     const int w = x >> 8;
@@ -1328,12 +1411,13 @@ attn_verify_tree_gqa4_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__
       if (j < j_max_excl) {
         const bf16* pg = sq.pages[j >> 6];
         const size_t base_off = L.k_off_elems(j & 63, type_layer) + (is_v ? v_delta : 0) + kv_head_off;
-        gl_cp_async16(dst, pg + base_off + cv * 8);
+        if (L.fp8) gl_load_fp8_8(dst, pg + base_off, cv * 8);
+        else gl_cp_async16(dst, pg + base_off + cv * 8);
       } else {
         *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
       }
     }
-    gl_cp_async_commit();
+    if (!L.fp8) gl_cp_async_commit();
   };
 
   if (t_start < t_end) load_kv(t_start, false);
@@ -1553,6 +1637,7 @@ attn_verify_tree_gqa4_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__
 // ---- SM120 BF16 TensorCore Tree Verification Paged Attention (B <= 64, GQA=16/CTA, Split-K, long context >32K) --------
 // Grid: (q_tiles, Hkv, n_splits), Block: 512 (16 warps = all 16 Q heads sharing 1 KV head per CTA), 96 KiB double-buffered smem.
 // Eliminates 4x redundant HBM KV reads vs GQA=4 on long global contexts (>32K tokens).
+template <bool KV_FP8 = false>
 __global__ void __launch_bounds__(512, 1)
 attn_verify_tree_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out, float* __restrict__ split_buf,
                              int H, KvLayout L, int type_layer, const AttnSeq* __restrict__ seqs,
@@ -1566,6 +1651,7 @@ attn_verify_tree_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
   constexpr int NO = HD / 8;    // 16
   constexpr int kVec = HD / 8;  // 16
   constexpr int kStageElems = KT * HD;  // 8 KiB
+  constexpr size_t kHeadEl = KV_FP8 ? 72 : 128;
 
   extern __shared__ __align__(128) bf16 smem[];
   bf16* sQ = smem;                               // 64 KiB
@@ -1589,8 +1675,8 @@ attn_verify_tree_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
   const int qh = kv_h * GQA + warp;
 
   const size_t q_stride = (size_t)H * HD;
-  const size_t kv_head_off = (size_t)kv_h * HD;
-  const size_t v_delta = (size_t)L.Hkv * HD;
+  const size_t kv_head_off = (size_t)kv_h * kHeadEl;
+  const size_t v_delta = (size_t)L.Hkv * kHeadEl;
 
   const int pos0 = sq.q_pos0;
   const int j_min = (window > 0) ? max(0, pos0 - (window - 1)) : 0;
@@ -1633,10 +1719,11 @@ attn_verify_tree_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
   gl_cp_async_commit();
 
   const int kk = tid >> 4;
-  const int cv_tid = tid & 15;
-  const size_t k_extra = kv_head_off + cv_tid * 8;
+  const size_t k_extra = kv_head_off + (KV_FP8 ? 0 : ((size_t)(tid & 15) << 3));
   const size_t v_extra = v_delta + k_extra;
-  const int swz_kv = gl_swz128(kk, cv_tid * 8);
+  const int swz_kv = gl_swz128(kk, (tid & 15) << 3);
+  const int n_lay = L.n_layers;
+  const size_t slot_el = (size_t)(2 * L.Hkv) * kHeadEl;
 
   auto load_kv_pair = [&](int t, int stage) {
     const int j0 = j_min + t * KT;
@@ -1645,20 +1732,27 @@ attn_verify_tree_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
     const int j = j0 + kk;
     if (j < j_max_excl) {
       const bf16* pg = sq.pages[j >> 6];
-      const size_t off = L.k_off_elems(j & 63, type_layer);
-      gl_cp_async16(dst_k, pg + off + k_extra);
-      gl_cp_async16(dst_v, pg + off + v_extra);
+      const size_t off = (size_t)(((j & 63) * n_lay) + type_layer) * slot_el;
+      if constexpr (KV_FP8) {
+        const int c8 = (tid & 15) << 3;
+        gl_load_fp8_8(dst_k, pg + off + k_extra, c8);
+        gl_load_fp8_8(dst_v, pg + off + v_extra, c8);
+      } else {
+        gl_cp_async16(dst_k, pg + off + k_extra);
+        gl_cp_async16(dst_v, pg + off + v_extra);
+      }
     } else {
       *reinterpret_cast<uint4*>(dst_k) = make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(dst_v) = make_uint4(0u, 0u, 0u, 0u);
     }
-    gl_cp_async_commit();
+    if constexpr (!KV_FP8) gl_cp_async_commit();
   };
 
   load_kv_pair(t_start, 0);
   if (t_start + 1 < t_end) {
     load_kv_pair(t_start + 1, 1);
-    gl_cp_async_wait<1>();
+    if constexpr (!KV_FP8) gl_cp_async_wait<1>();
+    else gl_cp_async_wait<0>();
   } else {
     gl_cp_async_wait<0>();
   }
@@ -1818,7 +1912,7 @@ attn_verify_tree_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
     }
 
     if (t + 1 < t_end) {
-      gl_cp_async_wait<0>();
+      if constexpr (!KV_FP8) gl_cp_async_wait<0>();
       __syncthreads();
       if (t + 2 < t_end) load_kv_pair(t + 2, cur);
     }
@@ -1875,12 +1969,12 @@ attn_verify_tree_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
   }
 }
 
-// In-place sequential KV compaction across all layers of one KvLayout (1 CTA per layer, 64 threads = 1024 B/token).
+// In-place sequential KV compaction across all layers of one KvLayout (1 CTA per layer, 64 threads BF16 / 36 threads FP8).
 __global__ void compact_tree_kv_k(const bf16* const* __restrict__ pages, KvLayout L, int pos0,
                                   const int16_t* __restrict__ acc_nodes, int n_keep) {
   const int tl = blockIdx.x;
   const int tid = threadIdx.x;
-  const int vecs = (2 * L.Hkv * L.D) >> 3;  // 2 * 2 * 128 / 8 = 64 uint4 vectors
+  const int vecs = (2 * L.Hkv * L.head_elems()) >> 3;
   if (tl >= L.n_layers || tid >= vecs) return;
   for (int j = 1; j < n_keep; ++j) {
     const int src_node = (int)acc_nodes[j];
@@ -1992,10 +2086,14 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
   HIVE_CHECK(L.D == 128 && H == L.Hkv * 16, "glimmer attn_paged_bf16 expects D=128, GQA=16");
   static bool smem_configured = false;
   if (!smem_configured) {
-    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tc_splitk_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tree_tc_splitk_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_prefill_tc_k<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tc_splitk_k<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tc_splitk_k<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tree_tc_splitk_k<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tree_tc_splitk_k<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
     smem_configured = true;
   }
   const float scale_log2e = scale * 1.4426950408889634f;
@@ -2009,12 +2107,15 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
   } else if (max_q_per_seq <= 16) {
     const int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(max_q_per_seq, max_k_len, window, split_buf != nullptr, n_seqs);
     int n_splits_used = n_splits;
-    // Hybrid GQA dispatch: use 4-head/CTA (2 CTAs/SM, 4x more CTAs) for SWA and short/medium context (n_splits <= 32),
-    // and 16-head/CTA (4x less HBM KV traffic) for long global context (n_splits > 32, i.e., >32K tokens).
     if (n_splits > 32) {
       const int sp_aligned = (force_splits > 0) ? n_splits : align_gqa16_tc_splits(max_k_len, n_seqs * L.Hkv);
-      attn_verify_tc_splitk_k<<<dim3(n_seqs, L.Hkv, sp_aligned), 512, 87040, st>>>(
-          q, out, split_buf, H, L, type_layer, seqs, n_seqs, scale_log2e, window, sp_aligned);
+      if (L.fp8) {
+        attn_verify_tc_splitk_k<true><<<dim3(n_seqs, L.Hkv, sp_aligned), 512, 87040, st>>>(
+            q, out, split_buf, H, L, type_layer, seqs, n_seqs, scale_log2e, window, sp_aligned);
+      } else {
+        attn_verify_tc_splitk_k<false><<<dim3(n_seqs, L.Hkv, sp_aligned), 512, 87040, st>>>(
+            q, out, split_buf, H, L, type_layer, seqs, n_seqs, scale_log2e, window, sp_aligned);
+      }
       n_splits_used = sp_aligned;
     } else {
       attn_verify_gqa4_tc_splitk_k<<<dim3(n_seqs * 4, L.Hkv, n_splits), 128, 0, st>>>(
@@ -2031,12 +2132,22 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
                              : attn_choose_splits(max_q_per_seq, max_k_len, window, split_buf != nullptr,
                                                   n_seqs, rows, split_cap_entries);
     if (n_splits > 1 && split_buf != nullptr) {
-      attn_prefill_tc_k<true><<<dim3(n_seqs * max_mt, L.Hkv, n_splits), 512, 98304, st>>>(
-          q, out, split_buf, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window, n_splits);
+      if (L.fp8) {
+        attn_prefill_tc_k<true, true><<<dim3(n_seqs * max_mt, L.Hkv, n_splits), 512, 98304, st>>>(
+            q, out, split_buf, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window, n_splits);
+      } else {
+        attn_prefill_tc_k<true, false><<<dim3(n_seqs * max_mt, L.Hkv, n_splits), 512, 98304, st>>>(
+            q, out, split_buf, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window, n_splits);
+      }
       attn_decode_reduce_k<<<dim3(rows, H), 128, 0, st>>>(split_buf, out, rows, H, n_splits);
     } else {
-      attn_prefill_tc_k<false><<<dim3(n_seqs * max_mt, L.Hkv), 512, 98304, st>>>(
-          q, out, nullptr, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window, 1);
+      if (L.fp8) {
+        attn_prefill_tc_k<false, true><<<dim3(n_seqs * max_mt, L.Hkv), 512, 98304, st>>>(
+            q, out, nullptr, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window, 1);
+      } else {
+        attn_prefill_tc_k<false, false><<<dim3(n_seqs * max_mt, L.Hkv), 512, 98304, st>>>(
+            q, out, nullptr, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window, 1);
+      }
     }
   }
   CUDA_CHECK(cudaGetLastError());
@@ -2050,7 +2161,8 @@ void attn_verify_tree_paged_bf16(const bf16* q, bf16* out, int B, int H, const K
   HIVE_CHECK(B <= 64 && L.D == 128 && H == L.Hkv * 16, "glimmer attn_verify_tree_paged_bf16 expects B<=64, D=128, GQA=16");
   static bool tree_smem_cfg = false;
   if (!tree_smem_cfg) {
-    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tree_tc_splitk_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tree_tc_splitk_k<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_verify_tree_tc_splitk_k<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
     tree_smem_cfg = true;
   }
   const float scale_log2e = scale * 1.4426950408889634f;
@@ -2058,8 +2170,13 @@ void attn_verify_tree_paged_bf16(const bf16* q, bf16* out, int B, int H, const K
   const int q_tiles = (B + 15) / 16;
   if (n_splits > 32) {
     if (force_splits <= 0) n_splits = align_gqa16_tc_splits(max_k_len, q_tiles * L.Hkv);
-    attn_verify_tree_tc_splitk_k<<<dim3(q_tiles, L.Hkv, n_splits), 512, 98304, st>>>(
-        q, out, split_buf, H, L, type_layer, seq_d, B, anc_mask_d, depth_d, scale_log2e, window, n_splits);
+    if (L.fp8) {
+      attn_verify_tree_tc_splitk_k<true><<<dim3(q_tiles, L.Hkv, n_splits), 512, 98304, st>>>(
+          q, out, split_buf, H, L, type_layer, seq_d, B, anc_mask_d, depth_d, scale_log2e, window, n_splits);
+    } else {
+      attn_verify_tree_tc_splitk_k<false><<<dim3(q_tiles, L.Hkv, n_splits), 512, 98304, st>>>(
+          q, out, split_buf, H, L, type_layer, seq_d, B, anc_mask_d, depth_d, scale_log2e, window, n_splits);
+    }
   } else {
     attn_verify_tree_gqa4_tc_splitk_k<<<dim3(q_tiles * 4, L.Hkv, n_splits), 128, 0, st>>>(
         q, out, split_buf, H, L, type_layer, seq_d, B, anc_mask_d, depth_d, scale_log2e, window, n_splits);
@@ -2073,7 +2190,7 @@ void attn_verify_tree_paged_bf16(const bf16* q, bf16* out, int B, int H, const K
 void compact_tree_kv(const bf16* const* pages_d, const KvLayout& L, int pos0,
                      const int16_t* acc_nodes_d, int n_keep, cudaStream_t st) {
   if (n_keep <= 1 || L.n_layers <= 0) return;
-  const int vecs = (2 * L.Hkv * L.D) >> 3;
+  const int vecs = (2 * L.Hkv * L.head_elems()) >> 3;
   compact_tree_kv_k<<<L.n_layers, vecs, 0, st>>>(pages_d, L, pos0, acc_nodes_d, n_keep);
   CUDA_CHECK(cudaGetLastError());
 }

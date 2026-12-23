@@ -60,6 +60,10 @@ struct State {
   int32_t end = -1, start = -1;   // </think> and <think> ids (start −1: a later <think> does not reopen the span)
   int32_t end_seq[8] = {};        // optional multi-token answer-open sequence (when end_len > 0, overrides single-token `end`)
   uint8_t end_len = 0, end_pos = 0;
+  int32_t end_seq2[8] = {};       // optional secondary answer-open sequence (e.g. Muse Glimmer user-visible " to=commentary<|message|>")
+  uint8_t end_len2 = 0, end_pos2 = 0;
+  int32_t start_seq[8] = {};      // optional multi-token tool/thinking re-entry sequence (e.g. "<atem:function_calls>")
+  uint8_t start_len = 0, start_pos = 0;
   // context lists: the runtime's per-token class table (nullptr = none: the unconditional list only), the shift cap of the "eng" list
   //   (0 = that list is off) and the state of the output so far
   const uint8_t* cls = nullptr;
@@ -91,26 +95,45 @@ struct State {
   void feed(int32_t t) {
     if (!on) return;
     if (in_think) {
+      bool opened = false;
       if (end_len > 0) {
         if (t == end_seq[end_pos]) {
-          if (++end_pos >= end_len) {
-            in_think = false;
-            end_pos = 0;
-            reset_answer_span();
-          }
+          if (++end_pos >= end_len) opened = true;
         } else {
           end_pos = (t == end_seq[0]) ? 1 : 0;
         }
-      } else if (t == end) {
+      } else if (end >= 0 && t == end) {
+        opened = true;
+      }
+      if (!opened && end_len2 > 0) {
+        if (t == end_seq2[end_pos2]) {
+          if (++end_pos2 >= end_len2) opened = true;
+        } else {
+          end_pos2 = (t == end_seq2[0]) ? 1 : 0;
+        }
+      }
+      if (opened) {
         in_think = false;
+        end_pos = end_pos2 = start_pos = 0;
         reset_answer_span();
       }
       return;
     }
     if (start >= 0 && t == start) {
       in_think = true;
-      end_pos = 0;
+      end_pos = end_pos2 = start_pos = 0;
       return;
+    }
+    if (start_len > 0) {
+      if (t == start_seq[start_pos]) {
+        if (++start_pos >= start_len) {
+          in_think = true;
+          end_pos = end_pos2 = start_pos = 0;
+          return;
+        }
+      } else {
+        start_pos = (t == start_seq[0]) ? 1 : 0;
+      }
     }
     ans_eng = false;
     quote_eng = false;

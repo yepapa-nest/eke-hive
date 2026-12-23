@@ -277,7 +277,7 @@ bool Runtime::evict_one_vram_prefix() const {
 }
 
 void Runtime::try_store_vram_prefix(const Seq& s) const {
-  if (vram_prefix_budget_bytes_ == 0 || s.generation == 0 || s.pos < 1024) return;
+  if (vram_prefix_budget_bytes_ == 0 || s.generation == 0 || s.pos < 128) return;
   for (auto& e : vram_prefix_cache_) {
     if (e.generation == s.generation && e.pos == s.pos && e.tokens == s.tokens) {
       e.lru_tick = ++vram_prefix_tick_;
@@ -296,10 +296,14 @@ void Runtime::try_store_vram_prefix(const Seq& s) const {
   }
 }
 
+bool Runtime::reclaim_light_vram() {
+  if (model_.eng().reclaim_excess_swa()) return true;
+  return evict_one_vram_prefix();
+}
+
 void Runtime::set_kv_reclaim(std::function<bool()> f) {
   model_.eng().kv_reclaim = [this, upstream = std::move(f)]() -> bool {
-    if (model_.eng().reclaim_excess_swa()) return true;
-    if (evict_one_vram_prefix()) return true;
+    if (reclaim_light_vram()) return true;
     return upstream ? upstream() : false;
   };
 }
@@ -468,13 +472,14 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   }
 
   flush_async_ckpt();
+  const size_t want_meta = model_.eng().kv_fp8() ? 32u : 24u;
   const int df2_pieces = model_.eng().mtp_on() ? (GlimmerDFlash2State::kLayers * 2) : 0;
   const bool has_df2 = (df2_pieces > 0 && img.bufs.size() > (size_t)df2_pieces &&
-                        img.bufs[img.bufs.size() - 1 - df2_pieces].size() == 24);
+                        img.bufs[img.bufs.size() - 1 - df2_pieces].size() == want_meta);
   const int meta_idx = (int)img.bufs.size() - 1 - (has_df2 ? df2_pieces : 0);
-  HIVE_CHECK(meta_idx >= 0 && img.bufs[meta_idx].size() == 24, "glimmer: corrupt session image metadata");
+  HIVE_CHECK(meta_idx >= 0 && img.bufs[meta_idx].size() == want_meta, "glimmer: incompatible or corrupt session image metadata");
 
-  int64_t meta[3] = {};
+  int64_t meta[4] = {};
   {
     uint8_t* m = reinterpret_cast<uint8_t*>(meta);
     size_t off = 0;

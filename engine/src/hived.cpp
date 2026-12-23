@@ -310,6 +310,8 @@ template <class R, class S> void rt_trim_seq(R& r, S& q) { if constexpr (RtHasTr
 template <class R, class S> concept RtHasRewind = requires(const R& r, S& q) { { r.rewind(q, size_t{}) } -> std::convertible_to<bool>; };
 template <class R, class S> bool rt_rewind(const R& r, S& q, size_t n) { if constexpr (RtHasRewind<R, S>) return r.rewind(q, n); else return false; }
 template <class R> void rt_set_kv_reclaim(R& r, std::function<bool()> f) { if constexpr (RtHasKvReclaim<R>) r.set_kv_reclaim(std::move(f)); }
+template <class R> concept RtHasLightReclaim = requires(R& r) { { r.reclaim_light_vram() } -> std::convertible_to<bool>; };
+template <class R> bool rt_reclaim_light(R& r) { if constexpr (RtHasLightReclaim<R>) return r.reclaim_light_vram(); else return false; }
 // Whether the vision encoder is on the device now (DeepSeek loads it on the first image and releases it when idle). Families without the
 //   member: false — a layer yield never takes a request with an image to encode there.
 template <class R> concept RtHasVisionLoaded = requires(const R& r) { { r.vision_loaded() } -> std::convertible_to<bool>; };
@@ -352,8 +354,11 @@ template <class R, class S> int rt_resize_vram_budget(R& r, size_t lim, size_t r
   if constexpr (RtHasVramResize<R, S>) return r.resize_vram_budget(lim, res, why);
   else { if (why) *why = "dynamic VRAM resize not supported by this model family"; return -1; }
 }
+template <class R, class S> concept RtHasSeqVramBytes = requires(const R& r, const S& q) {
+  { r.seq_vram_bytes(q) } -> std::convertible_to<size_t>;
+};
 template <class R, class S> void rt_set_own_kv_fn(R& r, std::function<size_t()> fn) { if constexpr (RtHasVramResize<R, S>) r.set_own_kv_fn(std::move(fn)); }
-template <class R, class S> size_t rt_seq_vram_bytes(const R& r, const S& q) { if constexpr (RtHasVramResize<R, S>) return r.seq_vram_bytes(q); else return 0; }
+template <class R, class S> size_t rt_seq_vram_bytes(const R& r, const S& q) { if constexpr (RtHasSeqVramBytes<R, S>) return r.seq_vram_bytes(q); else return 0; }
 template <class R, class S> size_t rt_vision_vram_bytes(const R& r) { if constexpr (RtHasVramResize<R, S>) return r.vision_vram_bytes(); else return 0; }
 template <class R, class S> size_t rt_vram_budget(const R& r) { if constexpr (RtHasVramResize<R, S>) return r.vram_budget(); else return 0; }
 template <class R, class S> size_t rt_own_vram_bytes(const R& r) { if constexpr (RtHasVramResize<R, S>) return r.own_vram_bytes(); else return 0; }
@@ -1675,7 +1680,7 @@ int main(int argc, char** argv) {
   //   only when the prompt extends it exactly). A session in several tiers reports the fastest one at the top and every tier under "tiers".
   //   The engine thread publishes the vram/ram view with the stats (at most a second old — at once at every request end, prefill chunk,
   //   flush, sleep/wake and load); the receiver thread answers {"op":"where"} from it and the store's index, so a long prefill never delays it.
-  struct Loc { int64_t vram_tokens = -1, ram_tokens = -1; size_t ram_bytes = 0; };
+  struct Loc { int64_t vram_tokens = -1, ram_tokens = -1; size_t vram_bytes = 0, ram_bytes = 0; };
   std::mutex loc_mu;
   std::shared_ptr<const std::map<std::string, Loc>> loc_snapshot = std::make_shared<const std::map<std::string, Loc>>();
   // per session: the images its ram bytes were computed for (weak — never keeps an image alive) — recomputed only when they change
@@ -1705,6 +1710,7 @@ int main(int argc, char** argv) {
       if (s.seq && !s.seq->broken) {
         if (!s.tokens.empty() && s.seq->pos == (int64_t)s.tokens.size()) L.vram_tokens = (int64_t)s.tokens.size();
         else if (prefilling_sids.count(id) || admitting_sids.count(id)) L.vram_tokens = std::max<int64_t>(0, s.seq->pos);
+        if (L.vram_tokens >= 0) L.vram_bytes = rt_seq_vram_bytes<std::remove_reference_t<decltype(rt)>, Seq>(rt, *s.seq);
       }
       ram_of(id, s, L);
       if (L.vram_tokens >= 0 || L.ram_tokens >= 0) m->emplace(id, L);
@@ -1724,7 +1730,7 @@ int main(int argc, char** argv) {
     { std::lock_guard<std::mutex> lk(loc_mu); snap = loc_snapshot; }
     json tiers = json::object();
     if (auto it = snap->find(sid); it != snap->end()) {
-      if (it->second.vram_tokens >= 0) tiers["vram"] = {{"tokens", it->second.vram_tokens}, {"bytes", 0}};
+      if (it->second.vram_tokens >= 0) tiers["vram"] = {{"tokens", it->second.vram_tokens}, {"bytes", it->second.vram_bytes}};
       if (it->second.ram_tokens >= 0) tiers["ram"] = {{"tokens", it->second.ram_tokens}, {"bytes", it->second.ram_bytes}};
     }
     if (auto* ss = sstore_live.load()) {
@@ -2894,20 +2900,26 @@ int main(int argc, char** argv) {
             A->mstate.kor_prompt = ikp != q.end() && ikp->is_boolean() && ikp->get<bool>();
           }
         }
-        const auto ie = q.find("mask_think_end"), ies = q.find("mask_think_end_seq"), is = q.find("mask_think_start"), io = q.find("mask_in_think");
+        const auto ie = q.find("mask_think_end"), ies = q.find("mask_think_end_seq"), ies2 = q.find("mask_think_end_seq2"),
+                   is = q.find("mask_think_start"), iss = q.find("mask_think_start_seq"), io = q.find("mask_in_think");
         auto id_of = [&](const json* v) { return v && v->is_number_integer() && v->get<int64_t>() >= 0 && v->get<int64_t>() < (int64_t)c.vocab ? (int32_t)v->get<int64_t>() : -1; };
-        A->mstate.end = id_of(ie != q.end() ? &*ie : nullptr);
-        if (ies != q.end() && ies->is_array() && !ies->empty() && ies->size() <= 8) {
-          bool seq_ok = true;
-          for (size_t k = 0; k < ies->size(); ++k) {
-            const int32_t tid = id_of(&(*ies)[k]);
-            if (tid < 0) { seq_ok = false; break; }
-            A->mstate.end_seq[k] = tid;
+        auto parse_seq = [&](auto it_seq, int32_t (&dst)[8], uint8_t& dst_len) {
+          if (it_seq != q.end() && it_seq->is_array() && !it_seq->empty() && it_seq->size() <= 8) {
+            bool seq_ok = true;
+            for (size_t k = 0; k < it_seq->size(); ++k) {
+              const int32_t tid = id_of(&(*it_seq)[k]);
+              if (tid < 0) { seq_ok = false; break; }
+              dst[k] = tid;
+            }
+            if (seq_ok) dst_len = (uint8_t)it_seq->size();
           }
-          if (seq_ok) A->mstate.end_len = (uint8_t)ies->size();
-        }
+        };
+        A->mstate.end = id_of(ie != q.end() ? &*ie : nullptr);
+        parse_seq(ies, A->mstate.end_seq, A->mstate.end_len);
+        parse_seq(ies2, A->mstate.end_seq2, A->mstate.end_len2);
         A->mstate.start = id_of(is != q.end() ? &*is : nullptr);
-        const bool has_end = (A->mstate.end_len > 0 || A->mstate.end >= 0);
+        parse_seq(iss, A->mstate.start_seq, A->mstate.start_len);
+        const bool has_end = (A->mstate.end_len > 0 || A->mstate.end_len2 > 0 || A->mstate.end >= 0);
         A->mstate.in_think = has_end && io != q.end() && io->is_boolean() && io->get<bool>();
         if (!A->mstate.in_think) A->mstate.reset_answer_span();
         // "mask_penalty": Δ > 0 lowers the listed logits by Δ (absent, ≤ 0, non-finite or not a number = ∞: never sampled)
@@ -5974,6 +5986,28 @@ int main(int argc, char** argv) {
       if (last_idle_kv_sweep_ms > 0.0 && tn - last_idle_kv_sweep_ms < 15000.0) return;
       last_idle_kv_sweep_ms = tn;
       if (idle_kv_reclaim_free_bytes > 0 && effective_free_vram() >= idle_kv_reclaim_free_bytes) return;
+      // First trim optional extended sliding-window pages (e.g. HIVE_GLIMMER_SWA_KEEP_MAX) and LRU VRAM prefix-cache blobs
+      // before offloading entire live conversation sessions to host RAM.
+      int light_reclaimed = 0;
+      if (idle_kv_reclaim_free_bytes > 0) {
+        while (effective_free_vram() < idle_kv_reclaim_free_bytes) {
+          bool did = false;
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            did = rt_reclaim_light(rt);
+          }
+          if (!did) break;
+          ++light_reclaimed;
+        }
+        if (light_reclaimed > 0 && effective_free_vram() >= idle_kv_reclaim_free_bytes) {
+          size_t fr = 0, tot = 0;
+          cudaMemGetInfo(&fr, &tot);
+          fprintf(stderr, "[hived] idle KV light reclaim: %d buffer(s) trimmed (VRAM free %.0f MiB)\n",
+                  light_reclaimed, fr / 1048576.0);
+          publish_stats(true);
+          return;
+        }
+      }
       int reclaimed = 0;
       while (true) {
         if (idle_kv_reclaim_free_bytes > 0 && reclaimed > 0 && effective_free_vram() >= idle_kv_reclaim_free_bytes) break;

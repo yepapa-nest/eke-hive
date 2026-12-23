@@ -139,13 +139,16 @@ struct KvLayout {
   int n_layers = 0;
   int Hkv = 2;
   int D = 128;
-  __host__ __device__ size_t token_bytes() const { return (size_t)n_layers * 2 * Hkv * D * sizeof(bf16); }
+  bool fp8 = false;  // when true: per-head [128 E4M3 (128 B) | 4 FP32 per-32 scales (16 B)] = 144 B (72 bf16-equiv slots)
+  __host__ __device__ size_t head_bytes() const { return fp8 ? (size_t)(D + (D / 32) * 4) : (size_t)D * sizeof(bf16); }
+  __host__ __device__ size_t head_elems() const { return head_bytes() / sizeof(bf16); }
+  __host__ __device__ size_t token_bytes() const { return (size_t)n_layers * 2 * Hkv * head_bytes(); }
   __host__ __device__ size_t page_bytes() const { return token_bytes() * kPage; }
   __host__ __device__ size_t k_off_elems(int slot, int layer) const {
-    return ((size_t)slot * n_layers + layer) * 2 * Hkv * D;
+    return ((size_t)slot * n_layers + layer) * 2 * Hkv * head_elems();
   }
   __host__ __device__ size_t v_off_elems(int slot, int layer) const {
-    return k_off_elems(slot, layer) + (size_t)Hkv * D;
+    return k_off_elems(slot, layer) + (size_t)Hkv * head_elems();
   }
 };
 

@@ -264,6 +264,24 @@ int main() {
       ms.feed(12); EXPECT(ms.active() && ms.ans_eng, "end_seq: full match enters answer span");
       ms.feed(0); EXPECT(ms.row_eng() == 5.f, "end_seq: Korean context active in answer span");
       ms.feed(20); EXPECT(!ms.active(), "end_seq: start token (<|eom|>) closes answer span again");
+      // Secondary answer-open sequence (e.g. " to=commentary<|message|>" = [10, 13, 12]) and multi-token tool re-entry ("<atem:function_calls>" = [30, 31])
+      ms.end_seq2[0] = 10; ms.end_seq2[1] = 13; ms.end_seq2[2] = 12; ms.end_len2 = 3;
+      ms.start_seq[0] = 30; ms.start_seq[1] = 31; ms.start_len = 2;
+      ms.feed(10); ms.feed(13); EXPECT(!ms.active(), "end_seq2: partial prefix stays in_think");
+      ms.feed(12); EXPECT(ms.active() && ms.ans_eng, "end_seq2: commentary channel activates filter");
+      ms.feed(0); ms.feed(30); EXPECT(ms.active(), "start_seq: first token of tool tag stays active until tag completes");
+      ms.feed(31); EXPECT(!ms.active(), "start_seq: full <atem:function_calls> exits masking");
+      const int32_t seq_v[7] = {5, 10, 13, 12, 0, 30, 31};
+      tmask::State mv = ms;
+      std::vector<float> va, vc[tmask::kCtxLists];
+      tmask::verify_flags(mv, seq_v, 7, va);
+      tmask::verify_flags_ctx(mv, seq_v, 7, vc);
+      tmask::State mq = mv; bool seq_same = true;
+      for (int i = 0; i < 7; ++i) {
+        if (i > 0) mq.feed(seq_v[i]);
+        seq_same = seq_same && mq.row() == va[i] && mq.row_kor() == vc[0][i] && mq.row_glue() == vc[1][i] && mq.row_eng() == vc[2][i];
+      }
+      EXPECT(seq_same && va[2] == 0.f && va[3] == 5.f && va[5] == 5.f && va[6] == 0.f, "end_seq2/start_seq: verify rows match sequential feed");
     }
     printf("token_mask context lists: state and verify rows ok\n");
   }
