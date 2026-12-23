@@ -7,10 +7,12 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 
 #include "hive/q27/q27_lowp.h"
@@ -314,6 +316,26 @@ df_hidraft_rope_k(const bf16* __restrict__ k_raw, bf16* __restrict__ k_rope,
       __floats2bfloat162_rn(klo.x * cs0 - khi.x * sn0, klo.y * cs1 - khi.y * sn1);
   *reinterpret_cast<__nv_bfloat162*>(k_rope + off + d1) =
       __floats2bfloat162_rn(khi.x * cs0 + klo.x * sn0, khi.y * cs1 + klo.y * sn1);
+}
+
+// Compute layer-0 64-token page K-mean summaries on GPU (~4 us for 32 pages, zero stack/spill).
+// raw_k layout: [5, rows, kKvDim] bf16; layer 0 occupies [0 .. rows * kKvDim).
+__global__ void __launch_bounds__(256)
+df_hidraft_page_mean_k(const bf16* __restrict__ raw_k_l0, float* __restrict__ out_means, int n_pages) {
+  const int p = blockIdx.x;
+  if (p >= n_pages) return;
+  constexpr int kPageTok = 64;
+  constexpr int kKvDim = 1024;
+  const bf16* base = raw_k_l0 + (size_t)p * kPageTok * kKvDim;
+  float* dst = out_means + (size_t)p * kKvDim;
+  for (int d = threadIdx.x; d < kKvDim; d += blockDim.x) {
+    float acc = 0.f;
+    #pragma unroll 4
+    for (int t = 0; t < kPageTok; ++t) {
+      acc += bf2f(base[(size_t)t * kKvDim + d]);
+    }
+    dst[d] = acc * (1.f / (float)kPageTok);
+  }
 }
 
 // Warp-per-head device-indirect batched 5-layer context ring KV append (graph-capturable across S sequences).
@@ -1343,7 +1365,14 @@ HiDraftStore::HiDraftStore() {
   partial_v.resize(kPageElems);
 }
 
+void HiDraftStore::wait_idle() {
+  std::unique_lock<std::mutex> lk(mu);
+  cv.wait(lk, [&] { return pending_jobs == 0; });
+}
+
 void HiDraftStore::reset() {
+  gen.fetch_add(1, std::memory_order_acq_rel);
+  wait_idle();
   pages.clear();
   partial_page = -1;
   partial_fill = 0;
@@ -1351,6 +1380,7 @@ void HiDraftStore::reset() {
   q_head = 0;
   last_selected.clear();
   last_scored_len = -1;
+  last_decision_valid = false;
   ++version;
 }
 
@@ -1359,6 +1389,8 @@ void HiDraftStore::truncate_to(int64_t target) {
     reset();
     return;
   }
+  gen.fetch_add(1, std::memory_order_acq_rel);
+  wait_idle();
   const int64_t keep_pages = target / kPageTok;
   if ((int64_t)pages.size() > keep_pages) {
     pages.resize((size_t)keep_pages);
@@ -1372,11 +1404,18 @@ void HiDraftStore::truncate_to(int64_t target) {
   }
   last_selected.clear();
   last_scored_len = -1;
+  last_decision_valid = false;
   ++version;
 }
 
-void HiDraftStore::ingest_rows(int64_t pos0, int rows, const uint16_t* raw_k, const uint16_t* raw_v) {
+void HiDraftStore::ingest_rows(int64_t pos0, int rows, const uint16_t* raw_k, const uint16_t* raw_v,
+                               const float* gpu_page_means) {
   if (rows <= 0 || !raw_k || !raw_v) return;
+  auto finish_norm = [](Page& pg) {
+    float sq = 0.f;
+    for (int d = 0; d < kKvDim; ++d) sq += pg.k_mean[d] * pg.k_mean[d];
+    pg.k_norm_inv = (sq > 1e-12f) ? (1.f / std::sqrt(sq)) : 0.f;
+  };
   auto commit_page = [&](int64_t pid, const uint16_t* pk, const uint16_t* pv) {
     if (pid < 0 || pid >= max_pages) return;
     if ((int64_t)pages.size() <= pid) pages.resize((size_t)pid + 1);
@@ -1391,11 +1430,13 @@ void HiDraftStore::ingest_rows(int64_t pos0, int rows, const uint16_t* raw_k, co
     }
     const float inv = 1.f / (float)kPageTok;
     for (int d = 0; d < kKvDim; ++d) pg.k_mean[d] *= inv;
+    finish_norm(pg);
     pg.valid = true;
     ++version;
   };
 
   int r = 0;
+  int gpu_page_idx = 0;
   while (r < rows) {
     const int64_t pos = pos0 + r;
     const int64_t pid = pos / kPageTok;
@@ -1415,19 +1456,25 @@ void HiDraftStore::ingest_rows(int64_t pos0, int rows, const uint16_t* raw_k, co
         memcpy(pg.k_raw.data() + dst_off, raw_k + src_off, kPageLayerElems * sizeof(uint16_t));
         memcpy(pg.v.data() + dst_off, raw_v + src_off, kPageLayerElems * sizeof(uint16_t));
       }
-      pg.k_mean.fill(0.f);
-      for (int t = 0; t < kPageTok; ++t) {
-        const uint16_t* row = pg.k_raw.data() + (size_t)t * kKvDim;
-        for (int d = 0; d < kKvDim; ++d) pg.k_mean[d] += bf16_u16_to_f32(row[d]);
+      if (gpu_page_means != nullptr && (pos0 % kPageTok) == 0) {
+        memcpy(pg.k_mean.data(), gpu_page_means + (size_t)gpu_page_idx * kKvDim, kKvDim * sizeof(float));
+      } else {
+        pg.k_mean.fill(0.f);
+        for (int t = 0; t < kPageTok; ++t) {
+          const uint16_t* row = pg.k_raw.data() + (size_t)t * kKvDim;
+          for (int d = 0; d < kKvDim; ++d) pg.k_mean[d] += bf16_u16_to_f32(row[d]);
+        }
+        const float inv = 1.f / (float)kPageTok;
+        for (int d = 0; d < kKvDim; ++d) pg.k_mean[d] *= inv;
       }
-      const float inv = 1.f / (float)kPageTok;
-      for (int d = 0; d < kKvDim; ++d) pg.k_mean[d] *= inv;
+      finish_norm(pg);
       pg.valid = true;
       if (partial_page == pid) {
         partial_page = -1;
         partial_fill = 0;
       }
       ++version;
+      ++gpu_page_idx;
     } else {
       if (partial_page != pid) {
         partial_page = pid;
@@ -1462,32 +1509,39 @@ void HiDraftStore::push_q(const float* q_summary) {
 int HiDraftStore::select_pages(int64_t cur_len, std::vector<int32_t>& out_pages) {
   out_pages.clear();
   if (cur_len < kMinLen) return 0;
+  // Require at least one Q tap from layer-0 draft query before evicting recent local context.
+  if (q_count == 0) return 0;
+  wait_idle();
+
   const int64_t local_start = std::max<int64_t>(0, cur_len - kLocalTok);
   const int32_t far_limit = (int32_t)std::min<int64_t>((int64_t)pages.size(), local_start / kPageTok);
   if (far_limit <= 0) return 0;
 
-  // Reuse recent selection for up to 64 generated tokens (~8-12 steps) unless far_limit shrank.
-  if (!last_selected.empty() && last_scored_len >= 0 && cur_len >= last_scored_len &&
-      (cur_len - last_scored_len) < 64 && last_selected.back() < far_limit) {
+  // Reuse recent selection (including "stay local") for up to 64 generated tokens (~10-15 steps).
+  if (last_decision_valid && last_scored_len >= 0 && cur_len >= last_scored_len &&
+      (cur_len - last_scored_len) < 64 &&
+      (last_selected.empty() || last_selected.back() < far_limit)) {
     out_pages = last_selected;
     return (int)out_pages.size();
   }
 
   std::array<float, kKvDim> q{};
-  if (q_count > 0) {
-    const float inv = 1.f / (float)q_count;
-    for (int i = 0; i < q_count; ++i) {
-      for (int d = 0; d < kKvDim; ++d) q[d] += q_ring[i][d] * inv;
-    }
-  } else {
-    // Fallback before first Q tap: use the most recent valid page's K-mean.
-    int32_t last_v = -1;
-    for (int32_t p = (int32_t)pages.size() - 1; p >= 0; --p) {
-      if (pages[p].valid) { last_v = p; break; }
-    }
-    if (last_v < 0) return 0;
-    q = pages[last_v].k_mean;
+  const float inv = 1.f / (float)q_count;
+  for (int i = 0; i < q_count; ++i) {
+    for (int d = 0; d < kKvDim; ++d) q[d] += q_ring[i][d] * inv;
   }
+  float q_sq = 0.f;
+  for (int d = 0; d < kKvDim; ++d) q_sq += q[d] * q[d];
+  const float q_norm_inv = (q_sq > 1e-12f) ? (1.f / std::sqrt(q_sq)) : 0.f;
+  if (q_norm_inv == 0.f) return 0;
+
+  // Compare distant pages (outside contiguous 2048 window) against the evicted [1024..2048] local band.
+  // Only activate HiDraft when distant pages clearly outperform the local band they would replace.
+  static const float gate_ratio = [] {
+    const char* v = getenv("HIVE_GLIMMER_HIDRAFT_GATE");
+    return (v && *v) ? std::max(0.f, (float)std::atof(v)) : 1.08f;
+  }();
+  const int32_t win2048_lo = (int32_t)std::max<int64_t>(0, (cur_len - 2048) / kPageTok);
 
   struct Cand {
     float score;
@@ -1495,14 +1549,53 @@ int HiDraftStore::select_pages(int64_t cur_len, std::vector<int32_t>& out_pages)
   };
   std::vector<Cand> cands;
   cands.reserve((size_t)far_limit);
+  float local_band_sum = 0.f;
+  int local_band_cnt = 0;
+  float far_top4[4] = {-1e9f, -1e9f, -1e9f, -1e9f};
+  int far_cnt = 0;
+
   for (int32_t p = 0; p < far_limit; ++p) {
-    if (!pages[p].valid) continue;
+    if (!pages[p].valid || pages[p].k_norm_inv == 0.f) continue;
     const auto& km = pages[p].k_mean;
     float dot = 0.f;
     for (int d = 0; d < kKvDim; ++d) dot += q[d] * km[d];
-    cands.push_back({dot, p});
+    const float cos_s = dot * q_norm_inv * pages[p].k_norm_inv;
+    cands.push_back({cos_s, p});
+    if (p >= win2048_lo) {
+      local_band_sum += cos_s;
+      ++local_band_cnt;
+    } else {
+      ++far_cnt;
+      if (cos_s > far_top4[3]) {
+        int pos = 3;
+        while (pos > 0 && cos_s > far_top4[pos - 1]) {
+          far_top4[pos] = far_top4[pos - 1];
+          --pos;
+        }
+        far_top4[pos] = cos_s;
+      }
+    }
   }
-  if (cands.empty()) return 0;
+  if (cands.empty() || far_cnt == 0) {
+    last_selected.clear();
+    last_scored_len = cur_len;
+    last_decision_valid = true;
+    return 0;
+  }
+
+  if (gate_ratio > 0.f && local_band_cnt > 0) {
+    const int k_top = std::min(4, far_cnt);
+    float far_sum = 0.f;
+    for (int i = 0; i < k_top; ++i) far_sum += far_top4[i];
+    const float far_mean = far_sum / (float)k_top;
+    const float local_mean = local_band_sum / (float)local_band_cnt;
+    if (far_mean <= local_mean * gate_ratio) {
+      last_selected.clear();
+      last_scored_len = cur_len;
+      last_decision_valid = true;
+      return 0;
+    }
+  }
 
   const int n_sel = std::min<int>((int)cands.size(), kTopPages);
   if ((int)cands.size() > n_sel) {
@@ -1518,6 +1611,7 @@ int HiDraftStore::select_pages(int64_t cur_len, std::vector<int32_t>& out_pages)
   std::sort(out_pages.begin(), out_pages.end());
   last_selected = out_pages;
   last_scored_len = cur_len;
+  last_decision_valid = true;
   return n_sel;
 }
 
@@ -1595,13 +1689,35 @@ struct GlimmerDFlash2::Impl {
   DevBuf prop_h, logits_d, part_ids_d, part_vals_d, cand_ids_d, unary_d, proj_h_d, anchors_d, scores_d;
   DevBuf base_pos_d, valid_lo_d, ring_k_ptrs_d, ring_v_ptrs_d;
   DevBuf app_row_seq_d, app_row_pos_d, app_row_slot_d, app_ring_k_ptrs_d, app_ring_v_ptrs_d;
-  // HiDraft shared GPU staging buffers (43.1 MiB fixed across all sessions) + append raw-KV tap.
-  DevBuf raw_k_d, raw_v_d;
+  // HiDraft double-buffered async GPU->Host capture + staging buffers.
+  static constexpr int kHiSlots = 2;
+  DevBuf raw_k_d[kHiSlots], raw_v_d[kHiSlots], hi_mean_d[kHiSlots];
   DevBuf hi_k_raw_d, hi_k_rope_d, hi_v_d, hi_n_far_d, q_tap_d;
-  uint16_t* h_raw_k_pin = nullptr;
-  uint16_t* h_raw_v_pin = nullptr;
+  uint16_t* h_raw_k_pin[kHiSlots] = {};
+  uint16_t* h_raw_v_pin[kHiSlots] = {};
+  float* h_hi_mean_pin[kHiSlots] = {};
   uint16_t* h_hi_k_pin = nullptr;
   uint16_t* h_hi_v_pin = nullptr;
+  cudaStream_t hi_copy_st = nullptr;
+  cudaEvent_t hi_gpu_ev[kHiSlots] = {};
+  cudaEvent_t hi_d2h_ev[kHiSlots] = {};
+  int hi_slot_cursor = 0;
+
+  struct HiJob {
+    std::shared_ptr<HiDraftStore> store;
+    uint64_t gen = 0;
+    int64_t pos0 = 0;
+    int rows = 0;
+    int slot = 0;
+    bool has_gpu_means = false;
+  };
+  std::mutex hi_q_mu;
+  std::condition_variable hi_q_cv;
+  std::deque<HiJob> hi_q;
+  bool hi_slot_busy[kHiSlots] = {};
+  bool hi_stop = false;
+  std::thread hi_worker;
+
   const GlimmerDFlash2State* hi_staged_owner = nullptr;
   uint64_t hi_staged_ver = 0;
   std::vector<int32_t> hi_staged_pages;
@@ -1634,14 +1750,26 @@ struct GlimmerDFlash2::Impl {
   std::map<std::tuple<int, int, int, int>, GraphEntry> propose_graphs;  // (S, k, ring_cap, hidraft_on)
 
   ~Impl() {
+    {
+      std::lock_guard<std::mutex> lk(hi_q_mu);
+      hi_stop = true;
+    }
+    hi_q_cv.notify_all();
+    if (hi_worker.joinable()) hi_worker.join();
+    for (int s = 0; s < kHiSlots; ++s) {
+      if (hi_gpu_ev[s]) cudaEventDestroy(hi_gpu_ev[s]);
+      if (hi_d2h_ev[s]) cudaEventDestroy(hi_d2h_ev[s]);
+      if (h_raw_k_pin[s]) cudaFreeHost(h_raw_k_pin[s]);
+      if (h_raw_v_pin[s]) cudaFreeHost(h_raw_v_pin[s]);
+      if (h_hi_mean_pin[s]) cudaFreeHost(h_hi_mean_pin[s]);
+    }
+    if (hi_copy_st) cudaStreamDestroy(hi_copy_st);
     for (auto& [key, g] : propose_graphs) {
       if (g.exec) cudaGraphExecDestroy(g.exec);
       if (g.graph) cudaGraphDestroy(g.graph);
     }
     propose_graphs.clear();
     if (h_stage) cudaFreeHost(h_stage);
-    if (h_raw_k_pin) cudaFreeHost(h_raw_k_pin);
-    if (h_raw_v_pin) cudaFreeHost(h_raw_v_pin);
     if (h_hi_k_pin) cudaFreeHost(h_hi_k_pin);
     if (h_hi_v_pin) cudaFreeHost(h_hi_v_pin);
   }
@@ -1799,20 +1927,55 @@ struct GlimmerDFlash2::Impl {
     app_ring_v_ptrs_d.alloc((size_t)5 * kMaxBatch * sizeof(bf16*));
     CUDA_CHECK(cudaHostAlloc(&h_stage, sizeof(HostStage), cudaHostAllocDefault));
 
-    // HiDraft staging buffers: raw capture [5, max_ctx, kv_dim] + far staging [5, kMaxFarTok, kv_dim]
+    // HiDraft staging buffers: double-buffered async raw capture [5, max_ctx, kv_dim] + far staging [5, kMaxFarTok, kv_dim]
     const size_t raw_cap_bytes = (size_t)5 * max_ctx * c.kv_dim() * sizeof(bf16);
+    const size_t mean_cap_bytes = (size_t)((max_ctx + HiDraftStore::kPageTok - 1) / HiDraftStore::kPageTok) * c.kv_dim() * sizeof(float);
     const size_t hi_stage_bytes = (size_t)5 * HiDraftStore::kMaxFarTok * c.kv_dim() * sizeof(bf16);
-    raw_k_d.alloc(raw_cap_bytes);
-    raw_v_d.alloc(raw_cap_bytes);
+    CUDA_CHECK(cudaStreamCreateWithFlags(&hi_copy_st, cudaStreamNonBlocking));
+    for (int s = 0; s < kHiSlots; ++s) {
+      raw_k_d[s].alloc(raw_cap_bytes);
+      raw_v_d[s].alloc(raw_cap_bytes);
+      hi_mean_d[s].alloc(mean_cap_bytes);
+      CUDA_CHECK(cudaHostAlloc(&h_raw_k_pin[s], raw_cap_bytes, cudaHostAllocDefault));
+      CUDA_CHECK(cudaHostAlloc(&h_raw_v_pin[s], raw_cap_bytes, cudaHostAllocDefault));
+      CUDA_CHECK(cudaHostAlloc(&h_hi_mean_pin[s], mean_cap_bytes, cudaHostAllocDefault));
+      CUDA_CHECK(cudaEventCreateWithFlags(&hi_gpu_ev[s], cudaEventDisableTiming));
+      CUDA_CHECK(cudaEventCreateWithFlags(&hi_d2h_ev[s], cudaEventDisableTiming));
+    }
     hi_k_raw_d.alloc(hi_stage_bytes);
     hi_k_rope_d.alloc(hi_stage_bytes);
     hi_v_d.alloc(hi_stage_bytes);
     hi_n_far_d.alloc(sizeof(int32_t));
     q_tap_d.alloc((size_t)HiDraftStore::kKvDim * sizeof(float));
-    CUDA_CHECK(cudaHostAlloc(&h_raw_k_pin, raw_cap_bytes, cudaHostAllocDefault));
-    CUDA_CHECK(cudaHostAlloc(&h_raw_v_pin, raw_cap_bytes, cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_hi_k_pin, hi_stage_bytes, cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_hi_v_pin, hi_stage_bytes, cudaHostAllocDefault));
+
+    hi_worker = std::thread([this]() {
+      while (true) {
+        HiJob job;
+        {
+          std::unique_lock<std::mutex> lk(hi_q_mu);
+          hi_q_cv.wait(lk, [&] { return hi_stop || !hi_q.empty(); });
+          if (hi_stop && hi_q.empty()) break;
+          job = std::move(hi_q.front());
+          hi_q.pop_front();
+        }
+        cudaEventSynchronize(hi_d2h_ev[job.slot]);
+        if (job.store && job.store->gen.load(std::memory_order_acquire) == job.gen) {
+          job.store->ingest_rows(job.pos0, job.rows, h_raw_k_pin[job.slot], h_raw_v_pin[job.slot],
+                                 job.has_gpu_means ? h_hi_mean_pin[job.slot] : nullptr);
+        }
+        if (job.store) {
+          std::lock_guard<std::mutex> slk(job.store->mu);
+          if (--job.store->pending_jobs == 0) job.store->cv.notify_all();
+        }
+        {
+          std::lock_guard<std::mutex> lk(hi_q_mu);
+          hi_slot_busy[job.slot] = false;
+        }
+        hi_q_cv.notify_all();
+      }
+    });
 
     // Pre-warm cuBLAS BF16 GEMM plans for multi-batch DFlash-2 draft shapes (S=1..4, M=16/32/48/64)
     // so live concurrent sessions never hit a one-time cuBLAS heuristic JIT stall mid-decode.
@@ -1920,7 +2083,8 @@ struct GlimmerDFlash2::Impl {
                      W.mxfp8_s.p ? W.mxfp8_s.as<uint8_t>() : nullptr);
   }
 
-  void run_propose_gpu(int S, int k, int ring_cap, bool use_hidraft = false, bool tap_q = false) {
+  void run_propose_gpu(int S, int k, int ring_cap, bool use_hidraft = false, bool tap_q = false,
+                       bool allow_w4a4 = true) {
     const int blk_rows = k + 1;
     const int tot_rows = S * blk_rows;
     const int prop_rows = S * k;
@@ -1946,10 +2110,13 @@ struct GlimmerDFlash2::Impl {
 
     static const int df2_w4a4 = [] {
       const char* v = getenv("HIVE_GLIMMER_DF2_W4A4");
-      return (v && *v) ? atoi(v) : 2;  // 0=W4A16, 1=MLP W4A4 nostall16, 2=MLP + draft lm_head W4A4 nostall16 (default)
+      // 0=W4A16 always, 1=MLP W4A4 on T>0, 2=MLP+draft lm_head W4A4 on T>0 (default; exact W4A16 on T==0 greedy),
+      // 3=force MLP+draft lm_head W4A4 on both T>0 and T==0.
+      return (v && *v) ? atoi(v) : 2;
     }();
-    const bool use_df_w4a4_mlp = (df2_w4a4 >= 1) && (tot_rows <= 16) && ((c.hidden % 128) == 0) && ((c.inter % 128) == 0);
-    const bool use_df_w4a4_lmh = (df2_w4a4 >= 2) && (prop_rows <= 16) && ((c.hidden % 128) == 0);
+    const bool w4a4_active = (df2_w4a4 >= 3) || allow_w4a4;
+    const bool use_df_w4a4_mlp = w4a4_active && (df2_w4a4 >= 1) && (tot_rows <= 16) && ((c.hidden % 128) == 0) && ((c.inter % 128) == 0);
+    const bool use_df_w4a4_lmh = w4a4_active && (df2_w4a4 >= 2) && (prop_rows <= 16) && ((c.hidden % 128) == 0);
     constexpr float kDfActGa = 32.0f;
     constexpr float kDfActScale = 1.0f / kDfActGa;
     uint8_t* df_aq = x_f16.as<uint8_t>();
@@ -2156,12 +2323,21 @@ void GlimmerDFlash2::append(GlimmerDFlash2State& state, int64_t start, const bf1
     return;
   }
 
-  if (!state.hidraft) state.hidraft = std::make_unique<HiDraftStore>();
-  // Tile across full chunk in `window` (2048) slices so every prompt & generated page enters HiDraftStore.
+  if (!state.hidraft) state.hidraft = std::make_shared<HiDraftStore>();
+  // Tile across full chunk in `window` (2048) slices with async double-buffered D2H + background CPU ingest
+  // so the main GPU prefill stream never stalls on cudaStreamSynchronize or host page allocations.
   for (int off = 0; off < rows; off += I.c.window) {
     const int chunk = std::min(I.c.window, rows - off);
     const int64_t pos0 = start + off;
     const bf16* src = capture_buf + (size_t)off * (5 * I.c.hidden);
+
+    const int slot = I.hi_slot_cursor;
+    I.hi_slot_cursor ^= 1;
+    {
+      std::unique_lock<std::mutex> lk(I.hi_q_mu);
+      I.hi_q_cv.wait(lk, [&] { return !I.hi_slot_busy[slot]; });
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(I.st, I.hi_d2h_ev[slot], 0));
 
     I.matmul_nvfp4(I.fc, src, chunk, I.ctx_proj.as<bf16>());
     const bool kv_f16 = (chunk >= 3 && chunk <= 64 && (I.c.hidden % 256) == 0);
@@ -2173,12 +2349,37 @@ void GlimmerDFlash2::append(GlimmerDFlash2State& state, int64_t start, const bf1
         I.ctx_kv.as<bf16>(), I.k_norms_all.as<bf16>(),
         I.app_ring_k_ptrs_d.as<bf16*>(), I.app_ring_v_ptrs_d.as<bf16*>(),
         chunk, I.c.kv_heads, pos0, state.capacity, I.c.eps, I.inv_freq_d.as<float>(),
-        I.raw_k_d.as<bf16>(), I.raw_v_d.as<bf16>());
+        I.raw_k_d[slot].as<bf16>(), I.raw_v_d[slot].as<bf16>());
+    const bool aligned_means = ((pos0 % HiDraftStore::kPageTok) == 0) && (chunk >= HiDraftStore::kPageTok);
+    const int n_full_pages = aligned_means ? (chunk / HiDraftStore::kPageTok) : 0;
+    if (n_full_pages > 0) {
+      df_hidraft_page_mean_k<<<n_full_pages, 256, 0, I.st>>>(
+          I.raw_k_d[slot].as<bf16>(), I.hi_mean_d[slot].as<float>(), n_full_pages);
+    }
+    CUDA_CHECK(cudaEventRecord(I.hi_gpu_ev[slot], I.st));
+
     const size_t copy_bytes = (size_t)5 * chunk * I.c.kv_dim() * sizeof(bf16);
-    CUDA_CHECK(cudaMemcpyAsync(I.h_raw_k_pin, I.raw_k_d.p, copy_bytes, cudaMemcpyDeviceToHost, I.st));
-    CUDA_CHECK(cudaMemcpyAsync(I.h_raw_v_pin, I.raw_v_d.p, copy_bytes, cudaMemcpyDeviceToHost, I.st));
-    CUDA_CHECK(cudaStreamSynchronize(I.st));
-    state.hidraft->ingest_rows(pos0, chunk, I.h_raw_k_pin, I.h_raw_v_pin);
+    CUDA_CHECK(cudaStreamWaitEvent(I.hi_copy_st, I.hi_gpu_ev[slot], 0));
+    CUDA_CHECK(cudaMemcpyAsync(I.h_raw_k_pin[slot], I.raw_k_d[slot].p, copy_bytes, cudaMemcpyDeviceToHost, I.hi_copy_st));
+    CUDA_CHECK(cudaMemcpyAsync(I.h_raw_v_pin[slot], I.raw_v_d[slot].p, copy_bytes, cudaMemcpyDeviceToHost, I.hi_copy_st));
+    if (n_full_pages > 0) {
+      CUDA_CHECK(cudaMemcpyAsync(I.h_hi_mean_pin[slot], I.hi_mean_d[slot].p,
+                                 (size_t)n_full_pages * I.c.kv_dim() * sizeof(float),
+                                 cudaMemcpyDeviceToHost, I.hi_copy_st));
+    }
+    CUDA_CHECK(cudaEventRecord(I.hi_d2h_ev[slot], I.hi_copy_st));
+
+    const uint64_t g = state.hidraft->gen.load(std::memory_order_acquire);
+    {
+      std::lock_guard<std::mutex> slk(state.hidraft->mu);
+      ++state.hidraft->pending_jobs;
+    }
+    {
+      std::lock_guard<std::mutex> lk(I.hi_q_mu);
+      I.hi_slot_busy[slot] = true;
+      I.hi_q.push_back(Impl::HiJob{state.hidraft, g, pos0, chunk, slot, n_full_pages > 0});
+    }
+    I.hi_q_cv.notify_one();
   }
   state.length = start + rows;
   CUDA_CHECK(cudaGetLastError());
@@ -2321,16 +2522,17 @@ void GlimmerDFlash2::propose_batch(const GlimmerDFlash2State* const* states, con
   CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
   CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
+  const bool batch_w4a4 = (S == 1 && specs != nullptr && !specs->empty() && (*specs)[0].temperature > 0.f);
   if (I.graph_on && S <= 16) {
-    const auto gkey = std::make_tuple(S, k, ring_cap, 0);
+    const auto gkey = std::make_tuple(S, k, ring_cap, batch_w4a4 ? 4 : 0);
     auto it = I.propose_graphs.find(gkey);
     if (it == I.propose_graphs.end() && I.propose_graphs.size() < 64) {
       // Warmup once eagerly so cuBLAS initializes any workspace/plans outside capture
-      I.run_propose_gpu(S, k, ring_cap, false, false);
+      I.run_propose_gpu(S, k, ring_cap, false, false, batch_w4a4);
       CUDA_CHECK(cudaStreamSynchronize(I.st));
       Impl::GraphEntry ge;
       CUDA_CHECK(cudaStreamBeginCapture(I.st, cudaStreamCaptureModeRelaxed));
-      I.run_propose_gpu(S, k, ring_cap, false, false);
+      I.run_propose_gpu(S, k, ring_cap, false, false, batch_w4a4);
       CUDA_CHECK(cudaStreamEndCapture(I.st, &ge.graph));
       CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
       I.propose_graphs.emplace(gkey, ge);
@@ -2338,10 +2540,10 @@ void GlimmerDFlash2::propose_batch(const GlimmerDFlash2State* const* states, con
     } else if (it != I.propose_graphs.end()) {
       CUDA_CHECK(cudaGraphLaunch(it->second.exec, I.st));
     } else {
-      I.run_propose_gpu(S, k, ring_cap, false, false);
+      I.run_propose_gpu(S, k, ring_cap, false, false, batch_w4a4);
     }
   } else {
-    I.run_propose_gpu(S, k, ring_cap, false, false);
+    I.run_propose_gpu(S, k, ring_cap, false, false, batch_w4a4);
   }
 
   CUDA_CHECK(cudaMemcpyAsync(I.h_stage->cands, I.cand_ids_d.p, (size_t)prop_rows * 16 * 4, cudaMemcpyDeviceToHost, I.st));
@@ -2493,16 +2695,17 @@ bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, in
   CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
   CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
-  const int hi_mode = (use_hidraft ? 2 : 0) | (tap_q ? 1 : 0);
+  const bool allow_w4a4 = (temperature > 0.f);
+  const int hi_mode = (use_hidraft ? 2 : 0) | (tap_q ? 1 : 0) | (allow_w4a4 ? 4 : 0);
   if (I.graph_on) {
     const auto gkey = std::make_tuple(1, k, ring_cap, hi_mode);
     auto it = I.propose_graphs.find(gkey);
     if (it == I.propose_graphs.end()) {
-      I.run_propose_gpu(1, k, ring_cap, use_hidraft, tap_q);
+      I.run_propose_gpu(1, k, ring_cap, use_hidraft, tap_q, allow_w4a4);
       CUDA_CHECK(cudaStreamSynchronize(I.st));
       Impl::GraphEntry ge;
       CUDA_CHECK(cudaStreamBeginCapture(I.st, cudaStreamCaptureModeRelaxed));
-      I.run_propose_gpu(1, k, ring_cap, use_hidraft, tap_q);
+      I.run_propose_gpu(1, k, ring_cap, use_hidraft, tap_q, allow_w4a4);
       CUDA_CHECK(cudaStreamEndCapture(I.st, &ge.graph));
       CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
       I.propose_graphs.emplace(gkey, ge);
@@ -2511,7 +2714,7 @@ bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, in
       CUDA_CHECK(cudaGraphLaunch(it->second.exec, I.st));
     }
   } else {
-    I.run_propose_gpu(1, k, ring_cap, use_hidraft, tap_q);
+    I.run_propose_gpu(1, k, ring_cap, use_hidraft, tap_q, allow_w4a4);
   }
 
   CUDA_CHECK(cudaMemcpyAsync(I.h_stage->cands, I.cand_ids_d.p, (size_t)k * 16 * 4, cudaMemcpyDeviceToHost, I.st));

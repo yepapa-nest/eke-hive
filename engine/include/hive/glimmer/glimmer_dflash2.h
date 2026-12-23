@@ -4,8 +4,11 @@
 // 256-rank predecessor/successor codebook lattice selector, block_size=16, SWA-2048 ring KV cache).
 #pragma once
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <vector>
@@ -29,9 +32,9 @@ std::string dflash2_cache_identity();
 
 struct HiDraftStore {
   static constexpr int kPageTok = 64;
-  static constexpr int kTopPages = 23;
-  static constexpr int kMaxFarTok = kTopPages * kPageTok;  // 1472
-  static constexpr int kLocalTok = 512;                    // 1472 + 512 = 1984 <= 2048 window
+  static constexpr int kTopPages = 16;
+  static constexpr int kMaxFarTok = kTopPages * kPageTok;  // 1024
+  static constexpr int kLocalTok = 1024;                   // 1024 + 1024 = 2048 window
   static constexpr int kMinLen = 4096;
   static constexpr int kQRing = 8;
   static constexpr int kLayers = 5;
@@ -43,6 +46,7 @@ struct HiDraftStore {
     std::vector<uint16_t> k_raw;  // [5, 64, 1024] bf16 pre-RoPE k_norm(K)
     std::vector<uint16_t> v;      // [5, 64, 1024] bf16 V
     std::array<float, kKvDim> k_mean{};
+    float k_norm_inv = 0.f;
     bool valid = false;
   };
 
@@ -59,12 +63,21 @@ struct HiDraftStore {
 
   std::vector<int32_t> last_selected;
   int64_t last_scored_len = -1;
+  bool last_decision_valid = false;
   uint64_t version = 1;
 
+  // Synchronization for asynchronous prefill/append ingest worker.
+  mutable std::mutex mu;
+  std::condition_variable cv;
+  int pending_jobs = 0;
+  std::atomic<uint64_t> gen{1};
+
   HiDraftStore();
+  void wait_idle();
   void reset();
   void truncate_to(int64_t target);
-  void ingest_rows(int64_t pos0, int rows, const uint16_t* raw_k, const uint16_t* raw_v);
+  void ingest_rows(int64_t pos0, int rows, const uint16_t* raw_k, const uint16_t* raw_v,
+                   const float* gpu_page_means = nullptr);
   void push_q(const float* q_summary);
   int select_pages(int64_t cur_len, std::vector<int32_t>& out_pages);
 };
@@ -78,7 +91,7 @@ struct GlimmerDFlash2State {
   int kv_dim = 1024;
   int64_t length = 0;
   int64_t valid_lo = 0;  // earliest valid position in ring buffer (0 normally; set on deep rewind > kRingExtra)
-  std::unique_ptr<HiDraftStore> hidraft;
+  std::shared_ptr<HiDraftStore> hidraft;
 
   void alloc(int window, int kvd);
   void reset() {
