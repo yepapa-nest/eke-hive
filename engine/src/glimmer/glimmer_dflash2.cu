@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "hive/q27/q27_lowp.h"
 #include "hive/safetensors.h"
 #include "hive/warp_reduce.cuh"
 
@@ -1943,6 +1944,17 @@ struct GlimmerDFlash2::Impl {
     // Initial layer 0 input_layernorm (subsequent layers fuse conv_finish + add_res + next_rmsnorm!)
     k::rmsnorm(h_blk.as<bf16>(), c.hidden, L[0].in_norm.as<bf16>(), tot_rows, c.hidden, c.eps, h_norm.as<bf16>(), c.hidden, st);
 
+    static const int df2_w4a4 = [] {
+      const char* v = getenv("HIVE_GLIMMER_DF2_W4A4");
+      return (v && *v) ? atoi(v) : 2;  // 0=W4A16, 1=MLP W4A4 nostall16, 2=MLP + draft lm_head W4A4 nostall16 (default)
+    }();
+    const bool use_df_w4a4_mlp = (df2_w4a4 >= 1) && (tot_rows <= 16) && ((c.hidden % 128) == 0) && ((c.inter % 128) == 0);
+    const bool use_df_w4a4_lmh = (df2_w4a4 >= 2) && (prop_rows <= 16) && ((c.hidden % 128) == 0);
+    constexpr float kDfActGa = 32.0f;
+    constexpr float kDfActScale = 1.0f / kDfActGa;
+    uint8_t* df_aq = x_f16.as<uint8_t>();
+    uint8_t* df_as = df_aq + (size_t)262144;  // 256 KiB >= 16 * 19968 / 2 (160 KiB)
+
     for (int l = 0; l < 5; ++l) {
       const DfLayer& ly = L[l];
 
@@ -1993,17 +2005,25 @@ struct GlimmerDFlash2::Impl {
           ly.post_norm.as<bf16>(), h_norm.as<bf16>(), c.hidden, blk_rows, c.conv_group_size, c.eps);
 
       blas.gemm_bf16(h_norm.as<bf16>(), ly.mlp_conv.proj.as<bf16>(), conv_delta.as<bf16>(), tot_rows, ly.mlp_conv.proj_dim, c.hidden);
+      const bool gu_f16 = use_f16 && !use_df_w4a4_mlp;
       df_grouped_conv_vec_k<<<(unsigned)((tot_h8 + 255) / 256), 256, 0, st>>>(
           h_norm.as<bf16>(), conv_delta.as<bf16>(), ly.mlp_conv.base.as<bf16>(),
-          use_f16 ? nullptr : h_conv.as<bf16>(), use_f16 ? x_f16.as<__half>() : nullptr,
+          gu_f16 ? nullptr : h_conv.as<bf16>(), gu_f16 ? x_f16.as<__half>() : nullptr,
           tot_rows, tot_pad_f16, c.hidden, blk_rows, c.conv_group_size);
 
       // Merged gate+up projection + SwiGLU + down
-      matmul_nvfp4(ly.gu, h_conv.as<bf16>(), tot_rows, gu_blk.as<bf16>(), use_f16);
-      const bool down_f16 = (tot_rows >= 3 && tot_rows <= 64 && (c.inter % 256) == 0);
-      k::silu_mul_gu(gu_blk.as<bf16>(), tot_rows, c.inter, down_f16 ? nullptr : act_blk.as<bf16>(), st,
-                     down_f16 ? x_f16.p : nullptr, down_f16 ? k::w4a16_f16_mpad(tot_rows) : 0);
-      matmul_nvfp4(ly.down, act_blk.as<bf16>(), tot_rows, y_blk.as<bf16>(), down_f16);
+      if (use_df_w4a4_mlp) {
+        hive::q27::lowp::quant_nvfp4_rm(h_conv.as<bf16>(), c.hidden, tot_rows, c.hidden, kDfActGa, df_aq, df_as, st);
+        k::nvfp4_w4a4_nostall16_seg(df_aq, df_as, tot_rows, ly.gu.view(), kDfActScale, gu_blk.as<bf16>(), 2 * c.inter, st);
+        k::silu_mul_gu_quant_nvfp4_rm(gu_blk.as<bf16>(), tot_rows, c.inter, kDfActGa, df_aq, df_as, st);
+        k::nvfp4_w4a4_nostall16_seg(df_aq, df_as, tot_rows, ly.down.view(), kDfActScale, y_blk.as<bf16>(), c.hidden, st);
+      } else {
+        matmul_nvfp4(ly.gu, h_conv.as<bf16>(), tot_rows, gu_blk.as<bf16>(), gu_f16);
+        const bool down_f16 = (tot_rows >= 3 && tot_rows <= 64 && (c.inter % 256) == 0);
+        k::silu_mul_gu(gu_blk.as<bf16>(), tot_rows, c.inter, down_f16 ? nullptr : act_blk.as<bf16>(), st,
+                       down_f16 ? x_f16.p : nullptr, down_f16 ? k::w4a16_f16_mpad(tot_rows) : 0);
+        matmul_nvfp4(ly.down, act_blk.as<bf16>(), tot_rows, y_blk.as<bf16>(), down_f16);
+      }
 
       // Fused mlp_conv.finish + residual add + next layer input_layernorm (or final_norm)!
       const bf16* next_w = (l + 1 < 5) ? L[l + 1].in_norm.as<bf16>() : final_norm.as<bf16>();
@@ -2012,7 +2032,7 @@ struct GlimmerDFlash2::Impl {
           next_w, h_norm.as<bf16>(), c.hidden, blk_rows, c.conv_group_size, c.eps);
     }
 
-    const bool prop_f16 = (prop_rows >= 3 && prop_rows <= 64 && (c.hidden % 256) == 0);
+    const bool prop_f16 = !use_df_w4a4_lmh && (prop_rows >= 3 && prop_rows <= 64 && (c.hidden % 256) == 0);
     const int prop_pad = prop_f16 ? k::w4a16_f16_mpad(prop_rows) : prop_rows;
     const size_t prop_elems = ((c.hidden & 7) == 0) ? ((size_t)prop_pad * (c.hidden >> 3)) : ((size_t)prop_pad * c.hidden);
     df_gather_prop_k<<<(unsigned)((prop_elems + 255) / 256), 256, 0, st>>>(
@@ -2022,6 +2042,12 @@ struct GlimmerDFlash2::Impl {
     // Target lm_head + exact Top-16 in kLogitsChunk (256) row chunks (caps logits_d at 206 MiB even at c=64!).
     // For mc > 64 with shared MXFP8 lm_head cache, run 1-pass cuBLASLt MXFP8 FP32 GEMM instead of looping 64-row W4A16.
     auto run_lm_head_chunk = [&](const bf16* x_in, int mc, bool f16_ok) {
+      if (use_df_w4a4_lmh && mc <= 16) {
+        hive::q27::lowp::quant_nvfp4_rm(x_in, c.hidden, mc, c.hidden, kDfActGa, df_aq, df_as, st);
+        k::nvfp4_w4a4_nostall16_f32(df_aq, df_as, mc, target_lm_head, kDfActScale,
+                                    logits_d.as<float>(), c.vocab, c.output_multiplier, c.softcap, st);
+        return;
+      }
       if (mc > 64 && prefill_mxfp8 && lm_head_mxfp8_q != nullptr && lm_head_mxfp8_s != nullptr &&
           (c.hidden % 128) == 0 && (c.vocab % 16) == 0) {
         const int mc_pad = ((mc + 15) / 16) * 16;
@@ -2564,11 +2590,15 @@ bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, in
                                             temperature, rng,
                                             (temperature > 0.f) ? spine_min_prob : 0.f, min_spine_depth,
                                             min_exp, &e16, &etot, opts);
-  if (temperature > 0.f && tree_prune_gain > 0.f && out_tree.size() > 16 && (suffix == nullptr || suffix->empty())) {
-    // Under T>0 stochastic sampling, only drop the second 16-node verify tile (M=16 -> 32 cliff) on high-entropy
-    // steps (e16 < 2.8 expected tokens) when nodes 16..31 add < tree_prune_gain absolute expected tokens.
-    // Leaves T=0 greedy and high-acceptance (e16 >= 2.8) long-context speculation 100% untouched.
-    if (e16 < 2.8f && (etot - e16) < tree_prune_gain) {
+  const int adapt_prose_b = hive::tree::adapt_prose_budget();
+  const float adapt_prose_r = hive::tree::adapt_prose_ratio();
+  if (temperature > 0.f && (suffix == nullptr || suffix->empty())) {
+    if (adapt_prose_b >= 8 && adapt_prose_b <= 16 && out_tree.size() > adapt_prose_b && etot < e16 * adapt_prose_r) {
+      out_tree.truncate(adapt_prose_b);
+    } else if (tree_prune_gain > 0.f && out_tree.size() > 16 && e16 < 2.8f && (etot - e16) < tree_prune_gain) {
+      // Under T>0 stochastic sampling, only drop the second 16-node verify tile (M=16 -> 32 cliff) on high-entropy
+      // steps (e16 < 2.8 expected tokens) when nodes 16..31 add < tree_prune_gain absolute expected tokens.
+      // Leaves T=0 greedy and high-acceptance (e16 >= 2.8) long-context speculation 100% untouched.
       out_tree.truncate(16);
     }
   }

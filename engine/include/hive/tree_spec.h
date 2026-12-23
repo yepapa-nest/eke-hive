@@ -22,6 +22,59 @@ inline std::atomic<int>& hidraft_override_flag() {
   return v;
 }
 
+inline std::atomic<int>& traversal_override_flag() {
+  static std::atomic<int> v{-1};
+  return v;
+}
+
+inline std::atomic<int>& opt_override_flag() {
+  static std::atomic<int> v{-1};
+  return v;
+}
+
+inline std::atomic<int>& budget_override_flag() {
+  static std::atomic<int> v{-1};
+  return v;
+}
+
+inline std::atomic<int>& allnode_q_override_flag() {
+  static std::atomic<int> v{-1};
+  return v;
+}
+
+inline std::atomic<int>& adapt_prose_override_flag() {
+  static std::atomic<int> v{-1};
+  return v;
+}
+
+inline std::atomic<float>& q_scale_override_flag() {
+  static std::atomic<float> v{-1.f};
+  return v;
+}
+
+inline std::atomic<float>& adapt_ratio_override_flag() {
+  static std::atomic<float> v{-1.f};
+  return v;
+}
+
+inline float q_temp_scale() {
+  static const float env_val = [] {
+    const char* v = std::getenv("HIVE_TREE_Q_SCALE");
+    return (v && *v) ? std::clamp((float)std::atof(v), 0.25f, 4.0f) : 1.15f;
+  }();
+  const float ov = q_scale_override_flag().load(std::memory_order_relaxed);
+  return ov > 0.f ? std::clamp(ov, 0.25f, 4.0f) : env_val;
+}
+
+inline float adapt_prose_ratio() {
+  static const float env_val = [] {
+    const char* v = std::getenv("HIVE_TREE_ADAPT_RATIO");
+    return (v && *v) ? std::clamp((float)std::atof(v), 1.0f, 3.0f) : 1.22f;
+  }();
+  const float ov = adapt_ratio_override_flag().load(std::memory_order_relaxed);
+  return ov > 0.f ? std::clamp(ov, 1.0f, 3.0f) : env_val;
+}
+
 inline bool hidraft_enabled() {
   static const bool env_val = [] {
     const char* v = std::getenv("HIVE_GLIMMER_HIDRAFT");
@@ -29,6 +82,42 @@ inline bool hidraft_enabled() {
   }();
   const int ov = hidraft_override_flag().load(std::memory_order_relaxed);
   return ov < 0 ? env_val : (ov > 0);
+}
+
+inline bool traversal_enabled() {
+  static const bool env_val = [] {
+    const char* v = std::getenv("HIVE_TREE_TRAVERSAL");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  const int ov = traversal_override_flag().load(std::memory_order_relaxed);
+  return ov < 0 ? env_val : (ov > 0);
+}
+
+inline bool opt_enabled() {
+  static const bool env_val = [] {
+    const char* v = std::getenv("HIVE_TREE_OPT");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  const int ov = opt_override_flag().load(std::memory_order_relaxed);
+  return ov < 0 ? env_val : (ov > 0);
+}
+
+inline bool allnode_q_enabled() {
+  static const bool env_val = [] {
+    const char* v = std::getenv("HIVE_TREE_ALLNODE_Q");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  const int ov = allnode_q_override_flag().load(std::memory_order_relaxed);
+  return ov < 0 ? env_val : (ov > 0);
+}
+
+inline int adapt_prose_budget() {
+  static const int env_val = [] {
+    const char* v = std::getenv("HIVE_TREE_ADAPT_PROSE");
+    return (v && *v) ? std::clamp(std::atoi(v), 0, 32) : 16;
+  }();
+  const int ov = adapt_prose_override_flag().load(std::memory_order_relaxed);
+  return ov < 0 ? env_val : std::clamp(ov, 0, 32);
 }
 
 constexpr int kMaxTreeNodes = 64;
@@ -143,9 +232,11 @@ inline DraftTree build_linear_chain_tree(int32_t anchor, const std::vector<int32
   return tree;
 }
 
-// Optional Zero-Entropy (ZE) and DForkTree PMI controls for build_dflash2_tree.
+// Optional Zero-Entropy (ZE), DForkTree PMI, OPT-Tree, and All-Node Hybrid node_q controls for build_dflash2_tree.
 struct TreeBuildOpts {
   bool use_ze = false;
+  bool opt_tree = false;
+  bool allnode_q = false;
   uint64_t ze_seed = 0;
   int64_t ze_abs_pos = 0;
   float ze_beta = 1.0f;
@@ -178,7 +269,7 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
   const float inv_t = (temperature > 0.f) ? (1.f / temperature) : 1.f;
   const bool use_ze = (ext != nullptr && ext->use_ze && sample_temp > 0.f);
   const bool do_sample = (!use_ze && sample_temp > 0.f && sample_rng != nullptr);
-  const float inv_st = (sample_temp > 0.f) ? (1.f / sample_temp) : 1.f;
+  const float inv_st = (sample_temp > 0.f) ? (1.f / (sample_temp * q_temp_scale())) : 1.f;
   const hive::pmi::PmiTable* pmi = (ext && ext->pmi && ext->pmi->valid()) ? ext->pmi : nullptr;
 
   // Per-node trigram context (prev2, prev1) for DForkTree PMI rescoring.
@@ -219,6 +310,12 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     bool operator<(const Frontier& o) const { return path_prob < o.path_prob; }
   };
 
+  const bool opt_mode = (ext != nullptr && ext->opt_tree);
+  const int eff_max_branch = opt_mode ? std::max(max_branch, 12) : max_branch;
+  const float eff_min_prob = opt_mode ? std::min(min_prob, 0.002f) : min_prob;
+  const float eff_spine_minp = (opt_mode && sample_temp > 0.f) ? std::max(spine_min_prob, 0.05f) : spine_min_prob;
+  const int eff_min_spine = (opt_mode && sample_temp > 0.f) ? std::min(min_spine_depth, 2) : min_spine_depth;
+
   std::priority_queue<Frontier> pq;
   auto push_children = [&](int par_node, float par_prob, int step, int prev_c, int skip_cand, bool on_spine) {
     if (step >= k) return;
@@ -236,18 +333,21 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
         order[c] = c;
       }
       std::sort(order, order + k_clamped, [&](int a, int b) { return probs[a] > probs[b]; });
+    } else if (opt_mode && do_sample) {
+      // OPT-Tree sampled mode: use exact target-temperature probabilities so side forks maximize true expected acceptance.
+      row_probs_t(step, prev_c, inv_st, par_node, on_spine, probs, order);
     } else {
       row_probs(step, prev_c, par_node, on_spine, probs, order);
     }
-    const int root_lim = (spine_min_prob > 0.f) ? std::max(max_branch, 6) : std::max(max_branch, 4);
-    const int lim = std::min(k_clamped, (step == 0) ? root_lim : max_branch);
+    const int root_lim = opt_mode ? k_clamped : ((eff_spine_minp > 0.f) ? std::max(eff_max_branch, 6) : std::max(eff_max_branch, 4));
+    const int lim = std::min(k_clamped, (step == 0) ? root_lim : eff_max_branch);
     int pushed = 0;
     for (int r = 0; r < k_clamped && pushed < lim; ++r) {
       const int c = order[r];
       if (c == skip_cand) continue;
       const float cp = par_prob * probs[c];
       if (min_expand_prob > 0.f && cp < min_expand_prob) break;
-      if (pushed > 0 && cp < min_prob) break;
+      if (pushed > 0 && cp < eff_min_prob) break;
       pq.push({cp, par_node, step, c, cands[(size_t)step * K + c]});
       ++pushed;
     }
@@ -301,6 +401,89 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     return tree;
   }
 
+  // All-Node Hybrid SpecInfer mode (100% lossless): EVERY internal node (not only the primary spine,
+  // EVERY side branch too!) samples its primary child ch[0] ~ q_u and attaches tree.node_q[u] = q_u so
+  // accepted side branches immediately become full-power SpecInfer chains instead of falling back to p(top1).
+  if (do_sample && ext != nullptr && ext->allnode_q) {
+    struct AnFrontier {
+      float gain;
+      int par_node;
+      int step;
+      int cand_idx;
+      int32_t token;
+      bool is_primary;
+      bool operator<(const AnFrontier& o) const {
+        if (gain != o.gain) return gain < o.gain;
+        return !is_primary && o.is_primary;
+      }
+    };
+    std::priority_queue<AnFrontier> apq;
+    std::vector<hive::spec::Dist> pend_q((size_t)cap);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const int k_clamped = std::min(K, 32);
+
+    auto expand_node = [&](int u, float reach_u, int step, int prev_c) {
+      if (step >= k) return;
+      float probs[32];
+      int order[32];
+      row_probs_t(step, prev_c, inv_st, u, (u == 0), probs, order);
+      const double rv = uni(*sample_rng);
+      double cdf = 0.0;
+      int chosen_c = k_clamped - 1;
+      for (int c = 0; c < k_clamped; ++c) {
+        cdf += probs[c];
+        if (rv < cdf) { chosen_c = c; break; }
+      }
+      auto& qd = pend_q[(size_t)u];
+      qd.dense = false;
+      qd.kept.clear();
+      qd.kept.reserve(k_clamped);
+      for (int c = 0; c < k_clamped; ++c) qd.kept.push_back({cands[(size_t)step * K + c], probs[c]});
+      std::sort(qd.kept.begin(), qd.kept.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+      qd.total = 1.0;
+
+      const float p_max = probs[order[0]];
+      const float alpha_spec = std::clamp(0.45f + 0.50f * p_max, 0.52f, 0.96f);
+      const float rem_res = 1.0f - alpha_spec;
+      const float inv_non_c0 = 1.0f / std::max(0.05f, 1.0f - probs[chosen_c]);
+      apq.push({reach_u * alpha_spec, u, step, chosen_c, cands[(size_t)step * K + chosen_c], true});
+
+      const int sib_lim = (step == 0) ? std::max(max_branch, 6) : max_branch;
+      int pushed = 0;
+      for (int r = 0; r < k_clamped && pushed < sib_lim; ++r) {
+        const int c = order[r];
+        if (c == chosen_c) continue;
+        const float sg = reach_u * rem_res * std::min(1.0f, probs[c] * inv_non_c0);
+        if (pushed > 0 && sg < 0.005f) break;
+        apq.push({sg, u, step, c, cands[(size_t)step * K + c], false});
+        ++pushed;
+      }
+    };
+
+    expand_node(0, 1.0f, 0, 0);
+    while (!apq.empty() && tree.size() < cap) {
+      const AnFrontier f = apq.top();
+      apq.pop();
+      if (!f.is_primary && !tree.node_q[(size_t)f.par_node].valid()) continue;
+      if (tree.find_child(f.par_node, f.token) >= 0) continue;
+      const int nid = tree.add_child(f.par_node, f.token, cap);
+      if (nid < 0) break;
+      if (f.is_primary && tree.children[(size_t)f.par_node].size() == 1) {
+        tree.node_q[(size_t)f.par_node] = std::move(pend_q[(size_t)f.par_node]);
+      }
+      n_prev2[nid] = n_prev1[f.par_node];
+      n_prev1[nid] = f.token;
+      etot_acc += f.gain;
+      if (nid < 16) e16_acc += f.gain;
+      if (f.step + 1 < k) {
+        expand_node(nid, f.gain, f.step + 1, f.cand_idx);
+      }
+    }
+    if (out_e16) *out_e16 = e16_acc;
+    if (out_etot) *out_etot = etot_acc;
+    return tree;
+  }
+
   // Phase 1: Seed the primary spine first so high-confidence 10..15-token runs are never truncated; when
   // spine_min_prob > 0 and cumulative survival drops below spine_min_prob past min_spine_depth, stop extending
   // unreachable dead tail nodes and reallocate those nodes to early high-probability side forks in Phase 2.
@@ -311,7 +494,7 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     float fork_prob = 1.0f;
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     for (int step = 0; step < k && tree.size() < cap; ++step) {
-      if (spine_min_prob > 0.f && step >= std::max(1, min_spine_depth) && cur_prob < spine_min_prob) break;
+      if (eff_spine_minp > 0.f && step >= std::max(1, eff_min_spine) && cur_prob < eff_spine_minp) break;
       float probs[32];
       int order[32];
       row_probs_t(step, prev_c, (do_sample || use_ze) ? inv_st : inv_t, cur_node, true, probs, order);
@@ -353,7 +536,7 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       float fprobs[32];
       int forder[32];
       if (do_sample && std::fabs(inv_st - inv_t) > 1e-5f) row_probs(step, prev_c, cur_node, true, fprobs, forder);
-      const float step_fork_p = use_ze ? chosen_p : ((do_sample && std::fabs(inv_st - inv_t) > 1e-5f) ? fprobs[chosen_c] : probs[chosen_c]);
+      const float step_fork_p = use_ze ? chosen_p : ((do_sample && !opt_mode && std::fabs(inv_st - inv_t) > 1e-5f) ? fprobs[chosen_c] : probs[chosen_c]);
       push_children(cur_node, fork_prob, step, prev_c, chosen_c, false);
       const int nxt = tree.add_child(cur_node, chosen_tok, cap);
       if (nxt < 0) break;
@@ -689,6 +872,257 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
               if (w[i] <= 0.0) continue;
               picked = i;
               u -= w[i];
+              if (u <= 0.0) break;
+            }
+            res.bonus_tok = picked;
+          } else {
+            res.bonus_tok = hive::spec::draw_lazy(p, rng, [&] { return lg; });
+          }
+        } else {
+          res.bonus_tok = hive::spec::draw_lazy(p, rng, [&] { return lg; });
+        }
+      }
+      res.emitted_tokens.push_back(res.bonus_tok);
+      break;
+    }
+  }
+  return res;
+}
+
+// 100% mathematically lossless Traversal / Block-Spine + Residual Side-Tree Verification (T > 0).
+// Combines Sun et al. (arXiv:2403.10444) joint Block Verification along the sampled primary spine
+// (which evaluates joint prefix survival bottom-up / keeps the longest surviving prefix tau even if an
+// intermediate parent would fail token-wise rejection) with exact Sequoia Theorem 1 continuation on
+// all sibling side branches under the exact residual distribution r_tau(x) = max(0, w_tau*p_tau(x) - q_tau(x)) / Z_tau.
+// Exactness: Sun et al. Theorem 1 guarantees P(accepted prefix = x_1..x_tau, next token ~ R_tau) matches P_target
+// identically, and Sequoia Theorem 1 over distinct siblings preserves R_tau identically, followed by exact P_target
+// recursion down any accepted side subtree.
+inline VerifyResult verify_tree_traversal(const DraftTree& tree,
+                                          const std::function<hive::spec::Dist(int)>& dist_row,
+                                          const std::function<const float*(int)>& lazy_logits,
+                                          std::mt19937_64& rng) {
+  // Collect the sampled primary spine: 0 = v_0 -> v_1 -> ... -> v_k where each v_{i-1} has valid sparse node_q.
+  std::vector<int16_t> spine;
+  spine.push_back(0);
+  {
+    int cur = 0;
+    while (cur < (int)tree.node_q.size() && tree.node_q[cur].valid() && !tree.node_q[cur].dense &&
+           !tree.children[cur].empty()) {
+      const int16_t c0 = tree.children[cur][0];
+      spine.push_back(c0);
+      cur = c0;
+    }
+  }
+  const int k = (int)spine.size() - 1;
+  if (k <= 0) {
+    return verify_tree_sampled(tree, dist_row, lazy_logits, rng);
+  }
+
+  // Fetch target Dist along the spine nodes v_0 .. v_k (lazy candidate-only, zero full-vocab copy unless dense fallback).
+  std::vector<hive::spec::Dist> sp_p((size_t)(k + 1));
+  std::vector<hive::spec::Dist> sp_q((size_t)k);
+  std::vector<int32_t> sp_x((size_t)k);
+  bool all_block_ok = true;
+  for (int i = 0; i <= k; ++i) {
+    const int ni = spine[(size_t)i];
+    sp_p[(size_t)i] = dist_row(ni);
+    if (sp_p[(size_t)i].dense && !sp_p[(size_t)i].logits() && !sp_p[(size_t)i].cands.valid) {
+      sp_p[(size_t)i].row = lazy_logits(ni);
+    }
+    if (i < k) {
+      sp_q[(size_t)i] = tree.node_q[(size_t)ni];
+      sp_x[(size_t)i] = tree.tok[(size_t)spine[(size_t)(i + 1)]];
+      if (!hive::spec::block_ok_pair(sp_p[(size_t)i], sp_q[(size_t)i])) all_block_ok = false;
+    }
+  }
+  if (!all_block_ok) {
+    return verify_tree_sampled(tree, dist_row, lazy_logits, rng);
+  }
+
+  // Step 1: Joint Block Verification on the sampled spine (keeps longest surviving prefix tau in [0..k]).
+  double w_tau = 1.0;
+  const int tau = hive::spec::block_accept_lazy(
+      sp_p.data(), sp_q.data(), sp_x.data(), k, rng, w_tau,
+      [&](int idx) { return lazy_logits((int)spine[(size_t)idx]); });
+
+  VerifyResult res;
+  res.accepted_nodes.push_back(0);
+  for (int i = 1; i <= tau; ++i) {
+    res.accepted_nodes.push_back(spine[(size_t)i]);
+    res.emitted_tokens.push_back(sp_x[(size_t)(i - 1)]);
+    ++res.n_accepted_drafts;
+  }
+
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  int cur = spine[(size_t)tau];
+
+  // Step 2: If tau < k, sample from exact residual r_tau(x) = norm(max(0, w_tau * p_tau(x) - q_tau(x)))
+  // using exact Sequoia without-replacement over ALL children ch[0..m-1] before falling back to residual bonus draw.
+  // Checking ch[0] too is exact because r_tau may still place positive mass on ch[0] when w_tau*p_tau(ch[0]) > q_tau(ch[0]),
+  // allowing free continuation down ch[0]'s subtree in Step 3 under fresh Sequoia draws.
+  if (tau < k) {
+    hive::spec::Dist& p_tau = sp_p[(size_t)tau];
+    const hive::spec::Dist& q_tau = sp_q[(size_t)tau];
+    const auto& ch = tree.children[(size_t)cur];
+    if (ch.empty()) {
+      res.bonus_tok = hive::spec::block_residual_draw_lazy(p_tau, q_tau, w_tau, rng, [&] { return lazy_logits(cur); });
+      res.emitted_tokens.push_back(res.bonus_tok);
+      return res;
+    }
+    const double Z_tau = hive::spec::block_residual_mass_lazy(p_tau, q_tau, w_tau, [&] { return lazy_logits(cur); });
+    if (Z_tau <= 1e-12) {
+      res.bonus_tok = hive::spec::block_residual_draw_lazy(p_tau, q_tau, w_tau, rng, [&] { return lazy_logits(cur); });
+      res.emitted_tokens.push_back(res.bonus_tok);
+      return res;
+    }
+    double rem_mass = Z_tau;
+    int chosen_child = -1;
+    std::vector<int32_t> rejected;
+    rejected.reserve(ch.size());
+    for (size_t idx = 0; idx < ch.size(); ++idx) {
+      const int16_t c = ch[idx];
+      const int32_t tok_c = tree.tok[(size_t)c];
+      const double pc = p_tau.prob_lazy(tok_c, [&] { return lazy_logits(cur); });
+      const double qc = q_tau.prob(tok_c);
+      const double rc = std::max(0.0, w_tau * pc - qc);
+      const double accept_p = (rem_mass > 1e-12) ? std::min(1.0, rc / rem_mass) : 0.0;
+      if (accept_p > 0.0 && uni(rng) < accept_p) {
+        chosen_child = c;
+        break;
+      }
+      rejected.push_back(tok_c);
+      rem_mass = std::max(0.0, rem_mass - rc);
+    }
+    if (chosen_child >= 0) {
+      res.accepted_nodes.push_back((int16_t)chosen_child);
+      res.emitted_tokens.push_back(tree.tok[(size_t)chosen_child]);
+      ++res.n_accepted_drafts;
+      cur = chosen_child;
+    } else {
+      // Bonus draw from max(0, w_tau * p_tau(x) - q_tau(x)) restricted to x not in `rejected`.
+      if (!p_tau.dense) {
+        double sum_keep = 0.0;
+        for (const auto& kv : p_tau.kept) {
+          if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+          sum_keep += std::max(0.0, w_tau * ((double)kv.second / p_tau.total) - q_tau.prob(kv.first));
+        }
+        if (sum_keep > 1e-12) {
+          double u = uni(rng) * sum_keep;
+          int32_t picked = p_tau.kept.back().first;
+          for (const auto& kv : p_tau.kept) {
+            if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+            const double r_w = std::max(0.0, w_tau * ((double)kv.second / p_tau.total) - q_tau.prob(kv.first));
+            if (r_w <= 0.0) continue;
+            picked = kv.first;
+            u -= r_w;
+            if (u <= 0.0) break;
+          }
+          res.bonus_tok = picked;
+        } else {
+          res.bonus_tok = hive::spec::block_residual_draw_lazy(p_tau, q_tau, w_tau, rng, [&] { return lazy_logits(cur); });
+        }
+      } else {
+        const float* lg = p_tau.logits() ? p_tau.logits() : lazy_logits(cur);
+        if (lg && p_tau.V > 0) {
+          if (!p_tau.logits()) p_tau.row = lg;
+          double sum_keep = 0.0;
+          std::vector<double> wv(p_tau.V, 0.0);
+          for (int i = 0; i < p_tau.V; ++i) {
+            if (std::find(rejected.begin(), rejected.end(), i) != rejected.end()) continue;
+            const double r_w = std::max(0.0, w_tau * (p_tau.e_dense(i) / p_tau.total) - q_tau.prob(i));
+            wv[i] = r_w;
+            sum_keep += r_w;
+          }
+          if (sum_keep > 1e-12) {
+            double u = uni(rng) * sum_keep;
+            int32_t picked = 0;
+            for (int i = 0; i < p_tau.V; ++i) {
+              if (wv[i] <= 0.0) continue;
+              picked = i;
+              u -= wv[i];
+              if (u <= 0.0) break;
+            }
+            res.bonus_tok = picked;
+          } else {
+            res.bonus_tok = hive::spec::block_residual_draw_lazy(p_tau, q_tau, w_tau, rng, [&] { return lg; });
+          }
+        } else {
+          res.bonus_tok = hive::spec::block_residual_draw_lazy(p_tau, q_tau, w_tau, rng, [&] { return lg; });
+        }
+      }
+      res.emitted_tokens.push_back(res.bonus_tok);
+      return res;
+    }
+  }
+
+  // Step 3: Exact Sequoia Theorem 1 continuation down the remaining subtree rooted at `cur` (either v_k or chosen side child).
+  while (true) {
+    hive::spec::Dist p = (cur == spine[(size_t)k]) ? sp_p[(size_t)k] : dist_row(cur);
+    if (p.dense && !p.logits() && !p.cands.valid) p.row = lazy_logits(cur);
+    const auto& ch = tree.children[(size_t)cur];
+    if (ch.empty()) {
+      res.bonus_tok = hive::spec::draw_lazy(p, rng, [&] { return lazy_logits(cur); });
+      res.emitted_tokens.push_back(res.bonus_tok);
+      break;
+    }
+    double rem_mass = 1.0;
+    int chosen_child = -1;
+    std::vector<int32_t> rejected;
+    rejected.reserve(ch.size());
+    for (int16_t c : ch) {
+      const int32_t tok_c = tree.tok[(size_t)c];
+      const double pc = p.prob_lazy(tok_c, [&] { return lazy_logits(cur); });
+      const double accept_p = (rem_mass > 1e-12) ? std::min(1.0, pc / rem_mass) : 0.0;
+      if (accept_p > 0.0 && uni(rng) < accept_p) {
+        chosen_child = c;
+        break;
+      }
+      rejected.push_back(tok_c);
+      rem_mass = std::max(0.0, rem_mass - pc);
+    }
+    if (chosen_child >= 0) {
+      res.accepted_nodes.push_back((int16_t)chosen_child);
+      res.emitted_tokens.push_back(tree.tok[(size_t)chosen_child]);
+      ++res.n_accepted_drafts;
+      cur = chosen_child;
+    } else {
+      if (!p.dense) {
+        double sum_keep = 0.0;
+        for (const auto& kv : p.kept) {
+          if (std::find(rejected.begin(), rejected.end(), kv.first) == rejected.end()) sum_keep += kv.second;
+        }
+        if (sum_keep > 1e-12) {
+          double u = uni(rng) * sum_keep;
+          int32_t picked = p.kept.back().first;
+          for (const auto& kv : p.kept) {
+            if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+            picked = kv.first;
+            u -= kv.second;
+            if (u <= 0.0) break;
+          }
+          res.bonus_tok = picked;
+        } else {
+          res.bonus_tok = hive::spec::draw_lazy(p, rng, [&] { return lazy_logits(cur); });
+        }
+      } else {
+        const float* lg = p.logits() ? p.logits() : lazy_logits(cur);
+        if (lg && p.V > 0) {
+          if (!p.logits()) p.row = lg;
+          double sum_keep = 0.0;
+          std::vector<double> wv(p.V, 0.0);
+          for (int i = 0; i < p.V; ++i) {
+            if (std::find(rejected.begin(), rejected.end(), i) != rejected.end()) continue;
+            const double v = p.e_dense(i);
+            wv[i] = v;
+            sum_keep += v;
+          }
+          if (sum_keep > 1e-12) {
+            double u = uni(rng) * sum_keep;
+            int32_t picked = 0;
+            for (int i = 0; i < p.V; ++i) {
+              if (wv[i] <= 0.0) continue;
+              picked = i;
+              u -= wv[i];
               if (u <= 0.0) break;
             }
             res.bonus_tok = picked;

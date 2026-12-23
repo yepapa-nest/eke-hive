@@ -51,6 +51,15 @@ void nvfp4_w4a4_mma16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t
 void nvfp4_w4a4_nostall(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w, const uint8_t* ws,
                         int N, int K, float alpha, bf16* yb, int ldy, cudaStream_t st);
 
+// Segmented-scale variant of SM120 NVFP4 W4A4 nostall16 (1 <= M <= 16) for merged matrices (e.g. DFlash-2 gate+up).
+void nvfp4_w4a4_nostall16_seg(const uint8_t* xq, const uint8_t* xs, int M, const Nvfp4Mat& W,
+                              float act_scale, bf16* yb, int ldy, cudaStream_t st);
+
+// FP32-output variant of SM120 NVFP4 W4A4 nostall16 (1 <= M <= 16) with optional output_multiplier + softcap
+// (used for DFlash-2 draft proposal lm_head while keeping target verification lm_head 100% untouched W4A16).
+void nvfp4_w4a4_nostall16_f32(const uint8_t* xq, const uint8_t* xs, int M, const Nvfp4Mat& W,
+                              float act_scale, float* yf, int ldy, float mult, float softcap, cudaStream_t st);
+
 // Dequantize NVFP4 matrix [N, K] into BF16 [N, K] (for prefill cuBLAS BF16 GEMM on W4A16 attention layers).
 void nvfp4_w4a16_dequant(const Nvfp4Mat& W, bf16* out, cudaStream_t st);
 

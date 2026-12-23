@@ -889,11 +889,12 @@ nvfp4_w4a16_cpasync_k(const uint8_t* __restrict__ W, const uint8_t* __restrict__
 }
 
 // ---- High-Bandwidth SM120 NVFP4 W4A4 GEMM for 1 <= M <= 16 (zero syncthreads in K-loop, 1,495-1,774 GB/s, STACK:0) -----
-template <int NW, int KS>
+template <int NW, int KS, bool USE_SEG = false, bool OUT_F32 = false>
 __global__ void __launch_bounds__(256)
 nvfp4_w4a4_nostall16_k(const uint8_t* __restrict__ A, const uint8_t* __restrict__ As, int M,
                        const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, int N, int K,
-                       float alpha, bf16* __restrict__ out, int ldy) {
+                       float alpha, bf16* __restrict__ out, int ldy, SegInfo seg = {},
+                       float* __restrict__ out_f32 = nullptr, float softcap = 0.f) {
   static_assert(NW * KS == 8, "NW * KS must be 8");
   constexpr int BN = NW * 8;
   __shared__ float part[NW][KS][16][8];
@@ -996,7 +997,14 @@ nvfp4_w4a4_nostall16_k(const uint8_t* __restrict__ A, const uint8_t* __restrict_
       float v = 0.f;
 #pragma unroll
       for (int s = 0; s < KS; ++s) v += part[t][s][m][c];
-      out[(size_t)m * ldy + n] = f2bf(v * alpha);
+      const float sc = USE_SEG ? (alpha * seg.get(n)) : alpha;
+      float val = v * sc;
+      if constexpr (OUT_F32) {
+        if (softcap > 0.f) val = softcap * tanhf(val / softcap);
+        out_f32[(size_t)m * ldy + n] = val;
+      } else {
+        out[(size_t)m * ldy + n] = f2bf(val);
+      }
     }
   }
 }
@@ -2824,6 +2832,29 @@ void nvfp4_w4a4_nostall(const uint8_t* xq, const uint8_t* xs, int M, const uint8
       nvfp4_w4a4_nostall32_k<2, 4><<<(N + 15) / 16, 256, 0, st>>>(xq, xs, M, w, ws, N, K, alpha, yb, ldy);
     }
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void nvfp4_w4a4_nostall16_seg(const uint8_t* xq, const uint8_t* xs, int M, const Nvfp4Mat& W,
+                              float act_scale, bf16* yb, int ldy, cudaStream_t st) {
+  HIVE_CHECK(M >= 1 && M <= 16 && (W.K % 128) == 0, "glimmer nvfp4_w4a4_nostall16_seg shape");
+  const SegInfo seg = make_seg_info(W);
+  if (W.N >= 16384) {
+    nvfp4_w4a4_nostall16_k<4, 2, true><<<(W.N + 31) / 32, 256, 0, st>>>(
+        xq, xs, M, W.packed, W.scales, W.N, W.K, act_scale, yb, ldy, seg);
+  } else {
+    nvfp4_w4a4_nostall16_k<2, 4, true><<<(W.N + 15) / 16, 256, 0, st>>>(
+        xq, xs, M, W.packed, W.scales, W.N, W.K, act_scale, yb, ldy, seg);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void nvfp4_w4a4_nostall16_f32(const uint8_t* xq, const uint8_t* xs, int M, const Nvfp4Mat& W,
+                              float act_scale, float* yf, int ldy, float mult, float softcap, cudaStream_t st) {
+  HIVE_CHECK(M >= 1 && M <= 16 && (W.K % 128) == 0, "glimmer nvfp4_w4a4_nostall16_f32 shape");
+  const float alpha = act_scale * W.scale2 * mult;
+  nvfp4_w4a4_nostall16_k<4, 2, false, true><<<(W.N + 31) / 32, 256, 0, st>>>(
+      xq, xs, M, W.packed, W.scales, W.N, W.K, alpha, nullptr, ldy, SegInfo{}, yf, softcap);
   CUDA_CHECK(cudaGetLastError());
 }
 

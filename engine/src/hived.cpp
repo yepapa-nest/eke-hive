@@ -2053,6 +2053,41 @@ int main(int argc, char** argv) {
           hive::pmi::override_flag().store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
         }
         out["tree_pmi"] = hive::pmi::override_flag().load();
+        if (j.contains("tree_traversal") && j["tree_traversal"].is_number()) {
+          const double v = j["tree_traversal"].get<double>();
+          hive::tree::traversal_override_flag().store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["tree_traversal"] = hive::tree::traversal_override_flag().load();
+        if (j.contains("tree_opt") && j["tree_opt"].is_number()) {
+          const double v = j["tree_opt"].get<double>();
+          hive::tree::opt_override_flag().store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["tree_opt"] = hive::tree::opt_override_flag().load();
+        if (j.contains("tree_budget") && j["tree_budget"].is_number()) {
+          const double v = j["tree_budget"].get<double>();
+          hive::tree::budget_override_flag().store(!std::isfinite(v) || v <= 0 ? -1 : std::clamp((int)v, 2, hive::tree::kMaxTreeNodes));
+        }
+        out["tree_budget"] = hive::tree::budget_override_flag().load();
+        if (j.contains("tree_allnode_q") && j["tree_allnode_q"].is_number()) {
+          const double v = j["tree_allnode_q"].get<double>();
+          hive::tree::allnode_q_override_flag().store(!std::isfinite(v) || v < 0 ? -1 : v > 0 ? 1 : 0);
+        }
+        out["tree_allnode_q"] = hive::tree::allnode_q_override_flag().load();
+        if (j.contains("tree_adapt_prose") && j["tree_adapt_prose"].is_number()) {
+          const double v = j["tree_adapt_prose"].get<double>();
+          hive::tree::adapt_prose_override_flag().store(!std::isfinite(v) || v < 0 ? -1 : std::clamp((int)v, 0, 32));
+        }
+        out["tree_adapt_prose"] = hive::tree::adapt_prose_override_flag().load();
+        if (j.contains("tree_q_scale") && j["tree_q_scale"].is_number()) {
+          const double v = j["tree_q_scale"].get<double>();
+          hive::tree::q_scale_override_flag().store(!std::isfinite(v) || v <= 0.0 ? -1.f : std::clamp((float)v, 0.25f, 4.0f));
+        }
+        out["tree_q_scale"] = hive::tree::q_temp_scale();
+        if (j.contains("tree_adapt_ratio") && j["tree_adapt_ratio"].is_number()) {
+          const double v = j["tree_adapt_ratio"].get<double>();
+          hive::tree::adapt_ratio_override_flag().store(!std::isfinite(v) || v < 1.0 ? -1.f : std::clamp((float)v, 1.0f, 3.0f));
+        }
+        out["tree_adapt_ratio"] = hive::tree::adapt_prose_ratio();
         send_json(fd, out);
         finish_socket(fd); incoming.erase(fd);
         continue;
@@ -4436,7 +4471,8 @@ int main(int argc, char** argv) {
             (!A.mstate.on || tree_can_mask) && !(A.lguard.force_think_end && A.in_think)) {
           int max_d = std::min({rt_t.mtp_block(), mtp_max, A.max_tokens - A.n});
           if (A.think_cap > 0 && A.in_think) max_d = std::min(max_d, std::max(0, A.think_cap - A.think_n));
-          const int budget = std::clamp(rt_t.tree_budget(), 2, hive::tree::kMaxTreeNodes);
+          const int b_ov = hive::tree::budget_override_flag().load(std::memory_order_relaxed);
+          const int budget = std::clamp(b_ov > 0 ? b_ov : rt_t.tree_budget(), 2, hive::tree::kMaxTreeNodes);
           int max_burst = std::min({budget - 1, A.max_tokens - A.n, 31});
           if (A.think_cap > 0 && A.in_think) max_burst = std::min(max_burst, std::max(0, A.think_cap - A.think_n));
           if (max_d >= 1 && budget >= 2) {
@@ -4474,6 +4510,8 @@ int main(int argc, char** argv) {
               if ((int)sfx_toks.size() > max_d) sfx_toks.resize((size_t)max_d);
               hive::tree::TreeBuildOpts tb_opts{};
               tb_opts.use_ze = use_ze;
+              tb_opts.opt_tree = hive::tree::opt_enabled();
+              tb_opts.allnode_q = hive::tree::allnode_q_enabled();
               tb_opts.ze_seed = A.ze_seed;
               tb_opts.ze_abs_pos = seq.pos;
               tb_opts.ze_beta = hive::ze::default_beta();
@@ -4570,6 +4608,21 @@ int main(int argc, char** argv) {
                       return p;
                     },
                     ensure_trow);
+              } else if (hive::tree::traversal_enabled()) {
+                vr = hive::tree::verify_tree_traversal(
+                    dtree,
+                    [&](int ni) -> hive::spec::Dist {
+                      snapshot_cands(rt_t, ni, rc_t);
+                      const float* rp = trows.empty() ? tlazy_ptr[ni] : (trows.data() + (size_t)ni * V);
+                      hive::spec::Dist p = hive::spec::dist_cands(rc_t, rp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+                      if (!p.valid() && !rp && lazy_tree) {
+                        rp = ensure_trow(ni);
+                        p = hive::spec::dist_cands(rc_t, rp, V, A.temperature, A.top_p, A.top_k, A.min_p);
+                      }
+                      return p;
+                    },
+                    ensure_trow,
+                    A.rng);
               } else {
                 vr = hive::tree::verify_tree_sampled(
                     dtree,
