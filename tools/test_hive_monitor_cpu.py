@@ -311,6 +311,23 @@ class Parse(unittest.TestCase):
         self.assertAlmostEqual(m["dh_sync_ms"], 2.2)  # GLM 2.10 + DeepSeek 0.10
         self.assertAlmostEqual(m["dh_next_ms"], 1.9)
 
+    def test_glimmer_startup_and_reclaim_lines_parsed(self):
+        """Glimmer startup, DFlash-2 cache, and light idle-KV reclaim lines must not count as unparsed."""
+        d = Path(self.tmp)
+        lines = (
+            "glimmer: cached MXFP8 weights for 52L qkvg+o+lm_head (5679.7 MiB)\n"
+            "glimmer: DFlash-2 assistant loaded from /model/dflash2 (2580.7 MiB, max_k=15)\n"
+            "glimmer-dflash2: cached MXFP8 weights for batched drafts (2580.7 MiB)\n"
+            "glimmer: loaded 52L dense NVFP4 (17234.5 MiB weights, mlp=w4a4, prefill=mxfp8, max_chunk=4096, max_batch=64)\n"
+            "[glimmer] runtime: family muse_glimmer · DFlash-2 on (k 15 · tree on B=32) · ckpt_async on · max batch 64 · chunk 4096 · context 1048576 · weights 17235 MiB\n"
+            "[hived] idle KV light reclaim: 2 buffer(s) trimmed (VRAM free 6400 MiB)\n"
+        )
+        (d / "hived.log").write_text(lines)
+        run(d / "hived.log", d / "out", flush=True)
+        m = [json.loads(l) for p in (d / "out" / "metrics").glob("*.jsonl") for l in p.read_text().splitlines()][0]
+        self.assertEqual(sum(m["unparsed"].values()), 0, m["unparsed"])
+        self.assertEqual(m["warnings"], 0)
+
     def test_host_time_lines(self):
         """HIVE_PROFILE host-time lines (hived.cpp [step-host] · glm_runtime.cpp [call-host] · glm_engine.cpp [fwd-host] — exact printf formats
         of 2026-10-06): summed as mean × count so minutes add up, none unparsed, and the daily report's per-step means equal the weighted means."""

@@ -5947,7 +5947,7 @@ async def chat(request: Request):
             yield ('error', str(e))
         finally:
             if STAGE_STATUS:
-                stage_update(rid, stage="done" if req_rec["outcome"] in ("done", "stop_sequence") else "error", ended=True)
+                stage_update(rid, stage="done" if req_rec["outcome"] in ("done", "stop_sequence", "rag_retry") else "error", ended=True)
             # HTTP status: streams are always 200 (errors are in-stream error events); non-stream: done/stop 200, error/cancel 502, closed midway (client disconnect) 499
             req_rec["t_done"] = time.time() * 1000.0
             req_rec["status"] = 200 if stream else {"done": 200, "stop_sequence": 200, "closed": 499, "context_length_exceeded": 400}.get(req_rec["outcome"], 502)
@@ -6144,6 +6144,7 @@ async def chat(request: Request):
                                 except Exception as _e:
                                     _hits, _rms, _rag_err = [], 0.0, str(_e)[:120]
                                 if _hits:
+                                    req_rec["outcome"] = "rag_retry"
                                     req_rec["rag_assist"] = {
                                         "mode": "conf_stream",
                                         "triggered": True,

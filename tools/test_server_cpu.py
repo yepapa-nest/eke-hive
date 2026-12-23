@@ -3661,4 +3661,62 @@ class HanjaDefaultTests(unittest.TestCase):
         self.assertFalse(s.hanja_foreign_start([{'role': 'user', 'content': 'Explain α + β in English'}]))
 
 
+class ConfStreamRagRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.saved = (s.TOK, s.ENC, s.DAEMON, s.log_request, s._local_rag_search_sync)
+        self.recs = []
+        s.log_request = lambda rec: self.recs.append(dict(rec))
+        s.INFLIGHT.clear()
+
+    async def asyncTearDown(self):
+        s.TOK, s.ENC, s.DAEMON, s.log_request, s._local_rag_search_sync = self.saved
+
+    async def test_conf_stream_retry_records_rag_retry_outcome(self):
+        class _ConfDaemon:
+            def __init__(self):
+                self.calls = 0
+            async def generate(self, session, *a, **kw):
+                self.calls += 1
+                if self.calls == 1:
+                    for _ in range(70):
+                        yield {"id": 100, "lp": -1.5, "c": 2.0}
+                    yield {"done": True, "n": 70, "finish": "stop", "prefill_ms": 1.0, "decode_ms": 1.0}
+                else:
+                    for tid in range(101, 110):
+                        yield {"id": tid}
+                    yield {"done": True, "n": 9, "finish": "stop", "prefill_ms": 1.0, "decode_ms": 1.0}
+            def cancel(self, session, rid=''):
+                pass
+
+        class _Tok(CharTok):
+            def encode(self, text, **kw):
+                return [1] * max(1, len(text))
+
+        class _Enc(ThinkEncoder):
+            def encode_messages(self, msgs, return_multi_modal_data=False, **kw):
+                txt = " ".join(str(m.get("content", "")) for m in msgs)
+                return (txt, {}) if return_multi_modal_data else txt
+
+        s.TOK = _Tok("a</think>b")
+        s.ENC = _Enc()
+        s.DAEMON = _ConfDaemon()
+        s._local_rag_search_sync = lambda url, q, top_k, min_score, timeout: (
+            [{"title": "Meissner effect", "text": "Superconductors expel magnetic fields.", "score": 0.85, "source": "enwiki"}],
+            12.5,
+        )
+        body = {
+            "model": "hive",
+            "stream": True,
+            "messages": [{"role": "user", "content": "What is the Meissner effect?"}],
+            "rag_assist": {"mode": "conf", "url": "http://127.0.0.1:8095", "conf_threshold": 7.6, "min_score": 0.65},
+        }
+        r = await s.chat(Request(body))
+        _ = [x async for x in r.body_iterator]
+        self.assertEqual(s.DAEMON.calls, 2)
+        self.assertEqual(len(self.recs), 2)
+        by_outcome = {rec["outcome"]: rec for rec in self.recs}
+        self.assertEqual(set(by_outcome), {"rag_retry", "done"})
+        self.assertTrue(by_outcome["rag_retry"]["rag_assist"]["triggered"])
+
+
 if __name__=='__main__': unittest.main()

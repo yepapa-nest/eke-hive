@@ -400,7 +400,7 @@ class Parser:
         if not line:
             self._unparsed(b, line)
             return
-        if line.startswith("glimmer: "):
+        if line.startswith(("glimmer: ", "glimmer-dflash2: ")):
             if "⚠️" in line:
                 b["warnings"] += 1
             return
