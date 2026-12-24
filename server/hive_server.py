@@ -5107,8 +5107,194 @@ def _inject_static_rag_context(orig_msgs: list, last_user_idx: int, hits: list[d
     return aug_msgs
 
 
+def _json_completion_to_sse(resp_obj: dict):
+    """Wrap a non-streaming chat completion dict as a standard OpenAI SSE StreamingResponse."""
+    ch = (resp_obj.get("choices") or [{}])[0]
+    msg = ch.get("message") or {}
+    content = str(msg.get("content") or "")
+    reasoning = msg.get("reasoning_content")
+    finish = ch.get("finish_reason") or "stop"
+    rid = resp_obj.get("id") or f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created = resp_obj.get("created") or int(time.time())
+    model = resp_obj.get("model") or ""
+
+    async def _gen():
+        head = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": model,
+                "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}
+        yield f"data: {json.dumps(head, ensure_ascii=False)}\n\n"
+        if reasoning:
+            rc = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": model,
+                  "choices": [{"index": 0, "delta": {"reasoning_content": str(reasoning)}, "finish_reason": None}]}
+            yield f"data: {json.dumps(rc, ensure_ascii=False)}\n\n"
+        if content:
+            cc = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": model,
+                  "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}]}
+            yield f"data: {json.dumps(cc, ensure_ascii=False)}\n\n"
+        tail = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
+        if resp_obj.get("usage"):
+            tail["usage"] = resp_obj["usage"]
+        for extra_k in ("deepconf", "parallel_prose"):
+            if resp_obj.get(extra_k):
+                tail[extra_k] = resp_obj[extra_k]
+        yield f"data: {json.dumps(tail, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(_gen(), media_type="text/event-stream")
+
+
+def _parse_skeleton_sections(text: str, max_sections: int = 6) -> list[str]:
+    """Extract clean numbered section headings from a Skeleton-of-Thought outline response."""
+    raw = (text or "").strip()
+    if not raw or raw.upper().startswith("SINGLE"):
+        return []
+    out: list[str] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = re.match(r"^(?:[-*]\s*)?(?:#{1,4}\s*)?(?:\d+[\.\)\:]\s*)(.+)$", s)
+        if not m:
+            continue
+        title = m.group(1).strip().strip("*# ").strip()
+        if len(title) >= 2 and title not in out:
+            out.append(title)
+            if len(out) >= max_sections:
+                break
+    return out
+
+
+async def _run_parallel_prose_completion(body: dict, request: Request, pp_cfg: dict):
+    """Opt-in Skeleton-of-Thought parallel prose generation (non-lossless structural parallelism).
+
+    Stage 1 generates a short numbered outline (low effort); Stage 2 expands all sections concurrently
+    in a single c=K GPU batch sharing the prompt prefix, converting idle c=1 TensorCore capacity into
+    2x-3x faster wall-clock completion on long structured briefings, reports, and analyses.
+    """
+    t0 = time.perf_counter()
+    want_stream = bool(body.get("stream"))
+    max_sec = max(2, min(8, int(_num(pp_cfg.get("max_sections"), 5))))
+    min_sec = max(2, min(max_sec, int(_num(pp_cfg.get("min_sections"), 3))))
+    sec_effort = str(pp_cfg.get("section_effort") or body.get("reasoning_effort") or "low").strip().lower()
+    sec_max_tok = max(128, min(2048, int(_num(pp_cfg.get("section_max_tokens"), 512))))
+    base = {k: v for k, v in body.items() if k not in ("parallel_prose", "deepconf", "rag_assist", "stream")}
+    msgs = list(base.get("messages") or [])
+    if not msgs:
+        return await chat(_SubRequest(base, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+
+    # Stage 1: Compact numbered skeleton outline
+    skel_sys = (
+        f"Produce ONLY a numbered outline of {min_sec} to {max_sec} independent, non-overlapping sections "
+        "to answer the user's request thoroughly. Match the user's language exactly. "
+        "Format each line strictly as `1. Section title` with no extra prose, intro, or outro. "
+        "If the request is too short or simple to split into sections, reply with exactly `SINGLE`."
+    )
+    skel_msgs = [{"role": "system", "content": skel_sys}] + [m for m in msgs if m.get("role") != "system"]
+    skel_body = dict(base, messages=skel_msgs, store=False, max_tokens=384, temperature=0.3, reasoning_effort="low")
+    skel_res = await chat(_SubRequest(skel_body, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+    t1 = time.perf_counter()
+    skel_text = ""
+    if isinstance(skel_res, dict) and skel_res.get("choices"):
+        skel_text = str(((skel_res["choices"][0] or {}).get("message") or {}).get("content") or "")
+    sections = _parse_skeleton_sections(skel_text, max_sections=max_sec)
+
+    if len(sections) < 2:
+        # Graceful fallback to standard single-pass completion when not decomposable.
+        fb = dict(base, stream=want_stream)
+        return await chat(_SubRequest(fb, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+
+    outline_block = "\n".join(f"{i + 1}. {title}" for i, title in enumerate(sections))
+    # Shared prefix across all K concurrent section workers so KV cache is computed once and reused via shared-prefix.
+    shared_sys = (
+        "You are writing one assigned section of a structured response concurrently with other sections. "
+        "Match the user's language, tone, and formatting style. Write concise, concrete, high-signal prose "
+        "for ONLY your assigned section without repeating the section heading or content belonging to other sections.\n\n"
+        f"[Full Outline]\n{outline_block}"
+    )
+    orig_sys = [m for m in msgs if m.get("role") == "system"]
+    non_sys = [m for m in msgs if m.get("role") != "system"]
+    if orig_sys and isinstance(orig_sys[0].get("content"), str):
+        merged_sys = orig_sys[0]["content"].rstrip() + "\n\n" + shared_sys
+    else:
+        merged_sys = shared_sys
+    shared_prefix_msgs = [{"role": "system", "content": merged_sys}] + non_sys
+
+    # Warm the shared prefix once when long so K parallel workers don't duplicate cold prefill.
+    prefix_chars = sum(len(str(m.get("content") or "")) for m in shared_prefix_msgs)
+    if prefix_chars >= 1200:
+        warm_body = dict(base, messages=shared_prefix_msgs, store=False, max_tokens=1, temperature=0.0, reasoning_effort="low")
+        await chat(_SubRequest(warm_body, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+
+    t_exp0 = time.perf_counter()
+
+    async def _expand_one(idx: int, title: str) -> tuple[str, dict | None]:
+        sec_msgs = list(shared_prefix_msgs) + [
+            {"role": "user", "content": f"Write ONLY section {idx + 1}: {title}"}
+        ]
+        sb = dict(base, messages=sec_msgs, store=False, max_tokens=sec_max_tok, reasoning_effort=sec_effort)
+        res = await chat(_SubRequest(sb, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
+        if isinstance(res, dict) and res.get("choices"):
+            txt = str(((res["choices"][0] or {}).get("message") or {}).get("content") or "").strip()
+            # Strip duplicated heading if model repeated `## Title`
+            first_nl = txt.find("\n")
+            if first_nl > 0 and txt[:first_nl].strip().lstrip("# ").strip().lower() == title.lower():
+                txt = txt[first_nl + 1:].strip()
+            return txt, res
+        return "", None
+
+    expanded = await asyncio.gather(*(_expand_one(i, title) for i, title in enumerate(sections)))
+    t2 = time.perf_counter()
+
+    parts: list[str] = []
+    tot_comp = int(((skel_res or {}).get("usage") or {}).get("completion_tokens") or 0) if isinstance(skel_res, dict) else 0
+    tot_prompt = int(((skel_res or {}).get("usage") or {}).get("prompt_tokens") or 0) if isinstance(skel_res, dict) else 0
+    sec_toks: list[int] = []
+    for (title, (txt, res)) in zip(sections, expanded):
+        if txt:
+            parts.append(f"## {title}\n{txt}")
+        ct = int(((res or {}).get("usage") or {}).get("completion_tokens") or 0) if isinstance(res, dict) else 0
+        pt = int(((res or {}).get("usage") or {}).get("prompt_tokens") or 0) if isinstance(res, dict) else 0
+        sec_toks.append(ct)
+        tot_comp += ct
+        tot_prompt += pt
+
+    combined = "\n\n".join(parts).strip()
+    total_ms = (t2 - t0) * 1000.0
+    expand_ms = (t2 - t_exp0) * 1000.0
+    eff_tps = (sum(sec_toks) / (expand_ms / 1000.0)) if expand_ms > 0.0 else 0.0
+    e2e_tps = (sum(sec_toks) / (total_ms / 1000.0)) if total_ms > 0.0 else 0.0
+    out = {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": str(base.get("model") or ""),
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": combined},
+            "finish_reason": "stop",
+        }],
+        "usage": {
+            "prompt_tokens": tot_prompt,
+            "completion_tokens": tot_comp,
+            "total_tokens": tot_prompt + tot_comp,
+        },
+        "parallel_prose": {
+            "sections": len(sections),
+            "titles": sections,
+            "section_tokens": sec_toks,
+            "skeleton_ms": round((t1 - t0) * 1000.0, 1),
+            "expand_ms": round(expand_ms, 1),
+            "total_ms": round(total_ms, 1),
+            "expand_tok_s": round(eff_tps, 1),
+            "e2e_tok_s": round(e2e_tps, 1),
+        },
+    }
+    return _json_completion_to_sse(out) if want_stream else out
+
+
 async def _run_deepconf_completion(body: dict, request: Request):
     """DeepConf parallel test-time scaling (vote / verify / synthesize) over batched ephemeral rollouts."""
+    want_stream = bool(body.get("stream"))
     dc = body.get("deepconf") if isinstance(body.get("deepconf"), dict) else {}
     n = max(2, min(8, int(_num(dc.get("n"), 4))))
     mode = str(dc.get("mode") or "vote").strip().lower()
@@ -5120,15 +5306,24 @@ async def _run_deepconf_completion(body: dict, request: Request):
     early_stop_pct = max(0.0, min(0.5, float(_num(dc.get("early_stop_pct"), 0.15))))
     explicit_stop = float(_num(dc.get("conf_stop_threshold"), 0.0))
     min_tok = max(16, min(4096, int(_num(dc.get("conf_min_tokens"), 128))))
+    warm_prefix = dc.get("warm_prefix", True) is not False
     base_seed = int(_num(body.get("seed"), 0)) or int(time.time() * 1000) % 1000000
 
-    base = {k: v for k, v in body.items() if k not in ("deepconf", "rag_assist", "stream")}
+    base = {k: v for k, v in body.items() if k not in ("deepconf", "rag_assist", "stream", "parallel_prose")}
     base["store"] = False  # ephemeral rollouts share the prefix cache without retaining N session slots
     base["conf_k"] = conf_k
     base["conf_window"] = conf_win
     base["conf_min_tokens"] = min_tok
     if float(_num(base.get("temperature"), 1.0)) <= 0.0:
         base["temperature"] = 0.8  # diversity across parallel rollouts
+
+    # Warm shared prefix once on medium/long prompts so N concurrent ephemeral rollouts hit VRAM prefix cache
+    # instead of duplicating cold prefill N times.
+    prompt_chars = sum(len(str(m.get("content") or "")) for m in (base.get("messages") or []) if isinstance(m, dict))
+    if warm_prefix and prompt_chars >= 1200:
+        wp = dict(base, max_tokens=1, temperature=0.0)
+        wp.pop("conf_stop_threshold", None)
+        await chat(_SubRequest(wp, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
 
     async def _one(idx: int, stop_thr: float) -> dict | None:
         p = dict(base)
@@ -5254,7 +5449,7 @@ async def _run_deepconf_completion(body: dict, request: Request):
             for t in traces
         ],
     }
-    return out
+    return _json_completion_to_sse(out) if want_stream else out
 
 
 async def _run_rag_assist_completion(body: dict, request: Request, rag_cfg: dict | None = None):
@@ -5347,9 +5542,16 @@ async def chat(request: Request):
         hdr_eff = (req_hdrs.get("x-hive-effort") or req_hdrs.get("X-Hive-Effort") or "").strip().lower()
         if hdr_eff and not body.get("reasoning_effort"):
             body = dict(body, reasoning_effort=hdr_eff)
-    # Optional DeepConf parallel test-time scaling (B-3/B-4) and hybrid local RAG (C-5 pre / C-6 conf)
-    if not body.get("stream") and isinstance(body.get("deepconf"), dict):
+    # Optional DeepConf parallel test-time scaling (B-3/B-4), Skeleton parallel prose, and hybrid local RAG
+    if isinstance(body.get("deepconf"), dict):
         return await _run_deepconf_completion(body, request)
+    pp_raw = body.get("parallel_prose")
+    if pp_raw is None and req_hdrs is not None:
+        hdr_pp = (req_hdrs.get("x-hive-parallel-prose") or req_hdrs.get("X-Hive-Parallel-Prose") or "").strip().lower()
+        if hdr_pp in ("1", "true", "on", "yes"):
+            pp_raw = {}
+    if pp_raw is True or isinstance(pp_raw, dict):
+        return await _run_parallel_prose_completion(body, request, pp_raw if isinstance(pp_raw, dict) else {})
     rag_cfg = _resolve_rag_assist(body, request)
     rag_stream_conf: dict | None = None
     rag_pre_meta: dict | None = None

@@ -561,6 +561,44 @@ def test_hint_cache_date_clock_and_rag_query_distill() -> None:
     assert "RFC 9114" in enriched
 
 
+def test_parallel_prose_and_deepconf_sse() -> None:
+    import asyncio
+    import json
+    import hive_server as hs
+
+    assert hs._parse_skeleton_sections("SINGLE") == []
+    secs = hs._parse_skeleton_sections(
+        "1. Architecture Overview\n2. Memory Bandwidth Limits\n3. **Parallel Execution**\n4. Summary\n",
+        max_sections=3,
+    )
+    assert secs == ["Architecture Overview", "Memory Bandwidth Limits", "Parallel Execution"]
+
+    resp = {
+        "id": "chatcmpl-test",
+        "created": 123456,
+        "model": "glimmer",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello parallel"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+        "parallel_prose": {"sections": 3, "e2e_tok_s": 325.0},
+    }
+    sr = hs._json_completion_to_sse(resp)
+
+    async def _collect():
+        chunks = []
+        async for ch in sr.body_iterator:
+            chunks.append(ch.decode() if isinstance(ch, bytes) else ch)
+        return "".join(chunks)
+
+    raw = asyncio.run(_collect())
+    assert "data: [DONE]" in raw
+    lines = [ln[6:] for ln in raw.splitlines() if ln.startswith("data: ") and ln != "data: [DONE]"]
+    objs = [json.loads(ln) for ln in lines]
+    assert objs[0]["choices"][0]["delta"]["role"] == "assistant"
+    assert objs[1]["choices"][0]["delta"]["content"] == "Hello parallel"
+    assert objs[-1]["choices"][0]["finish_reason"] == "stop"
+    assert objs[-1]["parallel_prose"]["sections"] == 3
+
+
 if __name__ == "__main__":
     test_effort_mapping()
     test_parse_channels_and_tools()
@@ -573,4 +611,5 @@ if __name__ == "__main__":
     test_glimmer_rewinds_prerender_and_lead_only()
     test_glimmer_dynamic_swa_keep_contract()
     test_hint_cache_date_clock_and_rag_query_distill()
+    test_parallel_prose_and_deepconf_sse()
     print("test_glimmer_cpu: PASS")
