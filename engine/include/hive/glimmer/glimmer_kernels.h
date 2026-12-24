@@ -39,9 +39,12 @@ inline int w4a16_f16_mpad(int M) { return (M <= 16) ? 16 : ((M <= 32) ? 32 : 64)
 // Vectorized SM120 NVFP4 W4A16 GEMV/GEMM for 1 <= M <= 64 (batch-invariant per-row fp32 accumulation).
 // Writes either bf16 to yb or fp32 to yf. When yf != nullptr and mult != 1 or softcap > 0, fuses output_multiplier + softcap.
 // When x_f16_ready is true, x_f16_scratch already contains padded FP16 activations [w4a16_f16_mpad(M), K], skipping bf16_to_f16_pad_k.
+// When sk_partial_f32 != nullptr and sk_splits > 1 (with 3 <= M <= 32, W.K % 256 == 0), uses CTA-level Split-K
+// writing [sk_splits, M, W.N] fp32 partials (if reduce_sk_to_yb is true, immediately reduces into yb; otherwise caller fuses reduction).
 void nvfp4_w4a16_gemv(const Nvfp4Mat& W, const bf16* x, int ldx, int M, bf16* yb, float* yf, int ldy,
                       cudaStream_t st, float mult = 1.f, float softcap = 0.f, void* x_f16_scratch = nullptr,
-                      bool x_f16_ready = false);
+                      bool x_f16_ready = false, float* sk_partial_f32 = nullptr, int sk_splits = 1,
+                      bool reduce_sk_to_yb = true);
 
 // SM120 W4A4 NVFP4 GEMM for 1 <= M <= 16 with low register pressure (high occupancy) and optional segmented scale.
 void nvfp4_w4a4_mma16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w, const uint8_t* ws,
@@ -51,9 +54,20 @@ void nvfp4_w4a4_mma16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t
 void nvfp4_w4a4_nostall(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w, const uint8_t* ws,
                         int N, int K, float alpha, bf16* yb, int ldy, cudaStream_t st);
 
+// CTA-level Split-K SM120 NVFP4 W4A4 GEMM for 1 <= M <= 16 (saturates 188 SMs on narrow-N wide-K shapes like mlp_down).
+// Writes [sk_splits, M, N] fp32 partials into partial_f32 (or reduces directly to yb if yb != nullptr).
+void nvfp4_w4a4_nostall16_sk(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w, const uint8_t* ws,
+                             int N, int K, float alpha, float* partial_f32, int sk_splits, bf16* yb, int ldy,
+                             cudaStream_t st);
+
 // Segmented-scale variant of SM120 NVFP4 W4A4 nostall16 (1 <= M <= 16) for merged matrices (e.g. DFlash-2 gate+up).
 void nvfp4_w4a4_nostall16_seg(const uint8_t* xq, const uint8_t* xs, int M, const Nvfp4Mat& W,
                               float act_scale, bf16* yb, int ldy, cudaStream_t st);
+
+// Segmented-scale Split-K variant for narrow-N wide-K DFlash-2 down_proj (1 <= M <= 16).
+void nvfp4_w4a4_nostall16_seg_sk(const uint8_t* xq, const uint8_t* xs, int M, const Nvfp4Mat& W,
+                                 float act_scale, float* partial_f32, int sk_splits, bf16* yb, int ldy,
+                                 cudaStream_t st);
 
 // FP32-output variant of SM120 NVFP4 W4A4 nostall16 (1 <= M <= 16) with optional output_multiplier + softcap
 // (used for DFlash-2 draft proposal lm_head while keeping target verification lm_head 100% untouched W4A16).
@@ -82,15 +96,19 @@ void rmsnorm(const bf16* x, int ldx, const bf16* w, int M, int K, float eps, bf1
 // Fused residual + post-norm + optional next pre-norm:
 //   h = bf16(h + bf16(rmsnorm(y, post_w, post_eps)))
 //   if (next_out || next_f16_out): next = bf16(rmsnorm(h, next_w, next_eps))
+// When y_partial_f32 != nullptr and sk_splits > 1, fuses CTA Split-K reduction of [sk_splits, M, K] fp32 partials in registers.
 void add_postnorm(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int K, float post_eps, cudaStream_t st,
                   const bf16* next_w = nullptr, float next_eps = 1e-5f, bf16* next_out = nullptr, int ldo = 0,
-                  void* next_f16_out = nullptr, int m_pad_f16 = 0);
+                  void* next_f16_out = nullptr, int m_pad_f16 = 0,
+                  const float* y_partial_f32 = nullptr, int sk_splits = 1);
 
 // Fused residual + post-norm + next pre-norm + NVFP4 activation quantization (row-major or cuBLASLt swizzled):
 //   Updates h in place and directly quantizes bf16(rmsnorm(h, next_w, next_eps)) into (q, s), skipping hn_buf HBM write+read.
+// When y_partial_f32 != nullptr and sk_splits > 1, fuses CTA Split-K reduction of [sk_splits, M, K] fp32 partials in registers.
 void add_postnorm_quant_nvfp4(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int M_pad, int K,
                               float post_eps, const bf16* next_w, float next_eps, float ga,
-                              uint8_t* q, uint8_t* s, bool swizzle, cudaStream_t st);
+                              uint8_t* q, uint8_t* s, bool swizzle, cudaStream_t st,
+                              const float* y_partial_f32 = nullptr, int sk_splits = 1);
 
 // Fused residual + post-norm + next pre-norm + MXFP8 (VEC32_UE8M0 swizzled) activation quantization for M > 64 prefill.
 void add_postnorm_quant_mxfp8(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int M_pad, int K,
@@ -194,7 +212,8 @@ int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_sp
 void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& L, int type_layer,
                      const AttnSeq* seqs, int n_seqs, int max_q_per_seq, int max_k_len,
                      float scale, int window, float* split_buf, cudaStream_t st, int force_splits = 0,
-                     int split_cap_entries = 0);
+                     int split_cap_entries = 0, const bf16* gate = nullptr, int ldg = 0,
+                     void* f16_out = nullptr, int m_pad_f16 = 0, bool* gate_fused_out = nullptr);
 
 // Single-sequence SM120 BF16 TensorCore paged tree verification attention (B <= 64 tree nodes).
 // Query i attends to prefix KV slots [max(0, pos0 + depth[i] - (window-1)), pos0) and tree slots pos0 + k
@@ -202,7 +221,8 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
 void attn_verify_tree_paged_bf16(const bf16* q, bf16* out, int B, int H, const KvLayout& L, int type_layer,
                                  const AttnSeq* seq_d, int max_k_len, const uint64_t* anc_mask_d,
                                  const int16_t* depth_d, float scale, int window, float* split_buf,
-                                 cudaStream_t st, int force_splits = 0);
+                                 cudaStream_t st, int force_splits = 0, const bf16* gate = nullptr, int ldg = 0,
+                                 void* f16_out = nullptr, int m_pad_f16 = 0, bool* gate_fused_out = nullptr);
 
 // In-place sequential KV cache compaction after tree verification: copies slot (pos0 + acc_nodes[j]) -> (pos0 + j)
 // for j = 1..n_keep-1 across all layers of KvLayout L (strictly increasing acc_nodes[j] >= j guarantees no hazards).

@@ -466,6 +466,8 @@ struct GlimmerEngine::Impl {
   bool graph_on = true;
   int w4a4_mode = 2;  // 0=glimmer_w4a4_mma16, 1=q27::nvfp4_gemm_rows, 2=cuBLASLt(M_pad=16, zero-memset fast path)
   int nostall_max_m = 16;  // nostall16 wins for M <= 16; cuBLASLt wins for M >= 17 (0.132 ms vs 0.187 ms at M=32)
+  bool r14_sk = true;      // CTA Split-K on narrow-N shapes (qkvg/o_proj/mlp_down) + fused reg16 postnorm reduction
+  int mpad_gu32 = 64;      // cuBLASLt merged gate+up padding for 17 <= M <= 48 (64 default; 32 testable)
   int max_batch = 8;
   int max_chunk = 1024;
   int split_cap_entries = 0;
@@ -658,11 +660,13 @@ struct GlimmerEngine::Impl {
   }
 
   void w4a16_linear(const OwnedNvfp4& W, const bf16* x, int M, bf16* y, bool allow_pad = true,
-                    bool x_prequant = false, bool x_f16_ready = false) {
+                    bool x_prequant = false, bool x_f16_ready = false,
+                    float* sk_partial_f32 = nullptr, int sk_splits = 1, bool reduce_sk_to_yb = true) {
     // Direct SM120 NVFP4 W4A16 GEMV/GEMM reads 0.56 B/param with SMEM activation staging (wins through M <= 64,
     // covering decode, tree verify B <= 64, and c2/c4/c8 batched speculative verification without BF16 dequant).
     if (M <= 64) {
-      k::nvfp4_w4a16_gemv(W.view(), x, W.K, M, y, nullptr, W.N, st, 1.f, 0.f, x_f16.p, x_f16_ready);
+      k::nvfp4_w4a16_gemv(W.view(), x, W.K, M, y, nullptr, W.N, st, 1.f, 0.f, x_f16.p, x_f16_ready,
+                          sk_partial_f32, sk_splits, reduce_sk_to_yb);
       return;
     }
     int M_pad = ((M + 15) / 16) * 16;
@@ -689,11 +693,12 @@ struct GlimmerEngine::Impl {
     return !mlp_w4a16 && in_scale_g > 0.f && ly.mlp_down.input_scale > 0.f;
   }
 
-  void fused_postattn_norm_for_mlp(const LayerW& ly, int M) {
+  void fused_postattn_norm_for_mlp(const LayerW& ly, int M, const float* y_partial_f32 = nullptr, int sk_splits = 1) {
     if (!can_w4a4_mlp(ly)) {
       k::add_postnorm(h_buf.as<bf16>(), y_buf.as<bf16>(), c.hidden, ly.post_attn_ln.as<bf16>(),
                       M, c.hidden, c.post_eps, st,
-                      ly.pre_ff_ln.as<bf16>(), c.eps, hn_buf.as<bf16>(), c.hidden);
+                      ly.pre_ff_ln.as<bf16>(), c.eps, hn_buf.as<bf16>(), c.hidden,
+                      nullptr, 0, y_partial_f32, sk_splits);
       return;
     }
     const float in_scale_g = ly.mlp_gu_merged ? ly.mlp_gu.input_scale : ly.mlp_gate.input_scale;
@@ -703,10 +708,11 @@ struct GlimmerEngine::Impl {
     if (!use_lt) {
       k::add_postnorm_quant_nvfp4(h_buf.as<bf16>(), y_buf.as<bf16>(), c.hidden, ly.post_attn_ln.as<bf16>(),
                                   M, M, c.hidden, c.post_eps, ly.pre_ff_ln.as<bf16>(), c.eps,
-                                  ga_in, act_q_rm.as<uint8_t>(), act_s_rm.as<uint8_t>(), false, st);
+                                  ga_in, act_q_rm.as<uint8_t>(), act_s_rm.as<uint8_t>(), false, st,
+                                  y_partial_f32, sk_splits);
     } else {
       const int M_pad = ((M + 15) / 16) * 16;
-      const int M_pad_gu = (fast_w4a4 && ly.mlp_gu_merged && M <= 48) ? 64 : M_pad;
+      const int M_pad_gu = (fast_w4a4 && ly.mlp_gu_merged && M <= 48) ? std::max(M_pad, mpad_gu32) : M_pad;
       const bool small_swz = (std::max(M_pad, M_pad_gu) <= 128);
       const bool need_memset = !small_swz && ((M != M_pad) || ((M_pad & 127) != 0));
       uint8_t* s_swz = small_swz ? act_s_swz_small.as<uint8_t>() : act_s_swz.as<uint8_t>();
@@ -715,11 +721,15 @@ struct GlimmerEngine::Impl {
       }
       k::add_postnorm_quant_nvfp4(h_buf.as<bf16>(), y_buf.as<bf16>(), c.hidden, ly.post_attn_ln.as<bf16>(),
                                   M, M_pad_gu, c.hidden, c.post_eps, ly.pre_ff_ln.as<bf16>(), c.eps,
-                                  ga_in, act_q_swz.as<uint8_t>(), s_swz, true, st);
+                                  ga_in, act_q_swz.as<uint8_t>(), s_swz, true, st,
+                                  y_partial_f32, sk_splits);
     }
   }
 
-  void w4a4_mlp_layer(const LayerW& ly, const bf16* x, int M, bf16* out, bool x_prequant = false) {
+  // Returns sk_splits (>1) if mlp_down wrote [sk_splits, M, c.hidden] fp32 partials into down_sk_partial_f32
+  // (caller fuses reduction directly inside add_postnorm); returns 1 if output was written directly to `out`.
+  int w4a4_mlp_layer(const LayerW& ly, const bf16* x, int M, bf16* out, bool x_prequant = false,
+                     float* down_sk_partial_f32 = nullptr, size_t down_sk_cap_bytes = 0) {
     bf16* g_buf = mlp_gu_buf.as<bf16>();
     bf16* u_buf = g_buf + (size_t)M * c.inter;
 
@@ -734,7 +744,7 @@ struct GlimmerEngine::Impl {
         k::silu_mul(g_buf, c.inter, u_buf, c.inter, M, c.inter, mlp_act_buf.as<bf16>(), c.inter, st);
       }
       w4a16_linear(ly.mlp_down, mlp_act_buf.as<bf16>(), M, out);
-      return;
+      return 1;
     }
 
     const float ga_in = 1.0f / in_scale_g;
@@ -770,10 +780,21 @@ struct GlimmerEngine::Impl {
         run_gemm(ly.mlp_up, alpha_u, u_buf);
         k::silu_mul_quant_nvfp4_rm(g_buf, u_buf, M, c.inter, ga_dn, act_q_rm.as<uint8_t>(), act_s_rm.as<uint8_t>(), st);
       }
+      // CTA Split-K (SK=4) on narrow-N wide-K mlp_down (N=6656, K=19968) for M <= 16: saturates 188 SMs (+25% BW).
+      if (use_nostall && r14_sk && down_sk_partial_f32 != nullptr && M <= 16 &&
+          ly.mlp_down.N <= 8192 && ly.mlp_down.K >= 8192 &&
+          (c.hidden & 15) == 0 && (c.hidden >> 4) <= 448 &&
+          (size_t)4 * M * ly.mlp_down.N * sizeof(float) <= down_sk_cap_bytes) {
+        k::nvfp4_w4a4_nostall16_sk(act_q_rm.as<uint8_t>(), act_s_rm.as<uint8_t>(), M,
+                                   ly.mlp_down.packed.as<uint8_t>(), ly.mlp_down.scales.as<uint8_t>(),
+                                   ly.mlp_down.N, ly.mlp_down.K, alpha_d, down_sk_partial_f32, 4, nullptr, ly.mlp_down.N, st);
+        return 4;
+      }
       run_gemm(ly.mlp_down, alpha_d, out);
+      return 1;
     } else {
       const int M_pad = ((M + 15) / 16) * 16;
-      const int M_pad_gu = (fast_w4a4 && ly.mlp_gu_merged && M <= 48) ? 64 : M_pad;
+      const int M_pad_gu = (fast_w4a4 && ly.mlp_gu_merged && M <= 48) ? std::max(M_pad, mpad_gu32) : M_pad;
       const bool small_swz = (std::max(M_pad, M_pad_gu) <= 128);
       const bool need_memset = !small_swz && ((M != M_pad) || ((M_pad & 127) != 0));
       uint8_t* s_swz = small_swz ? act_s_swz_small.as<uint8_t>() : act_s_swz.as<uint8_t>();
@@ -809,6 +830,7 @@ struct GlimmerEngine::Impl {
                                        ly.mlp_down.packed.as<uint8_t>(), ly.mlp_down.scales_swz.as<uint8_t>(),
                                        M_pad, c.hidden, c.inter, alpha_d, out, c.hidden);
       HIVE_CHECK(ok_d, "glimmer: cuBLASLt NVFP4 down GEMM failed");
+      return 1;
     }
   }
 
@@ -879,7 +901,11 @@ struct GlimmerEngine::Impl {
       const int tl = c.type_index[l];
 
       const int qkvg_dim = ly.qkvg.N;
-      w4a16_linear(ly.qkvg, hn_buf.as<bf16>(), tot_rows, qkvg_buf.as<bf16>(), true, next_qkvg_prequant, next_qkvg_f16);
+      const bool qkvg_sk = r14_sk && (tot_rows >= 3 && tot_rows <= 16) && (qkvg_dim <= 12288) &&
+                           ((c.hidden % 256) == 0) && ((qkvg_dim & 3) == 0) &&
+                           ((size_t)2 * tot_rows * qkvg_dim * sizeof(float) <= mlp_gu_buf.n);
+      w4a16_linear(ly.qkvg, hn_buf.as<bf16>(), tot_rows, qkvg_buf.as<bf16>(), true, next_qkvg_prequant, next_qkvg_f16,
+                   qkvg_sk ? mlp_gu_buf.as<float>() : nullptr, qkvg_sk ? 2 : 1, true);
       next_qkvg_prequant = false;
       next_qkvg_f16 = false;
 
@@ -894,27 +920,35 @@ struct GlimmerEngine::Impl {
                                use_rope, inv_freq_d.as<float>(),
                                seq_of_d.as<int32_t>(), pos_d.as<int32_t>(), sq_d, kv_lay, tl, st);
 
+      const bf16* g_in = c.use_attn_output_gate ? (v_in + c.kv_dim()) : nullptr;
+      bool gate_fused = false;
       k::attn_paged_bf16(q_buf.as<bf16>(), attn_out_buf.as<bf16>(), tot_rows, c.heads, kv_lay, tl,
                          sq_d, S, max_q, max_k, attn_scale, is_swa ? c.window : 0,
                          attn_split_buf.as<float>(), st, is_swa ? n_splits_swa : n_splits_full,
-                         split_cap_entries);
+                         split_cap_entries, g_in, qkvg_dim,
+                         can_f16_o ? x_f16.p : nullptr, can_f16_o ? f16_mpad : 0, &gate_fused);
 
-      if (c.use_attn_output_gate) {
-        const bf16* g_in = v_in + c.kv_dim();
+      if (c.use_attn_output_gate && !gate_fused) {
         k::mul_sigmoid_gate_strided(attn_out_buf.as<bf16>(), g_in, tot_rows, c.q_dim(), qkvg_dim, st,
                                     can_f16_o ? x_f16.p : nullptr, can_f16_o ? f16_mpad : 0, !can_f16_o);
       }
 
-      w4a16_linear(ly.o, attn_out_buf.as<bf16>(), tot_rows, y_buf.as<bf16>(), true, false, can_f16_o);
+      const int o_sk = (r14_sk && (tot_rows >= 3 && tot_rows <= 32) && ((c.q_dim() % 256) == 0) &&
+                        ((c.hidden & 15) == 0) && ((c.hidden >> 4) <= 448) &&
+                        ((size_t)((tot_rows <= 16) ? 4 : 2) * tot_rows * c.hidden * sizeof(float) <= mlp_gu_buf.n))
+                           ? ((tot_rows <= 16) ? 4 : 2) : 1;
+      w4a16_linear(ly.o, attn_out_buf.as<bf16>(), tot_rows, y_buf.as<bf16>(), true, false, can_f16_o,
+                   (o_sk > 1) ? mlp_gu_buf.as<float>() : nullptr, o_sk, false);
 
-      fused_postattn_norm_for_mlp(ly, tot_rows);
-      w4a4_mlp_layer(ly, hn_buf.as<bf16>(), tot_rows, y_buf.as<bf16>(), can_w4a4_mlp(ly));
+      fused_postattn_norm_for_mlp(ly, tot_rows, (o_sk > 1) ? mlp_gu_buf.as<float>() : nullptr, o_sk);
+      const int dn_sk = w4a4_mlp_layer(ly, hn_buf.as<bf16>(), tot_rows, y_buf.as<bf16>(), can_w4a4_mlp(ly),
+                                       mlp_gu_buf.as<float>(), mlp_gu_buf.n);
 
       const bool has_next = (l + 1 < c.n_layers);
       const bf16* next_w = has_next ? L[l + 1].in_ln.as<bf16>() : final_norm.as<bf16>();
       int m_pad_nxt = 0;
       uint8_t *wq_n = nullptr, *ws_n = nullptr, *xq_n = nullptr, *xs_n = nullptr;
-      if (has_next && mxfp8_ws_ptrs(L[l + 1].qkvg, tot_rows, m_pad_nxt, wq_n, ws_n, xq_n, xs_n)) {
+      if (dn_sk == 1 && has_next && mxfp8_ws_ptrs(L[l + 1].qkvg, tot_rows, m_pad_nxt, wq_n, ws_n, xq_n, xs_n)) {
         k::add_postnorm_quant_mxfp8(h_buf.as<bf16>(), y_buf.as<bf16>(), c.hidden, ly.post_ff_ln.as<bf16>(),
                                     tot_rows, m_pad_nxt, c.hidden, c.post_eps,
                                     next_w, c.eps, xq_n, xs_n, st);
@@ -925,7 +959,8 @@ struct GlimmerEngine::Impl {
         k::add_postnorm(h_buf.as<bf16>(), y_buf.as<bf16>(), c.hidden, ly.post_ff_ln.as<bf16>(),
                         tot_rows, c.hidden, c.post_eps, st,
                         next_w, c.eps, emit_bf16 ? hn_buf.as<bf16>() : nullptr, c.hidden,
-                        emit_f16 ? x_f16.p : nullptr, emit_f16 ? f16_mpad : 0);
+                        emit_f16 ? x_f16.p : nullptr, emit_f16 ? f16_mpad : 0,
+                        (dn_sk > 1) ? mlp_gu_buf.as<float>() : nullptr, dn_sk);
         if (has_next) next_qkvg_f16 = emit_f16;
         else final_f16_ready = emit_f16;
       }
@@ -1082,7 +1117,11 @@ struct GlimmerEngine::Impl {
       const int tl = c.type_index[l];
 
       const int qkvg_dim = ly.qkvg.N;
-      w4a16_linear(ly.qkvg, hn_buf.as<bf16>(), B, qkvg_buf.as<bf16>(), true, false, next_qkvg_f16);
+      const bool qkvg_sk = r14_sk && (B >= 3 && B <= 16) && (qkvg_dim <= 12288) &&
+                           ((c.hidden % 256) == 0) && ((qkvg_dim & 3) == 0) &&
+                           ((size_t)2 * B * qkvg_dim * sizeof(float) <= mlp_gu_buf.n);
+      w4a16_linear(ly.qkvg, hn_buf.as<bf16>(), B, qkvg_buf.as<bf16>(), true, false, next_qkvg_f16,
+                   qkvg_sk ? mlp_gu_buf.as<float>() : nullptr, qkvg_sk ? 2 : 1, true);
       next_qkvg_f16 = false;
 
       const k::AttnSeq* sq_d = is_swa ? seqs_s_d.as<k::AttnSeq>() : seqs_f_d.as<k::AttnSeq>();
@@ -1097,21 +1136,29 @@ struct GlimmerEngine::Impl {
                                seq_of_d.as<int32_t>(), pos_d.as<int32_t>(), sq_d, kv_lay, tl, st,
                                kv_pos_d.as<int32_t>());
 
+      const bf16* g_in = c.use_attn_output_gate ? (v_in + c.kv_dim()) : nullptr;
+      bool gate_fused = false;
       k::attn_verify_tree_paged_bf16(q_buf.as<bf16>(), attn_out_buf.as<bf16>(), B, c.heads, kv_lay, tl,
                                      sq_d, max_k, anc_mask_d.as<uint64_t>(), depth_d.as<int16_t>(),
                                      attn_scale, is_swa ? c.window : 0,
-                                     attn_split_buf.as<float>(), st, is_swa ? n_splits_swa : n_splits_full);
+                                     attn_split_buf.as<float>(), st, is_swa ? n_splits_swa : n_splits_full,
+                                     g_in, qkvg_dim, can_f16_o ? x_f16.p : nullptr, can_f16_o ? f16_mpad : 0, &gate_fused);
 
-      if (c.use_attn_output_gate) {
-        const bf16* g_in = v_in + c.kv_dim();
+      if (c.use_attn_output_gate && !gate_fused) {
         k::mul_sigmoid_gate_strided(attn_out_buf.as<bf16>(), g_in, B, c.q_dim(), qkvg_dim, st,
                                     can_f16_o ? x_f16.p : nullptr, can_f16_o ? f16_mpad : 0, !can_f16_o);
       }
 
-      w4a16_linear(ly.o, attn_out_buf.as<bf16>(), B, y_buf.as<bf16>(), true, false, can_f16_o);
+      const int o_sk = (r14_sk && (B >= 3 && B <= 32) && ((c.q_dim() % 256) == 0) &&
+                        ((c.hidden & 15) == 0) && ((c.hidden >> 4) <= 448) &&
+                        ((size_t)((B <= 16) ? 4 : 2) * B * c.hidden * sizeof(float) <= mlp_gu_buf.n))
+                           ? ((B <= 16) ? 4 : 2) : 1;
+      w4a16_linear(ly.o, attn_out_buf.as<bf16>(), B, y_buf.as<bf16>(), true, false, can_f16_o,
+                   (o_sk > 1) ? mlp_gu_buf.as<float>() : nullptr, o_sk, false);
 
-      fused_postattn_norm_for_mlp(ly, B);
-      w4a4_mlp_layer(ly, hn_buf.as<bf16>(), B, y_buf.as<bf16>(), can_w4a4_mlp(ly));
+      fused_postattn_norm_for_mlp(ly, B, (o_sk > 1) ? mlp_gu_buf.as<float>() : nullptr, o_sk);
+      const int dn_sk = w4a4_mlp_layer(ly, hn_buf.as<bf16>(), B, y_buf.as<bf16>(), can_w4a4_mlp(ly),
+                                       mlp_gu_buf.as<float>(), mlp_gu_buf.n);
 
       const bool has_next = (l + 1 < c.n_layers);
       const bf16* next_w = has_next ? L[l + 1].in_ln.as<bf16>() : final_norm.as<bf16>();
@@ -1120,7 +1167,8 @@ struct GlimmerEngine::Impl {
       k::add_postnorm(h_buf.as<bf16>(), y_buf.as<bf16>(), c.hidden, ly.post_ff_ln.as<bf16>(),
                       B, c.hidden, c.post_eps, st,
                       next_w, c.eps, emit_bf16 ? hn_buf.as<bf16>() : nullptr, c.hidden,
-                      emit_f16 ? x_f16.p : nullptr, emit_f16 ? f16_mpad : 0);
+                      emit_f16 ? x_f16.p : nullptr, emit_f16 ? f16_mpad : 0,
+                      (dn_sk > 1) ? mlp_gu_buf.as<float>() : nullptr, dn_sk);
       if (has_next) next_qkvg_f16 = emit_f16;
       else final_f16_ready = emit_f16;
 
@@ -1217,6 +1265,8 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   I.graph_on = env_on("HIVE_GLIMMER_GRAPH", true);
   I.w4a4_mode = std::clamp(env_int("HIVE_GLIMMER_W4A4_MODE", 2), 0, 2);
   I.nostall_max_m = std::clamp(env_int("HIVE_GLIMMER_NOSTALL_MAX_M", 16), 0, 32);
+  I.r14_sk = env_on("HIVE_GLIMMER_R14_SK", true);
+  I.mpad_gu32 = std::clamp(env_int("HIVE_GLIMMER_MPAD_GU32", 64), 16, 64);
   I.swa_keep_pages = std::max(0, env_int("HIVE_GLIMMER_SWA_KEEP", 64));
   I.swa_keep_max_pages = std::max(0, env_int("HIVE_GLIMMER_SWA_KEEP_MAX", 0));
   I.swa_keep_free_bytes = (size_t)std::max(0, env_int("HIVE_GLIMMER_SWA_KEEP_FREE_MB", 6144)) << 20;

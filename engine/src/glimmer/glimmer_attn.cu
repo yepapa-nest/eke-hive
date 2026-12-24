@@ -376,6 +376,47 @@ __global__ void attn_decode_reduce_k(const float* __restrict__ split_buf, bf16* 
   out[((size_t)r * H + h) * D + d] = f2bf(v_tot * inv);
 }
 
+// Fused Split-K attention reduction + sigmoid output gate + direct padded FP16 emission for o_proj.
+// Eliminates 52 standalone mul_sigmoid_gate_strided launches and attn_out_buf roundtrips per decode/verify step (STACK:0).
+__global__ void attn_decode_reduce_gate_f16_k(const float* __restrict__ split_buf, bf16* __restrict__ out,
+                                              const bf16* __restrict__ gate, int ldg, __half* __restrict__ f16_out,
+                                              int rows, int rows_pad, int H, int n_splits) {
+  constexpr int D = 128;
+  constexpr int stride_sp = D + 2;
+  const int r = blockIdx.x;
+  const int h = blockIdx.y;
+  const int d = threadIdx.x;
+  if (r >= rows_pad || h >= H || d >= D) return;
+  if (r >= rows) {
+    if (f16_out) f16_out[((size_t)r * H + h) * D + d] = __float2half(0.f);
+    return;
+  }
+
+  const float* base = split_buf + ((size_t)r * H + h) * n_splits * stride_sp;
+  float m_max = -INFINITY;
+  for (int s = 0; s < n_splits; ++s) m_max = fmaxf(m_max, base[s * stride_sp]);
+  float l_tot = 0.f;
+  float v_tot = 0.f;
+  for (int s = 0; s < n_splits; ++s) {
+    const float ms = base[s * stride_sp];
+    const float ls = base[s * stride_sp + 1];
+    if (ls > 0.f && ms > -INFINITY) {
+      const float w = expf(ms - m_max);
+      l_tot += ls * w;
+      v_tot += base[s * stride_sp + 2 + d] * w;
+    }
+  }
+  const float inv = (l_tot > 0.f) ? (1.f / l_tot) : 0.f;
+  const float ob = bf2f(f2bf(v_tot * inv));
+  const float g = bf2f(__ldg(gate + (size_t)r * ldg + h * D + d));
+  const bf16 gated = f2bf(ob * (1.f / (1.f + __expf(-g))));
+  if (out) out[((size_t)r * H + h) * D + d] = gated;
+  if (f16_out) {
+    const float fg = bf2f(gated);
+    f16_out[((size_t)r * H + h) * D + d] = __float2half_rn(fminf(fmaxf(fg, -65504.f), 65504.f));
+  }
+}
+
 // ---- SM120 BF16 Tensor Core Paged FlashAttention for Prefill & Multi-Query Verify (HD=128, KT=32, 4 warps) --------------
 __device__ __forceinline__ uint32_t gl_smem_u32(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -2081,7 +2122,9 @@ int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_sp
 void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& L, int type_layer,
                      const AttnSeq* seqs, int n_seqs, int max_q_per_seq, int max_k_len,
                      float scale, int window, float* split_buf, cudaStream_t st, int force_splits,
-                     int split_cap_entries) {
+                     int split_cap_entries, const bf16* gate, int ldg,
+                     void* f16_out, int m_pad_f16, bool* gate_fused_out) {
+  if (gate_fused_out) *gate_fused_out = false;
   if (rows <= 0 || n_seqs <= 0) return;
   HIVE_CHECK(L.D == 128 && H == L.Hkv * 16, "glimmer attn_paged_bf16 expects D=128, GQA=16");
   static bool smem_configured = false;
@@ -2097,13 +2140,21 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
     smem_configured = true;
   }
   const float scale_log2e = scale * 1.4426950408889634f;
+  auto launch_reduce = [&](int n_sp) {
+    if (gate != nullptr) {
+      const int r_pad = (f16_out && m_pad_f16 > rows) ? m_pad_f16 : rows;
+      attn_decode_reduce_gate_f16_k<<<dim3(r_pad, H), 128, 0, st>>>(
+          split_buf, f16_out ? nullptr : out, gate, ldg, static_cast<__half*>(f16_out), rows, r_pad, H, n_sp);
+      if (gate_fused_out) *gate_fused_out = true;
+    } else {
+      attn_decode_reduce_k<<<dim3(rows, H), 128, 0, st>>>(split_buf, out, rows, H, n_sp);
+    }
+  };
   if (max_q_per_seq == 1) {
     const int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(1, max_k_len, window, split_buf != nullptr, n_seqs);
     attn_decode_gqa16_splitk_k<<<dim3(n_seqs, L.Hkv, n_splits), 512, 0, st>>>(
         q, out, split_buf, H, L, type_layer, seqs, n_seqs, 1, scale_log2e, window, n_splits);
-    if (n_splits > 1) {
-      attn_decode_reduce_k<<<dim3(rows, H), 128, 0, st>>>(split_buf, out, rows, H, n_splits);
-    }
+    if (n_splits > 1) launch_reduce(n_splits);
   } else if (max_q_per_seq <= 16) {
     const int n_splits = (force_splits > 0) ? force_splits : attn_choose_splits(max_q_per_seq, max_k_len, window, split_buf != nullptr, n_seqs);
     int n_splits_used = n_splits;
@@ -2122,9 +2173,7 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
           q, out, split_buf, H, L, type_layer, seqs, n_seqs, scale_log2e, window, n_splits);
       n_splits_used = n_splits;
     }
-    if (n_splits_used > 1) {
-      attn_decode_reduce_k<<<dim3(rows, H), 128, 0, st>>>(split_buf, out, rows, H, n_splits_used);
-    }
+    if (n_splits_used > 1) launch_reduce(n_splits_used);
   } else {
     const int max_mt = (max_q_per_seq + 15) / 16;
     const int n_splits = (force_splits > 0)
@@ -2139,7 +2188,7 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
         attn_prefill_tc_k<true, false><<<dim3(n_seqs * max_mt, L.Hkv, n_splits), 512, 98304, st>>>(
             q, out, split_buf, H, L, type_layer, seqs, n_seqs, max_mt, scale_log2e, window, n_splits);
       }
-      attn_decode_reduce_k<<<dim3(rows, H), 128, 0, st>>>(split_buf, out, rows, H, n_splits);
+      launch_reduce(n_splits);
     } else {
       if (L.fp8) {
         attn_prefill_tc_k<false, true><<<dim3(n_seqs * max_mt, L.Hkv), 512, 98304, st>>>(
@@ -2156,7 +2205,9 @@ void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& 
 void attn_verify_tree_paged_bf16(const bf16* q, bf16* out, int B, int H, const KvLayout& L, int type_layer,
                                  const AttnSeq* seq_d, int max_k_len, const uint64_t* anc_mask_d,
                                  const int16_t* depth_d, float scale, int window, float* split_buf,
-                                 cudaStream_t st, int force_splits) {
+                                 cudaStream_t st, int force_splits, const bf16* gate, int ldg,
+                                 void* f16_out, int m_pad_f16, bool* gate_fused_out) {
+  if (gate_fused_out) *gate_fused_out = false;
   if (B <= 0) return;
   HIVE_CHECK(B <= 64 && L.D == 128 && H == L.Hkv * 16, "glimmer attn_verify_tree_paged_bf16 expects B<=64, D=128, GQA=16");
   static bool tree_smem_cfg = false;
@@ -2182,7 +2233,14 @@ void attn_verify_tree_paged_bf16(const bf16* q, bf16* out, int B, int H, const K
         q, out, split_buf, H, L, type_layer, seq_d, B, anc_mask_d, depth_d, scale_log2e, window, n_splits);
   }
   if (n_splits > 1) {
-    attn_decode_reduce_k<<<dim3(B, H), 128, 0, st>>>(split_buf, out, B, H, n_splits);
+    if (gate != nullptr) {
+      const int r_pad = (f16_out && m_pad_f16 > B) ? m_pad_f16 : B;
+      attn_decode_reduce_gate_f16_k<<<dim3(r_pad, H), 128, 0, st>>>(
+          split_buf, f16_out ? nullptr : out, gate, ldg, static_cast<__half*>(f16_out), B, r_pad, H, n_splits);
+      if (gate_fused_out) *gate_fused_out = true;
+    } else {
+      attn_decode_reduce_k<<<dim3(B, H), 128, 0, st>>>(split_buf, out, B, H, n_splits);
+    }
   }
   CUDA_CHECK(cudaGetLastError());
 }

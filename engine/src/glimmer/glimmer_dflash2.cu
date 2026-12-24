@@ -2110,11 +2110,14 @@ struct GlimmerDFlash2::Impl {
 
     static const int df2_w4a4 = [] {
       const char* v = getenv("HIVE_GLIMMER_DF2_W4A4");
-      // 0=W4A16 always, 1=MLP W4A4 on T>0, 2=MLP+draft lm_head W4A4 on T>0 (default; exact W4A16 on T==0 greedy),
-      // 3=force MLP+draft lm_head W4A4 on both T>0 and T==0.
-      return (v && *v) ? atoi(v) : 2;
+      // 0=W4A16 always, 1=MLP W4A4 on T>0, 2=MLP+draft lm_head W4A4 on T>0,
+      // 3=MLP+draft lm_head W4A4 on both T>0 and T==0 (default; 100% lossless proposal-only),
+      // 4=all-W4A4 including DF2 qkv/o (proposal-only, experimental).
+      return (v && *v) ? atoi(v) : 3;
     }();
+    static const bool df2_sk = env_on_df("HIVE_GLIMMER_R14_SK", true);
     const bool w4a4_active = (df2_w4a4 >= 3) || allow_w4a4;
+    const bool use_df_w4a4_attn = w4a4_active && (df2_w4a4 >= 4) && (tot_rows <= 16) && ((c.hidden % 128) == 0) && ((c.q_dim() % 128) == 0);
     const bool use_df_w4a4_mlp = w4a4_active && (df2_w4a4 >= 1) && (tot_rows <= 16) && ((c.hidden % 128) == 0) && ((c.inter % 128) == 0);
     const bool use_df_w4a4_lmh = w4a4_active && (df2_w4a4 >= 2) && (prop_rows <= 16) && ((c.hidden % 128) == 0);
     constexpr float kDfActGa = 32.0f;
@@ -2126,13 +2129,19 @@ struct GlimmerDFlash2::Impl {
       const DfLayer& ly = L[l];
 
       blas.gemm_bf16(h_norm.as<bf16>(), ly.attn_conv.proj.as<bf16>(), conv_delta.as<bf16>(), tot_rows, ly.attn_conv.proj_dim, c.hidden);
+      const bool qkv_f16 = use_f16 && !use_df_w4a4_attn;
       df_grouped_conv_vec_k<<<(unsigned)((tot_h8 + 255) / 256), 256, 0, st>>>(
           h_norm.as<bf16>(), conv_delta.as<bf16>(), ly.attn_conv.base.as<bf16>(),
-          use_f16 ? nullptr : h_conv.as<bf16>(), use_f16 ? x_f16.as<__half>() : nullptr,
+          qkv_f16 ? nullptr : h_conv.as<bf16>(), qkv_f16 ? x_f16.as<__half>() : nullptr,
           tot_rows, tot_pad_f16, c.hidden, blk_rows, c.conv_group_size);
 
       // Merged QKV projection + warp-per-head barrier-free QK norm/RoPE/split
-      matmul_nvfp4(ly.qkv, h_conv.as<bf16>(), tot_rows, qkv_blk.as<bf16>(), use_f16);
+      if (use_df_w4a4_attn) {
+        hive::q27::lowp::quant_nvfp4_rm(h_conv.as<bf16>(), c.hidden, tot_rows, c.hidden, kDfActGa, df_aq, df_as, st);
+        k::nvfp4_w4a4_nostall16_seg(df_aq, df_as, tot_rows, ly.qkv.view(), kDfActScale, qkv_blk.as<bf16>(), ld_qkv, st);
+      } else {
+        matmul_nvfp4(ly.qkv, h_conv.as<bf16>(), tot_rows, qkv_blk.as<bf16>(), qkv_f16);
+      }
       df_qk_norm_rope_split_k<<<dim3(tot_rows, (c.heads + c.kv_heads + 3) / 4), 128, 0, st>>>(
           qkv_blk.as<bf16>(), ld_qkv, q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
           ly.q_norm.as<bf16>(), ly.k_norm.as<bf16>(),
@@ -2141,7 +2150,7 @@ struct GlimmerDFlash2::Impl {
 
       // Shared-KV Split-K TensorCore ring + bidirectional block attention (64 CTAs across S=1..8!)
       const int n_splits = (S == 1) ? 8 : ((S == 2) ? 4 : ((S <= 4) ? 2 : 1));
-      const bool o_f16 = use_f16 && (n_splits > 1) && ((c.q_dim() % 256) == 0);
+      const bool o_f16 = !use_df_w4a4_attn && use_f16 && (n_splits > 1) && ((c.q_dim() % 256) == 0);
       if (use_hidraft && S == 1) {
         const size_t hi_l_off = (size_t)l * HiDraftStore::kMaxFarTok * c.kv_dim();
         df_block_attn_tc_k<true><<<dim3(S, c.kv_heads, n_splits), 128, 0, st>>>(
@@ -2165,7 +2174,12 @@ struct GlimmerDFlash2::Impl {
             o_f16 ? x_f16.as<__half>() : nullptr, tot_rows, tot_pad_f16, c.heads, n_splits);
       }
 
-      matmul_nvfp4(ly.o, o_blk.as<bf16>(), tot_rows, y_blk.as<bf16>(), o_f16);
+      if (use_df_w4a4_attn) {
+        hive::q27::lowp::quant_nvfp4_rm(o_blk.as<bf16>(), c.q_dim(), tot_rows, c.q_dim(), kDfActGa, df_aq, df_as, st);
+        k::nvfp4_w4a4_nostall16_seg(df_aq, df_as, tot_rows, ly.o.view(), kDfActScale, y_blk.as<bf16>(), c.hidden, st);
+      } else {
+        matmul_nvfp4(ly.o, o_blk.as<bf16>(), tot_rows, y_blk.as<bf16>(), o_f16);
+      }
       // Fused attn_conv.finish + residual add + post_attention_layernorm (1 kernel instead of 3!)
       df_conv_finish_add_rmsnorm_k<<<tot_rows, 256, 0, st>>>(
           h_blk.as<bf16>(), y_blk.as<bf16>(), conv_delta.as<bf16>(), ly.attn_conv.base.as<bf16>(),
@@ -2183,7 +2197,13 @@ struct GlimmerDFlash2::Impl {
         hive::q27::lowp::quant_nvfp4_rm(h_conv.as<bf16>(), c.hidden, tot_rows, c.hidden, kDfActGa, df_aq, df_as, st);
         k::nvfp4_w4a4_nostall16_seg(df_aq, df_as, tot_rows, ly.gu.view(), kDfActScale, gu_blk.as<bf16>(), 2 * c.inter, st);
         k::silu_mul_gu_quant_nvfp4_rm(gu_blk.as<bf16>(), tot_rows, c.inter, kDfActGa, df_aq, df_as, st);
-        k::nvfp4_w4a4_nostall16_seg(df_aq, df_as, tot_rows, ly.down.view(), kDfActScale, y_blk.as<bf16>(), c.hidden, st);
+        if (df2_sk && ly.down.N <= 8192 && ly.down.K >= 8192 &&
+            (size_t)4 * tot_rows * c.hidden * sizeof(float) <= gu_blk.n) {
+          k::nvfp4_w4a4_nostall16_seg_sk(df_aq, df_as, tot_rows, ly.down.view(), kDfActScale,
+                                         gu_blk.as<float>(), 4, y_blk.as<bf16>(), c.hidden, st);
+        } else {
+          k::nvfp4_w4a4_nostall16_seg(df_aq, df_as, tot_rows, ly.down.view(), kDfActScale, y_blk.as<bf16>(), c.hidden, st);
+        }
       } else {
         matmul_nvfp4(ly.gu, h_conv.as<bf16>(), tot_rows, gu_blk.as<bf16>(), gu_f16);
         const bool down_f16 = (tot_rows >= 3 && tot_rows <= 64 && (c.inter % 256) == 0);
@@ -2795,13 +2815,20 @@ bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, in
                                             min_exp, &e16, &etot, opts);
   const int adapt_prose_b = hive::tree::adapt_prose_budget();
   const float adapt_prose_r = hive::tree::adapt_prose_ratio();
-  if (temperature > 0.f && (suffix == nullptr || suffix->empty())) {
-    if (adapt_prose_b >= 8 && adapt_prose_b <= 16 && out_tree.size() > adapt_prose_b && etot < e16 * adapt_prose_r) {
-      out_tree.truncate(adapt_prose_b);
-    } else if (tree_prune_gain > 0.f && out_tree.size() > 16 && e16 < 2.8f && (etot - e16) < tree_prune_gain) {
-      // Under T>0 stochastic sampling, only drop the second 16-node verify tile (M=16 -> 32 cliff) on high-entropy
-      // steps (e16 < 2.8 expected tokens) when nodes 16..31 add < tree_prune_gain absolute expected tokens.
-      // Leaves T=0 greedy and high-acceptance (e16 >= 2.8) long-context speculation 100% untouched.
+  static const float adapt_greedy_r = [] {
+    const char* v = getenv("HIVE_TREE_ADAPT_GREEDY_RATIO");
+    return (v && *v) ? std::clamp((float)std::atof(v), 0.f, 3.0f) : 1.15f;
+  }();
+  if (suffix == nullptr || suffix->empty()) {
+    if (temperature > 0.f) {
+      if (adapt_prose_b >= 8 && adapt_prose_b <= 16 && out_tree.size() > adapt_prose_b && etot < e16 * adapt_prose_r) {
+        out_tree.truncate(adapt_prose_b);
+      } else if (tree_prune_gain > 0.f && out_tree.size() > 16 && e16 < 2.8f && (etot - e16) < tree_prune_gain) {
+        out_tree.truncate(16);
+      }
+    } else if (adapt_greedy_r >= 1.0f && out_tree.size() > 16 && etot < e16 * adapt_greedy_r) {
+      // Cost-aware T==0 single-tile verify (100% lossless): skip the +12% 2nd 16-node verify tile when nodes 16..31
+      // contribute less than the step-time ratio (e.g. high-confidence greedy Math/Code/JSON chains).
       out_tree.truncate(16);
     }
   }
