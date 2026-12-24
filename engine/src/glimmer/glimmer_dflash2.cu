@@ -2110,10 +2110,11 @@ struct GlimmerDFlash2::Impl {
 
     static const int df2_w4a4 = [] {
       const char* v = getenv("HIVE_GLIMMER_DF2_W4A4");
-      // 0=W4A16 always, 1=MLP W4A4 on T>0, 2=MLP+draft lm_head W4A4 on T>0,
-      // 3=MLP+draft lm_head W4A4 on both T>0 and T==0 (default; 100% lossless proposal-only),
+      // 0=W4A16 always, 1=MLP W4A4 on T>0,
+      // 2=MLP+draft lm_head W4A4 on T>0 with exact W4A16 on T==0 greedy (default; 100% lossless proposal-only),
+      // 3=MLP+draft lm_head W4A4 on both T>0 and T==0,
       // 4=all-W4A4 including DF2 qkv/o (proposal-only, experimental).
-      return (v && *v) ? atoi(v) : 3;
+      return (v && *v) ? atoi(v) : 2;
     }();
     static const bool df2_sk = env_on_df("HIVE_GLIMMER_R14_SK", true);
     const bool w4a4_active = (df2_w4a4 >= 3) || allow_w4a4;
@@ -2817,7 +2818,7 @@ bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, in
   const float adapt_prose_r = hive::tree::adapt_prose_ratio();
   static const float adapt_greedy_r = [] {
     const char* v = getenv("HIVE_TREE_ADAPT_GREEDY_RATIO");
-    return (v && *v) ? std::clamp((float)std::atof(v), 0.f, 3.0f) : 1.15f;
+    return (v && *v) ? std::clamp((float)std::atof(v), 0.f, 3.0f) : 0.f;
   }();
   if (suffix == nullptr || suffix->empty()) {
     if (temperature > 0.f) {
