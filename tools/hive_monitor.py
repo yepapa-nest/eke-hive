@@ -400,7 +400,7 @@ class Parser:
         if not line:
             self._unparsed(b, line)
             return
-        if line.startswith(("glimmer: ", "glimmer-dflash2: ")):
+        if line.startswith(("glimmer: ", "glimmer-dflash2: ", "hy4: ", "hy4-dfly: ", "hy4-engram: ")):
             if "⚠️" in line:
                 b["warnings"] += 1
             return
@@ -594,7 +594,7 @@ class Parser:
             elif "⚠️" in line:
                 b["warnings"] += 1
             return
-        elif head.startswith(("[decode-split", "[prefill-prof", "[store]", "[model]", "[hive]", "[glimmer]", "[qwen4]", "[gemma4]",
+        elif head.startswith(("[decode-split", "[prefill-prof", "[store]", "[model]", "[hive]", "[glimmer]", "[hy4]", "[qwen4]", "[gemma4]",
                               "[pregate-stat", "[engram-digest]", "[devmem]")):  # diagnostic lines with no report field (were counted as unparsed)
             if "⚠️" in line:
                 b["warnings"] += 1

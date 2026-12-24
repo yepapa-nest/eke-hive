@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <random>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -19,10 +20,19 @@
 #include "hive/devbuf.h"
 #include "hive/hy4/hy4_model.h"
 #include "hive/hy4/hy4_kv_fmt.h"
+#include "hive/spec_sample.h"
 
 namespace hive::hy4 {
 
 struct Hy4Seq;
+
+struct Hy4DraftSampling {
+  float temperature = 0.f;
+  float top_p = 1.f;
+  int top_k = 0;
+  float min_p = 0.f;
+  std::mt19937_64* rng = nullptr;
+};
 
 class Hy4Dfly {
  public:
@@ -35,10 +45,12 @@ class Hy4Dfly {
   long graph_replays() const { return graph_replays_; }
   int max_drafts() const { return block_size_ - 1; }  // 5
 
-  // Propose up to `n_drafts` (<= 5) draft tokens starting from anchor token `anchor_tok` at `seq.pos`
+  // Propose up to `n_drafts` draft tokens starting from anchor token `anchor_tok` at `seq.pos`
   // using `seq.h_last` (target pre-lm_head hidden state of the previous token) and target sparse KV/topk snapshots.
+  // Optional `sd` + `out_qd` enables lossless speculative sampling (`HIVE_MTP_SAMPLE_DRAFTS=1`) at T > 0.
   void draft(const Hy4Seq& seq, int32_t anchor_tok, int n_drafts, std::vector<int32_t>& out_tokens,
-             std::vector<float>& out_conf, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
+             std::vector<float>& out_conf, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st,
+             const Hy4DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* out_qd = nullptr);
 
   // Batched proposal for `S <= 8` sequences in a single 5-layer pass + 5 batched correction/lm_head steps (1 sync total).
   void draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,
@@ -46,7 +58,7 @@ class Hy4Dfly {
                    Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
 
  private:
-  static constexpr int kMaxBatch = 8;
+  static constexpr int kMaxBatch = 32;
   struct GraphRegion {
     cudaGraphExec_t exec = nullptr;
     bool seen = false, disabled = false;
@@ -60,20 +72,34 @@ class Hy4Dfly {
   Hy4Model& model_;
   Hy4KvFmt kv_fmt_;
   bool enabled_ = false;
+  bool fuse012_ = false;
+  bool sample_from_anchor_ = false;
+  bool use_logit_corr_ = false;
+  bool has_own_lm_head_ = false;
+  bool conf_with_lc_ = false;
   int block_size_ = 6;
   int mask_tok_ = 120009;
   int n_layers_ = 5;
-  int H_ = 3072, V_ = 120832, I_ = 9216, hc_I_ = 3072;
+  int H_ = 3072, V_ = 120832, I_ = 9216, hc_I_ = 3072, lc_I_ = 3072, lc_R_ = 128;
   int n_heads_ = 32, q_lora_ = 1024, kv_lora_ = 512, qk_nope_ = 192, qk_rope_ = 64, v_head_ = 256;
   std::vector<int> tgt_sparse_idx_;  // 5 indices into seq.sparse_kv_c (corresponding to layers 25,29,33,37,41)
 
-  // Scratch device buffers sized for up to `kMaxBatch * block_size_` (48) draft rows
+  // Scratch device buffers sized for up to `kMaxBatch * block_size_` draft rows
   DevBuf ids_d_, pos3d_d_, prev_ids_d_;
   DevBuf h_d_, ln_d_, sub_d_, h_last_batch_d_, fusion_cat_d_, fusion_out_d_;
   DevBuf q_a_d_, q_b_d_, q_nope_d_, q_pe_d_, q_abs_d_, kv_a_d_, draft_kv_c_d_, draft_k_pe_d_;
   DevBuf o_lat_d_, attn_out_d_, gate_d_, mlp_g_d_, mlp_u_d_, mlp_mid_d_;
   DevBuf hc_cat_d_, hc_g_d_, hc_u_d_, hc_mid_d_, hc_out_d_, prev_emb_d_;
+  DevBuf lc_low_d_, step_h_d_;       // DFly2.1 logit_correction low-rank [S, lc_R] and [steps*S, H]
+  DevBuf lc_blk_val_d_, lc_blk_idx_d_;  // Fused out_proj_add_argmax per-block reduction workspace
   DevBuf logits_d_, conf_d_, argmax_d_;
+  // Sampled drafting (`HIVE_MTP_SAMPLE_DRAFTS=1`) top-32 GPU candidate scratch (tiny ~20 KiB)
+  static constexpr int kSampNC = 32;
+  DevBuf samp_it_d_, samp_res_d_, samp_ws_d_;
+  int32_t* samp_res_h_ = nullptr;
+  float* samp_it_h_ = nullptr;
+  size_t logits_cap_rows_ = 0;
+  void ensure_logits(int rows);
   int32_t* ids_h_ = nullptr;
   int32_t* pos3d_h_ = nullptr;
   int32_t* prev_ids_h_ = nullptr;

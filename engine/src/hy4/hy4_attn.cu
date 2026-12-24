@@ -1386,15 +1386,15 @@ void hy4_indexer_score_select(const bf16* q_rot, const bf16* head_w, const void*
   if (M <= 0 || index_topk <= 0) return;
   // Opt-in 8-query tiled indexer (default off: slower than indexer_score_k at 16K on SM120).
   static const bool opt = getenv("HIVE_HY4_INDEXER_OPT") && strcmp(getenv("HIVE_HY4_INDEXER_OPT"), "0") != 0;
-  // HIVE_HY4_INDEXER_TC=1: tensor-core scores (indexer_score_tc_k). Not bitwise against the reference (accumulation order).
-  static const bool tc = getenv("HIVE_HY4_INDEXER_TC") && strcmp(getenv("HIVE_HY4_INDEXER_TC"), "0") != 0;
+  // HIVE_HY4_INDEXER_TC=0 disables tensor-core scores (default ON for M >= 8: 10.4x faster at 32K-128K, 100% overlap).
+  static const bool tc = !(getenv("HIVE_HY4_INDEXER_TC") && strcmp(getenv("HIVE_HY4_INDEXER_TC"), "0") == 0);
   // While every complete group fits the budget, the selection below takes all of them and reads no score (its fast path:
   // n_avail = min(own group, num_groups) <= group_topk - 1 for every row), so the score launch is skipped. Same output bytes.
   // HIVE_HY4_INDEXER_SKIP=0 keeps the launch.
   static const bool skip = !(getenv("HIVE_HY4_INDEXER_SKIP") && strcmp(getenv("HIVE_HY4_INDEXER_SKIP"), "0") == 0);
   const bool unread = group_topk <= 1 || num_groups <= group_topk - 1;
   if (skip && unread) {
-  } else if (tc) {
+  } else if (tc && M >= 8) {
     hy4_indexer_scores_tc(q_rot, head_w, grp_k_cache, q_slots_d, M, num_groups, scores_scratch_d, st, kv_fmt);
   } else {
     hy4_indexer_scores(q_rot, head_w, grp_k_cache, q_slots_d, M, num_groups, scores_scratch_d, opt, st, kv_fmt);

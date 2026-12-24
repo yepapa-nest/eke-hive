@@ -1,0 +1,17 @@
+{
+  "model_type": "hy_v4_flash",
+  "vocab_size": 120832,
+  "tokens": {
+    "kor": 14083,
+    "kor_lead_bytes": 339,
+    "glue": 23694,
+    "eng": 24644
+  },
+  "sha256": {
+    "kor": "464f3394b4b672f2cea3ad5111ebaff33ce0eb4c27dc3ac73f265a34927afe6e",
+    "glue": "d41d5731623bb874487a7b44e6f2640a97f7bae57338659915986678f234ff30",
+    "eng": "e42d45d67bc87e107c316cb694821f74ea37027b7fef86d6f36f97f5d2250b42",
+    "ctx": "0fb5e22875ef51b2bdd412777489339704f07b971404cb9ca1dd254f109d87c9"
+  },
+  "tokenizer_sha256": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83"
+}

@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <thread>
 
 #include "hive/hy4/hy4_attn.h"
 #include "hive/hy4/hy4_kernels.h"
@@ -280,10 +281,16 @@ void Hy4Engine::WorkBufs::alloc(int max_rows, const Hy4Config& c) {
     eng_all_gathered_h = alloc_pinned<bf16>(n_eng * kBatchMetaStride * c.engram_size);
     eng_all_mask_h = alloc_pinned<uint8_t>(n_eng * kBatchMetaStride);
     CUDA_CHECK(cudaEventCreateWithFlags(&eng_all_copied, cudaEventDisableTiming));
+    eng_t0_d.alloc((size_t)kBatchMetaStride * sizeof(int32_t));
+    eng_t1_d.alloc((size_t)kBatchMetaStride * sizeof(int32_t));
+    eng_t2_d.alloc((size_t)kBatchMetaStride * sizeof(int32_t));
+    eng_t0_h = alloc_pinned<int32_t>(kBatchMetaStride);
+    eng_t1_h = alloc_pinned<int32_t>(kBatchMetaStride);
+    eng_t2_h = alloc_pinned<int32_t>(kBatchMetaStride);
   }
   topk_ids_h = alloc_pinned<int32_t>((size_t)cap * c.n_act);
   topk_w_h = alloc_pinned<float>((size_t)cap * c.n_act);
-  moe_lat_in_h = alloc_pinned<bf16>((size_t)std::min(cap, 32) * c.moe_hidden);
+  moe_lat_in_h = alloc_pinned<bf16>((size_t)std::min(cap, kBatchMetaStride) * c.moe_hidden);
   pos3d_h = alloc_pinned<int32_t>((size_t)cap * 3);
   ids_h = alloc_pinned<int32_t>((size_t)cap);
   idx_qslots_h = alloc_pinned<int32_t>((size_t)cap);
@@ -309,6 +316,9 @@ void Hy4Engine::WorkBufs::free_host() {
   if (eng_all_mask_h) cudaFreeHost(eng_all_mask_h);
   eng_all_gathered_h = nullptr;
   eng_all_mask_h = nullptr;
+  for (int32_t*& p : {std::ref(eng_t0_h), std::ref(eng_t1_h), std::ref(eng_t2_h)}) {
+    if (p) { cudaFreeHost(p); p = nullptr; }
+  }
   if (batch_meta_copied) {
     cudaEventSynchronize(batch_meta_copied);
     cudaEventDestroy(batch_meta_copied);
@@ -552,17 +562,52 @@ void Hy4Engine::reset_seq(Hy4Seq& seq) {
   }
 }
 
+bool Hy4Engine::rewind(Hy4Seq& seq, int64_t target_pos) {
+  if (target_pos < 0 || target_pos > seq.pos) return false;
+  if (target_pos == seq.pos) return true;
+  const Hy4Config& c = model_.cfg();
+  // Text-only rewind (rope_delta == 0, no images) when SWA ring & indexer tail still hold all history intact.
+  if (seq.rope_delta != 0 || !seq.image_stamps.empty()) return false;
+  const int64_t back = seq.pos - target_pos;
+  const bool swa_ok = (seq.pos <= Hy4Seq::kSwaRing) || (back <= Hy4Seq::kSwaRing - c.sliding_window);
+  const bool idx_ok = (seq.pos <= Hy4Seq::kIdxTokRing) || (back <= Hy4Seq::kIdxTokRing - c.index_kpool) ||
+                      (target_pos % c.index_kpool == 0);
+  if (!swa_ok || !idx_ok) return false;
+  CUDA_CHECK(cudaStreamSynchronize(st_));
+  seq.pos = target_pos;
+  seq.tokens.resize((size_t)target_pos);
+  seq.pos_3d_h.resize((size_t)target_pos);
+  for (int si = 0; si < c.n_sparse; ++si) {
+    seq.sp_grp_done[si] = std::min<int64_t>(seq.sp_grp_done[si], target_pos / c.index_kpool);
+  }
+  seq.h_last_valid = false;
+  seq.dfly_topk_pos = -1;
+  std::fill(std::begin(seq.dfly_last_topk_n), std::end(seq.dfly_last_topk_n), 0);
+  return true;
+}
+
+size_t Hy4Engine::seq_vram_bytes(const Hy4Seq& seq) const {
+  size_t b = seq.pos_3d_d.mapped;
+  for (const auto& g : seq.sp_kv_c) b += g.mapped;
+  for (const auto& g : seq.sp_k_pe) b += g.mapped;
+  for (const auto& g : seq.sp_idx_tok) b += g.n;
+  for (const auto& g : seq.sp_idx_grp) b += g.mapped;
+  for (const auto& g : seq.swa_kv_c) b += g.n;
+  for (const auto& g : seq.swa_k_pe) b += g.n;
+  b += seq.h_last.n;
+  for (const auto& g : seq.dfly_last_topk) b += g.n;
+  return b;
+}
+
 void Hy4Engine::compute_q_abs(const bf16* q_b, int M, int n_heads, const bf16* w_uk,
                               bf16* q_nope, bf16* q_pe, bf16* q_abs) {
+  if (M == 1) {
+    hy4_q_abs_gemv(q_b, w_uk, M, n_heads, q_pe, q_abs, st_);
+    return;
+  }
   const Hy4Config& c = model_.cfg();
   // q_b [M, H, 256] -> q_nope_hm [H, M, 192] + q_pe_mh [M, H, 64]
   hy4_split_q_b(q_b, M, n_heads, q_nope, q_pe, st_);
-  // When M == 1, [H, 1, 512] == [1, H, 512] in memory: write directly into q_abs and skip transpose!
-  if (M == 1) {
-    blas_->gemm_bf16_nn_batched(q_nope, c.qk_nope, w_uk, (long)c.qk_nope * c.kv_lora,
-                                q_abs, c.kv_lora, 1, c.kv_lora, c.qk_nope, n_heads);
-    return;
-  }
   WorkBufs& W = wb();
   blas_->gemm_bf16_nn_batched(q_nope, (long)M * c.qk_nope, w_uk, (long)c.qk_nope * c.kv_lora,
                               W.o_lat_d.as<bf16>(), (long)M * c.kv_lora, M, c.kv_lora, c.qk_nope, n_heads);
@@ -639,14 +684,29 @@ void Hy4Engine::gather_engram(WorkBufs& W, int ei, int M, const int32_t* t0,
   const auto& ew = model_.engram(ei);
   const int hd = ew.hash.head_dim;
   auto& stage = W.eng_stage[slot];
-  for (int m = 0; m < M; ++m) {
-    int64_t idx[16];
-    const bool valid = compute_engram_row_indices(ew.hash, t0[m], t1[m], t2[m], idx);
-    stage.mask[m] = valid ? 1 : 0;
-    bf16* dst = stage.gathered + (size_t)m * c.engram_size;
-    if (!valid) std::memset(dst, 0, (size_t)c.engram_size * sizeof(bf16));
-    else for (int h = 0; h < 16; ++h)
-      std::memcpy(dst + (size_t)h * hd, ew.host_table + (size_t)idx[h] * hd, (size_t)hd * sizeof(bf16));
+  auto worker = [&](int m0, int m1) {
+    for (int m = m0; m < m1; ++m) {
+      int64_t idx[16];
+      const bool valid = compute_engram_row_indices(ew.hash, t0[m], t1[m], t2[m], idx);
+      stage.mask[m] = valid ? 1 : 0;
+      bf16* dst = stage.gathered + (size_t)m * c.engram_size;
+      if (!valid) std::memset(dst, 0, (size_t)c.engram_size * sizeof(bf16));
+      else for (int h = 0; h < 16; ++h)
+        std::memcpy(dst + (size_t)h * hd, ew.host_table + (size_t)idx[h] * hd, (size_t)hd * sizeof(bf16));
+    }
+  };
+  if (M >= 256) {
+    const int nt = std::min(16, (M + 63) / 64);
+    std::vector<std::thread> ths;
+    ths.reserve((size_t)nt);
+    for (int t = 0; t < nt; ++t) {
+      const int m0 = (M * t) / nt;
+      const int m1 = (M * (t + 1)) / nt;
+      ths.emplace_back(worker, m0, m1);
+    }
+    for (auto& th : ths) th.join();
+  } else {
+    worker(0, M);
   }
 }
 
@@ -711,7 +771,24 @@ void Hy4Engine::prepare_engram_batch(WorkBufs& W, int rows, const int32_t* t0, c
   const int n_eng = (int)c.engram_layer_ids.size();
   if (n_eng == 0 || rows <= 0) return;
   HIVE_CHECK(rows <= kBatchMetaStride, "Hy4Engine::prepare_engram_batch rows out of range");
+  static const bool uva_env = !(getenv("HIVE_HY4_ENGRAM_UVA") && strcmp(getenv("HIVE_HY4_ENGRAM_UVA"), "0") == 0);
+  bool all_uva = uva_env;
+  for (int ei = 0; ei < n_eng && all_uva; ++ei) {
+    const auto& ew = model_.engram(ei);
+    all_uva = (ew.host_table_dev != nullptr && ew.token_map_d.p != nullptr);
+  }
+  W.eng_uva_active = all_uva;
   CUDA_CHECK(cudaEventSynchronize(W.eng_all_copied));
+  if (all_uva) {
+    std::memcpy(W.eng_t0_h, t0, (size_t)rows * sizeof(int32_t));
+    std::memcpy(W.eng_t1_h, t1, (size_t)rows * sizeof(int32_t));
+    std::memcpy(W.eng_t2_h, t2, (size_t)rows * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpyAsync(W.eng_t0_d.p, W.eng_t0_h, (size_t)rows * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaMemcpyAsync(W.eng_t1_d.p, W.eng_t1_h, (size_t)rows * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaMemcpyAsync(W.eng_t2_d.p, W.eng_t2_h, (size_t)rows * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaEventRecord(W.eng_all_copied, st_));
+    return;
+  }
   for (int ei = 0; ei < n_eng; ++ei) {
     const auto& ew = model_.engram(ei);
     const int hd = ew.hash.head_dim;
@@ -743,10 +820,16 @@ void Hy4Engine::run_engram_layer_preloaded(int ei, int R, WorkBufs& W) {
   const Hy4Config& c = model_.cfg();
   const Hy4EngramLayerWeights& ew = model_.engram(ei);
   const int H = c.hidden;
-  const bf16* gathered = W.eng_all_gathered_d.as<bf16>() + (size_t)ei * kBatchMetaStride * c.engram_size;
-  const uint8_t* mask = W.eng_all_mask_d.as<uint8_t>() + (size_t)ei * kBatchMetaStride;
-
-  hy4_engram_per_head_norm(gathered, ew.per_head_norms.as<bf16>(), W.eng_normed_d.as<bf16>(), R, st_);
+  const uint8_t* mask = nullptr;
+  if (W.eng_uva_active && ew.host_table_dev != nullptr && ew.token_map_d.p != nullptr) {
+    hy4_engram_uva_gather_norm(ew, W.eng_t0_d.as<int32_t>(), W.eng_t1_d.as<int32_t>(), W.eng_t2_d.as<int32_t>(),
+                               R, c.vocab, W.eng_normed_d.as<bf16>(), W.eng_mask_d.as<uint8_t>(), st_);
+    mask = W.eng_mask_d.as<uint8_t>();
+  } else {
+    const bf16* gathered = W.eng_all_gathered_d.as<bf16>() + (size_t)ei * kBatchMetaStride * c.engram_size;
+    mask = W.eng_all_mask_d.as<uint8_t>() + (size_t)ei * kBatchMetaStride;
+    hy4_engram_per_head_norm(gathered, ew.per_head_norms.as<bf16>(), W.eng_normed_d.as<bf16>(), R, st_);
+  }
   hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), ew.value_proj_w.as<bf16>(), W.eng_val_d.as<bf16>(), R, H, c.engram_size,
                 *blas_, st_, ew.value_proj_b.as<bf16>());
   for (int s = 0; s < c.hc_mult; ++s) {
@@ -763,12 +846,11 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
   const Hy4LayerWeights& lw = model_.layer(l);
   const int H = c.hidden;
 
-  // 1. iHC pre-attention + input_layernorm
+  // 1. Fused iHC pre-attention + input_layernorm
   {
     ProfTick pt(g_prof().ihc, st_);
-    hy4_ihc_pre(W.streams(), lw.hc_attn, M, H, c.rms_eps, c.hc_eps, c.hc_magnitude,
-                W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.hc_post_d.as<float>(), W.sub_in_d.as<bf16>(), *blas_, st_);
-    hy4_rmsnorm(W.sub_in_d.as<bf16>(), lw.in_norm.as<bf16>(), W.ln_d.as<bf16>(), M, H, c.rms_eps, st_);
+    hy4_ihc_pre_rmsnorm(W.streams(), lw.hc_attn, lw.in_norm.as<bf16>(), M, H, c.rms_eps, c.hc_eps, c.hc_magnitude,
+                        W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.hc_post_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
   }
 
   // 2. Gated MLA Attention
@@ -781,11 +863,11 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
     // Output gate from ln_d
     hy4_linear(lw.attn.linear_gate, W.ln_d.as<bf16>(), M, W.attn_gate_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     // q_a -> norm -> q_b
-    hy4_bf16_gemv(W.ln_d.as<bf16>(), lw.attn.q_a.as<bf16>(), W.q_a_d.as<bf16>(), M, c.q_lora, H, *blas_, st_);
+    hy4_linear(lw.attn.q_a, W.ln_d.as<bf16>(), M, W.q_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     hy4_rmsnorm(W.q_a_d.as<bf16>(), lw.attn.q_a_norm.as<bf16>(), W.q_a_d.as<bf16>(), M, c.q_lora, c.rms_eps, st_);
     hy4_linear(lw.attn.q_b, W.q_a_d.as<bf16>(), M, W.q_b_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     // kv_a -> split & norm
-    hy4_bf16_gemv(W.ln_d.as<bf16>(), lw.attn.kv_a.as<bf16>(), W.kv_a_d.as<bf16>(), M, c.kv_lora + c.qk_rope, H, *blas_, st_);
+    hy4_linear(lw.attn.kv_a, W.ln_d.as<bf16>(), M, W.kv_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     hy4_split_kv_a_norm(W.kv_a_d.as<bf16>(), lw.attn.kv_a_norm.as<bf16>(), W.kv_c_d.as<bf16>(), W.k_pe_d.as<bf16>(), M, c.rms_eps, st_);
 
     // Split q_b -> q_nope_hm & q_pe_mh, compute q_abs_mh, apply 3D M-RoPE to q_pe & k_pe
@@ -883,32 +965,36 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
     }
   }
 
-  // Absorbed o_lat -> attn_out -> sigmoid gate -> o_proj -> post_proj_norm -> iHC post add
+  // Absorbed o_lat -> attn_out -> sigmoid gate -> o_proj -> fused post_proj_norm + iHC post add
   {
     ProfTick pt(g_prof().attn_proj, st_);
-    compute_o_v(W.o_lat_d.as<bf16>(), M, nh, lw.attn.w_uv.as<bf16>(), W.attn_out_d.as<bf16>());
-    hy4_sigmoid_gate_mul(W.attn_out_d.as<bf16>(), W.attn_gate_d.as<bf16>(), M, nh * c.v_head, st_);
+    if (M <= 8) {
+      hy4_o_v_gated_gemv(W.o_lat_d.as<bf16>(), lw.attn.w_uv.as<bf16>(), W.attn_gate_d.as<bf16>(),
+                         M, nh, W.attn_out_d.as<bf16>(), st_);
+    } else {
+      compute_o_v(W.o_lat_d.as<bf16>(), M, nh, lw.attn.w_uv.as<bf16>(), W.attn_out_d.as<bf16>());
+      hy4_sigmoid_gate_mul(W.attn_out_d.as<bf16>(), W.attn_gate_d.as<bf16>(), M, nh * c.v_head, st_);
+    }
     hy4_linear(lw.attn.o_proj, W.attn_out_d.as<bf16>(), M, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
-    hy4_rmsnorm(W.sub_out_d.as<bf16>(), lw.attn.post_proj_norm.as<bf16>(), W.sub_out_d.as<bf16>(), M, H, c.rms_eps, st_);
   }
   {
     ProfTick pt(g_prof().ihc, st_);
-    hy4_ihc_post_add(W.streams(), W.hc_post_d.as<float>(), W.sub_out_d.as<bf16>(), M, H, st_);
+    hy4_rmsnorm_ihc_post_add(W.streams(), W.hc_post_d.as<float>(), W.sub_out_d.as<bf16>(),
+                             lw.attn.post_proj_norm.as<bf16>(), M, H, c.rms_eps, st_);
 
-    // 3. iHC pre-MLP + post_attention_layernorm
-    hy4_ihc_pre(W.streams(), lw.hc_mlp, M, H, c.rms_eps, c.hc_eps, c.hc_magnitude,
-                W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.hc_post_d.as<float>(), W.sub_in_d.as<bf16>(), *blas_, st_);
-    hy4_rmsnorm(W.sub_in_d.as<bf16>(), lw.post_attn_norm.as<bf16>(), W.ln_d.as<bf16>(), M, H, c.rms_eps, st_);
+    // 3. Fused iHC pre-MLP + post_attention_layernorm
+    hy4_ihc_pre_rmsnorm(W.streams(), lw.hc_mlp, lw.post_attn_norm.as<bf16>(), M, H, c.rms_eps, c.hc_eps, c.hc_magnitude,
+                        W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.hc_post_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
   }
 
   // 4. Dense MLP (layer 0) or LatentMoE (layers 1..41)
+  const bf16* post_mlp_norm_w = lw.is_moe ? lw.combine_norm.as<bf16>() : lw.post_fc2_norm.as<bf16>();
   if (!lw.is_moe) {
     ProfTick pt(g_prof().shared, st_);
-    hy4_bf16_gu_silu_gemv(W.ln_d.as<bf16>(), lw.dense_gate.as<bf16>(), lw.dense_up.as<bf16>(),
-                          W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
-                          M, c.dense_inter, H, *blas_, st_);
-    hy4_bf16_gemv(W.mlp_mid_d.as<bf16>(), lw.dense_down.as<bf16>(), W.sub_out_d.as<bf16>(), M, H, c.dense_inter, *blas_, st_);
-    hy4_rmsnorm(W.sub_out_d.as<bf16>(), lw.post_fc2_norm.as<bf16>(), W.sub_out_d.as<bf16>(), M, H, c.rms_eps, st_);
+    hy4_fp8_gu_silu_gemv(W.ln_d.as<bf16>(), lw.dense_gate, lw.dense_up,
+                         W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
+                         M, *blas_, dequant_tmp_, st_);
+    hy4_linear(lw.dense_down, W.mlp_mid_d.as<bf16>(), M, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
   } else {
     const int moe_li = c.moe_idx[l];
     int32_t* route_ids_d = panel ? panel->ids_d : W.topk_ids_d.as<int32_t>();
@@ -918,10 +1004,10 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
     bf16* latent_in = panel ? panel->latent_in : W.moe_lat_in_d.as<bf16>();
     bf16* shared_out = panel ? panel->sub_out : W.sub_out_d.as<bf16>();
     const float cp = (M <= 16) ? g_cache_prior() : 0.f;
-    const bool direct_gpu = (!panel && M <= 8 && experts_.can_direct_gpu_decode(M));
+    const bool direct_gpu = (!panel && M <= 64 && experts_.can_direct_gpu_decode(M));
     {
       ProfTick pt(g_prof().router, st_);
-      if (M <= 16) {
+      if (M <= 2) {
         hy4_router_gemv(W.ln_d.as<bf16>(), lw.router_w.as<float>(), W.router_logits_d.as<float>(), M, c.n_routed, H, st_);
       } else {
         hy4_bf16_to_f32(W.ln_d.as<bf16>(), W.router_in_f32_d.as<float>(), M * H, st_);
@@ -936,7 +1022,7 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
       }
 
       // Project into latent expert space [M, 1536] and zero accumulator
-      hy4_bf16_gemv(W.ln_d.as<bf16>(), lw.routed_down.as<bf16>(), latent_in, M, c.moe_hidden, H, *blas_, st_);
+      hy4_linear(lw.routed_down, W.ln_d.as<bf16>(), M, latent_in, *blas_, dequant_tmp_, st_);
       if (M <= 16 && !panel && !direct_gpu) {
         CUDA_CHECK(cudaMemcpyAsync(W.moe_lat_in_h, latent_in, (size_t)M * c.moe_hidden * sizeof(bf16),
                                    cudaMemcpyDeviceToHost, st_));
@@ -949,10 +1035,10 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
     {
       ProfTick pt(g_prof().shared, st_);
       // Shared expert executes on GPU concurrently while CPU wakes on router_ready_ev_ and runs routing + AVX2 misses!
-      hy4_bf16_gu_silu_gemv(W.ln_d.as<bf16>(), lw.sh_gate.as<bf16>(), lw.sh_up.as<bf16>(),
-                            W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
-                            M, c.moe_inter, H, *blas_, st_);
-      hy4_bf16_gemv(W.mlp_mid_d.as<bf16>(), lw.sh_down.as<bf16>(), shared_out, M, H, c.moe_inter, *blas_, st_);
+      hy4_fp8_gu_silu_gemv(W.ln_d.as<bf16>(), lw.sh_gate, lw.sh_up,
+                           W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
+                           M, *blas_, dequant_tmp_, st_);
+      hy4_linear(lw.sh_down, W.mlp_mid_d.as<bf16>(), M, shared_out, *blas_, dequant_tmp_, st_);
     }
 
     if (panel) {
@@ -977,19 +1063,18 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
       }
     }
 
-    // Project latent output back to [M, 3072], add shared expert output, combine_output_norm
+    // Project latent output back to [M, 3072] (reads FP32 directly when M <= 8), add shared expert output
     {
       ProfTick pt(g_prof().post_mlp, st_);
-      hy4_f32_to_bf16(W.moe_lat_out_f32_d.as<float>(), W.moe_lat_out_bf16_d.as<bf16>(), M * c.moe_hidden, st_);
-      hy4_bf16_gemv_acc(W.moe_lat_out_bf16_d.as<bf16>(), lw.routed_up.as<bf16>(), W.sub_out_d.as<bf16>(), M, H, c.moe_hidden, *blas_, st_);
-      hy4_rmsnorm(W.sub_out_d.as<bf16>(), lw.combine_norm.as<bf16>(), W.sub_out_d.as<bf16>(), M, H, c.rms_eps, st_);
+      hy4_linear_f32in_acc(lw.routed_up, W.moe_lat_out_f32_d.as<float>(), M, W.sub_out_d.as<bf16>(),
+                           W.moe_lat_out_bf16_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     }
   }
 
-  // iHC post-MLP add
+  // Fused post-MLP norm + iHC post-MLP add
   {
     ProfTick pt(g_prof().ihc, st_);
-    hy4_ihc_post_add(W.streams(), W.hc_post_d.as<float>(), W.sub_out_d.as<bf16>(), M, H, st_);
+    hy4_rmsnorm_ihc_post_add(W.streams(), W.hc_post_d.as<float>(), W.sub_out_d.as<bf16>(), post_mlp_norm_w, M, H, c.rms_eps, st_);
   }
 }
 
@@ -1129,7 +1214,7 @@ void Hy4Engine::prefill_layer_major(Hy4Seq& seq, const int32_t* ids_h, int T, in
       for (int r = 0; r < T; r += C) {
         const int n = std::min(C, T - r);
         hy4_f32_to_bf16(latent_out + (size_t)r * L, W.moe_lat_out_bf16_d.as<bf16>(), n * L, st_);
-        hy4_bf16_gemv_acc(W.moe_lat_out_bf16_d.as<bf16>(), lw.routed_up.as<bf16>(), shared + (size_t)r * H, n, H, L, *blas_, st_);
+        hy4_linear_acc(lw.routed_up, W.moe_lat_out_bf16_d.as<bf16>(), n, shared + (size_t)r * H, *blas_, dequant_tmp_, st_);
         hy4_rmsnorm(shared + (size_t)r * H, lw.combine_norm.as<bf16>(), shared + (size_t)r * H, n, H, c.rms_eps, st_);
         hy4_ihc_post_add(streams + (size_t)r * HC, post + (size_t)r * c.hc_mult, shared + (size_t)r * H, n, H, st_);
       }
@@ -1146,7 +1231,7 @@ void Hy4Engine::prefill_layer_major(Hy4Seq& seq, const int32_t* ids_h, int T, in
       seq.h_last_valid = true;
     }
     ensure_logits_buf(1);
-    hy4_bf16_gemv_f32out(W.ln_d.as<bf16>(), model_.lm_head().as<bf16>(), logits_d_.as<float>(), 1, c.vocab, H, *blas_, st_);
+    hy4_linear_f32out(model_.lm_head(), W.ln_d.as<bf16>(), 1, logits_d_.as<float>(), *blas_, dequant_tmp_, st_);
   }
   seq.pos = pos0 + T;
 }
@@ -1304,7 +1389,7 @@ void Hy4Engine::prefill(Hy4Seq& seq, const int32_t* ids_h, int M, const std::vec
         seq.h_last_valid = true;
       }
       ensure_logits_buf(1);
-      hy4_bf16_gemv_f32out(W.ln_d.as<bf16>(), model_.lm_head().as<bf16>(), logits_d_.as<float>(), 1, c.vocab, c.hidden, *blas_, st_);
+      hy4_linear_f32out(model_.lm_head(), W.ln_d.as<bf16>(), 1, logits_d_.as<float>(), *blas_, dequant_tmp_, st_);
     }
     seq.pos = pos0 + n;
     off += n;
@@ -1327,12 +1412,11 @@ void Hy4Engine::run_batch_layer_pre_attn(int l, int R, WorkBufs& W) {
   const Hy4LayerWeights& lw = model_.layer(l);
   const int H = c.hidden;
 
-  // 1. iHC pre-attention + input_layernorm
+  // 1. Fused iHC pre-attention + input_layernorm
   {
     ProfTick pt(g_prof().ihc, st_);
-    hy4_ihc_pre(W.streams(), lw.hc_attn, R, H, c.rms_eps, c.hc_eps, c.hc_magnitude,
-                W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.hc_post_d.as<float>(), W.sub_in_d.as<bf16>(), *blas_, st_);
-    hy4_rmsnorm(W.sub_in_d.as<bf16>(), lw.in_norm.as<bf16>(), W.ln_d.as<bf16>(), R, H, c.rms_eps, st_);
+    hy4_ihc_pre_rmsnorm(W.streams(), lw.hc_attn, lw.in_norm.as<bf16>(), R, H, c.rms_eps, c.hc_eps, c.hc_magnitude,
+                        W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.hc_post_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
   }
 
   // 2. Gated MLA projections (batched across all R rows)
@@ -1343,10 +1427,10 @@ void Hy4Engine::run_batch_layer_pre_attn(int l, int R, WorkBufs& W) {
   {
     ProfTick pt(g_prof().attn_proj, st_);
     hy4_linear(lw.attn.linear_gate, W.ln_d.as<bf16>(), R, W.attn_gate_d.as<bf16>(), *blas_, dequant_tmp_, st_);
-    hy4_bf16_gemv(W.ln_d.as<bf16>(), lw.attn.q_a.as<bf16>(), W.q_a_d.as<bf16>(), R, c.q_lora, H, *blas_, st_);
+    hy4_linear(lw.attn.q_a, W.ln_d.as<bf16>(), R, W.q_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     hy4_rmsnorm(W.q_a_d.as<bf16>(), lw.attn.q_a_norm.as<bf16>(), W.q_a_d.as<bf16>(), R, c.q_lora, c.rms_eps, st_);
     hy4_linear(lw.attn.q_b, W.q_a_d.as<bf16>(), R, W.q_b_d.as<bf16>(), *blas_, dequant_tmp_, st_);
-    hy4_bf16_gemv(W.ln_d.as<bf16>(), lw.attn.kv_a.as<bf16>(), W.kv_a_d.as<bf16>(), R, c.kv_lora + c.qk_rope, H, *blas_, st_);
+    hy4_linear(lw.attn.kv_a, W.ln_d.as<bf16>(), R, W.kv_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     hy4_split_kv_a_norm(W.kv_a_d.as<bf16>(), lw.attn.kv_a_norm.as<bf16>(), W.kv_c_d.as<bf16>(), W.k_pe_d.as<bf16>(), R, c.rms_eps, st_);
 
     compute_q_abs(W.q_b_d.as<bf16>(), R, nh, lw.attn.w_uk.as<bf16>(), W.q_nope_d.as<bf16>(), W.q_pe_d.as<bf16>(), W.q_abs_d.as<bf16>());
@@ -1472,35 +1556,44 @@ void Hy4Engine::run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct
 
   {
     ProfTick pt(g_prof().attn_proj, st_);
-    compute_o_v(W.o_lat_d.as<bf16>(), R, nh, lw.attn.w_uv.as<bf16>(), W.attn_out_d.as<bf16>());
-    hy4_sigmoid_gate_mul(W.attn_out_d.as<bf16>(), W.attn_gate_d.as<bf16>(), R, nh * c.v_head, st_);
+    if (R <= 8) {
+      hy4_o_v_gated_gemv(W.o_lat_d.as<bf16>(), lw.attn.w_uv.as<bf16>(), W.attn_gate_d.as<bf16>(),
+                         R, nh, W.attn_out_d.as<bf16>(), st_);
+    } else {
+      compute_o_v(W.o_lat_d.as<bf16>(), R, nh, lw.attn.w_uv.as<bf16>(), W.attn_out_d.as<bf16>());
+      hy4_sigmoid_gate_mul(W.attn_out_d.as<bf16>(), W.attn_gate_d.as<bf16>(), R, nh * c.v_head, st_);
+    }
     hy4_linear(lw.attn.o_proj, W.attn_out_d.as<bf16>(), R, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
-    hy4_rmsnorm(W.sub_out_d.as<bf16>(), lw.attn.post_proj_norm.as<bf16>(), W.sub_out_d.as<bf16>(), R, H, c.rms_eps, st_);
   }
   {
     ProfTick pt(g_prof().ihc, st_);
-    hy4_ihc_post_add(W.streams(), W.hc_post_d.as<float>(), W.sub_out_d.as<bf16>(), R, H, st_);
+    hy4_rmsnorm_ihc_post_add(W.streams(), W.hc_post_d.as<float>(), W.sub_out_d.as<bf16>(),
+                             lw.attn.post_proj_norm.as<bf16>(), R, H, c.rms_eps, st_);
 
-    // 3. iHC pre-MLP + post_attention_layernorm
-    hy4_ihc_pre(W.streams(), lw.hc_mlp, R, H, c.rms_eps, c.hc_eps, c.hc_magnitude,
-                W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.hc_post_d.as<float>(), W.sub_in_d.as<bf16>(), *blas_, st_);
-    hy4_rmsnorm(W.sub_in_d.as<bf16>(), lw.post_attn_norm.as<bf16>(), W.ln_d.as<bf16>(), R, H, c.rms_eps, st_);
+    // 3. Fused iHC pre-MLP + post_attention_layernorm
+    hy4_ihc_pre_rmsnorm(W.streams(), lw.hc_mlp, lw.post_attn_norm.as<bf16>(), R, H, c.rms_eps, c.hc_eps, c.hc_magnitude,
+                        W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.hc_post_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
   }
 
   // 4. Dense MLP or LatentMoE
+  const bf16* post_mlp_norm_w = lw.is_moe ? lw.combine_norm.as<bf16>() : lw.post_fc2_norm.as<bf16>();
   if (!lw.is_moe) {
     ProfTick pt(g_prof().shared, st_);
-    hy4_bf16_gu_silu_gemv(W.ln_d.as<bf16>(), lw.dense_gate.as<bf16>(), lw.dense_up.as<bf16>(),
-                          W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
-                          R, c.dense_inter, H, *blas_, st_);
-    hy4_bf16_gemv(W.mlp_mid_d.as<bf16>(), lw.dense_down.as<bf16>(), W.sub_out_d.as<bf16>(), R, H, c.dense_inter, *blas_, st_);
-    hy4_rmsnorm(W.sub_out_d.as<bf16>(), lw.post_fc2_norm.as<bf16>(), W.sub_out_d.as<bf16>(), R, H, c.rms_eps, st_);
+    hy4_fp8_gu_silu_gemv(W.ln_d.as<bf16>(), lw.dense_gate, lw.dense_up,
+                         W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
+                         R, *blas_, dequant_tmp_, st_);
+    hy4_linear(lw.dense_down, W.mlp_mid_d.as<bf16>(), R, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
   } else {
     const int moe_li = c.moe_idx[l];
     const float cp = g_cache_prior();
     {
       ProfTick pt(g_prof().router, st_);
-      hy4_router_gemv(W.ln_d.as<bf16>(), lw.router_w.as<float>(), W.router_logits_d.as<float>(), R, c.n_routed, H, st_);
+      if (R <= 2) {
+        hy4_router_gemv(W.ln_d.as<bf16>(), lw.router_w.as<float>(), W.router_logits_d.as<float>(), R, c.n_routed, H, st_);
+      } else {
+        hy4_bf16_to_f32(W.ln_d.as<bf16>(), W.router_in_f32_d.as<float>(), R * H, st_);
+        blas_->gemm_f32(W.router_in_f32_d.as<float>(), lw.router_w.as<float>(), W.router_logits_d.as<float>(), R, c.n_routed, H);
+      }
       const uint8_t* res_mask = (!direct_gpu_moe && cp > 0.f) ? experts_.resident_mask_dev(moe_li, st_) : nullptr;
       hy4_router_topk(W.router_logits_d.as<float>(), lw.router_bias.as<float>(), R, c.n_routed, c.n_act, c.routed_scaling,
                       W.topk_ids_d.as<int32_t>(), W.topk_w_d.as<float>(), st_, res_mask, direct_gpu_moe ? 0.f : cp);
@@ -1509,7 +1602,7 @@ void Hy4Engine::run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct
         CUDA_CHECK(cudaMemcpyAsync(W.topk_w_h, W.topk_w_d.p, (size_t)R * c.n_act * sizeof(float), cudaMemcpyDeviceToHost, st_));
       }
 
-      hy4_bf16_gemv(W.ln_d.as<bf16>(), lw.routed_down.as<bf16>(), W.moe_lat_in_d.as<bf16>(), R, c.moe_hidden, H, *blas_, st_);
+      hy4_linear(lw.routed_down, W.ln_d.as<bf16>(), R, W.moe_lat_in_d.as<bf16>(), *blas_, dequant_tmp_, st_);
       if (!direct_gpu_moe) {
         CUDA_CHECK(cudaMemcpyAsync(W.moe_lat_in_h, W.moe_lat_in_d.p, (size_t)R * c.moe_hidden * sizeof(bf16),
                                    cudaMemcpyDeviceToHost, st_));
@@ -1520,10 +1613,10 @@ void Hy4Engine::run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct
 
     {
       ProfTick pt(g_prof().shared, st_);
-      hy4_bf16_gu_silu_gemv(W.ln_d.as<bf16>(), lw.sh_gate.as<bf16>(), lw.sh_up.as<bf16>(),
-                            W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
-                            R, c.moe_inter, H, *blas_, st_);
-      hy4_bf16_gemv(W.mlp_mid_d.as<bf16>(), lw.sh_down.as<bf16>(), W.sub_out_d.as<bf16>(), R, H, c.moe_inter, *blas_, st_);
+      hy4_fp8_gu_silu_gemv(W.ln_d.as<bf16>(), lw.sh_gate, lw.sh_up,
+                           W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
+                           R, *blas_, dequant_tmp_, st_);
+      hy4_linear(lw.sh_down, W.mlp_mid_d.as<bf16>(), R, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     }
 
     if (!direct_gpu_moe) CUDA_CHECK(cudaEventSynchronize(router_ready_ev_));
@@ -1542,15 +1635,14 @@ void Hy4Engine::run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct
 
     {
       ProfTick pt(g_prof().post_mlp, st_);
-      hy4_f32_to_bf16(W.moe_lat_out_f32_d.as<float>(), W.moe_lat_out_bf16_d.as<bf16>(), R * c.moe_hidden, st_);
-      hy4_bf16_gemv_acc(W.moe_lat_out_bf16_d.as<bf16>(), lw.routed_up.as<bf16>(), W.sub_out_d.as<bf16>(), R, H, c.moe_hidden, *blas_, st_);
-      hy4_rmsnorm(W.sub_out_d.as<bf16>(), lw.combine_norm.as<bf16>(), W.sub_out_d.as<bf16>(), R, H, c.rms_eps, st_);
+      hy4_linear_f32in_acc(lw.routed_up, W.moe_lat_out_f32_d.as<float>(), R, W.sub_out_d.as<bf16>(),
+                           W.moe_lat_out_bf16_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     }
   }
 
   {
     ProfTick pt(g_prof().ihc, st_);
-    hy4_ihc_post_add(W.streams(), W.hc_post_d.as<float>(), W.sub_out_d.as<bf16>(), R, H, st_);
+    hy4_rmsnorm_ihc_post_add(W.streams(), W.hc_post_d.as<float>(), W.sub_out_d.as<bf16>(), post_mlp_norm_w, R, H, c.rms_eps, st_);
   }
 }
 
@@ -1652,13 +1744,12 @@ void Hy4Engine::run_forward_batch_graphed(const int32_t* row_pos,
   const int n_sp = (int)sparse_layers_.size();
 
   auto run_head = [&] {
-    hy4_ihc_head(W.streams(), model_.hc_head(), R, c.hidden, c.rms_eps, c.hc_eps,
-                 W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.sub_out_d.as<bf16>(), *blas_, st_);
-    hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), R, c.hidden, c.rms_eps, st_);
+    hy4_ihc_head_rmsnorm(W.streams(), model_.hc_head(), model_.norm().as<bf16>(), R, c.hidden, c.rms_eps, c.hc_eps,
+                         W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
     if (copy_verify_h) {
       CUDA_CHECK(cudaMemcpyAsync(verify_h_d_.p, W.ln_d.p, (size_t)R * c.hidden * 2, cudaMemcpyDeviceToDevice, st_));
     }
-    hy4_bf16_gemv_f32out(W.ln_d.as<bf16>(), model_.lm_head().as<bf16>(), logits_d_.as<float>(), R, c.vocab, c.hidden, *blas_, st_);
+    hy4_linear_f32out(model_.lm_head(), W.ln_d.as<bf16>(), R, logits_d_.as<float>(), *blas_, dequant_tmp_, st_);
   };
 
   if (n_sp == 0) {
@@ -1723,7 +1814,7 @@ void Hy4Engine::run_forward_batch_graphed(const int32_t* row_pos,
 
 void Hy4Engine::decode_batch(std::vector<Hy4Seq*>& seqs, const int32_t* ids_h) {
   const int B = (int)seqs.size();
-  HIVE_CHECK(B >= 1 && B <= 8, "Hy4Engine::decode_batch B out of range");
+  HIVE_CHECK(B >= 1 && B <= 32, "Hy4Engine::decode_batch B out of range");
   const Hy4Config& c = model_.cfg();
   WorkBufs& W = wb();
 
@@ -1792,7 +1883,7 @@ void Hy4Engine::decode_batch(std::vector<Hy4Seq*>& seqs, const int32_t* ids_h) {
         s.pos += 1;
       }
       ensure_logits_buf(B);
-      hy4_bf16_gemv_f32out(W.ln_d.as<bf16>(), model_.lm_head().as<bf16>(), logits_d_.as<float>(), B, c.vocab, c.hidden, *blas_, st_);
+      hy4_linear_f32out(model_.lm_head(), W.ln_d.as<bf16>(), B, logits_d_.as<float>(), *blas_, dequant_tmp_, st_);
     }
   }
   experts_.after_step(B, st_);
@@ -1871,7 +1962,7 @@ void Hy4Engine::verify(Hy4Seq& seq, const int32_t* ids_h, int M) {
       hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), M, c.hidden, c.rms_eps, st_);
       CUDA_CHECK(cudaMemcpyAsync(verify_h_d_.p, W.ln_d.p, (size_t)M * c.hidden * 2, cudaMemcpyDeviceToDevice, st_));
       ensure_logits_buf(M);
-      hy4_bf16_gemv_f32out(W.ln_d.as<bf16>(), model_.lm_head().as<bf16>(), logits_d_.as<float>(), M, c.vocab, c.hidden, *blas_, st_);
+      hy4_linear_f32out(model_.lm_head(), W.ln_d.as<bf16>(), M, logits_d_.as<float>(), *blas_, dequant_tmp_, st_);
     }
   }
   seq.pos = pos0 + M;
@@ -1925,7 +2016,7 @@ void Hy4Engine::verify_batch(const std::vector<VerifySeqPart>& parts) {
     HIVE_CHECK(p.seq != nullptr && p.ids != nullptr && p.M >= 1 && p.M <= 8, "Hy4Engine::verify_batch invalid part");
     R += p.M;
   }
-  HIVE_CHECK(R >= 1 && R <= kBatchMetaStride, "Hy4Engine::verify_batch total rows exceeds 32");
+  HIVE_CHECK(R >= 1 && R <= kBatchMetaStride, "Hy4Engine::verify_batch total rows exceeds kBatchMetaStride");
 
   const Hy4Config& c = model_.cfg();
   WorkBufs& W = wb();
@@ -2003,7 +2094,7 @@ void Hy4Engine::verify_batch(const std::vector<VerifySeqPart>& parts) {
       hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), R, c.hidden, c.rms_eps, st_);
       CUDA_CHECK(cudaMemcpyAsync(verify_h_d_.p, W.ln_d.p, (size_t)R * c.hidden * 2, cudaMemcpyDeviceToDevice, st_));
       ensure_logits_buf(R);
-      hy4_bf16_gemv_f32out(W.ln_d.as<bf16>(), model_.lm_head().as<bf16>(), logits_d_.as<float>(), R, c.vocab, c.hidden, *blas_, st_);
+      hy4_linear_f32out(model_.lm_head(), W.ln_d.as<bf16>(), R, logits_d_.as<float>(), *blas_, dequant_tmp_, st_);
     }
   }
 
@@ -2063,14 +2154,16 @@ void Hy4Engine::rollback_batch(const std::vector<int>& n_keep) {
 }
 
 void Hy4Engine::dfly_draft(const Hy4Seq& seq, int32_t anchor_tok, int n_drafts,
-                           std::vector<int32_t>& out_tokens, std::vector<float>& out_conf) {
+                           std::vector<int32_t>& out_tokens, std::vector<float>& out_conf,
+                           const Hy4DraftSampling* sd, std::vector<hive::spec::Dist>* out_qd) {
   if (!dfly_ || !dfly_->enabled()) {
     out_tokens.clear();
     out_conf.clear();
+    if (out_qd) out_qd->clear();
     return;
   }
   ProfTick pt(g_prof().dfly, st_);
-  dfly_->draft(seq, anchor_tok, n_drafts, out_tokens, out_conf, *blas_, dequant_tmp_, st_);
+  dfly_->draft(seq, anchor_tok, n_drafts, out_tokens, out_conf, *blas_, dequant_tmp_, st_, sd, out_qd);
 }
 
 void Hy4Engine::dfly_draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,

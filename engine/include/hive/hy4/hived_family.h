@@ -23,6 +23,8 @@
 #include "hive/hy4/hy4_model.h"
 #include "hive/hy4/hy4_vision.h"
 #include "hive/layer_yield.h"
+#include "hive/presence.h"
+#include "hive/token_mask.h"
 
 namespace hive::hy4::fam {
 
@@ -198,7 +200,9 @@ class Runtime {
   ~Runtime();
   std::unique_ptr<Seq> new_seq() const;
   void reset_seq(Seq& s) const;
+  bool rewind(Seq& s, size_t n) const;
   void trim_seq(Seq& s) const { reset_seq(s); }
+  size_t seq_vram_bytes(const Seq& s) const { return eng_->seq_vram_bytes(s); }
   void set_kv_reclaim(std::function<bool()> f) { eng_->kv_reclaim_ = std::move(f); }
   bool kv_reclaimable(const Seq& s) const { return eng_->kv_above_base(s); }
   void save_image(const Seq& s, SeqImage& img, const SeqImage* base = nullptr) const;
@@ -216,6 +220,7 @@ class Runtime {
   bool has_vision() const {
     return opt_.vision && const_cast<Model&>(model_).hy4().ckpt().has("vit.embeddings.patch_embedding.weight");
   }
+  bool vision_loaded() const { return vision_ != nullptr; }
   void ensure_vision();
   void release_vision_if_idle() {}
   int max_batch() const { return opt_.max_batch; }
@@ -269,8 +274,15 @@ class Runtime {
   double layer_yield_progress() const { return ly_progress_; }
   int layer_yield_cap() const { return ly_.cap; }
   const RuntimeOptions& opt() const { return opt_; }
+  void set_row_penalties(hive::presence::GpuBatch b) { row_pen_ = std::move(b); }
   const std::vector<int32_t>* token_mask() const { return mask_ids_h_.empty() ? nullptr : &mask_ids_h_; }
   void set_row_mask(const std::vector<float>& flags) { row_mask_ = flags; }
+  const std::vector<uint8_t>* token_ctx() const { return ctx_host_.empty() ? nullptr : &ctx_host_; }
+  float token_eng_cap() const { return eng_cap_; }
+  float token_para_cap() const { return para_cap_; }
+  void set_row_mask_ctx(const std::vector<float>* f) {
+    for (int k = 0; k < hive::tmask::kCtxLists; ++k) row_ctx_[k] = f[k];
+  }
   bool cands_argmax_only() const { return argmax_only_; }
   int n_cands() const { return opt_.sampler_cands; }
   float* row_inv_temp() { return cand_it_h_; }
@@ -280,15 +292,21 @@ class Runtime {
   float row_sumexp(int m) const { return cand_sum_h_[m]; }
   int32_t row_argmax(int m) const { return next_h_[m]; }
 
-  // DFly2 speculative decoding hooks (single & batched verify + batched DFly2 drafting)
+  // DFly2 / DFly2.1 speculative decoding hooks (single & batched verify + batched drafting + lazy rows)
+  using DraftSampling = Hy4DraftSampling;
   bool mtp_enabled() const { return eng_->mtp_on(); }
   int mtp_block() const { return eng_->mtp_on() ? eng_->mtp_k() : 0; }
   void set_draft_limit(int k) { draft_limit_ = std::max(0, std::min(k, eng_->mtp_k())); }
-  void mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats);
+  void mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats,
+                 const DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* qd = nullptr);
   void mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
                        std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf, ForwardStats* stats);
   void set_verify_logits(bool on) { verify_logits_ = on; }
+  void set_verify_mode(bool copy, bool full_cands) { verify_logits_ = copy; verify_full_cands_ = full_cands; }
+  void set_batch_full_cands(bool on) { batch_full_cands_ = on; }
+  float* verify_row(int row);
   void forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows, ForwardStats* stats);
+  std::span<float> forward_verify_view(Seq& seq, const int32_t* ids, int M, ForwardStats* stats);
   void rollback(Seq& seq, int n_keep);
   struct VerifyPart { Seq* seq = nullptr; const int32_t* ids = nullptr; int M = 0; };
   void forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<float>& logits_rows, ForwardStats* stats);
@@ -298,13 +316,16 @@ class Runtime {
   void rollback_batch(const std::vector<int>& n_keep);
   bool mtp_batch_enabled() const { return eng_->mtp_on() && mtp_batch_on_; }
   void set_mtp_batch(bool on) { mtp_batch_on_ = on; }
-  int mtp_batch_rows() const { return eng_->mtp_on() ? 32 : 0; }
+  int mtp_batch_rows() const { return eng_->mtp_on() ? 64 : 0; }
+  double batch_prior_slope() const { return 0.008; }
   long graph_captures() const { return eng_->graph_captures(); }
   long graph_eager_runs() const { return eng_->graph_eager_runs(); }
   long graph_replays() const { return eng_->graph_replays(); }
   long timing_warmup_samples() const { return warm_samples_; }
 
  private:
+  void apply_penalties_dev(int M);
+  void apply_mask_dev(int M);
   void cands_dev(int M, bool argmax_only = false);
   void copy_verify_logits(int rows, std::vector<float>& out);
   void stats_delta(ForwardStats* st, const Hy4CacheStats& before) const;
@@ -317,11 +338,13 @@ class Runtime {
   std::unique_ptr<Hy4Vision> vision_;
   bool prefill_pending_ = false;
   bool verify_logits_ = true;
+  bool verify_full_cands_ = true;
+  bool batch_full_cands_ = false;
   bool verify_view_ = false;
   size_t verify_view_size_ = 0;
   bool mtp_batch_on_ = false;
-  int draft_limit_ = 5;
-  int rows_cap_ = 32;
+  int draft_limit_ = 7;
+  int rows_cap_ = 64;
   std::vector<Seq*> last_vb_seqs_;
   static constexpr int kWarmSteps = 32;
   long warm_samples_ = 0;
@@ -333,21 +356,28 @@ class Runtime {
   ly::Progress prog_;
   ly::GpuMarks pg_marks_;
 
-  std::vector<int32_t> mask_ids_h_;
-  std::vector<float> row_mask_;
-  DevBuf mask_ids_d_;
-  float* mask_flags_h_ = nullptr;
-  float* mask_flags_d_ = nullptr;
+  hive::presence::GpuBatch row_pen_;
+  DevBuf pen_ids_d_, pen_deltas_d_, pen_er_d_, pen_et_d_, pen_ed_d_;
+
+  std::vector<int32_t> mask_ids_h_, cond_host_[hive::tmask::kCtxLists];
+  std::vector<uint8_t> ctx_host_;
+  std::vector<float> row_mask_, row_ctx_[hive::tmask::kCtxLists];
+  DevBuf mask_ids_d_, cond_ids_d_[hive::tmask::kCtxLists], mask_pen_d_;
+  float eng_cap_ = hive::tmask::kCtxMaxShift;
+  float para_cap_ = hive::tmask::kCtxParaShift;
+
   bool argmax_only_ = false;
   float* cand_it_h_ = nullptr;
   float* cand_it_d_ = nullptr;
-  int32_t* cand_idx_h_ = nullptr;
-  float* cand_val_h_ = nullptr;
+  std::vector<float> cand_it_shadow_;
+  DevBuf cand_it_dev_;
+  int32_t* next_h_ = nullptr;
   float* cand_max_h_ = nullptr;
   float* cand_sum_h_ = nullptr;
-  int32_t* next_h_ = nullptr;
+  int32_t* cand_idx_h_ = nullptr;
+  float* cand_val_h_ = nullptr;
   float* logits_pin_ = nullptr;
-  DevBuf cand_idx_, cand_val_, cand_max_, cand_sum_, next_d_;
+  DevBuf cand_results_, cand_ws_;
 };
 
 }  // namespace hive::hy4::fam

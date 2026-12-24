@@ -11,20 +11,40 @@
 
 namespace hive::hy4 {
 
-// ---- Linear dispatch (BF16 streaming GEMV/cuBLAS or FP8 block-128 PTX GEMV/dequant+GEMM) ----
+// ---- Linear dispatch (BF16 streaming GEMV/cuBLAS or FP8 block-128 PTX GEMV/TC/dequant+GEMM) ----
 // `dequant_tmp`: device scratch >= max(N*K)*2 bytes when `M > 16` and `W.is_fp8`.
 void hy4_linear(const Hy4Linear& W, const bf16* x, int M, bf16* y, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
+// Accumulating linear dispatch: `y = x @ W^T + y` (supports BF16 or FP8 block-128).
+void hy4_linear_acc(const Hy4Linear& W, const bf16* x, int M, bf16* y, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
+// Accumulating linear dispatch reading FP32 `x_f32` directly (rounds to BF16 in-register for small M; supports BF16 or FP8).
+void hy4_linear_f32in_acc(const Hy4Linear& W, const float* x_f32, int M, bf16* y, bf16* tmp_bf16,
+                          Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
+// FP32-output linear dispatch (supports BF16 or FP8 block-128, e.g. DFly2.1 private FP8 lm_head or quantized lm_head).
+void hy4_linear_f32out(const Hy4Linear& W, const bf16* x, int M, float* y, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
+// On-device 1-step BF16 -> FP8 E4M3 block-128 quantization (matches checkpoint FP8 block-128 scale layout).
+void hy4_quant_bf16_to_fp8_b128(const bf16* src, int N, int K, uint8_t* w_out, float* s_out, cudaStream_t st);
 // Streaming BF16 GEMV for small decode/verify batches (`M <= 8`, falls back to cuBLAS when `M > 8` or unaligned).
 // Optional `bias [N]` is fused on the epilogue when non-null.
 void hy4_bf16_gemv(const bf16* x, const bf16* W, bf16* y, int M, int N, int K, Blas& blas, cudaStream_t st,
                    const bf16* bias = nullptr);
 // Accumulating BF16 GEMV: `y = x @ W^T + y` (`M <= 8` streaming kernel, cuBLAS otherwise).
 void hy4_bf16_gemv_acc(const bf16* x, const bf16* W, bf16* y, int M, int N, int K, Blas& blas, cudaStream_t st);
+// Accumulating BF16 GEMV reading FP32 `x_f32` directly (rounds inputs to BF16 in-register, eliminating separate f32->bf16 launch).
+void hy4_bf16_gemv_f32in_acc(const float* x_f32, const bf16* W, bf16* y, int M, int N, int K,
+                             bf16* tmp_bf16, Blas& blas, cudaStream_t st);
 // FP32-output BF16 GEMV (for `lm_head`, `M <= 8` streaming kernel, cuBLAS otherwise).
 void hy4_bf16_gemv_f32out(const bf16* x, const bf16* W, float* y, int M, int N, int K, Blas& blas, cudaStream_t st);
 // Fused Gate + Up + plain SiLU-mul GEMV: `out = silu(x @ W_gate^T) * (x @ W_up^T)` (`M <= 8` fused, cuBLAS+silu otherwise).
 void hy4_bf16_gu_silu_gemv(const bf16* x, const bf16* W_gate, const bf16* W_up, bf16* out,
                            bf16* tmp_gate, bf16* tmp_up, int M, int N, int K, Blas& blas, cudaStream_t st);
+// Fused FP8 (or BF16) Gate + Up + plain SiLU-mul GEMV for DFly2/2.1 MLPs (`M <= 8` fused, fallback otherwise).
+void hy4_fp8_gu_silu_gemv(const bf16* x, const Hy4Linear& W_gate, const Hy4Linear& W_up, bf16* out,
+                          bf16* tmp_gate, bf16* tmp_up, int M, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
+// Fused absorbed MLA Q projection (`M <= 8`): splits `q_b [M, H, 256]` into `q_pe [M, H, 64]` and computes `q_abs = q_nope @ w_uk`.
+void hy4_q_abs_gemv(const bf16* q_b, const bf16* w_uk, int M, int n_heads, bf16* q_pe, bf16* q_abs, cudaStream_t st);
+// Fused absorbed MLA O projection + sigmoid gate (`M <= 8`): `attn_out = (o_lat @ w_uv^T) * sigmoid(gate)`.
+void hy4_o_v_gated_gemv(const bf16* o_lat, const bf16* w_uv, const bf16* gate, int M, int n_heads,
+                        bf16* attn_out, cudaStream_t st);
 // Fast vectorized PTX FP8 E4M3 block-128 -> BF16 dequantization.
 void hy4_fp8_dequant(const hive::glm::Fp8BMat& W, bf16* out, cudaStream_t st);
 
@@ -47,17 +67,33 @@ void hy4_ihc_pre_fused(const bf16* streams, const Hy4HcWeights& hc, int M, int H
                        float* post_f32, bf16* out_bf16, bool pipelined, cudaStream_t st);
 void hy4_ihc_pre(const bf16* streams, const Hy4HcWeights& hc, int M, int H, float rms_eps, float hc_eps, float magnitude,
                  float* flat_f32, float* mixes_f32, float* post_f32, bf16* out_bf16, Blas& blas, cudaStream_t st);
+// Fused iHC pre-combine + RMSNorm (multi-block K-split for small M, single-pass for large M; zero sub_in_d round trip).
+void hy4_ihc_pre_rmsnorm(const bf16* streams, const Hy4HcWeights& hc, const bf16* norm_w, int M, int H,
+                         float rms_eps, float hc_eps, float magnitude, float* flat_f32, float* mixes_f32,
+                         float* post_f32, bf16* out_bf16, Blas& blas, cudaStream_t st);
 
 // `streams[m, s, d] = bf16(streams[m, s, d].float() + post[m, s] * sub_out[m, d].float())`
 void hy4_ihc_post_add(bf16* streams, const float* post_f32, const bf16* sub_out, int M, int H, cudaStream_t st);
+// Fused RMSNorm(sub_out, norm_w) + iHC post-add directly into `streams [M, 4, H]` (eliminates separate rmsnorm + sub_out write).
+void hy4_rmsnorm_ihc_post_add(bf16* streams, const float* post_f32, const bf16* sub_out, const bf16* norm_w,
+                              int M, int H, float rms_eps, cudaStream_t st);
 
 // Final 4-stream collapse (`model.hc_head`): `out = bf16(sum_s pre[s] * streams[s])`
 void hy4_ihc_head(const bf16* streams, const Hy4HcHeadWeights& head, int M, int H, float rms_eps, float hc_eps,
                   float* flat_f32, float* mixes_f32, bf16* out_bf16, Blas& blas, cudaStream_t st);
+// Fused `model.hc_head` + final `model.norm` RMSNorm.
+void hy4_ihc_head_rmsnorm(const bf16* streams, const Hy4HcHeadWeights& head, const bf16* norm_w, int M, int H,
+                          float rms_eps, float hc_eps, float* flat_f32, float* mixes_f32, bf16* out_bf16,
+                          Blas& blas, cudaStream_t st);
 
 // ---- Engram GPU ops (eps = FLT_EPSILON = 1.1920929e-7f) ----
 // Per-head RMSNorm over [M, 16, 96] using per-head weights [16, 96] -> contiguous [M, 1536] BF16.
 void hy4_engram_per_head_norm(const bf16* gathered, const bf16* w_16x96, bf16* out_1536, int M, cudaStream_t st);
+// Fused GPU UVA hash + pinned host table gather + per-head RMSNorm (zero host sync, CUDA-graph safe!).
+// `t0_d`, `t1_d`, `t2_d` are int32 [M] token IDs on device. Writes `normed_out [M, 1536]` BF16 and `mask_out [M]` uint8.
+void hy4_engram_uva_gather_norm(const Hy4EngramLayerWeights& ew, const int32_t* t0_d, const int32_t* t1_d,
+                                const int32_t* t2_d, int M, int vocab, bf16* normed_out, uint8_t* mask_out,
+                                cudaStream_t st);
 
 // Add bias [N] to every row of [M, N] BF16 in-place.
 void hy4_add_bias_inplace(bf16* x, const bf16* bias, int M, int N, cudaStream_t st);
@@ -83,6 +119,10 @@ void hy4_mrope_inplace(bf16* q, int q_heads, int q_head_stride, int q_rot_off,
 // Answer-span penalty, called only for requests with a nonzero row penalty.
 void hy4_mask_logits(float* logits, int rows, int vocab, const float* penalties,
                       const int32_t* ids, int n_ids, cudaStream_t st);
+// Sparse per-row presence/frequency penalty directly on device logits (`RtHasRowPenalty`).
+void hy4_apply_penalties(float* logits, int rows, int vocab,
+                         const int32_t* row_off_d, const int32_t* tok_ids_d, const float* pen_vals_d,
+                         cudaStream_t st);
 
 // ---- Gated MLA output gating: `attn_out [M, D] *= sigmoid(gate [M, D])` ----
 void hy4_sigmoid_gate_mul(bf16* attn_out, const bf16* gate, int M, int D, cudaStream_t st);
@@ -125,11 +165,32 @@ void hy4_rmsnorm_concat2_batch(const bf16* a, int a_stride, const bf16* wa,
 void hy4_gated_residual_add(bf16* dst, const bf16* gate, const bf16* fused, int H, cudaStream_t st);
 // Batched strided gated residual add: `dst[m*dst_stride + i] += gate[i] * fused[m*H + i]`.
 void hy4_gated_residual_add_strided(bf16* dst, int dst_stride, const bf16* gate, const bf16* fused, int M, int H, cudaStream_t st);
+// DFly2.1 fuse012: single-launch gated residual add to slots 0, 1, 2 of every sequence block (`S` seqs, block width `Q`).
+void hy4_dfly_fuse012_add(bf16* blocks, int S, int Q, int H, const bf16* gate0, const bf16* gate1,
+                          const bf16* gate2, const bf16* fused, cudaStream_t st);
 // Batched strided BF16 add: `out[m*out_stride + i] = a[m*a_stride + i] + b[m*b_stride + i]`.
 void hy4_add_bf16_strided(const bf16* a, int a_stride, const bf16* b, int b_stride, bf16* out, int out_stride, int M, int H, cudaStream_t st);
 // Single-row argmax of FP32 logits `[V]` -> `out_idx[0]`.
 void hy4_argmax_f32(const float* logits, int V, int32_t* out_idx, cudaStream_t st);
 // DFly confidence head: `out_logit[m] = dot(h[m], w) + b[0]` (raw logit matching mtp_gate.h logit buckets).
 void hy4_dfly_confidence(const bf16* h, const bf16* w, const bf16* b, float* out_logit, int H, cudaStream_t st, int M = 1);
+// DFly2.1 confidence head with logit-correction low-rank vector: `dot(h[m], w[0..H-1]) + dot(lc_low[m], w[H..H+R-1]) + b[0]`.
+void hy4_dfly_confidence_lc(const bf16* h, int h_stride, const bf16* lc_low, const bf16* w, const bf16* b,
+                            float* out_logit, int H, int R, int M, cudaStream_t st);
+
+// ---- Native INT4 uint4b8 group-128 linear ops (DFly2.1 logit_correction) ----
+// Fused INT4 Gate + Up + plain SiLU-mul GEMV: `out [M, N] = silu(x @ Wg^T) * (x @ Wu^T)` (`M <= 8`).
+void hy4_int4_gu_silu_gemv(const bf16* x, const Hy4Int4Linear& Wg, const Hy4Int4Linear& Wu,
+                           int M, bf16* out, cudaStream_t st);
+// INT4 GEMV with optional scalar multiplier (`slot_scale[slot_idx]`): `out [M, N] = (x @ W^T) * scale`.
+void hy4_int4_gemv_scaled(const bf16* x, const Hy4Int4Linear& W, int M, const float* slot_scale_d,
+                          int slot_idx, bf16* out, cudaStream_t st);
+// Fused INT4 low-rank out_proj (`K = 128`, `N = V`) added in-place to FP32 `logits [M, V]`:
+//   `logits[m, n] += dot(x[m], W[n])`.
+void hy4_int4_out_proj_add(const bf16* x, const Hy4Int4Linear& W, int M, float* logits_inout, cudaStream_t st);
+// Fused INT4 low-rank out_proj (`K = 128`, `N = V`) + base_logits add + greedy argmax (zero logits DRAM write/re-read).
+// `blk_val_ws` and `blk_idx_ws` each hold `M * ceil(N / 256)` elements.
+void hy4_int4_out_proj_add_argmax(const bf16* x, const Hy4Int4Linear& W, int M, const float* base_logits,
+                                  int32_t* argmax_out, float* blk_val_ws, int32_t* blk_idx_ws, cudaStream_t st);
 
 }  // namespace hive::hy4

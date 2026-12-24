@@ -227,6 +227,7 @@ struct ExpertsAux {
   std::unique_ptr<k::GroupedMoe> mx_grouped;
   DevBuf mx_gate, mx_up, mx_y, mx_eout, mx_yq, mx_ys, mx_gxq, mx_gxs;
   DevBuf mx_dir_desc_d, mx_dir_rows_d, mx_dir_rw_d, mx_dir_cnt_d;
+  DevBuf int4_dir_grp_d, int4_dir_rows_d, int4_dir_rw_d, int4_dir_cnt_d;
   std::vector<cudaStream_t> mx_preloaded;
   k::GroupedBufs mx_bufs() const {
     return {mx_gate.as<bf16>(), mx_up.as<bf16>(), mx_y.as<bf16>(), mx_eout.as<bf16>(),
@@ -322,10 +323,16 @@ Hy4Experts::Hy4Experts(const Hy4Config& c, size_t cache_bytes, int cpu_threads, 
   HIVE_CHECK(H_ > 0 && I_ > 0 && H_ % 16 == 0 && I_ % 16 == 0 && E_ > 0 && K_ > 0 && n_moe_ > 0,
              "hy4 experts: invalid MoE dimensions");
 
-  mxfp4_ = getenv("HIVE_HY4_EXPERTS_MXFP4") && strcmp(getenv("HIVE_HY4_EXPERTS_MXFP4"), "1") == 0;
+  int4_ = c.experts_is_int4;
+  mxfp4_ = !int4_ && getenv("HIVE_HY4_EXPERTS_MXFP4") && strcmp(getenv("HIVE_HY4_EXPERTS_MXFP4"), "1") == 0;
   mx_mse_ = !(getenv("HIVE_HY4_MXFP4_MSE") && strcmp(getenv("HIVE_HY4_MXFP4_MSE"), "0") == 0);
-  mx_free_host_ = getenv("HIVE_HY4_MXFP4_FREE_HOST") && strcmp(getenv("HIVE_HY4_MXFP4_FREE_HOST"), "1") == 0;
-  L_ = mxfp4_ ? Hy4ExpertLayout::make_mxfp4(H_, I_) : Hy4ExpertLayout::make(H_, I_);
+  if (int4_) {
+    // Release the 71.35 GiB host mirror after 100%-resident VRAM bulk upload by default so pinned Engram has full RAM headroom.
+    mx_free_host_ = !(getenv("HIVE_HY4_INT4_FREE_HOST") && strcmp(getenv("HIVE_HY4_INT4_FREE_HOST"), "0") == 0);
+  } else {
+    mx_free_host_ = getenv("HIVE_HY4_MXFP4_FREE_HOST") && strcmp(getenv("HIVE_HY4_MXFP4_FREE_HOST"), "1") == 0;
+  }
+  L_ = int4_ ? Hy4ExpertLayout::make_int4(H_, I_) : (mxfp4_ ? Hy4ExpertLayout::make_mxfp4(H_, I_) : Hy4ExpertLayout::make(H_, I_));
   if (mxfp4_) HIVE_CHECK(k::GroupedMoe::supported(H_, I_, true), "Hy4 native MXFP4 requires H and I divisible by 64");
   if (const char* v = getenv("HIVE_HY4_PREFILL_CPU")) {
     prefill_cpu_max_rows_ = (strcmp(v, "0") == 0) ? 0 : INT_MAX;
@@ -336,10 +343,8 @@ Hy4Experts::Hy4Experts(const Hy4Config& c, size_t cache_bytes, int cpu_threads, 
     // beats 6.75 MiB PCIe transfers (c1 TTFT 0.24s vs 0.71s); long prefills (T > 1024) run pure GPU.
     prefill_cpu_max_rows_ = 1024;
   }
-  // Opt-in batched cuBLAS executor (default off: on FP8 PCIe-bound prefill the sliding-window
-  // resident-first + direct-H2D executor saturates PCIe 4.0 better and saves ~400 MiB VRAM;
-  // useful for all-resident or high-hit configurations).
-  batch_prefill_ = getenv("HIVE_HY4_BATCH_PREFILL") && strcmp(getenv("HIVE_HY4_BATCH_PREFILL"), "0") != 0;
+  // Opt-in batched cuBLAS executor (default ON for native INT4; opt-in for FP8).
+  batch_prefill_ = int4_ || (getenv("HIVE_HY4_BATCH_PREFILL") && strcmp(getenv("HIVE_HY4_BATCH_PREFILL"), "0") != 0);
   if (const char* v = getenv("HIVE_HY4_BATCH_EXPERTS")) batch_experts_ = std::clamp(atoi(v), 1, 32);
   // At production geometry: 8192 activation rows = 96 MiB, B=16 weights =
   // 216 MiB. Larger requested batches split at the 347 MiB workspace budget.
@@ -362,7 +367,7 @@ Hy4Experts::Hy4Experts(const Hy4Config& c, size_t cache_bytes, int cpu_threads, 
   }
 
   auto aux = std::make_unique<ExpertsAux>();
-  constexpr int kMaxDecM = 32;
+  constexpr int kMaxDecM = 64;
   const int max_pairs = kMaxDecM * K_;
   const size_t meta_bytes = static_cast<size_t>(max_pairs) * (mxfp4_ ? sizeof(k::GroupDesc) + 8 :
       sizeof(const uint8_t*) + sizeof(int32_t) + sizeof(int32_t) + sizeof(int32_t) + sizeof(float)) + 64;
@@ -419,7 +424,18 @@ Hy4Experts::Hy4Experts(const Hy4Config& c, size_t cache_bytes, int cpu_threads, 
   dec_y_d_.alloc(static_cast<size_t>(kMaxDecM) * H_ * sizeof(float));
 
   // Reserve bounded scratch before the expert cache consumes free VRAM.
-  if (mxfp4_) {
+  if (int4_) {
+    auto* a = get_aux(this);
+    a->int4_dir_grp_d.alloc(static_cast<size_t>(E_) * sizeof(Hy4Int4Group));
+    a->int4_dir_rows_d.alloc(static_cast<size_t>(max_pairs) * sizeof(int32_t));
+    a->int4_dir_rw_d.alloc(static_cast<size_t>(max_pairs) * sizeof(float));
+    a->int4_dir_cnt_d.alloc(4 * sizeof(int32_t));
+    const size_t weight_count = static_cast<size_t>(batch_experts_) * I_ * H_;
+    pf_gw_d_.alloc(weight_count * sizeof(bf16));
+    pf_uw_d_.alloc(weight_count * sizeof(bf16));
+    pf_dw_d_.alloc(weight_count * sizeof(bf16));
+    ensure_prefill_scratch(batch_rows_cap_);
+  } else if (mxfp4_) {
     auto* a = get_aux(this);
     // 16K rows at H=I=1536: 241.5 MiB intermediates plus 5.3 MiB tables.
     const size_t row_bytes = (size_t)(3 * I_ + H_) * sizeof(bf16) + I_ + H_ + (I_ + H_) / 32;
@@ -449,7 +465,7 @@ Hy4Experts::Hy4Experts(const Hy4Config& c, size_t cache_bytes, int cpu_threads, 
   if (cache_bytes > 0) alloc_cache(cache_bytes);
 
   // CPU AVX2 FP8 worker pool
-  n_workers_ = mxfp4_ ? 0 : std::max(1, cpu_threads);
+  n_workers_ = (mxfp4_ || int4_) ? 0 : std::max(1, cpu_threads);
   cpu_tls_y_.assign(static_cast<size_t>(n_workers_) * 32 * H_, 0.f);
   workers_.reserve(n_workers_);
   for (int tid = 0; tid < n_workers_; ++tid) {
@@ -534,6 +550,7 @@ Hy4Experts::~Hy4Experts() {
 }
 
 void Hy4Experts::load_all(int threads) {
+  if (int4_) { load_all_int4(threads); return; }
   if (mxfp4_) { load_all_mxfp4(threads); return; }
   if (host_) return;
   const double t0 = now_ms();
@@ -789,6 +806,137 @@ void Hy4Experts::restore_mxfp4_host() {
   fprintf(stderr, "[hy4] MXFP4 host arena restored from VRAM (%.3f GiB)\n", host_bytes_ / 1073741824.0);
 }
 
+void Hy4Experts::load_all_int4(int threads) {
+  if (mx_loaded_) return;
+  HIVE_CHECK(model_, "Hy4 INT4: load_all requires a checkpoint model");
+  const double started = now_ms();
+  const int n_thr = std::clamp(threads, 1, 32);
+  Checkpoint& ck = model_->ckpt();
+  allocate_mxfp4_host();
+
+  struct Source {
+    int li = 0;
+    std::string gu_p, gu_s, dn_p, dn_s;
+    const TensorInfo *t_gu_p = nullptr, *t_gu_s = nullptr, *t_dn_p = nullptr, *t_dn_s = nullptr;
+  };
+  try {
+    for (int li0 = 0; li0 < n_moe_; li0 += 4) {
+      std::vector<Source> sources;
+      for (int li = li0; li < std::min(n_moe_, li0 + 4); ++li) {
+        const std::string p = "model.layers." + std::to_string(moe_layer_ids_[li]) + ".mlp.experts.";
+        Source s;
+        s.li = li;
+        s.gu_p = p + "gate_up_proj_packed";
+        s.gu_s = p + "gate_up_proj_scale";
+        s.dn_p = p + "down_proj_packed";
+        s.dn_s = p + "down_proj_scale";
+        ck.shard_for(s.gu_p).advise_sequential();
+        ck.shard_for(s.dn_p).advise_sequential();
+        s.t_gu_p = &ck.get(s.gu_p);
+        s.t_gu_s = &ck.get(s.gu_s);
+        s.t_dn_p = &ck.get(s.dn_p);
+        s.t_dn_s = &ck.get(s.dn_s);
+        HIVE_CHECK(s.t_gu_p->dtype == "I32" && s.t_gu_p->shape == std::vector<int64_t>({E_, 2 * I_, H_ / 8}),
+                   "Hy4 INT4: gate_up_proj_packed shape/dtype mismatch: " + s.gu_p);
+        HIVE_CHECK(s.t_gu_s->dtype == "BF16" && s.t_gu_s->shape == std::vector<int64_t>({E_, 2 * I_, L_.sb_h}),
+                   "Hy4 INT4: gate_up_proj_scale shape/dtype mismatch: " + s.gu_s);
+        HIVE_CHECK(s.t_dn_p->dtype == "I32" && s.t_dn_p->shape == std::vector<int64_t>({E_, H_, I_ / 8}),
+                   "Hy4 INT4: down_proj_packed shape/dtype mismatch: " + s.dn_p);
+        HIVE_CHECK(s.t_dn_s->dtype == "BF16" && s.t_dn_s->shape == std::vector<int64_t>({E_, H_, L_.sb_i}),
+                   "Hy4 INT4: down_proj_scale shape/dtype mismatch: " + s.dn_s);
+        sources.push_back(std::move(s));
+      }
+
+      const int total_items = static_cast<int>(sources.size()) * E_;
+      std::atomic<int> next{0};
+      std::vector<std::thread> workers;
+      workers.reserve(n_thr);
+      for (int t = 0; t < n_thr; ++t) {
+        workers.emplace_back([&] {
+          for (;;) {
+            const int idx = next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= total_items) break;
+            const auto& s = sources[idx / E_];
+            const int e = idx % E_;
+            uint8_t* rec = host_ + (static_cast<size_t>(s.li) * E_ + e) * L_.total;
+            const uint8_t* gu_w = s.t_gu_p->data + static_cast<size_t>(e) * 2 * L_.w_gu_bytes;
+            const uint8_t* gu_sc = s.t_gu_s->data + static_cast<size_t>(e) * 2 * L_.s_gu_bytes;
+            const uint8_t* dn_w = s.t_dn_p->data + static_cast<size_t>(e) * L_.w_dn_bytes;
+            const uint8_t* dn_sc = s.t_dn_s->data + static_cast<size_t>(e) * L_.s_dn_bytes;
+            std::memcpy(rec + L_.off_gw, gu_w, L_.w_gu_bytes);
+            std::memcpy(rec + L_.off_uw, gu_w + L_.w_gu_bytes, L_.w_gu_bytes);
+            std::memcpy(rec + L_.off_dw, dn_w, L_.w_dn_bytes);
+            std::memcpy(rec + L_.off_gs, gu_sc, L_.s_gu_bytes);
+            std::memcpy(rec + L_.off_us, gu_sc + L_.s_gu_bytes, L_.s_gu_bytes);
+            std::memcpy(rec + L_.off_ds, dn_sc, L_.s_dn_bytes);
+          }
+        });
+      }
+      for (auto& w : workers) w.join();
+
+      for (const auto& s : sources) {
+        for (const auto& name : {s.gu_p, s.gu_s, s.dn_p, s.dn_s}) {
+          ck.shard_for(name).drop_cache();
+          ck.close_shard(name);
+        }
+      }
+    }
+  } catch (...) {
+    if (numa_interleaved_) numa_free(host_, host_bytes_);
+    else cudaFreeHost(host_);
+    host_ = nullptr;
+    throw;
+  }
+
+  const double t1 = now_ms();
+  if (numa_interleaved_) {
+    const cudaError_t err = cudaHostRegister(host_, host_bytes_, cudaHostRegisterDefault);
+    if (err != cudaSuccess) {
+      fprintf(stderr, "[hy4] warning: cudaHostRegister(%.2f GiB) for INT4 host experts failed (%s); continuing unpinned\n",
+              host_bytes_ / 1073741824.0, cudaGetErrorString(err));
+      (void)cudaGetLastError();
+    }
+  }
+  mx_loaded_ = true;
+  fprintf(stderr, "[hy4] INT4 host experts: %d x %.3f MiB = %.2f GiB loaded in %.1f s (reg %.1f s, %d threads)\n",
+          n_moe_ * E_, L_.total / 1048576.0, host_bytes_ / 1073741824.0,
+          (t1 - started) / 1000.0, (now_ms() - t1) / 1000.0, n_thr);
+  prewarm_int4();
+}
+
+void Hy4Experts::prewarm_int4() {
+  const int n_keys = n_moe_ * E_;
+  if (!int4_ || !mx_loaded_ || all_resident_ || asleep_ || active_slots_ < n_keys) return;
+  HIVE_CHECK(host_ && slots_ && !lent_slots_, "Hy4 INT4: invalid bulk prewarm storage");
+  const double started = now_ms();
+  if (compute_st_) CUDA_CHECK(cudaStreamSynchronize(compute_st_));
+  CUDA_CHECK(cudaStreamSynchronize(side_));
+  commit_ready();
+  CUDA_CHECK(cudaMemcpyAsync(slots_, host_, host_bytes_, cudaMemcpyHostToDevice, side_));
+  CUDA_CHECK(cudaStreamSynchronize(side_));
+  for (int k = 0; k < n_keys; ++k) {
+    slot_of_[k] = k;
+    key_of_slot_[k] = k;
+    pending_[k] = 0;
+  }
+  all_resident_ = true;
+  step_used_.clear();
+  fprintf(stderr, "[hy4] INT4 experts: %d/%d resident in VRAM (%.2f GiB, 100.0%%!) uploaded in %.1f s\n",
+          n_keys, n_keys, host_bytes_ / 1073741824.0, (now_ms() - started) / 1000.0);
+  if (mx_free_host_) {
+    if (numa_interleaved_) {
+      (void)cudaHostUnregister(host_);
+      (void)cudaGetLastError();
+      numa_free(host_, host_bytes_);
+    } else {
+      CUDA_CHECK(cudaFreeHost(host_));
+    }
+    host_ = nullptr;
+    fprintf(stderr, "[hy4] INT4 host mirror released (%.2f GiB RAM freed; VRAM holds canonical copy)\n",
+            host_bytes_ / 1073741824.0);
+  }
+}
+
 void Hy4Experts::prepare_mxfp4(int input_rows, cudaStream_t st) {
   if (!mxfp4_) return;
   HIVE_CHECK(input_rows > 0 && input_rows < (1 << 24), "Hy4 MXFP4: input row count out of range");
@@ -839,13 +987,14 @@ int Hy4Experts::alloc_cache(size_t bytes) {
   fprintf(stderr, "[hy4] expert cache: %d slots (%.1f GiB, %.1f%% of %d experts)%s\n", n_slots_,
           static_cast<double>(n_slots_) * L_.total / 1073741824.0, 100.0 * n_slots_ / n_keys, n_keys,
           slots_vmm_ ? (" · VMM " + std::to_string(slot_step_ >> 20) + " MiB steps").c_str() : "");
-  if (mxfp4_ && mx_loaded_) prewarm_mxfp4();
+  if (int4_ && mx_loaded_) prewarm_int4();
+  else if (mxfp4_ && mx_loaded_) prewarm_mxfp4();
   return n_slots_;
 }
 
 size_t Hy4Experts::shrink_cache(size_t bytes) {
   if (lent_slots_ || !slots_vmm_ || asleep_ || bytes == 0 || n_slots_ == 0) return 0;
-  if (mxfp4_) restore_mxfp4_host();
+  if (mxfp4_ || int4_) restore_mxfp4_host();
   CUDA_CHECK(cudaStreamSynchronize(compute_st_));
   CUDA_CHECK(cudaStreamSynchronize(side_));
   commit_ready();
@@ -894,14 +1043,15 @@ int Hy4Experts::regrow_cache(size_t reserve) {
   if (n_slots_ > before) {
     fprintf(stderr, "[hy4] expert cache %d -> %d slots (regrown)\n", before, n_slots_);
   }
-  if (mxfp4_ && mx_loaded_) prewarm_mxfp4();
+  if (int4_ && mx_loaded_) prewarm_int4();
+  else if (mxfp4_ && mx_loaded_) prewarm_mxfp4();
   return n_slots_ - before;
 }
 
 size_t Hy4Experts::sleep_release() {
   HIVE_CHECK(lent_slots_ == 0, "Hy4 sleep: cache tail is borrowed");
   if (asleep_) return 0;
-  if (mxfp4_) restore_mxfp4_host();
+  if (mxfp4_ || int4_) restore_mxfp4_host();
   CUDA_CHECK(cudaDeviceSynchronize());
   commit_ready();
   HIVE_CHECK(promos_.empty(), "hy4 sleep: promotion did not complete");
@@ -1555,6 +1705,12 @@ void Hy4Experts::run_mxfp4_layer(int moe_li, int M, const int32_t* ids_h, const 
 }
 
 bool Hy4Experts::can_direct_gpu_decode(int M) const {
+  if (int4_) {
+    static const bool enabled = !(getenv("HIVE_HY4_INT4_DIRECT") && strcmp(getenv("HIVE_HY4_INT4_DIRECT"), "0") == 0);
+    if (!enabled || !all_resident_ || asleep_ || !slots_ || lent_slots_ > 0) return false;
+    if (M < 1 || M > 64 || E_ < 1 || E_ > 512 || M * K_ > 1024) return false;
+    return (((uintptr_t)slots_ & 15u) == 0) && ((L_.total & 15u) == 0);
+  }
   static const bool enabled = !(getenv("HIVE_HY4_MX_DIRECT") && strcmp(getenv("HIVE_HY4_MX_DIRECT"), "0") == 0);
   if (!enabled || !mxfp4_ || !all_resident_ || asleep_ || !slots_ || lent_slots_ > 0) return false;
   if (M < 1 || M > 8 || E_ < 1 || E_ > 1024 || M * K_ > 128) return false;
@@ -1567,7 +1723,7 @@ void Hy4Experts::record_direct_hit_stats(int n_moe_layers, int M) {
   const uint64_t pairs = static_cast<uint64_t>(n_moe_layers) * static_cast<uint64_t>(M) * static_cast<uint64_t>(K_);
   stats_.routed += pairs;
   stats_.hit += pairs;
-  for (int m = 0; m < M && m < 32; ++m) row_hit_[m] += n_moe_layers * K_;
+  for (int m = 0; m < M && m < 64; ++m) row_hit_[m] += n_moe_layers * K_;
 }
 
 void Hy4Experts::decode_layer_gpu_direct(int moe_li, int M, const int32_t* ids_d, const float* w_d,
@@ -1576,9 +1732,25 @@ void Hy4Experts::decode_layer_gpu_direct(int moe_li, int M, const int32_t* ids_d
   HIVE_CHECK(moe_li >= 0 && moe_li < n_moe_ && can_direct_gpu_decode(M), "hy4 decode_layer_gpu_direct: invalid state");
   compute_st_ = st;
   auto* a = get_aux(this);
+  const uint8_t* layer_base = slots_ + static_cast<size_t>(moe_li) * static_cast<size_t>(E_) * L_.total;
+  if (int4_) {
+    const int max_groups = std::min(E_, M * K_);
+    hy4_int4_direct_group(ids_d, w_d, layer_base, L_, M, K_, E_,
+                          a->int4_dir_grp_d.as<Hy4Int4Group>(),
+                          a->int4_dir_rows_d.as<int32_t>(),
+                          a->int4_dir_rw_d.as<float>(),
+                          a->int4_dir_cnt_d.as<int32_t>(), st);
+    hy4_moe_int4_decode_direct(a->int4_dir_grp_d.as<Hy4Int4Group>(),
+                               a->int4_dir_cnt_d.as<int32_t>(),
+                               max_groups, M, L_,
+                               a->int4_dir_rows_d.as<int32_t>(),
+                               a->int4_dir_rw_d.as<float>(),
+                               x_dev, limit_, dec_mid_d_.as<bf16>(), out_f32_dev, st);
+    if (record_stats) record_direct_hit_stats(1, M);
+    return;
+  }
   const auto bufs = a->mx_bufs();
   const int max_groups = M * K_;
-  const uint8_t* layer_base = slots_ + static_cast<size_t>(moe_li) * static_cast<size_t>(E_) * L_.total;
   hy4_mx_direct_group(ids_d, w_d, layer_base, L_, M, K_, E_,
                       a->mx_dir_desc_d.as<k::GroupDesc>(), a->mx_dir_rows_d.as<int32_t>(),
                       a->mx_dir_rw_d.as<float>(), a->mx_dir_cnt_d.as<int32_t>(), st);
@@ -1593,7 +1765,64 @@ void Hy4Experts::decode_layer_gpu_direct(int moe_li, int M, const int32_t* ids_d
 
 void Hy4Experts::decode_layer(int moe_li, int M, const int32_t* ids_h, const float* w_h, const bf16* x_dev,
                               float* out_f32_dev, cudaStream_t st, const bf16* x_host) {
-  HIVE_CHECK(moe_li >= 0 && moe_li < n_moe_ && M >= 1 && M <= 32, "hy4 decode_layer: invalid args");
+  HIVE_CHECK(moe_li >= 0 && moe_li < n_moe_ && M >= 1 && M <= 64, "hy4 decode_layer: invalid args");
+  if (int4_) {
+    if (all_resident_ && slots_ && !asleep_) {
+      CUDA_CHECK(cudaMemcpyAsync(dec_row_d_.p, ids_h, static_cast<size_t>(M) * K_ * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(dec_w_d_.p, w_h, static_cast<size_t>(M) * K_ * sizeof(float), cudaMemcpyHostToDevice, st));
+      decode_layer_gpu_direct(moe_li, M, dec_row_d_.as<int32_t>(), dec_w_d_.as<float>(), x_dev, out_f32_dev, st, true);
+      return;
+    }
+    compute_st_ = st;
+    commit_ready();
+    std::vector<std::vector<std::pair<int32_t, float>>> per(E_);
+    for (int m = 0; m < M; ++m) {
+      for (int k = 0; k < K_; ++k) {
+        const int e = ids_h[static_cast<size_t>(m) * K_ + k];
+        if (e >= 0 && e < E_) per[e].push_back({m, w_h[static_cast<size_t>(m) * K_ + k]});
+      }
+    }
+    int si_next = 0;
+    for (int e = 0; e < E_; ++e) {
+      if (per[e].empty()) continue;
+      const int key = moe_li * E_ + e;
+      const int R = static_cast<int>(per[e].size());
+      score_[key] += R;
+      stats_.routed += R;
+      const int slot = slot_of_[key];
+      const uint8_t* rec = nullptr;
+      int si = -1;
+      if (slot >= 0 && slot < active_slots_) {
+        stats_.hit += R;
+        rec = slots_ + static_cast<size_t>(slot) * L_.total;
+      } else {
+        HIVE_CHECK(host_ && staging_, "hy4 INT4 decode_layer: missing host backing");
+        step_used_.push_back(key);
+        ++stats_.streamed;
+        si = si_next++ % n_staging_;
+        CUDA_CHECK(cudaStreamWaitEvent(side_, stage_ev_[si], 0));
+        CUDA_CHECK(cudaMemcpyAsync(staging_ + static_cast<size_t>(si) * L_.total,
+                                   host_ + static_cast<size_t>(key) * L_.total, L_.total, cudaMemcpyHostToDevice, side_));
+        CUDA_CHECK(cudaEventRecord(copy_ev_[si], side_));
+        CUDA_CHECK(cudaStreamWaitEvent(st, copy_ev_[si], 0));
+        rec = staging_ + static_cast<size_t>(si) * L_.total;
+      }
+      for (int r0 = 0; r0 < R; r0 += 8) {
+        const int rb = std::min(8, R - r0);
+        for (int r = 0; r < rb; ++r) {
+          dec_row_h_[r] = per[e][r0 + r].first;
+          dec_w_h_[r] = per[e][r0 + r].second;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(dec_row_d_.p, dec_row_h_, static_cast<size_t>(rb) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(dec_w_d_.p, dec_w_h_, static_cast<size_t>(rb) * sizeof(float), cudaMemcpyHostToDevice, st));
+        hy4_moe_int4_single_small(rec, L_, dec_row_d_.as<int32_t>(), dec_w_d_.as<float>(), rb, x_dev, limit_,
+                                  dec_mid_d_.as<bf16>(), out_f32_dev, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+      }
+      if (si >= 0) CUDA_CHECK(cudaEventRecord(stage_ev_[si], st));
+    }
+    return;
+  }
   if (mxfp4_) { run_mxfp4_layer(moe_li, M, ids_h, w_h, x_dev, out_f32_dev, st, true); return; }
   compute_st_ = st;
   const double t0 = now_ms();
@@ -1940,7 +2169,8 @@ void Hy4Experts::prefill_layer_batched(int moe_li, int T, const int32_t* ids_h, 
     CUDA_CHECK(cudaMemcpyAsync(d, static_cast<uint8_t*>(pf.batch_h) + b.host_off, b.bytes, cudaMemcpyHostToDevice, st));
     hy4_moe_gather_rows(x_dev, reinterpret_cast<int32_t*>(d + b.row_off), b.rows, H_, pf_x_d_.as<bf16>(), st);
     CUDA_CHECK(cudaStreamWaitEvent(st, aux->batch_copied[bi & 1], 0));
-    hy4_moe_fp8_dequant_batch(ptrs->recs, B, L_, pf_gw_d_.as<bf16>(), pf_uw_d_.as<bf16>(), pf_dw_d_.as<bf16>(), st);
+    if (int4_) hy4_moe_int4_dequant_batch(ptrs->recs, B, L_, pf_gw_d_.as<bf16>(), pf_uw_d_.as<bf16>(), pf_dw_d_.as<bf16>(), st);
+    else hy4_moe_fp8_dequant_batch(ptrs->recs, B, L_, pf_gw_d_.as<bf16>(), pf_uw_d_.as<bf16>(), pf_dw_d_.as<bf16>(), st);
     for (const auto& p : b.pieces) {
       const auto& rec = records[p.expert];
       if (rec.stage >= 0 && rec.last_batch == bi) CUDA_CHECK(cudaEventRecord(stage_ev_[rec.stage], st));
@@ -1959,10 +2189,144 @@ void Hy4Experts::prefill_layer_batched(int moe_li, int T, const int32_t* ids_h, 
   stats_.ms_layer += now_ms() - started;
 }
 
+void Hy4Experts::prefill_layer_int4_tc(int moe_li, int T, const int32_t* ids_h, const float* w_h,
+                                       const bf16* x_dev, float* out_f32_dev, cudaStream_t st) {
+  const double started = now_ms();
+  auto* aux = get_aux(this);
+  auto& pf = aux->pf[aux->pf_next];
+  aux->pf_next ^= 1;
+  CUDA_CHECK(cudaEventSynchronize(pf.done));
+
+  // Flat 2-pass counting sort (zero heap vectors per expert!)
+  std::vector<int32_t> cnt(E_, 0), off(E_, 0);
+  size_t total_pairs = 0;
+  const size_t n_in = static_cast<size_t>(T) * K_;
+  for (size_t p = 0; p < n_in; ++p) {
+    const int e = ids_h[p];
+    if (e >= 0 && e < E_) {
+      ++cnt[e];
+      ++total_pairs;
+    }
+  }
+  if (total_pairs == 0) {
+    CUDA_CHECK(cudaEventRecord(pf.done, st));
+    return;
+  }
+
+  int32_t running = 0;
+  for (int e = 0; e < E_; ++e) {
+    off[e] = running;
+    running += cnt[e];
+  }
+  std::vector<int32_t> flat_rows(total_pairs);
+  std::vector<float> flat_wts(total_pairs);
+  std::vector<int32_t> cur = off;
+  for (int t = 0; t < T; ++t) {
+    const size_t base = static_cast<size_t>(t) * K_;
+    for (int k = 0; k < K_; ++k) {
+      const int e = ids_h[base + k];
+      if (e >= 0 && e < E_) {
+        const int dst = cur[e]++;
+        flat_rows[dst] = t;
+        flat_wts[dst] = w_h[base + k];
+      }
+    }
+  }
+
+  // Reuse pf_gw_d_ (72 MiB = 24,576 intermediate BF16 rows) as mid_buf_d with zero extra VRAM allocation.
+  const size_t max_slice_pairs = std::max<size_t>(1024, pf_gw_d_.n / (static_cast<size_t>(I_) * sizeof(bf16)));
+  constexpr int kTileM = 64;
+  const uint8_t* layer_base = slots_ + static_cast<size_t>(moe_li) * static_cast<size_t>(E_) * L_.total;
+
+  struct Slice {
+    std::vector<Hy4Int4Tile> tiles;
+    int32_t pair_start = 0;
+    int32_t pair_count = 0;
+    size_t host_off = 0, row_off = 0, wt_off = 0, bytes = 0;
+  };
+  std::vector<Slice> slices;
+  Slice cur_sl;
+  cur_sl.pair_start = 0;
+  auto flush = [&] {
+    if (!cur_sl.tiles.empty()) {
+      slices.push_back(std::move(cur_sl));
+      cur_sl = Slice{};
+    }
+  };
+  for (int e = 0; e < E_; ++e) {
+    const int n = cnt[e];
+    if (n == 0) continue;
+    stats_.routed += n;
+    stats_.hit += n;
+    score_[moe_li * E_ + e] += n;
+    const uint8_t* rec = layer_base + static_cast<size_t>(e) * L_.total;
+    for (int first = 0; first < n; first += kTileM) {
+      const int tc = std::min(kTileM, n - first);
+      if (cur_sl.pair_count + tc > static_cast<int>(max_slice_pairs)) {
+        flush();
+        cur_sl.pair_start = off[e] + first;
+      }
+      if (cur_sl.tiles.empty()) cur_sl.pair_start = off[e] + first;
+      cur_sl.tiles.push_back({rec, cur_sl.pair_count, tc});
+      cur_sl.pair_count += tc;
+    }
+  }
+  flush();
+
+  auto align256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+  size_t host_bytes = 0, dev_bytes = 0;
+  for (auto& sl : slices) {
+    sl.host_off = host_bytes;
+    sl.row_off = align256(sl.tiles.size() * sizeof(Hy4Int4Tile));
+    sl.wt_off = align256(sl.row_off + static_cast<size_t>(sl.pair_count) * sizeof(int32_t));
+    sl.bytes = align256(sl.wt_off + static_cast<size_t>(sl.pair_count) * sizeof(float));
+    host_bytes += sl.bytes;
+    dev_bytes = std::max(dev_bytes, sl.bytes);
+  }
+  if (host_bytes > pf.batch_cap) {
+    if (pf.batch_h) CUDA_CHECK(cudaFreeHost(pf.batch_h));
+    pf.batch_h = nullptr;
+    pf.batch_cap = 0;
+    CUDA_CHECK(cudaMallocHost(&pf.batch_h, host_bytes));
+    pf.batch_cap = host_bytes;
+  }
+  if (dev_bytes > pf.batch_d.n) pf.batch_d.alloc(dev_bytes);
+
+  for (const auto& sl : slices) {
+    uint8_t* hb = static_cast<uint8_t*>(pf.batch_h) + sl.host_off;
+    std::memcpy(hb, sl.tiles.data(), sl.tiles.size() * sizeof(Hy4Int4Tile));
+    std::memcpy(hb + sl.row_off, flat_rows.data() + sl.pair_start, static_cast<size_t>(sl.pair_count) * sizeof(int32_t));
+    std::memcpy(hb + sl.wt_off, flat_wts.data() + sl.pair_start, static_cast<size_t>(sl.pair_count) * sizeof(float));
+
+    uint8_t* db = pf.batch_d.as<uint8_t>();
+    CUDA_CHECK(cudaMemcpyAsync(db, hb, sl.bytes, cudaMemcpyHostToDevice, st));
+    hy4_moe_int4_tc_prefill(reinterpret_cast<const Hy4Int4Tile*>(db), static_cast<int>(sl.tiles.size()), L_,
+                            reinterpret_cast<const int32_t*>(db + sl.row_off),
+                            reinterpret_cast<const float*>(db + sl.wt_off),
+                            x_dev, limit_, pf_gw_d_.as<bf16>(), out_f32_dev, st);
+  }
+  CUDA_CHECK(cudaEventRecord(pf.done, st));
+  stats_.ms_layer += now_ms() - started;
+}
+
 void Hy4Experts::prefill_layer(int moe_li, int T, const int32_t* ids_h, const float* w_h, const bf16* x_dev,
                                float* out_f32_dev, Blas& blas, cudaStream_t st) {
   HIVE_CHECK(moe_li >= 0 && moe_li < n_moe_ && T >= 0, "hy4 prefill_layer: invalid args");
   if (T == 0) return;
+  if (int4_) {
+    if (T <= 64 && all_resident_ && slots_ && !asleep_) {
+      decode_layer(moe_li, T, ids_h, w_h, x_dev, out_f32_dev, st, nullptr);
+      return;
+    }
+    compute_st_ = st;
+    static const bool tc_prefill = !(getenv("HIVE_HY4_INT4_TC_PREFILL") && strcmp(getenv("HIVE_HY4_INT4_TC_PREFILL"), "0") == 0);
+    if (tc_prefill && all_resident_ && slots_ && !asleep_) {
+      prefill_layer_int4_tc(moe_li, T, ids_h, w_h, x_dev, out_f32_dev, st);
+      return;
+    }
+    prefill_layer_batched(moe_li, T, ids_h, w_h, x_dev, out_f32_dev, blas, st);
+    return;
+  }
   if (mxfp4_) { run_mxfp4_layer(moe_li, T, ids_h, w_h, x_dev, out_f32_dev, st, false); return; }
   compute_st_ = st;
   if (batch_prefill_ && T > prefill_cpu_max_rows_) {

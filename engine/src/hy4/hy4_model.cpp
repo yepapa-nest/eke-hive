@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Eke Hive Authors
 // Tencent Hy4 Flash (`hy_v4_flash`) configuration parser and dense/engram/dfly weight loader.
 #include "hive/hy4/hy4_model.h"
+#include "hive/hy4/hy4_kernels.h"
 
 #include <numa.h>
 
@@ -69,6 +70,9 @@ Hy4Config Hy4Config::load(const std::string& ckpt_dir) {
   };
   auto gf = [](const json& obj, const char* k, float& v) {
     if (obj.contains(k) && obj[k].is_number()) v = obj[k].get<float>();
+  };
+  auto gb = [](const json& obj, const char* k, bool& v) {
+    if (obj.contains(k) && obj[k].is_boolean()) v = obj[k].get<bool>();
   };
 
   // Core text configuration
@@ -141,6 +145,31 @@ Hy4Config Hy4Config::load(const std::string& ckpt_dir) {
   gi(t, "pad_token_id", c.engram_pad_id);
   gi(t, "engram_pad_id", c.engram_pad_id);
   gi64(t, "engram_seed", c.engram_seed);
+  gb(t, "engram_fp8_embedding", c.engram_fp8_embedding);
+
+  // Detect native compressed-tensors INT4 MoE (Hy4.1-flash-INT4)
+  if (all.contains("quantization_config") && all["quantization_config"].is_object()) {
+    const json& qc = all["quantization_config"];
+    if (qc.contains("config_groups") && qc["config_groups"].is_object()) {
+      const json& cg = qc["config_groups"];
+      if (cg.contains("moe_int4") && cg["moe_int4"].is_object()) {
+        c.experts_is_int4 = true;
+      } else {
+        for (auto it = cg.begin(); it != cg.end(); ++it) {
+          if (!it.value().is_object()) continue;
+          const json& w = it.value().contains("weights") ? it.value()["weights"] : json();
+          if (w.is_object() && w.value("num_bits", 0) == 4 && w.value("type", "") == "int" &&
+              it.value().contains("targets") && it.value()["targets"].is_array()) {
+            for (const auto& tg : it.value()["targets"]) {
+              if (tg.is_string() && tg.get<std::string>().find("experts") != std::string::npos) {
+                c.experts_is_int4 = true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 
   if (t.contains("engram_layer_ids") && t["engram_layer_ids"].is_array()) {
     c.engram_layer_ids = t["engram_layer_ids"].get<std::vector<int>>();
@@ -186,17 +215,36 @@ Hy4Config Hy4Config::load(const std::string& ckpt_dir) {
     gf(v, "rms_norm_eps", c.vit_eps);
   }
 
-  // DFly2 speculative drafter config (top-level, fallback text_config)
+  // DFly2 / DFly2.1 speculative drafter config (top-level, fallback text_config)
   auto gi_top = [&](const char* k, int& v) {
     gi(t, k, v);
     gi(all, k, v);
+  };
+  auto gb_top = [&](const char* k, bool& v) {
+    gb(t, k, v);
+    gb(all, k, v);
   };
   gi_top("dfly_num_hidden_layers", c.dfly_layers);
   gi_top("dfly_block_size", c.dfly_block_size);
   gi_top("dfly_mask_token_id", c.dfly_mask_token_id);
   gi_top("dfly_intermediate_size", c.dfly_inter);
   gi_top("hidden_correction_intermediate_size", c.dfly_hc_inter);
+  gi_top("dfly_hidden_correction_intermediate_size", c.dfly_hc_inter);
   gi_top("dfly_target_index_topk", c.dfly_target_topk);
+  gb_top("dfly_use_mtp_fuse012", c.dfly_fuse012);
+  if (all.contains("dfly_mtp_fusion") && all["dfly_mtp_fusion"].is_string()) {
+    c.dfly_fuse012 = (all["dfly_mtp_fusion"].get<std::string>() == "fuse012");
+  }
+  gb_top("dfly_sample_from_anchor", c.dfly_sample_from_anchor);
+  gb_top("dfly_has_own_lm_head", c.dfly_has_own_lm_head);
+  gb_top("dfly_enable_logit_correction", c.dfly_enable_logit_correction);
+  c.dfly_enable_hidden_correction = !c.dfly_enable_logit_correction;
+  gb_top("dfly_enable_hidden_correction", c.dfly_enable_hidden_correction);
+  gi_top("dfly_logit_correction_intermediate_size", c.dfly_lc_inter);
+  gi_top("dfly_logit_correction_rank", c.dfly_lc_rank);
+  gi_top("dfly_logit_correction_num_slots", c.dfly_lc_num_slots);
+  gb_top("dfly_enable_confidence_head", c.dfly_enable_confidence_head);
+  gb_top("dfly_confidence_head_with_lc", c.dfly_confidence_head_with_lc);
   if (all.contains("dfly_target_kv_layers") && all["dfly_target_kv_layers"].is_array()) {
     c.dfly_target_layers = all["dfly_target_kv_layers"].get<std::vector<int>>();
   } else if (all.contains("dfly_target_index_layer") && all["dfly_target_index_layer"].is_array()) {
@@ -264,6 +312,11 @@ Hy4Config Hy4Config::load(const std::string& ckpt_dir) {
 
 Hy4EngramLayerWeights::~Hy4EngramLayerWeights() {
   if (host_table) {
+    if (host_pinned) {
+      (void)cudaHostUnregister(host_table);
+      host_pinned = false;
+      host_table_dev = nullptr;
+    }
     if (numa_interleaved) {
       numa_free(host_table, host_bytes);
     } else {
@@ -280,9 +333,15 @@ Hy4EngramLayerWeights::Hy4EngramLayerWeights(Hy4EngramLayerWeights&& o) noexcept
     : layer_idx(o.layer_idx),
       hash(std::move(o.hash)),
       host_table(o.host_table),
+      host_table_dev(o.host_table_dev),
       host_bytes(o.host_bytes),
       total_rows(o.total_rows),
       numa_interleaved(o.numa_interleaved),
+      host_pinned(o.host_pinned),
+      token_map_d(std::move(o.token_map_d)),
+      primes_d(std::move(o.primes_d)),
+      offsets_d(std::move(o.offsets_d)),
+      mults_d(std::move(o.mults_d)),
       per_head_norms(std::move(o.per_head_norms)),
       value_proj_w(std::move(o.value_proj_w)),
       value_proj_b(std::move(o.value_proj_b)),
@@ -294,14 +353,19 @@ Hy4EngramLayerWeights::Hy4EngramLayerWeights(Hy4EngramLayerWeights&& o) noexcept
       hc_scales(std::move(o.hc_scales)) {
   o.layer_idx = -1;
   o.host_table = nullptr;
+  o.host_table_dev = nullptr;
   o.host_bytes = 0;
   o.total_rows = 0;
   o.numa_interleaved = false;
+  o.host_pinned = false;
 }
 
 Hy4EngramLayerWeights& Hy4EngramLayerWeights::operator=(Hy4EngramLayerWeights&& o) noexcept {
   if (this == &o) return *this;
   if (host_table) {
+    if (host_pinned) {
+      (void)cudaHostUnregister(host_table);
+    }
     if (numa_interleaved) {
       numa_free(host_table, host_bytes);
     } else {
@@ -311,9 +375,15 @@ Hy4EngramLayerWeights& Hy4EngramLayerWeights::operator=(Hy4EngramLayerWeights&& 
   layer_idx = o.layer_idx;
   hash = std::move(o.hash);
   host_table = o.host_table;
+  host_table_dev = o.host_table_dev;
   host_bytes = o.host_bytes;
   total_rows = o.total_rows;
   numa_interleaved = o.numa_interleaved;
+  host_pinned = o.host_pinned;
+  token_map_d = std::move(o.token_map_d);
+  primes_d = std::move(o.primes_d);
+  offsets_d = std::move(o.offsets_d);
+  mults_d = std::move(o.mults_d);
   per_head_norms = std::move(o.per_head_norms);
   value_proj_w = std::move(o.value_proj_w);
   value_proj_b = std::move(o.value_proj_b);
@@ -325,9 +395,11 @@ Hy4EngramLayerWeights& Hy4EngramLayerWeights::operator=(Hy4EngramLayerWeights&& 
   hc_scales = std::move(o.hc_scales);
   o.layer_idx = -1;
   o.host_table = nullptr;
+  o.host_table_dev = nullptr;
   o.host_bytes = 0;
   o.total_rows = 0;
   o.numa_interleaved = false;
+  o.host_pinned = false;
   return *this;
 }
 
@@ -377,7 +449,7 @@ DevBuf Hy4Model::load_f32_dev(const std::string& name) {
   throw std::runtime_error("hy4: load_f32_dev expected F32 or BF16 for " + name + " (" + t.dtype + ")");
 }
 
-Hy4Linear Hy4Model::load_linear_dev(const std::string& weight_name) {
+Hy4Linear Hy4Model::load_linear_dev(const std::string& weight_name, bool quant_fp8) {
   const TensorInfo& t = ckpt_->get(weight_name);
   HIVE_CHECK(t.shape.size() == 2, "hy4: load_linear_dev expected 2D matrix: " + weight_name);
   Hy4Linear lin;
@@ -387,11 +459,21 @@ Hy4Linear Hy4Model::load_linear_dev(const std::string& weight_name) {
     lin.is_fp8 = true;
     lin.w_buf.alloc(t.nbytes);
     CUDA_CHECK(cudaMemcpy(lin.w_buf.p, t.data, t.nbytes, cudaMemcpyHostToDevice));
-    const std::string sc_name = weight_name + "_scale_inv";
+    std::string sc_name = weight_name + "_scale_inv";
+    if (!ckpt_->has(sc_name)) sc_name = weight_name + "_scale";
     const TensorInfo& ts = ckpt_->get(sc_name);
     HIVE_CHECK(ts.shape.size() == 2 && ts.shape[0] == (lin.N + 127) / 128 && ts.shape[1] == (lin.K + 127) / 128,
                "hy4: FP8 scale shape mismatch for " + sc_name);
     lin.s_buf = load_f32_dev(sc_name);
+  } else if (quant_fp8 && (lin.K % 16 == 0)) {
+    DevBuf tmp = load_bf16_dev(weight_name);
+    const size_t nb = static_cast<size_t>((lin.N + 127) / 128);
+    const size_t kb = static_cast<size_t>((lin.K + 127) / 128);
+    lin.is_fp8 = true;
+    lin.w_buf.alloc(static_cast<size_t>(lin.N) * static_cast<size_t>(lin.K));
+    lin.s_buf.alloc(nb * kb * sizeof(float));
+    hy4_quant_bf16_to_fp8_b128(tmp.as<bf16>(), lin.N, lin.K, lin.w_buf.as<uint8_t>(), lin.s_buf.as<float>(), nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
   } else {
     lin.is_fp8 = false;
     lin.w_buf = load_bf16_dev(weight_name);
@@ -399,13 +481,28 @@ Hy4Linear Hy4Model::load_linear_dev(const std::string& weight_name) {
   return lin;
 }
 
-void Hy4Model::load_attn(const std::string& prefix, bool is_swa, int n_heads, bool has_indexer, Hy4AttnWeights& dst) {
+Hy4Int4Linear Hy4Model::load_int4_linear_dev(const std::string& prefix) {
+  const TensorInfo& tq = ckpt_->get(prefix + ".weight_packed");
+  const TensorInfo& ts = ckpt_->get(prefix + ".weight_scale");
+  HIVE_CHECK(tq.dtype == "I32" && tq.shape.size() == 2, "hy4: INT4 weight_packed expected 2D I32: " + prefix);
+  Hy4Int4Linear lin;
+  lin.N = static_cast<int>(tq.shape[0]);
+  lin.K = static_cast<int>(tq.shape[1]) * 8;
+  HIVE_CHECK(lin.K % 128 == 0 && ts.shape.size() == 2 && ts.shape[0] == lin.N && ts.shape[1] == lin.K / 128,
+             "hy4: INT4 weight_scale shape mismatch for " + prefix);
+  lin.q_buf.alloc(tq.nbytes);
+  CUDA_CHECK(cudaMemcpy(lin.q_buf.p, tq.data, tq.nbytes, cudaMemcpyHostToDevice));
+  lin.s_buf = load_bf16_dev(prefix + ".weight_scale");
+  return lin;
+}
+
+void Hy4Model::load_attn(const std::string& prefix, bool is_swa, int n_heads, bool has_indexer, Hy4AttnWeights& dst, bool quant_fp8) {
   dst.is_swa = is_swa;
   dst.n_heads = n_heads;
-  dst.q_a = load_bf16_dev(prefix + ".q_a_proj.weight");
+  dst.q_a = load_linear_dev(prefix + ".q_a_proj.weight", quant_fp8);
   dst.q_a_norm = load_bf16_dev(prefix + ".q_a_layernorm.weight");
   dst.q_b = load_linear_dev(prefix + ".q_b_proj.weight");
-  dst.kv_a = load_bf16_dev(prefix + ".kv_a_proj_with_mqa.weight");
+  dst.kv_a = load_linear_dev(prefix + ".kv_a_proj_with_mqa.weight", quant_fp8);
   dst.kv_a_norm = load_bf16_dev(prefix + ".kv_a_layernorm.weight");
 
   // Split kv_b_proj.weight [n_heads * (qk_nope + v_head), kv_lora] on host into:
@@ -524,7 +621,7 @@ void Hy4Model::load_engrams(int load_threads) {
     const int64_t compressed_vocab_size = max_id + 1;
     ew.hash.multipliers = draw_engram_multipliers(cfg_.engram_seed, layer_id, compressed_vocab_size);
 
-    // 2. Host embedding table (NUMA-interleaved, NOT cudaHostRegister)
+    // 2. Host embedding table (NUMA-interleaved; pinned & UVA-mapped by default when HIVE_HY4_ENGRAM_PIN != 0)
     const std::string emb_name = ep + ".multi_head_embedding.embedding.weight";
     SafetensorsFile& sf = ckpt_->shard_for(emb_name);
     sf.advise_sequential();
@@ -541,8 +638,8 @@ void Hy4Model::load_engrams(int load_threads) {
       ew.numa_interleaved = (ew.host_table != nullptr);
     }
     if (!ew.host_table) {
-      const size_t alloc_sz = align_up(ew.host_bytes, 64);
-      ew.host_table = static_cast<bf16*>(std::aligned_alloc(64, alloc_sz));
+      const size_t alloc_sz = align_up(ew.host_bytes, 4096);
+      ew.host_table = static_cast<bf16*>(std::aligned_alloc(4096, alloc_sz));
       ew.numa_interleaved = false;
     }
     HIVE_CHECK(ew.host_table != nullptr, "hy4: engram host RAM allocation failed");
@@ -562,9 +659,40 @@ void Hy4Model::load_engrams(int load_threads) {
     }
     for (auto& w : workers) w.join();
 
-    // Immediately drop page cache and unmap the ~29.5 GiB shard
+    // Immediately drop page cache and unmap the ~29.5 GiB shard before pinning
     sf.drop_cache();
     ckpt_->close_shard(emb_name);
+
+    // Pin host table into CUDA UVA mapped memory for zero-sync GPU decode gather + fast DMA
+    const char* pin_env = getenv("HIVE_HY4_ENGRAM_PIN");
+    const bool want_pin = !(pin_env && std::strcmp(pin_env, "0") == 0);
+    if (want_pin) {
+      const cudaError_t reg_err = cudaHostRegister(ew.host_table, ew.host_bytes, cudaHostRegisterMapped);
+      if (reg_err == cudaSuccess) {
+        void* dev_p = nullptr;
+        if (cudaHostGetDevicePointer(&dev_p, ew.host_table, 0) == cudaSuccess && dev_p) {
+          ew.host_pinned = true;
+          ew.host_table_dev = static_cast<const bf16*>(dev_p);
+        } else {
+          (void)cudaHostUnregister(ew.host_table);
+          (void)cudaGetLastError();
+        }
+      } else {
+        fprintf(stderr, "[hy4] warning: cudaHostRegister(%.2f GiB) for engram layer %d failed (%s); falling back to host gather\n",
+                ew.host_bytes / 1073741824.0, l, cudaGetErrorString(reg_err));
+        (void)cudaGetLastError();
+      }
+    }
+
+    // Upload tiny device hash tables (~472 KiB) for GPU UVA decode gather
+    ew.token_map_d.alloc(ew.hash.token_map.size() * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpy(ew.token_map_d.p, ew.hash.token_map.data(), ew.token_map_d.n, cudaMemcpyHostToDevice));
+    ew.primes_d.alloc(sizeof(ew.hash.primes));
+    CUDA_CHECK(cudaMemcpy(ew.primes_d.p, ew.hash.primes.data(), ew.primes_d.n, cudaMemcpyHostToDevice));
+    ew.offsets_d.alloc(sizeof(ew.hash.offsets));
+    CUDA_CHECK(cudaMemcpy(ew.offsets_d.p, ew.hash.offsets.data(), ew.offsets_d.n, cudaMemcpyHostToDevice));
+    ew.mults_d.alloc(sizeof(ew.hash.multipliers));
+    CUDA_CHECK(cudaMemcpy(ew.mults_d.p, ew.hash.multipliers.data(), ew.mults_d.n, cudaMemcpyHostToDevice));
 
     // 3. Pack tiny device weights
     {
@@ -595,13 +723,14 @@ void Hy4Model::load_engrams(int load_threads) {
     }
     ew.pre_gamma = load_bf16_dev(ep + ".unified_pre_gamma");
 
-    fprintf(stderr, "[hy4] engram layer %d (id=%d): %lld rows (%.2f GiB %s) loaded in %.2f s\n", l, layer_id,
+    fprintf(stderr, "[hy4] engram layer %d (id=%d): %lld rows (%.2f GiB %s%s) loaded in %.2f s\n", l, layer_id,
             static_cast<long long>(ew.total_rows), ew.host_bytes / 1073741824.0,
-            ew.numa_interleaved ? "NUMA-interleaved" : "host", (now_ms() - t0) / 1000.0);
+            ew.numa_interleaved ? "NUMA-interleaved" : "host",
+            ew.host_pinned ? "+pinned-UVA" : "", (now_ms() - t0) / 1000.0);
   }
 }
 
-void Hy4Model::load_dfly() {
+void Hy4Model::load_dfly(bool quant_fp8) {
   const double t0 = now_ms();
   const std::string p0 = "model.dfly_layers.0.mlp.gate_proj.weight";
   if (ckpt_->has(p0)) {
@@ -622,7 +751,7 @@ void Hy4Model::load_dfly() {
     Hy4DflyLayerWeights& lw = dfly_.layers[i];
     lw.in_norm = load_bf16_dev(p + ".input_layernorm.weight");
     lw.post_attn_norm = load_bf16_dev(p + ".post_attention_layernorm.weight");
-    load_attn(p + ".self_attn", false, cfg_.sparse_heads, false, lw.attn);
+    load_attn(p + ".self_attn", false, cfg_.sparse_heads, false, lw.attn, quant_fp8);
     lw.mlp_gate = load_linear_dev(p + ".mlp.gate_proj.weight");
     lw.mlp_up = load_linear_dev(p + ".mlp.up_proj.weight");
     lw.mlp_down = load_linear_dev(p + ".mlp.down_proj.weight");
@@ -630,38 +759,91 @@ void Hy4Model::load_dfly() {
 
   dfly_.final_norm = load_bf16_dev("model.dfly_layers.final_norm.weight");
 
-  // mtp_fusion
+  // mtp_fusion (slot0 or fuse012)
   dfly_.fusion_enorm = load_bf16_dev("model.dfly_layers.mtp_fusion.enorm.weight");
   dfly_.fusion_hnorm = load_bf16_dev("model.dfly_layers.mtp_fusion.hnorm.weight");
   dfly_.fusion_eh_proj = load_bf16_dev("model.dfly_layers.mtp_fusion.eh_proj.weight");
   dfly_.fusion_gate = load_bf16_dev("model.dfly_layers.mtp_fusion.gate");
+  if (cfg_.dfly_fuse012 || ckpt_->has("model.dfly_layers.mtp_fusion.gate1")) {
+    cfg_.dfly_fuse012 = true;
+    dfly_.fusion_gate1 = load_bf16_dev("model.dfly_layers.mtp_fusion.gate1");
+    dfly_.fusion_gate2 = load_bf16_dev("model.dfly_layers.mtp_fusion.gate2");
+  }
 
-  // hidden_correction
-  dfly_.hc_hidden_norm = load_bf16_dev("model.dfly_layers.hidden_correction.hidden_norm.weight");
-  dfly_.hc_embed_norm = load_bf16_dev("model.dfly_layers.hidden_correction.embed_norm.weight");
-  dfly_.hc_gate_proj = load_bf16_dev("model.dfly_layers.hidden_correction.gate_proj.weight");
-  dfly_.hc_up_proj = load_bf16_dev("model.dfly_layers.hidden_correction.up_proj.weight");
-  dfly_.hc_down_proj = load_bf16_dev("model.dfly_layers.hidden_correction.down_proj.weight");
+  // Private FP8 lm_head (DFly2.1)
+  if (cfg_.dfly_has_own_lm_head || ckpt_->has("model.dfly_layers.lm_head.weight")) {
+    cfg_.dfly_has_own_lm_head = true;
+    dfly_.own_lm_head = load_linear_dev("model.dfly_layers.lm_head.weight");
+  }
 
-  // confidence_head
+  // logit_correction (DFly2.1) vs hidden_correction (DFly2)
+  if (cfg_.dfly_enable_logit_correction || ckpt_->has("model.dfly_layers.logit_correction.hidden_norm.weight")) {
+    cfg_.dfly_enable_logit_correction = true;
+    cfg_.dfly_enable_hidden_correction = false;
+    dfly_.lc_hidden_norm = load_bf16_dev("model.dfly_layers.logit_correction.hidden_norm.weight");
+    dfly_.lc_embed_norm = load_bf16_dev("model.dfly_layers.logit_correction.embed_norm.weight");
+    dfly_.lc_gate_proj = load_int4_linear_dev("model.dfly_layers.logit_correction.gate_proj");
+    dfly_.lc_up_proj = load_int4_linear_dev("model.dfly_layers.logit_correction.up_proj");
+    dfly_.lc_down_proj = load_int4_linear_dev("model.dfly_layers.logit_correction.down_proj");
+    dfly_.lc_out_proj = load_int4_linear_dev("model.dfly_layers.logit_correction.out_proj");
+    cfg_.dfly_lc_inter = dfly_.lc_gate_proj.N;
+    cfg_.dfly_lc_rank = dfly_.lc_down_proj.N;
+    if (ckpt_->has("model.dfly_layers.logit_correction.slot_scale")) {
+      dfly_.lc_slot_scale = load_f32_dev("model.dfly_layers.logit_correction.slot_scale");
+      cfg_.dfly_lc_num_slots = static_cast<int>(ckpt_->get("model.dfly_layers.logit_correction.slot_scale").numel());
+    }
+  } else if (ckpt_->has("model.dfly_layers.hidden_correction.hidden_norm.weight")) {
+    cfg_.dfly_enable_hidden_correction = true;
+    dfly_.hc_hidden_norm = load_bf16_dev("model.dfly_layers.hidden_correction.hidden_norm.weight");
+    dfly_.hc_embed_norm = load_bf16_dev("model.dfly_layers.hidden_correction.embed_norm.weight");
+    dfly_.hc_gate_proj = load_bf16_dev("model.dfly_layers.hidden_correction.gate_proj.weight");
+    dfly_.hc_up_proj = load_bf16_dev("model.dfly_layers.hidden_correction.up_proj.weight");
+    dfly_.hc_down_proj = load_bf16_dev("model.dfly_layers.hidden_correction.down_proj.weight");
+  }
+
+  // confidence_head ([1, 3072] or [1, 3072+lc_rank])
   if (ckpt_->has("model.dfly_layers.confidence_head.proj.weight")) {
+    const TensorInfo& cw = ckpt_->get("model.dfly_layers.confidence_head.proj.weight");
     dfly_.conf_w = load_bf16_dev("model.dfly_layers.confidence_head.proj.weight");
     dfly_.conf_b = load_bf16_dev("model.dfly_layers.confidence_head.proj.bias");
+    dfly_.conf_with_lc = (cw.shape.size() == 2 && cw.shape[1] == cfg_.hidden + cfg_.dfly_lc_rank);
+    cfg_.dfly_confidence_head_with_lc = dfly_.conf_with_lc;
   }
 
   dfly_.loaded = true;
-  fprintf(stderr, "[hy4] DFly2 drafter loaded: %d layers (inter=%d, hc_inter=%d, block=%d) in %.2f s\n",
-          cfg_.dfly_layers, cfg_.dfly_inter, cfg_.dfly_hc_inter, cfg_.dfly_block_size, (now_ms() - t0) / 1000.0);
+  fprintf(stderr,
+          "[hy4] DFly%s drafter loaded: %d layers (inter=%d, block=%d, fusion=%s, %s, own_lm_head=%s, conf=%s) in %.2f s\n",
+          cfg_.dfly_enable_logit_correction ? "2.1" : "2",
+          cfg_.dfly_layers, cfg_.dfly_inter, cfg_.dfly_block_size,
+          cfg_.dfly_fuse012 ? "fuse012" : "slot0",
+          cfg_.dfly_enable_logit_correction ? "logit_corr(INT4)" : "hidden_corr",
+          cfg_.dfly_has_own_lm_head ? (dfly_.own_lm_head.is_fp8 ? "fp8" : "bf16") : "shared",
+          dfly_.conf_w.p ? (dfly_.conf_with_lc ? "lc" : "h") : "off",
+          (now_ms() - t0) / 1000.0);
 }
 
 Hy4Model::Hy4Model(const std::string& ckpt_dir, bool load_dfly_flag, int load_threads)
     : cfg_(Hy4Config::load(ckpt_dir)), ckpt_(std::make_unique<Checkpoint>(ckpt_dir)) {
   const double t0 = now_ms();
+  if (!cfg_.experts_is_int4 && ckpt_->has("model.layers.1.mlp.experts.gate_up_proj_packed")) {
+    cfg_.experts_is_int4 = true;
+  }
+
+  // 1-step BF16 -> FP8 block-128 quantization for dense/shared/routed_proj/lm_head matrices
+  // (default ON for INT4 single-GPU residency; override with HIVE_HY4_DENSE_FP8=0 / HIVE_HY4_LM_HEAD_FP8=0).
+  const bool dense_fp8 = [&] {
+    if (const char* e = getenv("HIVE_HY4_DENSE_FP8"); e && *e) return strcmp(e, "0") != 0;
+    return cfg_.experts_is_int4;
+  }();
+  const bool lm_head_fp8 = [&] {
+    if (const char* e = getenv("HIVE_HY4_LM_HEAD_FP8"); e && *e) return strcmp(e, "0") != 0;
+    return dense_fp8;
+  }();
 
   // Top-level tensors
   embed_tokens_ = load_bf16_dev("model.embed_tokens.weight");
   norm_ = load_bf16_dev("model.norm.weight");
-  lm_head_ = load_bf16_dev("lm_head.weight");
+  lm_head_ = load_linear_dev("lm_head.weight", lm_head_fp8);
   hc_head_.fn = load_f32_dev("model.hc_head.hc_head_fn");
   hc_head_.base = load_f32_dev("model.hc_head.hc_head_base");
   hc_head_.scale = load_f32_dev("model.hc_head.hc_head_scale");
@@ -686,23 +868,23 @@ Hy4Model::Hy4Model(const std::string& ckpt_dir, bool load_dfly_flag, int load_th
 
     const bool is_swa = cfg_.is_swa[l] != 0;
     const int n_heads = is_swa ? cfg_.swa_heads : cfg_.sparse_heads;
-    load_attn(p + ".self_attn", is_swa, n_heads, !is_swa, L.attn);
+    load_attn(p + ".self_attn", is_swa, n_heads, !is_swa, L.attn, dense_fp8);
 
     if (!L.is_moe) {
-      L.dense_gate = load_bf16_dev(p + ".mlp.gate_proj.weight");
-      L.dense_up = load_bf16_dev(p + ".mlp.up_proj.weight");
-      L.dense_down = load_bf16_dev(p + ".mlp.down_proj.weight");
+      L.dense_gate = load_linear_dev(p + ".mlp.gate_proj.weight", dense_fp8);
+      L.dense_up = load_linear_dev(p + ".mlp.up_proj.weight", dense_fp8);
+      L.dense_down = load_linear_dev(p + ".mlp.down_proj.weight", dense_fp8);
       if (ckpt_->has(p + ".mlp.post_fc2_norm.weight")) {
         L.post_fc2_norm = load_bf16_dev(p + ".mlp.post_fc2_norm.weight");
       }
     } else {
       L.router_w = load_f32_dev(p + ".mlp.gate.weight");
       L.router_bias = load_f32_dev(p + ".mlp.gate.e_score_correction_bias");
-      L.routed_down = load_bf16_dev(p + ".mlp.routed_expert_down_proj.weight");
-      L.routed_up = load_bf16_dev(p + ".mlp.routed_expert_up_proj.weight");
-      L.sh_gate = load_bf16_dev(p + ".mlp.shared_experts.gate_proj.weight");
-      L.sh_up = load_bf16_dev(p + ".mlp.shared_experts.up_proj.weight");
-      L.sh_down = load_bf16_dev(p + ".mlp.shared_experts.down_proj.weight");
+      L.routed_down = load_linear_dev(p + ".mlp.routed_expert_down_proj.weight", dense_fp8);
+      L.routed_up = load_linear_dev(p + ".mlp.routed_expert_up_proj.weight", dense_fp8);
+      L.sh_gate = load_linear_dev(p + ".mlp.shared_experts.gate_proj.weight", dense_fp8);
+      L.sh_up = load_linear_dev(p + ".mlp.shared_experts.up_proj.weight", dense_fp8);
+      L.sh_down = load_linear_dev(p + ".mlp.shared_experts.down_proj.weight", dense_fp8);
       if (ckpt_->has(p + ".mlp.combine_output_norm.weight")) {
         L.combine_norm = load_bf16_dev(p + ".mlp.combine_output_norm.weight");
       }
@@ -714,12 +896,13 @@ Hy4Model::Hy4Model(const std::string& ckpt_dir, bool load_dfly_flag, int load_th
 
   // Optional DFly2 drafter
   if (load_dfly_flag && ckpt_->has("model.dfly_layers.final_norm.weight")) {
-    load_dfly();
+    load_dfly(dense_fp8);
   }
 
   fprintf(stderr,
-          "[hy4] model loaded: %d layers (%d sparse, %d SWA, %d MoE, %zu engram) · engram RAM %.1f GiB · DFly2 %s · %.2f s\n",
+          "[hy4] model loaded: %d layers (%d sparse, %d SWA, %d MoE, %zu engram) · dense=%s lm_head=%s · engram RAM %.1f GiB · DFly2 %s · %.2f s\n",
           cfg_.n_layers, cfg_.n_sparse, cfg_.n_swa, cfg_.n_moe, engrams_.size(),
+          dense_fp8 ? "fp8" : "bf16", lm_head_.is_fp8 ? "fp8" : "bf16",
           engram_host_bytes() / 1073741824.0, dfly_.loaded ? "on" : "off", (now_ms() - t0) / 1000.0);
 }
 

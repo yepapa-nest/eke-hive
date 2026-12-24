@@ -21,6 +21,7 @@ Images: smart_resize (factor = patch * merge = 32, default min 4096 / max 419430
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import io
 import json
@@ -667,7 +668,11 @@ def prepare_inputs(prompt: str, media: list[dict], tok):
     for p in media:
         if isinstance(p, dict) and p.get("type") in ("video", "video_url"):
             raise ValueError("video input is not supported yet for hy_v4_flash")
-    pieces = [image_part_patches(image_part_bytes(p)) for p in media]
+    if len(media) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(media), 4)) as pool:
+            pieces = list(pool.map(lambda p: image_part_patches(image_part_bytes(p)), media))
+    else:
+        pieces = [image_part_patches(image_part_bytes(p)) for p in media]
     parts = prompt.split(IMAGE_PAD)
     if len(parts) != len(pieces) + 1:
         raise ValueError("image parts and placeholders do not match")

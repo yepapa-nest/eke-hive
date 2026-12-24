@@ -4703,7 +4703,7 @@ int main(int argc, char** argv) {
       }(rt);
       if (tree_handled) return;
       const double td = now_ms();
-      const long cap_d = rt.graph_captures();  // HIVE_MTP_GATE3: filter cold drafter graph captures from draft EMA
+      const long cap_d = rt.graph_captures(), eag_d = rt.graph_eager_runs();  // HIVE_MTP_GATE3: filter cold drafter eager/graph captures from draft EMA
       std::vector<int32_t> drafts; std::vector<float> conf;
       ForwardStats dst{};
       const bool dev_pen = rt_has_row_penalty(rt);
@@ -4780,7 +4780,7 @@ int main(int argc, char** argv) {
       const double tv = now_ms();
       sh_draft += tv - td;
       draft_routed += dst.n_routed; draft_hit += dst.n_hit; draft_cpu += dst.n_cpu; draft_dma_rows += dst.n_dma_rows; draft_ms += tv - td;
-      if (!suffix_hit && (!mtp_gate3 || rt.graph_captures() == cap_d)) {
+      if (!suffix_hit && (!mtp_gate3 || (rt.graph_captures() == cap_d && rt.graph_eager_runs() == eag_d))) {
         ema(ema_draft_ms, tv - td);
         if (mtp_gate2) gate2.observe_draft(tv - td);
       }
@@ -4823,7 +4823,7 @@ int main(int argc, char** argv) {
         static thread_local std::vector<float> rows;  // reused: a fresh vector per verify step page-faulted while the runtime copied rows × vocab logits into it
         ForwardStats ds{};
         for (int i = 0; i <= k; ++i) rt.row_inv_temp()[i] = A.temperature > 0.f ? 1.f / A.temperature : 1.f;
-        const long cap_v = rt.graph_captures(), warm_v = rt_warmup_samples(rt);  // HIVE_MTP_GATE3
+        const long cap_v = rt.graph_captures(), eag_v = rt.graph_eager_runs(), warm_v = rt_warmup_samples(rt);  // HIVE_MTP_GATE3
         sh_f0 = now_ms();
         // greedy request: the device candidates carry the argmax — the runtime skips the rows × vocab logit copy (Qwen: ~0.5 ms per step with
         //   the per-row copies below); the full rows are only a fallback of the sampled path
@@ -4952,7 +4952,7 @@ int main(int argc, char** argv) {
         rt.rollback(seq, n_keep);
         if (mtp_gate2) {  // verify step cost = forward_verify + row samples + rollback (regular step T(1) is forward_batch only — its sample is one row at the start of the next step)
           const double tvr = now_ms() - tv;
-          if (!mtp_gate3 || (rt.graph_captures() == cap_v && rt_warmup_samples(rt) == warm_v)) gate2.observe_step(k + 1, tvr);  // HIVE_MTP_GATE3: drop samples that included a capture
+          if (!mtp_gate3 || (rt.graph_captures() == cap_v && rt.graph_eager_runs() == eag_v && rt_warmup_samples(rt) == warm_v)) gate2.observe_step(k + 1, tvr);  // HIVE_MTP_GATE3: drop samples that included an eager/capture run
           if (!suffix_hit) gate2.observe_accept(A.temperature > 0.f, conf.data(), n_cmp, n_keep - 1);
           A.g2.on_spec(g2_e, g2_ms, tv - td, gate2.cost(1));
           if (trace_mtp) fprintf(stderr, "[mtp] gate2 k %d · expect %.2f tok / %.1f ms (T1 %.1f) · got %d tok / %.1f ms · net %.1f ms\n", k, g2_e, g2_ms, gate2.cost(1), n_keep, tvr, A.g2.net);
@@ -5371,7 +5371,7 @@ int main(int argc, char** argv) {
       sh_f1 = now_ms(); sh_kind = 2;
       const bool cap_clean = rt.graph_captures() == cap_b;
       const bool eag_clean = rt.graph_eager_runs() == eag_b;
-      if (stepping.size() == 1) { ema(ema_single_ms, now_ms() - tb); if (stepping[0]->mtp_skip > 0) --stepping[0]->mtp_skip; if (mtp_gate2 && (!mtp_gate3 || cap_clean)) gate2.observe_step(1, now_ms() - tb); }
+      if (stepping.size() == 1) { ema(ema_single_ms, now_ms() - tb); if (stepping[0]->mtp_skip > 0) --stepping[0]->mtp_skip; if (mtp_gate2 && (!mtp_gate3 || (cap_clean && eag_clean))) gate2.observe_step(1, now_ms() - tb); }
       else if (mtp_batch && cap_clean && eag_clean) gate_b.observe_step((int)stepping.size(), now_ms() - tb);  // batch gate T(S) (samples that included a capture or first use are dropped)
       for (size_t i = 0; i < stepping.size(); ++i) {
         Active& A = *stepping[i];

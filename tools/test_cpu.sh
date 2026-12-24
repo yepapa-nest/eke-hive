@@ -34,6 +34,7 @@ python3 tools/test_glm_experts_step_cpu.py  # GlmExperts (GLM / Qwen expert cach
 python3 tools/test_gemma_family_cpu.py  # Gemma 4 family: thinking mapping, template (tool-response branch), tool-call / thought-channel parsing, stop ids, defaults
 python3 tools/test_ml5_cpu.py  # Mistral Large 5 family: Tekken v15 tokenizer, chat template, thinking/tool parsing, Pixtral image patchify
 python3 tools/test_glimmer_cpu.py  # Muse Glimmer 1.5 family: effort mapping, chat template, atem tool-call parsing, stop ids, ViT-G/14 image grid/patchify, launcher dry-run
+T=$(mktemp -d)/hy4_int4; g++ -std=c++20 -O2 -Iengine/include -Iengine/third_party engine/tests/test_hy4_int4_cpu.cpp -o "$T" && "$T"  # Hy4.1-flash-INT4: uint4b8 bit-exact unpack, INT4 layout geometry, DFly2.1 config parsing
 python3 tools/test_qasr_frontend_cpu.py  # Qwen3-ASR front end: audio token count, WAV decoding, log-mel vs the reference extractor (when transformers is installed)
 python3 tools/test_qtts_server_cpu.py  # Qwen3-TTS server: /ws/speak protocol, barge-in, queueing, /health, voice / language resolution (fake engine)
 python3 tools/test_decision_cpu.py  # Gemma 4 NVFP4 System One decision engine: protocol validation, block/branch tokenization, wire framing, image patchify, readout formatting

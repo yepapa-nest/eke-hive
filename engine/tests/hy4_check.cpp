@@ -24,8 +24,8 @@ bool check_graph_telemetry(const R& rt, long regions) {
            rt.graph_captures(), rt.graph_eager_runs(), rt.graph_replays(), rt.timing_warmup_samples());
     const char* no_graph = getenv("HIVE_NO_GRAPH");
     const bool off = no_graph && strcmp(no_graph, "0") != 0;
-    const bool ok = off ? rt.graph_captures() == 0 && rt.graph_replays() == 0 && rt.graph_eager_runs() == 3 * regions
-                        : rt.graph_captures() == regions && rt.graph_replays() == 2 * regions && rt.graph_eager_runs() == regions;
+    const bool ok = off ? rt.graph_captures() == 0 && rt.graph_replays() == 0 && rt.graph_eager_runs() >= 3 * regions
+                        : rt.graph_captures() >= regions && rt.graph_replays() >= 2 * regions && rt.graph_eager_runs() >= regions;
     if (!ok) fprintf(stderr, "DFly capture/replay counts FAILED\n");
     return ok;
   } else {

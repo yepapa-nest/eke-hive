@@ -26,14 +26,15 @@ namespace hive::hy4 {
 
 struct Hy4ExpertLayout {
   bool mxfp4 = false;
+  bool int4 = false;
   int H = 1536;
   int I = 1536;
   int sb_h = 12;          // ceil(H / 128)
   int sb_i = 12;          // ceil(I / 128)
-  size_t w_gu_bytes = 0;  // I * H bytes for FP8; I * H / 2 for MXFP4
-  size_t w_dn_bytes = 0;  // H * I bytes for FP8; H * I / 2 for MXFP4
-  size_t s_gu_bytes = 0;  // FP32 block-128 scales or I * H / 32 UE8M0 bytes
-  size_t s_dn_bytes = 0;  // FP32 block-128 scales or H * I / 32 UE8M0 bytes
+  size_t w_gu_bytes = 0;  // I * H bytes for FP8; I * H / 2 for MXFP4 / INT4
+  size_t w_dn_bytes = 0;  // H * I bytes for FP8; H * I / 2 for MXFP4 / INT4
+  size_t s_gu_bytes = 0;  // FP32 block-128 (FP8), I*H/32 UE8M0 (MXFP4), or I*sb_h*2 BF16 (INT4)
+  size_t s_dn_bytes = 0;  // FP32 block-128 (FP8), H*I/32 UE8M0 (MXFP4), or H*sb_i*2 BF16 (INT4)
   size_t off_gw = 0, off_uw = 0, off_dw = 0;
   size_t off_gs = 0, off_us = 0, off_ds = 0;
   size_t total = 0;
@@ -48,6 +49,26 @@ struct Hy4ExpertLayout {
     L.w_dn_bytes = (size_t)H_dim * I_dim;
     L.s_gu_bytes = (size_t)L.sb_i * L.sb_h * sizeof(float);
     L.s_dn_bytes = (size_t)L.sb_h * L.sb_i * sizeof(float);
+    L.off_gw = 0;
+    L.off_uw = up256(L.off_gw + L.w_gu_bytes);
+    L.off_dw = up256(L.off_uw + L.w_gu_bytes);
+    L.off_gs = up256(L.off_dw + L.w_dn_bytes);
+    L.off_us = up256(L.off_gs + L.s_gu_bytes);
+    L.off_ds = up256(L.off_us + L.s_gu_bytes);
+    L.total = up256(L.off_ds + L.s_dn_bytes);
+    return L;
+  }
+
+  static Hy4ExpertLayout make_int4(int H_dim, int I_dim) {
+    HIVE_CHECK(H_dim > 0 && I_dim > 0 && H_dim % 128 == 0 && I_dim % 128 == 0,
+               "Hy4 INT4 layout requires H and I divisible by 128");
+    auto up256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+    auto L = make(H_dim, I_dim);
+    L.int4 = true;
+    L.w_gu_bytes = (size_t)I_dim * (H_dim / 2);
+    L.w_dn_bytes = (size_t)H_dim * (I_dim / 2);
+    L.s_gu_bytes = (size_t)I_dim * L.sb_h * sizeof(bf16);
+    L.s_dn_bytes = (size_t)H_dim * L.sb_i * sizeof(bf16);
     L.off_gw = 0;
     L.off_uw = up256(L.off_gw + L.w_gu_bytes);
     L.off_dw = up256(L.off_uw + L.w_gu_bytes);
@@ -138,6 +159,39 @@ void hy4_mx_direct_group(const int32_t* ids_d, const float* w_d,
                          k::GroupDesc* desc_out, int32_t* rows_out, float* rw_out,
                          int32_t* counts_out, cudaStream_t st);
 
+// Native compressed-tensors uint4b8 group-128 LatentMoE kernels (engine/src/hy4/hy4_moe_int4.cu)
+struct Hy4Int4Group {
+  const uint8_t* rec = nullptr;
+  int32_t off = 0;
+  int32_t cnt = 0;
+};
+void hy4_int4_direct_group(const int32_t* ids_d, const float* w_d,
+                           const uint8_t* layer_slots_base, const Hy4ExpertLayout& L,
+                           int M, int K, int E,
+                           Hy4Int4Group* groups_out, int32_t* pair_row_out, float* pair_w_out,
+                           int32_t* counts_out, cudaStream_t st);
+void hy4_moe_int4_decode_direct(const Hy4Int4Group* groups_d, const int32_t* counts_d,
+                                int max_groups, int M, const Hy4ExpertLayout& L,
+                                const int32_t* pair_row_d, const float* pair_w_d,
+                                const bf16* x_d, float swiglu_limit,
+                                bf16* mid_buf_d, float* out_f32_d, cudaStream_t st);
+void hy4_moe_int4_single_small(const uint8_t* rec_d, const Hy4ExpertLayout& L,
+                               const int32_t* rows_d, const float* weights_d, int R,
+                               const bf16* x_d, float swiglu_limit,
+                               bf16* mid_buf_d, float* out_f32_d, cudaStream_t st);
+void hy4_moe_int4_dequant_batch(const uint8_t* const* recs_d, int B, const Hy4ExpertLayout& L,
+                                bf16* g_out, bf16* u_out, bf16* d_out, cudaStream_t st);
+// Flattened Tensor-Core tile descriptor for 100%-resident INT4 MoE prefill (no weight dequantization buffer).
+struct Hy4Int4Tile {
+  const uint8_t* rec = nullptr;
+  int32_t off = 0;
+  int32_t cnt = 0;
+};
+void hy4_moe_int4_tc_prefill(const Hy4Int4Tile* tiles_d, int n_tiles, const Hy4ExpertLayout& L,
+                             const int32_t* pair_row_d, const float* pair_w_d,
+                             const bf16* x_d, float swiglu_limit,
+                             bf16* mid_buf_d, float* out_f32_d, cudaStream_t st);
+
 class Hy4Experts {
  public:
   Hy4Experts(Hy4Model& model, size_t cache_bytes, int cpu_threads, int staging_slots = 24);
@@ -148,6 +202,7 @@ class Hy4Experts {
   // actual stream at initialization, before HIVE_CACHE_FIT sizes the cache.
   void prepare_mxfp4(int input_rows, cudaStream_t st);
   bool is_mxfp4() const { return mxfp4_; }
+  bool is_int4() const { return int4_; }
   bool all_resident() const { return all_resident_; }
   const uint8_t* slots_dev() const { return slots_; }
   bool can_direct_gpu_decode(int M) const;
@@ -195,7 +250,7 @@ class Hy4Experts {
   int n_moe_layers() const { return n_moe_; }
   int n_experts() const { return E_; }
   const Hy4ExpertLayout& layout() const { return L_; }
-  size_t host_bytes() const { return mxfp4_ && !host_ ? 0 : host_bytes_; }
+  size_t host_bytes() const { return (mxfp4_ || int4_) && !host_ ? 0 : host_bytes_; }
   const Hy4CacheStats& stats() const { return stats_; }
   std::vector<int32_t> resident_keys_by_score() const;
   int warm_from_keys(const std::vector<int32_t>& keys);
@@ -218,6 +273,12 @@ class Hy4Experts {
   void prefill_layer_batched(int moe_li, int T, const int32_t* ids_h, const float* w_h,
                              const bf16* x_dev, float* out_f32_dev, Blas& blas, cudaStream_t st);
   void load_all_mxfp4(int threads);
+  void load_all_int4(int threads);
+  void prewarm_int4();
+  void prefill_layer_int4_tc(int moe_li, int T, const int32_t* ids_h, const float* w_h,
+                             const bf16* x_dev, float* out_f32_dev, cudaStream_t st);
+  void prefill_layer_int4(int moe_li, int T, const int32_t* ids_h, const float* w_h,
+                          const bf16* x_dev, float* out_f32_dev, cudaStream_t st);
   void allocate_mxfp4_host();
   void restore_mxfp4_host();
   void prewarm_mxfp4();
@@ -228,7 +289,7 @@ class Hy4Experts {
   Hy4ExpertLayout L_;
   int H_ = 1536, I_ = 1536, E_ = 512, K_ = 16, n_moe_ = 41;
   float limit_ = 10.0f;
-  bool mxfp4_ = false, mx_loaded_ = false, all_resident_ = false;
+  bool mxfp4_ = false, int4_ = false, mx_loaded_ = false, all_resident_ = false;
   bool mx_mse_ = true, mx_free_host_ = false;
   DevBuf dec_xq_d_, dec_xs_d_, mx_xq_d_, mx_xs_d_;
   int mx_input_cap_ = 0;
@@ -262,7 +323,7 @@ class Hy4Experts {
   int warm_left_ = 0, warm_per_step_ = 32;
   std::vector<int> step_used_;
   Hy4CacheStats stats_;
-  int row_hit_[32]{}, row_cpu_[32]{};
+  int row_hit_[64]{}, row_cpu_[64]{};
 
   // Decode pinned/device buffers (M <= 32, MK <= 512)
   int32_t* dec_row_h_ = nullptr;

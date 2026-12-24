@@ -1,0 +1,11 @@
+{
+  "model_type": "hy_v4_flash",
+  "vocab_size": 120832,
+  "rules": {
+    "han": 31295,
+    "kana": 812,
+    "han1": 0
+  },
+  "mask_sha256": "832077e2013d6236b6ef18c8d0f322abe36aaefa2a64725ac2631092b23c4ff0",
+  "tokenizer_sha256": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83"
+}

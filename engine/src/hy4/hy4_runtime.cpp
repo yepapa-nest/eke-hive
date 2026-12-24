@@ -80,14 +80,28 @@ ExpertStore::CacheStats ExpertStore::cache_stats() const {
 // ---- Runtime ----
 Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOptions& opt)
     : model_(model), store_(store), opt_(opt) {
-  opt_.max_batch = std::max(1, std::min(opt_.max_batch, 8));
+  opt_.max_batch = std::max(1, std::min(opt_.max_batch, 32));
+  if (const char* cv = getenv("HIVE_HY4_CANDS"); cv && *cv) {
+    opt_.sampler_cands = std::max(1, std::min(2048, atoi(cv)));
+  } else {
+    opt_.sampler_cands = std::max(1, std::min(opt_.sampler_cands, 256));
+  }
   store_.ensure_loaded();
   eng_ = std::make_unique<Hy4Engine>(model_.hy4(), store_.experts(), std::max(opt_.max_chunk, 64));
-  rows_cap_ = std::max(opt_.max_batch, eng_->mtp_on() ? 32 : 1);
+  rows_cap_ = std::max(opt_.max_batch, eng_->mtp_on() ? 64 : 1);
   if (const char* mb = getenv("HIVE_MTP_BATCH")) {
     mtp_batch_on_ = (*mb && strcmp(mb, "0") != 0);
+  } else {
+    // Enable batched speculative verification by default when 100%-resident INT4 experts fit on GPU.
+    mtp_batch_on_ = eng_->mtp_on() && store_.experts().is_int4() && opt_.max_batch >= 2;
   }
-  // Hy4 DFly2 confidence logits span a tighter range than DeepSeek DSpark; seed a realistic prior
+  // Enable online measured MTP gate + CUDA graph capture/eager filtering + lossless sampled drafting (T>0) by default for Hy4.
+  if (eng_->mtp_on()) {
+    setenv("HIVE_MTP_GATE2", "1", 0);
+    setenv("HIVE_MTP_GATE3", "1", 0);
+    setenv("HIVE_MTP_SAMPLE_DRAFTS", "1", 0);
+  }
+  // Hy4 DFly2/2.1 confidence logits span a tighter range than DeepSeek DSpark; seed a realistic prior
   // (weight = 4 samples in mtp_gate.h, so online measurements override it rapidly) unless caller overrides.
   const char* mtp_prior = getenv("HIVE_MTP_PRIOR");  // unset or "" = this family's prior; any other value is the caller's table
   if (eng_->mtp_on() && !(mtp_prior && *mtp_prior)) {
@@ -101,29 +115,34 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   }
 
   const int NC = std::max(1, opt_.sampler_cands);
-  cand_it_h_ = pinned_mapped<float>(rows_cap_, &cand_it_d_);
-  for (int i = 0; i < rows_cap_; ++i) cand_it_h_[i] = 1.f;
-  cand_idx_h_ = pinned<int32_t>((size_t)rows_cap_ * NC);
-  cand_val_h_ = pinned<float>((size_t)rows_cap_ * NC);
-  cand_max_h_ = pinned<float>(rows_cap_);
-  cand_sum_h_ = pinned<float>(rows_cap_);
-  next_h_ = pinned<int32_t>(rows_cap_);
-  logits_pin_ = pinned<float>((size_t)rows_cap_ * model_.hy4().cfg().vocab);
+  const int V = model_.hy4().cfg().vocab;
+  cand_it_h_ = pinned<float>(rows_cap_);
+  std::fill_n(cand_it_h_, rows_cap_, 1.f);
+  cand_it_shadow_.assign(rows_cap_, 1.f);
+  cand_it_dev_.alloc((size_t)rows_cap_ * sizeof(float));
+  CUDA_CHECK(cudaMemcpy(cand_it_dev_.p, cand_it_h_, (size_t)rows_cap_ * sizeof(float), cudaMemcpyHostToDevice));
+  cand_it_d_ = cand_it_dev_.as<float>();
 
-  cand_idx_.alloc((size_t)rows_cap_ * NC * 4);
-  cand_val_.alloc((size_t)rows_cap_ * NC * 4);
-  cand_max_.alloc((size_t)rows_cap_ * 4);
-  cand_sum_.alloc((size_t)rows_cap_ * 4);
-  next_d_.alloc((size_t)rows_cap_ * 4);
+  const size_t cand_words = 3 * (size_t)rows_cap_ + 2 * (size_t)rows_cap_ * NC + 1;
+  next_h_ = pinned<int32_t>(cand_words);
+  cand_max_h_ = reinterpret_cast<float*>(next_h_ + rows_cap_);
+  cand_sum_h_ = cand_max_h_ + rows_cap_;
+  cand_idx_h_ = next_h_ + 3 * rows_cap_;
+  cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + (size_t)rows_cap_ * NC);
+  logits_pin_ = pinned<float>((size_t)rows_cap_ * V);
 
-  // This must be built from the Hy4 tokenizer; Qwen token IDs are never reused.
+  cand_results_.alloc(cand_words * sizeof(int32_t));
+  cand_ws_.alloc(std::max(k::sample_cands_ws_bytes(rows_cap_), k::topk_select_ws_bytes(rows_cap_)));
+
+  // Optional answer-span language-mixing token filter (hive/token_mask.h; tools/build_cjk_mask.py --family hy4).
+  // Supports both unconditional 1-list (HIVE_HY4_TOKEN_MASK) and full 5-list contextual mask (HIVE_HY4_TOKEN_CTX + *_KOR/GLUE/ENG).
   if (const char* path = getenv("HIVE_HY4_TOKEN_MASK"); path && *path && strcmp(path, "0") != 0) {
     if (FILE* f = fopen(path, "rb")) {
       int32_t id;
       bool valid = true;
       size_t bytes = 0;
       while ((bytes = fread(&id, 1, sizeof(id), f)) == sizeof(id)) {
-        if (id < 0 || id >= model_.hy4().cfg().vocab) valid = false;
+        if (id < 0 || id >= V) valid = false;
         else mask_ids_h_.push_back(id);
       }
       valid = valid && bytes == 0 && !ferror(f);
@@ -135,11 +154,55 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
     if (!mask_ids_h_.empty()) {
       mask_ids_d_.alloc(mask_ids_h_.size() * sizeof(int32_t));
       CUDA_CHECK(cudaMemcpy(mask_ids_d_.p, mask_ids_h_.data(), mask_ids_d_.n, cudaMemcpyHostToDevice));
-      mask_flags_h_ = pinned_mapped<float>(rows_cap_, &mask_flags_d_);
-      std::fill_n(mask_flags_h_, rows_cap_, 0.f);
+      if (const char* cx = getenv("HIVE_HY4_TOKEN_CTX"); cx && *cx && strcmp(cx, "0") != 0) {
+        if (FILE* f = fopen(cx, "rb")) {
+          ctx_host_.assign((size_t)V, 0);
+          const size_t got = fread(ctx_host_.data(), 1, ctx_host_.size(), f);
+          fclose(f);
+          if (got == 0) ctx_host_.clear();
+        }
+        static const char* const envs[3] = {"HIVE_HY4_TOKEN_MASK_KOR", "HIVE_HY4_TOKEN_MASK_GLUE", "HIVE_HY4_TOKEN_MASK_ENG"};
+        if (const char* e = getenv("HIVE_HY4_TOKEN_ENG_SHIFT"); e && *e) {
+          const float v = (float)std::atof(e);
+          eng_cap_ = (v > 0.f && std::isfinite(v)) ? v : 0.f;
+        }
+        if (const char* e = getenv("HIVE_HY4_TOKEN_PARA_SHIFT"); e && *e) {
+          const float v = (float)std::atof(e);
+          para_cap_ = (v > 0.f && std::isfinite(v)) ? v : 0.f;
+        }
+        for (int k = 0; k < 3 && !ctx_host_.empty(); ++k) {
+          const char* fn = getenv(envs[k]);
+          if (!(fn && *fn && strcmp(fn, "0") != 0)) continue;
+          std::vector<int32_t> raw;
+          if (FILE* f = fopen(fn, "rb")) {
+            int32_t x;
+            while (fread(&x, 4, 1, f) == 1) if (x >= 0 && x < V) raw.push_back(x);
+            fclose(f);
+          }
+          std::sort(raw.begin(), raw.end());
+          raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+          if (k == 0) {
+            for (int32_t x : raw) {
+              const uint8_t cb = ctx_host_[x];
+              if ((cb & 3) == hive::tmask::kCtxForeign && !(cb & hive::tmask::kCtxOpen)) cond_host_[3].push_back(x);
+              else cond_host_[0].push_back(x);
+            }
+          } else {
+            cond_host_[k] = std::move(raw);
+          }
+        }
+        for (int k = 0; k < hive::tmask::kCtxLists && !ctx_host_.empty(); ++k) {
+          if (!cond_host_[k].empty()) {
+            cond_ids_d_[k].alloc(cond_host_[k].size() * sizeof(int32_t));
+            CUDA_CHECK(cudaMemcpy(cond_ids_d_[k].p, cond_host_[k].data(),
+                                  cond_host_[k].size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+          }
+        }
+      }
     }
-    fprintf(stderr, "[hy4] answer-span mask: %zu tokens%s\n", mask_ids_h_.size(),
-            mask_ids_h_.empty() ? " (unavailable; requests served unfiltered)" : " (request/server policy)");
+    fprintf(stderr,
+            "[hy4] answer-span mask: %zu unconditional · %zu kor · %zu other · %zu glue · %zu eng\n",
+            mask_ids_h_.size(), cond_host_[0].size(), cond_host_[3].size(), cond_host_[1].size(), cond_host_[2].size());
   }
 
   if (ly::parse_period(getenv("HIVE_LAYER_YIELD")) > 0) {
@@ -151,15 +214,15 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   const double sparse_1m = (double)model_.hy4().cfg().n_sparse *
       (1048576ull * (hy4_kv_c_row_bytes(fmt) + 64 * sizeof(bf16)) +
        262144ull * hy4_idx_grp_row_bytes(fmt) + Hy4Seq::kIdxTokRing * 128 * sizeof(bf16)) / (1ull << 30);
-  fprintf(stderr, "[hy4] runtime: family %s | max batch %d | chunk %d | context %lld | dfly %s (k=%d) | sampler candidates %d | sparse KV %s (1M: %.4f GiB)\n",
+  fprintf(stderr, "[hy4] runtime: family %s | max batch %d | chunk %d | context %lld | dfly %s (k=%d, batch=%s) | sampler candidates %d | sparse KV %s (1M: %.4f GiB)\n",
           kFamily, opt_.max_batch, std::max(opt_.max_chunk, 64), (long long)opt_.max_ctx,
-          eng_->mtp_on() ? "on" : "off", draft_limit_, opt_.sampler_cands, hy4_kv_fmt_name(fmt), sparse_1m);
+          eng_->mtp_on() ? "on" : "off", draft_limit_, mtp_batch_on_ ? "on" : "off",
+          opt_.sampler_cands, hy4_kv_fmt_name(fmt), sparse_1m);
 }
 
 Runtime::~Runtime() {
   if (eng_) cudaStreamSynchronize(eng_->stream());
-  for (void* p : {(void*)cand_it_h_, (void*)cand_idx_h_, (void*)cand_val_h_, (void*)cand_max_h_,
-                  (void*)cand_sum_h_, (void*)next_h_, (void*)logits_pin_, (void*)mask_flags_h_}) {
+  for (void* p : {(void*)cand_it_h_, (void*)next_h_, (void*)logits_pin_}) {
     if (p) cudaFreeHost(p);
   }
 }
@@ -178,8 +241,18 @@ void Runtime::reset_seq(Seq& s) const {
   s.broken = false;
 }
 
+bool Runtime::rewind(Seq& s, size_t n) const {
+  if (!eng_->rewind(s, (int64_t)n)) return false;
+  s.generation = Seq::next_uid();
+  s.mtp_hidden_valid = false;
+  s.broken = false;
+  return true;
+}
+
 void Runtime::quiesce_after_host_error() {
+  row_pen_.clear();
   row_mask_.clear();
+  for (auto& v : row_ctx_) v.clear();
   argmax_only_ = false;
   CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
 }
@@ -358,35 +431,169 @@ void Runtime::load_image(Seq& s, const SeqImage& img) const {
   s.dfly_topk_pos = -1;
 }
 
+void Runtime::apply_penalties_dev(int M) {
+  if (row_pen_.empty() || M <= 0) {
+    row_pen_.clear();
+    return;
+  }
+  const int V = model_.hy4().cfg().vocab;
+  cudaStream_t st = eng_->stream();
+  float* lg = eng_->logits_dev_mut();
+  auto run_csr = [&](const std::vector<int32_t>& offs, const std::vector<int32_t>& ids, const std::vector<float>& vals) {
+    if (ids.empty()) return;
+    const size_t ob = offs.size() * sizeof(int32_t);
+    const size_t ib = ids.size() * sizeof(int32_t);
+    const size_t db = vals.size() * sizeof(float);
+    if (pen_er_d_.n < ob) pen_er_d_.alloc(ob);
+    if (pen_ids_d_.n < ib) pen_ids_d_.alloc(ib);
+    if (pen_deltas_d_.n < db) pen_deltas_d_.alloc(db);
+    CUDA_CHECK(cudaMemcpyAsync(pen_er_d_.p, offs.data(), ob, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(pen_ids_d_.p, ids.data(), ib, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(pen_deltas_d_.p, vals.data(), db, cudaMemcpyHostToDevice, st));
+    hy4_apply_penalties(lg, M, V, pen_er_d_.as<int32_t>(), pen_ids_d_.as<int32_t>(), pen_deltas_d_.as<float>(), st);
+  };
+  if (!row_pen_.base_ids.empty() && !row_pen_.seqs.empty()) {
+    std::vector<int32_t> offs(M + 1, 0), ids;
+    std::vector<float> vals;
+    std::vector<std::vector<std::pair<int32_t, float>>> per_row(M);
+    for (const auto& sq : row_pen_.seqs) {
+      const int b = std::max(0, sq.row_begin);
+      const int e = std::min(M, sq.row_end);
+      for (int r = b; r < e; ++r) {
+        for (int k = 0; k < sq.count; ++k) {
+          per_row[r].push_back({row_pen_.base_ids[sq.off + k], row_pen_.base_deltas[sq.off + k]});
+        }
+      }
+    }
+    for (int r = 0; r < M; ++r) {
+      for (const auto& kv : per_row[r]) { ids.push_back(kv.first); vals.push_back(kv.second); }
+      offs[r + 1] = (int32_t)ids.size();
+    }
+    run_csr(offs, ids, vals);
+  }
+  if (!row_pen_.extra_rows.empty()) {
+    std::vector<int32_t> offs(M + 1, 0), ids;
+    std::vector<float> vals;
+    std::vector<std::vector<std::pair<int32_t, float>>> per_row(M);
+    for (size_t i = 0; i < row_pen_.extra_rows.size(); ++i) {
+      const int r = row_pen_.extra_rows[i];
+      if (r >= 0 && r < M) per_row[r].push_back({row_pen_.extra_toks[i], row_pen_.extra_deltas[i]});
+    }
+    for (int r = 0; r < M; ++r) {
+      for (const auto& kv : per_row[r]) { ids.push_back(kv.first); vals.push_back(kv.second); }
+      offs[r + 1] = (int32_t)ids.size();
+    }
+    run_csr(offs, ids, vals);
+  }
+  row_pen_.clear();
+}
+
+void Runtime::apply_mask_dev(int M) {
+  if (!mask_ids_h_.empty() && M > 0) {
+    constexpr int kSlots = 1 + hive::tmask::kCtxLists;
+    bool active[kSlots] = {};
+    bool any = false;
+    auto check_v = [&](const std::vector<float>& v, size_t n_ids) -> bool {
+      if (n_ids == 0 || v.empty()) return false;
+      const int hi = std::min(M, (int)v.size());
+      for (int r = 0; r < hi; ++r) if (v[r] > 0.f) return true;
+      return false;
+    };
+    if (check_v(row_mask_, mask_ids_h_.size())) { active[0] = true; any = true; }
+    for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+      if (check_v(row_ctx_[k], cond_host_[k].size())) { active[1 + k] = true; any = true; }
+    }
+    if (any) {
+      std::vector<float> flat((size_t)kSlots * M, 0.f);
+      for (int r = 0; r < M && r < (int)row_mask_.size(); ++r) flat[r] = row_mask_[r] > 0.f ? row_mask_[r] : 0.f;
+      for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+        for (int r = 0; r < M && r < (int)row_ctx_[k].size(); ++r) {
+          flat[(size_t)(1 + k) * M + r] = row_ctx_[k][r] > 0.f ? row_ctx_[k][r] : 0.f;
+        }
+      }
+      const size_t fb = flat.size() * sizeof(float);
+      if (mask_pen_d_.n < fb) mask_pen_d_.alloc(std::max(fb, (size_t)rows_cap_ * kSlots * sizeof(float)));
+      cudaStream_t st = eng_->stream();
+      CUDA_CHECK(cudaMemcpyAsync(mask_pen_d_.p, flat.data(), fb, cudaMemcpyHostToDevice, st));
+      const int V = model_.hy4().cfg().vocab;
+      float* lg = eng_->logits_dev_mut();
+      const float* pd = mask_pen_d_.as<float>();
+      if (active[0]) hy4_mask_logits(lg, M, V, pd, mask_ids_d_.as<int32_t>(), (int)mask_ids_h_.size(), st);
+      for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+        if (active[1 + k]) {
+          hy4_mask_logits(lg, M, V, pd + (size_t)(1 + k) * M, cond_ids_d_[k].as<int32_t>(), (int)cond_host_[k].size(), st);
+        }
+      }
+    }
+  }
+  row_mask_.clear();
+  for (auto& v : row_ctx_) v.clear();
+}
+
 void Runtime::cands_dev(int M, bool argmax_only) {
   HIVE_CHECK(M > 0 && M <= rows_cap_, "Hy4 candidate row count out of range");
   argmax_only_ = argmax_only;
   const int NC = opt_.sampler_cands;
   const int V = model_.hy4().cfg().vocab;
   cudaStream_t st = eng_->stream();
+  apply_penalties_dev(M);
+  apply_mask_dev(M);
+
   const float* lg = eng_->logits_dev();
-  if (!mask_ids_h_.empty()) {
-    bool any = false;
-    for (int r = 0; r < M; ++r) {
-      const float p = r < (int)row_mask_.size() ? row_mask_[r] : 0.f;
-      mask_flags_h_[r] = p > 0.f ? p : 0.f;
-      any |= mask_flags_h_[r] != 0.f;
+  const bool full = (NC > 0) && !argmax_only_;
+  const size_t count = (size_t)M * std::max(1, NC);
+  int32_t* next = cand_results_.as<int32_t>();
+  float* mx = reinterpret_cast<float*>(next + M);
+  float* sum = mx + M;
+  int32_t* idx = next + 3 * M;
+  float* val = reinterpret_cast<float*>(idx + count);
+  int32_t* fallback = idx + 2 * count;
+
+  cand_max_h_ = reinterpret_cast<float*>(next_h_ + M);
+  cand_sum_h_ = cand_max_h_ + M;
+  cand_idx_h_ = next_h_ + 3 * M;
+  cand_val_h_ = reinterpret_cast<float*>(cand_idx_h_ + count);
+
+  if (full && std::memcmp(cand_it_shadow_.data(), cand_it_h_, (size_t)M * sizeof(float)) != 0) {
+    std::memcpy(cand_it_shadow_.data(), cand_it_h_, (size_t)M * sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(cand_it_dev_.p, cand_it_h_, (size_t)M * sizeof(float), cudaMemcpyHostToDevice, st));
+  }
+
+  static const bool fast = !(getenv("HIVE_CANDS_FAST") && strcmp(getenv("HIVE_CANDS_FAST"), "0") == 0);
+  const bool fused = fast && V >= 4096 && NC <= 2048;
+  const size_t words = 3 * (size_t)M + 2 * count;
+  auto select_fallback = [&] {
+    k::topk_select_rows_t_ws(lg, M, nullptr, V, NC, V, idx, NC, cand_ws_.p, cand_ws_.n, st);
+    k::gather_vals(lg, idx, M, NC, V, val, st);
+  };
+  if (fused) {
+    k::sample_cands_fast(lg, M, V, NC, cand_it_d_, argmax_only_, cand_ws_.p, cand_ws_.n,
+                         next, mx, sum, idx, val, fallback, st);
+  } else {
+    k::argmax_rows(lg, M, V, next, st);
+    if (full) {
+      k::row_max_sumexp(lg, M, V, cand_it_d_, mx, sum, st);
+      select_fallback();
     }
-    if (any) hy4_mask_logits(const_cast<float*>(lg), M, V, mask_flags_d_, mask_ids_d_.as<int32_t>(), (int)mask_ids_h_.size(), st);
   }
-  row_mask_.clear();
-  k::argmax_rows(lg, M, V, next_d_.as<int32_t>(), st);
-  CUDA_CHECK(cudaMemcpyAsync(next_h_, next_d_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
-  if (NC > 0 && !argmax_only_) {
-    k::row_max_sumexp(lg, M, V, cand_it_d_, cand_max_.as<float>(), cand_sum_.as<float>(), st);
-    k::topk_select_rows(lg, M, V, NC, V, cand_idx_.as<int32_t>(), NC, st);
-    k::gather_vals(lg, cand_idx_.as<int32_t>(), M, NC, V, cand_val_.as<float>(), st);
-    CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, cand_idx_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
-    CUDA_CHECK(cudaMemcpyAsync(cand_val_h_, cand_val_.p, (size_t)M * NC * 4, cudaMemcpyDeviceToHost, st));
-    CUDA_CHECK(cudaMemcpyAsync(cand_max_h_, cand_max_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
-    CUDA_CHECK(cudaMemcpyAsync(cand_sum_h_, cand_sum_.p, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
-  }
+  const size_t copy_words = full ? (words + (size_t)fused) : (size_t)M;
+  CUDA_CHECK(cudaMemcpyAsync(next_h_, next, copy_words * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
   CUDA_CHECK(cudaStreamSynchronize(st));
+  if (fused && full && next_h_[words] != 0) {
+    select_fallback();
+    CUDA_CHECK(cudaMemcpyAsync(cand_idx_h_, idx, 2 * count * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+  }
+}
+
+float* Runtime::verify_row(int row) {
+  HIVE_CHECK(row >= 0 && row < rows_cap_, "Hy4 verify_row out of range");
+  const int V = model_.hy4().cfg().vocab;
+  float* dst = logits_pin_ + (size_t)row * V;
+  CUDA_CHECK(cudaMemcpyAsync(dst, eng_->logits_dev() + (size_t)row * V,
+                             (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, eng_->stream()));
+  CUDA_CHECK(cudaStreamSynchronize(eng_->stream()));
+  return dst;
 }
 
 void Runtime::stats_delta(ForwardStats* st, const Hy4CacheStats& before) const {
@@ -471,11 +678,13 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   std::vector<Hy4Seq*> base(B);
   for (int i = 0; i < B; ++i) base[i] = seqs[i];
 
+  const bool full_cands = batch_full_cands_;
+  batch_full_cands_ = false;
   eng_->decode_batch(base, ids);
   for (Seq* s : seqs) s->mtp_hidden_valid = s->h_last_valid && eng_->mtp_on();
   ++since_prefill_;
 
-  cands_dev(B, logits_out == nullptr);
+  cands_dev(B, logits_out == nullptr && !full_cands);
   next.resize(B);
   for (int i = 0; i < B; ++i) next[i] = next_h_[i];
   if (logits_out) {
@@ -506,9 +715,10 @@ void Runtime::forward_multi(std::vector<PrefillPart>& parts, ForwardStats* stats
   }
 }
 
-void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats) {
+void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats,
+                        const DraftSampling* sd, std::vector<hive::spec::Dist>* qd) {
   const double t0 = hive::mono_ms();
-  eng_->dfly_draft(seq, tok, draft_limit_, drafts, conf);
+  eng_->dfly_draft(seq, tok, draft_limit_, drafts, conf, sd, qd);
   if (stats) stats->ms_total = hive::mono_ms() - t0;
 }
 
@@ -547,6 +757,18 @@ std::span<float> Runtime::forward_verify_batch_view(std::vector<VerifyPart>& par
   return {logits_pin_, verify_view_size_};
 }
 
+std::span<float> Runtime::forward_verify_view(Seq& seq, const int32_t* ids, int M, ForwardStats* stats) {
+  struct ViewScope {
+    bool& flag;
+    explicit ViewScope(bool& f) : flag(f) { flag = true; }
+    ~ViewScope() { flag = false; }
+  } scope(verify_view_);
+  verify_view_size_ = 0;
+  std::vector<float> unused;
+  forward_verify(seq, ids, M, unused, stats);
+  return {logits_pin_, verify_view_size_};
+}
+
 void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows, ForwardStats* stats) {
   const double t0 = hive::mono_ms();
   const Hy4CacheStats before = store_.experts().stats();
@@ -556,7 +778,7 @@ void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<fl
   eng_->verify(seq, ids, M);
   ++since_prefill_;
 
-  cands_dev(M, !verify_logits_);
+  cands_dev(M, !verify_full_cands_);
   copy_verify_logits(M, logits_rows);
 
   stats_delta(stats, before);
@@ -591,7 +813,7 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
   eng_->verify_batch(eparts);
   ++since_prefill_;
 
-  cands_dev(R, !verify_logits_);
+  cands_dev(R, !verify_full_cands_);
   copy_verify_logits(R, logits_rows);
 
   stats_delta(stats, before);

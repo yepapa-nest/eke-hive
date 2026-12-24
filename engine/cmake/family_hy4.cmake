@@ -7,6 +7,7 @@ set(HIVE_HY4_SRC
   ${_hy}/src/hy4/hy4_model.cpp
   ${_hy}/src/hy4/hy4_kernels.cu
   ${_hy}/src/hy4/hy4_moe_fp8.cu
+  ${_hy}/src/hy4/hy4_moe_int4.cu
   ${_hy}/src/hy4/hy4_experts.cpp
   ${_hy}/src/hy4/hy4_mxfp4.cpp
   ${_hy}/src/hy4/hy4_attn.cu
@@ -25,6 +26,10 @@ endforeach()
 if(EXISTS ${_hy}/tests/test_hy4_engram_cpu.cpp)
   add_executable(test_hy4_engram_cpu tests/test_hy4_engram_cpu.cpp)
   target_include_directories(test_hy4_engram_cpu PRIVATE include third_party)
+endif()
+if(EXISTS ${_hy}/tests/test_hy4_int4_cpu.cpp)
+  add_executable(test_hy4_int4_cpu tests/test_hy4_int4_cpu.cpp)
+  target_include_directories(test_hy4_int4_cpu PRIVATE include third_party)
 endif()
 
 if(_hy_ok)

@@ -95,6 +95,8 @@ class Hy4Engine {
 
   void init_seq(Hy4Seq& seq, int64_t max_ctx);
   void reset_seq(Hy4Seq& seq);
+  bool rewind(Hy4Seq& seq, int64_t target_pos);
+  size_t seq_vram_bytes(const Hy4Seq& seq) const;
   void kv_reserve(Hy4Seq& seq, int64_t need_pos);
   bool kv_above_base(const Hy4Seq& seq) const { return seq.kv_mapped > kKvBase; }
 
@@ -103,14 +105,14 @@ class Hy4Engine {
   void prefill(Hy4Seq& seq, const int32_t* ids_h, int M, const std::vector<Hy4ImageSpan>* images,
                Hy4Vision* vision, bool want_logits, std::function<void(int, int)> on_layer = {});
 
-  // Batched decode: `B <= 8` sequences, 1 token each (`ids_h[0..B-1]`); writes logits [B, V] into `logits_d_`.
+  // Batched decode: `B <= 32` sequences, 1 token each (`ids_h[0..B-1]`); writes logits [B, V] into `logits_d_`.
   void decode_batch(std::vector<Hy4Seq*>& seqs, const int32_t* ids_h);
 
   // Speculative verify for 1 sequence (`M <= 8` rows: anchor + draft tokens); writes logits [M, V] into `logits_d_`.
   void verify(Hy4Seq& seq, const int32_t* ids_h, int M);
   void rollback(Hy4Seq& seq, int n_keep);
 
-  // Batched speculative verify (`S` sequences, total rows `R = sum(M_s) <= 32`); writes logits [R, V] into `logits_d_`.
+  // Batched speculative verify (`S` sequences, total rows `R = sum(M_s) <= 64`); writes logits [R, V] into `logits_d_`.
   struct VerifySeqPart {
     Hy4Seq* seq = nullptr;
     const int32_t* ids = nullptr;
@@ -127,7 +129,8 @@ class Hy4Engine {
   int mtp_k() const { return dfly_ && dfly_->enabled() ? dfly_->max_drafts() : 0; }
   int prefill_tiles() const { return tiles_; }
   void dfly_draft(const Hy4Seq& seq, int32_t anchor_tok, int n_drafts,
-                  std::vector<int32_t>& out_tokens, std::vector<float>& out_conf);
+                  std::vector<int32_t>& out_tokens, std::vector<float>& out_conf,
+                  const Hy4DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* out_qd = nullptr);
   void dfly_draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,
                         std::vector<std::vector<int32_t>>& out_tokens, std::vector<std::vector<float>>& out_conf);
 
@@ -141,6 +144,7 @@ class Hy4Engine {
   cudaStream_t stream() const { return st_; }
   Blas& blas() { return *blas_; }
   const float* logits_dev() const { return logits_d_.as<float>(); }
+  float* logits_dev_mut() { return logits_d_.as<float>(); }
   size_t logits_cap_rows() const { return logits_cap_rows_; }
 
   std::function<bool()> kv_reclaim_;
@@ -155,7 +159,7 @@ class Hy4Engine {
     }
   };
 
-  static constexpr int kBatchMetaStride = 32;
+  static constexpr int kBatchMetaStride = 64;
   struct alignas(256) BatchMeta {
     const void* kv_c[kBatchMetaStride]{};
     const bf16* k_pe[kBatchMetaStride]{};
@@ -201,11 +205,17 @@ class Hy4Engine {
       cudaEvent_t copied = nullptr;
     };
     EngramStage eng_stage[2];
-    // Pre-uploaded all-layer Engram staging for small decode/verify batches (R <= 32, zero mid-loop H2D/sync)
+    // Pre-uploaded all-layer Engram staging for small decode/verify batches (R <= 64, zero mid-loop H2D/sync)
     DevBuf eng_all_gathered_d, eng_all_mask_d;
     bf16* eng_all_gathered_h = nullptr;
     uint8_t* eng_all_mask_h = nullptr;
     cudaEvent_t eng_all_copied = nullptr;
+    // GPU-direct UVA Engram inputs (3 * R int32s, zero CPU gather when host tables are pinned mapped)
+    DevBuf eng_t0_d, eng_t1_d, eng_t2_d;
+    int32_t* eng_t0_h = nullptr;
+    int32_t* eng_t1_h = nullptr;
+    int32_t* eng_t2_h = nullptr;
+    bool eng_uva_active = false;
     std::future<void> eng_future;
     bool eng_prefetch_active = false;
     std::array<std::vector<int32_t>, 3> eng_history;
