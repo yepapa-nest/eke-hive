@@ -1308,7 +1308,9 @@ class TemplateCache:
             return False
         if self._is_hf_adapter() and not hasattr(TOK, "apply_chat_template"):
             return False
-        b = (FAMILY, ENC, TOK, os.environ.get("HIVE_PLAIN_SPELLINGS", "1"))
+        enc_clock = getattr(ENC, "template_reads_clock", None)
+        clock_flag = bool(enc_clock()) if callable(enc_clock) else None
+        b = (FAMILY, ENC, TOK, os.environ.get("HIVE_PLAIN_SPELLINGS", "1"), clock_flag)
         with self.lock:
             if self.bind is None or any(x is not y for x, y in zip(b, self.bind)):
                 self.entries.clear()
@@ -1379,7 +1381,9 @@ class TemplateCache:
     def _hf_empty_hdr(self, thinking_mode: str, effort) -> str:
         if self._is_glimmer():
             eff = effort if effort in ("low", "medium", "high", "xhigh") else "xhigh"
-            ck = ("glimmer", eff, time.strftime("%Y-%m-%d"))
+            enc_clock = getattr(ENC, "template_reads_clock", None)
+            date_key = time.strftime("%Y-%m-%d") if (not callable(enc_clock) or enc_clock()) else ""
+            ck = ("glimmer", eff, date_key)
             sentinel = "__HIVE_GLIMMER_HDR_PROBE__"
             marker = "<|start|>user<|message|>" + sentinel
         else:
@@ -2666,13 +2670,18 @@ class HintProbeCache:
         return os.environ.get("HIVE_HINT_CACHE", "1") != "0"
 
     def usable(self) -> bool:
-        b = (encode_prompt, ENC, TOK)
+        enc_clock = getattr(ENC, "template_reads_clock", None)
+        clock_flag = bool(enc_clock()) if callable(enc_clock) else None
+        b = (encode_prompt, ENC, TOK, clock_flag)
         with self.lock:
             if self.bind is None or any(x is not y for x, y in zip(b, self.bind)):
                 self.entries.clear()
                 self.size = 0
                 self.bind = b
-                self.pure = "strftime_now" not in str(getattr(TOK, "chat_template", None) or "")
+                if clock_flag is not None:
+                    self.pure = not clock_flag
+                else:
+                    self.pure = "strftime_now" not in str(getattr(TOK, "chat_template", None) or "")
             return self.pure
 
     def get(self, key, fpre, ftools):

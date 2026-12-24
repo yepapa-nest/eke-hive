@@ -491,12 +491,52 @@ def test_hint_cache_date_clock_and_rag_query_distill() -> None:
         chat_template = "{{ strftime_now('%Y-%m-%d') }} {{ messages[0]['content'] }}"
 
     prev_tok = hs.TOK
+    prev_enc = hs.ENC
+    prev_env = os.environ.get("HIVE_GLIMMER_TEMPLATE_DATE")
     try:
         hc = hs.HintProbeCache()
         hs.TOK = _ClockTok()
+        hs.ENC = None
         assert hc.usable() is False, "strftime_now templates stay out of HintProbeCache (handled by date-keyed TemplateCache)"
+
+        # Glimmer adapter with HIVE_GLIMMER_TEMPLATE_DATE=0 omits current_date and unlocks HintProbeCache
+        import families.glimmer as gl
+
+        seen_kwargs: list[dict] = []
+
+        class _FakeTok:
+            chat_template = "{{ strftime_now('%Y-%m-%d') }}"
+
+            def apply_chat_template(self, msgs, **kw):
+                seen_kwargs.append(dict(kw))
+                return "rendered"
+
+        prev_gl_tok = gl.TOK
+        try:
+            gl.TOK = _FakeTok()
+            hs.ENC = gl
+            hs.TOK = gl.TOK
+
+            os.environ["HIVE_GLIMMER_TEMPLATE_DATE"] = "1"
+            assert gl.template_reads_clock() is True
+            assert hc.usable() is False
+            gl.encode_messages([{"role": "user", "content": "hi"}])
+            assert "current_date" not in seen_kwargs[-1]
+
+            os.environ["HIVE_GLIMMER_TEMPLATE_DATE"] = "0"
+            assert gl.template_reads_clock() is False
+            assert hc.usable() is True
+            gl.encode_messages([{"role": "user", "content": "hi"}])
+            assert seen_kwargs[-1].get("current_date") == ""
+        finally:
+            gl.TOK = prev_gl_tok
     finally:
         hs.TOK = prev_tok
+        hs.ENC = prev_enc
+        if prev_env is None:
+            os.environ.pop("HIVE_GLIMMER_TEMPLATE_DATE", None)
+        else:
+            os.environ["HIVE_GLIMMER_TEMPLATE_DATE"] = prev_env
 
     # Superseded conversation head tracking
     cs = hs.ConvSessions()

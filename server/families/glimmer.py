@@ -269,6 +269,21 @@ def _normalize_messages(messages: list[dict]) -> tuple[list[dict], list[dict]]:
     return norm, media
 
 
+def _template_date_enabled() -> bool:
+    """Whether Glimmer's chat_template injects `Current date: YYYY-MM-DD.` via strftime_now().
+
+    Defaults to on (`1`) to match upstream checkpoint rendering. Set `HIVE_GLIMMER_TEMPLATE_DATE=0`
+    when clients supply their own date/timestamps so long-lived KV prefix caches survive midnight
+    without diverging at token 40 and HintProbeCache remains active.
+    """
+    return os.environ.get("HIVE_GLIMMER_TEMPLATE_DATE", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def template_reads_clock() -> bool:
+    """Return True if encode_messages() lets the Jinja chat template read wall-clock date."""
+    return _template_date_enabled()
+
+
 def encode_messages(
     messages: list[dict],
     thinking_mode: str = "thinking",
@@ -308,6 +323,10 @@ def encode_messages(
         "add_generation_prompt": True,
         "reasoning_effort": effort,
     }
+    if "current_date" in kwargs and kwargs["current_date"] is not None:
+        tpl_kwargs["current_date"] = kwargs["current_date"]
+    elif not _template_date_enabled():
+        tpl_kwargs["current_date"] = ""
     if eff_tools:
         tpl_kwargs["tools"] = eff_tools
     if kwargs.get("response_format") is not None:
