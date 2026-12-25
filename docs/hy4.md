@@ -76,6 +76,18 @@ curl -s http://127.0.0.1:8430/v1/chat/completions \
 
 ## Measured Performance by VRAM Size (96 GB / 32 GB / 16 GB)
 
+### Hy4.1-flash-INT4 (220B Official INT4 + FP8 + 5-Layer DFly2.1 — R6 SM120 Native, 96 GB @ 450 W)
+
+Measured on **RTX PRO 6000 Blackwell (96 GB @ 450 W)** with the official `Hy4.1-flash-INT4` checkpoint (`155.5B` backbone + `63.5B` Engram + SigLIP2 + 5-layer DFly2.1, **20,992 / 20,992 routed experts 100.0% VRAM-resident** in **`88.9 GiB` VRAM** + **`118.0 GiB`** pinned host UVA Engram, all CUDA kernels `STACK:0 LOCAL:0`, canary KL `4.75e-4`, `0` Hanja/kana leaks with 5-list CJK mask):
+
+- **R6 SM120 Native Optimizations**: double-buffered `cp.async` SM120 native FP8 projections (`mma.m16n8k32.e4m3.e4m3`, eliminating 96 MiB BF16 weight dequantization for `M > 128`) + single-pass Gate+Up input quantization; dynamic warp-split `uint4b8 -> E4M3` Tensor Core grouped MoE prefill (`HIVE_HY4_SM120_MOE=1`); `hy4_fp8_gu_silu_gemv` extended to `M <= 8` (`-94` extra launches/step on `Q=7` DFly2.1 verification); single-CUDA-graph + single-sync Top-64 GPU sampled drafting (`hy4_dfly_sample_draw_k`, replacing 7 sequential `cudaStreamSynchronize` calls under `T > 0`); 512-thread parallel router grouping + `M <= 16` direct router GEMV; 128-row batched verify (`c=16`); and `TemplateCache` + 128-char seam parallel `TokenCache._whole_parallel_seams`.
+- **Cold Prefill (`0` cache reuse, forced nonces)**:
+  - `1K` (`1,073 tok`): **`179.3 ms` (`6,258.1 tok/s`, `+22.4%` vs R5)** · `4K` (`4,247 tok`): **`669.5 ms` (`6,484.3 tok/s`, `+9.0%`)** · `16K` (`16,913 tok`): **`2.71 s` (`6,308.1 tok/s`, `+7.9%`)** · `32K` (`33,765 tok`): **`5.40 s` (`6,300.2 tok/s`, `+7.5%`)** · `64K` (`67,458 tok`): **`11.00 s` (`6,178.3 tok/s`, `+7.3%`, server prep `219.8 -> 81.1 ms`, `-63.1%`)**.
+- **Single-Stream Decode (`c=1`, 512 output tokens)**: 6-workload average **`161.5 tok/s` (`+6.2%`, `2.59 tok/step`, `69.9%` MTP accept)** — Math derivation (`T=0`) **`200.8 tok/s` (`+9.0%`)**, Thinking `high` (`T=0.7`) **`187.0 tok/s` (`+9.5%`)**, JSON schema (`T=0`) **`167.5 tok/s`**, CUDA C++ code (`T=0`) **`159.3 tok/s` (`+9.3%`)**, Korean prose (`T=0`) **`136.8 tok/s`**, Korean sampled chat (`T=0.7`) **`117.4 tok/s` (`+9.2%`)**.
+- **Concurrency Scaling (`c=2..16`, 256 tokens/stream)**: `c=2` **`166.8 tok/s`** (`TTFT p50 157.4 ms`), `c=4` **`246.4 tok/s`** (`221.8 ms`), `c=8` **`327.8 tok/s`** (`396.6 ms`, `83.1%` MTP accept), **`c=16` `427.4 tok/s` (`+29.3%`, TTFT p50 `3,094.1 -> 751.2 ms` [`-75.7%`], max `7,435.4 -> 1,534.8 ms` [`4.84x` faster])**. Under simultaneous `16K` cold prefill + `c=2` active decode, prefill wall time drops **`3.31 -> 3.00 s` (`-9.4%`)** while concurrent decoders sustain **`57.9 / 56.2 tok/s` (`+4.8%`)**.
+
+---
+
 All measurements below were run on one **RTX PRO 6000 Blackwell (96 GB) capped at 450 W** (`-lgc 1800,2600`), Threadripper PRO 3975WX (32 cores, DDR4-2667, PCIe 4.0 x16), with `HIVE_HY4_EXPERTS_MXFP4=1`, `HIVE_HY4_MXFP4_MSE=1`, `HIVE_HY4_KV_COMPRESS=fp4`, `HIVE_HY4_MX_DIRECT=1`, `HIVE_HY4_DECODE_GRAPH=1`, and `HIVE_DECODE_FUSED3=1`. Smaller VRAM sizes use the engine's `HIVE_VRAM_LIMIT_MB` ballast (`32768` / `16384` MiB).
 
 ### Greedy chat benchmark (`tools/bench_chat.py`, `effort=none`, `temperature=0`)
