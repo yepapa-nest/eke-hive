@@ -1655,11 +1655,16 @@ class HintTests(unittest.IsolatedAsyncioTestCase):
             s.TURN_PRERENDER, s.prerender_plan, s.turn_prerender = saved
 
     def test_request_priority(self):
+        class R:
+            def __init__(self, h): self.headers = h
         self.assertEqual(s.request_priority({}), 0)
         self.assertEqual(s.request_priority({'priority': 3}), 3)
         self.assertEqual(s.request_priority({'priority': -5000}), -1000)
         self.assertEqual(s.request_priority({'priority': True}), 0)                    # bool is not a number here
         self.assertEqual(s.request_priority({'priority': 'high'}), 0)
+        self.assertEqual(s.request_priority({}, R({'x-hive-priority': '1000'})), 1000)
+        self.assertEqual(s.request_priority({}, R({'X-Hive-Priority': '-2000'})), -1000)
+        self.assertEqual(s.request_priority({'priority': 0}, R({'x-hive-priority': '1000'})), 0)
         self.assertEqual(s.request_priority({'service_tier': 'flex'}), 1)
         self.assertEqual(s.request_priority({'service_tier': 'priority'}), -1)
         self.assertEqual(s.request_priority({'service_tier': 'flex', 'priority': 0}), 0)  # an explicit priority wins
@@ -3810,6 +3815,102 @@ class ParallelTailReuseTests(unittest.TestCase):
         self.assertEqual(list(ends_b), [e for _, e in ref_offs_b])
         self.assertEqual(tc.hits, 1, "room-b reused shared 36KB system prefix from room-a via head_buckets")
         self.assertGreater(tc.parallel_splits, splits_before, "long shared-prefix tail used parallel headless encoder")
+
+
+class LowLatencyChatPipelineTests(unittest.TestCase):
+    @staticmethod
+    def _load_glimmer():
+        srv_dir = str(Path(__file__).resolve().parents[1] / "server")
+        if srv_dir not in sys.path:
+            sys.path.insert(0, srv_dir)
+        import families.glimmer as gl
+        return gl
+
+    def test_glimmer_strength1_maps_to_low_and_turn_memo_pair_is_exact(self):
+        gl = self._load_glimmer()
+        saved_tok = gl.TOK
+        calls = []
+
+        class _DummyTok:
+            def apply_chat_template(self, msgs, **kw):
+                calls.append((msgs, kw))
+                return "PROMPT"
+
+        gl.TOK = _DummyTok()
+        try:
+            out = gl.encode_messages(
+                [{"role": "system", "content": [{"type": "text", "text": "Base rule."}]}, {"role": "user", "content": "hi"}],
+                reasoning_effort="strength:1",
+            )
+            self.assertEqual(out, "PROMPT")
+            self.assertEqual(calls[-1][1]["reasoning_effort"], "low")
+            sys_parts = calls[-1][0][0]["content"]
+            self.assertTrue(any("Reasoning strength: 1." in str(p.get("text", "")) for p in sys_parts))
+        finally:
+            gl.TOK = saved_tok
+
+        raw = " to=self<|message|>Short internal check.\n<|eom|><|start|>assistant to=user<|message|>Exact answer.\n<|eot|>"
+        pair = gl.extract_turn_memo_pair(raw)
+        self.assertEqual(pair, ("Short internal check.\n", "Exact answer.\n"))
+
+    def test_reasoning_memo_replays_exact_raw_reasoning_and_content(self):
+        import tempfile
+        gl = self._load_glimmer()
+        saved_fam, saved_enc = s.FAMILY, s.ENC
+        try:
+            s.FAMILY = "muse_glimmer"
+            s.ENC = gl
+            memo = s.ReasoningMemo()
+            with tempfile.TemporaryDirectory() as td:
+                p = os.path.join(td, "reasoning-memo.json")
+                memo.load(p)
+                raw = " to=self<|message|>Plan step A.\n<|eom|><|start|>assistant to=user<|message|>Final Korean reply.\n<|eot|>"
+                memo.record_raw_completion("conv-demo-1", raw)
+
+                # Simulate client persisting trimmed content without reasoning_content on next user turn
+                msgs = [
+                    {"role": "user", "content": "Q1"},
+                    {"role": "assistant", "content": "Final Korean reply."},
+                    {"role": "user", "content": "Q2"},
+                ]
+                replayed, n = memo.replay("conv-demo-1", msgs)
+                self.assertEqual(n, 1)
+                self.assertEqual(replayed[1]["reasoning_content"], "Plan step A.\n")
+                self.assertEqual(replayed[1]["content"], "Final Korean reply.\n")
+
+                # Verify disk persistence reload
+                memo2 = s.ReasoningMemo()
+                memo2.load(p)
+                replayed2, n2 = memo2.replay("conv-demo-1", msgs)
+                self.assertEqual(n2, 1)
+                self.assertEqual(replayed2[1]["reasoning_content"], "Plan step A.\n")
+        finally:
+            s.FAMILY, s.ENC = saved_fam, saved_enc
+
+    def test_rag_skip_gate_and_default_min_score(self):
+        self.assertTrue(s._should_skip_static_rag("최신 패키지 릴리스 변경점이 뭐야?"))
+        self.assertTrue(s._should_skip_static_rag("오늘 날씨랑 주간 일정 확인해줘"))
+        self.assertTrue(s._should_skip_static_rag("근처 유명한 식당 추천해줘"))
+        self.assertFalse(s._should_skip_static_rag("HTTP/3 RFC 9114 QUIC 멀티플렉싱 원리 설명해줘"))
+        self.assertFalse(s._should_skip_static_rag("러더퍼드 산란 공식과 알파 입자 산란 실험 원리는?"))
+
+        idx, clean_q = s._extract_rag_query([
+            {"role": "user", "content": "최신 패키지 릴리스 변경점이 뭐야?\n\n[Context metadata]\n- locale: ko-KR"}
+        ])
+        self.assertEqual(idx, 0)
+        self.assertEqual(clean_q, "최신 패키지 릴리스 변경점이 뭐야?")
+
+        class _Req:
+            headers = {"x-hive-rag": "pre"}
+
+        saved_env = os.environ.pop("HIVE_LOCAL_RAG_MIN_SCORE", None)
+        try:
+            cfg = s._resolve_rag_assist({"messages": [{"role": "user", "content": "test"}]}, _Req())
+            self.assertIsNotNone(cfg)
+            self.assertAlmostEqual(cfg["min_score"], 0.85)
+        finally:
+            if saved_env is not None:
+                os.environ["HIVE_LOCAL_RAG_MIN_SCORE"] = saved_env
 
 
 if __name__=='__main__': unittest.main()

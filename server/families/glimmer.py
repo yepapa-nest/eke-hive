@@ -25,6 +25,7 @@ TOK = None
 _TOK_ADDS_BOS: bool = False
 FAMILY = "muse_glimmer"
 REWINDS = True
+PRESERVES_HISTORY_REASONING = True
 
 THINK_START = " to=self<|message|>"
 THINK_END = "<|eom|><|start|>assistant to=user<|message|>"
@@ -303,7 +304,7 @@ def encode_messages(
     custom_strength: int | None = None
     if isinstance(reasoning_effort, str) and reasoning_effort.startswith("strength:") and reasoning_effort[9:].isdigit():
         custom_strength = max(1, min(1024, int(reasoning_effort[9:])))
-        effort = "medium" if custom_strength <= 64 else ("high" if custom_strength <= 256 else "xhigh")
+        effort = "low" if custom_strength <= 12 else ("medium" if custom_strength <= 64 else ("high" if custom_strength <= 256 else "xhigh"))
     else:
         effort = reasoning_effort if reasoning_effort in _VALID_EFFORTS else _DEFAULT_EFFORT
     eff_tools = list(tools) if tools else []
@@ -319,9 +320,18 @@ def encode_messages(
         cleaned_msgs.append(nm)
     if custom_strength is not None:
         line = f"Reasoning strength: {custom_strength}."
-        if cleaned_msgs and cleaned_msgs[0].get("role") in ("system", "developer") and isinstance(cleaned_msgs[0].get("content"), str):
-            if "reasoning strength:" not in cleaned_msgs[0]["content"].lower():
-                cleaned_msgs[0] = dict(cleaned_msgs[0], content=(cleaned_msgs[0]["content"].rstrip() + "\n\n" + line).strip())
+        if cleaned_msgs and cleaned_msgs[0].get("role") in ("system", "developer"):
+            c0 = cleaned_msgs[0].get("content")
+            if isinstance(c0, str):
+                if "reasoning strength:" not in c0.lower():
+                    cleaned_msgs[0] = dict(cleaned_msgs[0], content=(c0.rstrip() + "\n\n" + line).strip())
+            elif isinstance(c0, list):
+                joined_c0 = " ".join(str(p.get("text") or "") for p in c0 if isinstance(p, dict))
+                if "reasoning strength:" not in joined_c0.lower():
+                    new_parts = list(c0) + [{"type": "text", "text": "\n\n" + line}]
+                    cleaned_msgs[0] = dict(cleaned_msgs[0], content=new_parts)
+            else:
+                cleaned_msgs.insert(0, {"role": "system", "content": line})
         else:
             cleaned_msgs.insert(0, {"role": "system", "content": line})
     norm_msgs, media = _normalize_messages(cleaned_msgs)
@@ -446,6 +456,28 @@ def parse_message_from_completion_text(text: str, thinking_mode: str = "thinking
     if tool_calls:
         out["tool_calls"] = tool_calls
     return out
+
+
+def extract_turn_memo_pair(text: str) -> tuple[str, str] | None:
+    """Extract exact unstripped (raw_self_reasoning, raw_user_content) for a clean 2-channel `[self -> user]` turn.
+
+    Used by hive_server.ReasoningMemo so stateful clients that omit `reasoning_content` on historical final
+    assistant messages still render byte-for-byte identical `<|start|>assistant to=self...<|eom|>...to=user...<|eot|>`
+    tokens and reuse 100% of the live VRAM KV cache up to `<|eot|>` without rewinding.
+    """
+    if not text or TOOL_START in text:
+        return None
+    # Keep trailing EOS markers (<|eot|>/<|end_of_text|>) intact during regex scan so `$` never drops a trailing '\n'.
+    has_eos = any(e in text for e in EOS_TEXTS)
+    src = text if has_eos else (text + "<|eot|>")
+    matches = list(_MSG_SEG_RE.finditer(src))
+    if len(matches) != 2:
+        return None
+    r0, b0 = matches[0].group(1).strip(), matches[0].group(2)
+    r1, b1 = matches[1].group(1).strip(), matches[1].group(2)
+    if r0 != "self" or r1 != "user" or not b0 or not b1.strip():
+        return None
+    return b0, b1
 
 
 # ---- ViT-G/14 Multimodal Image Preprocessing --------------------------------------------------------------------------

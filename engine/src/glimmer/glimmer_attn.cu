@@ -2125,7 +2125,7 @@ int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_sp
     const int max_mt = (max_q_per_seq + 15) / 16;
     const int base_ctas = std::max(1, n_seqs) * max_mt * 2;  // Hkv=2
     const int max_sp_work = std::max(1, eff_k / 1024);
-    const int search_cap = (base_ctas >= sms) ? 8 : ((base_ctas >= 32) ? 32 : 94);
+    const int search_cap = (base_ctas >= sms) ? 16 : ((base_ctas >= 32) ? 32 : 94);
     const int hi_sp = std::min({cap_sp, max_sp_work, search_cap, 94});
     if (hi_sp <= 1) return 1;
 
@@ -2134,11 +2134,12 @@ int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_sp
     const float per_sp_pen = (0.25f * (float)total_rows + 16.0f) / denom_k;
 
     if (base_ctas >= sms) {
-      // Eliminate 2x partial-wave straggler cliff on incremental long-context prefills (e.g. M=1,505..2,200 -> 192..276 CTAs on 188 SMs).
+      // Eliminate partial-wave straggler cliff on incremental long-context prefills (e.g. M=1,505..2,900 -> 192..364 CTAs on 188 SMs).
       if (eff_k < 8192) return 1;
       const int waves1 = (base_ctas + sms - 1) / sms;
       const float ideal_waves = (float)base_ctas / (float)sms;
-      if ((float)waves1 <= ideal_waves * 1.08f) return 1;
+      const float slack_gate = (eff_k >= 32768) ? 1.02f : 1.08f;
+      if ((float)waves1 <= ideal_waves * slack_gate) return 1;
       int best_sp = 1;
       float best_cost = (float)waves1;
       for (int s_try = 2; s_try <= hi_sp; ++s_try) {
@@ -2149,7 +2150,8 @@ int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_sp
           best_sp = s_try;
         }
       }
-      return (best_cost < (float)waves1 * 0.93f) ? best_sp : 1;
+      const float win_gate = (eff_k >= 32768) ? 0.98f : 0.93f;
+      return (best_cost < (float)waves1 * win_gate) ? best_sp : 1;
     }
 
     const int target_ctas = (eff_k >= 16384) ? (2 * sms) : sms;

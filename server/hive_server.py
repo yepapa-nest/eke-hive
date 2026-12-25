@@ -3601,17 +3601,26 @@ def client_tags(request, body: dict) -> dict:
 INFLIGHT: dict[str, int] = {}  # session id -> in-flight request count (the daemon rejects concurrent requests on one session with "session busy", so the server splits them)
 
 
-def request_priority(body: dict) -> int:
-    """Scheduling priority by the fields other servers use: vLLM `priority` (an integer, lower runs first, default 0) and OpenAI
-    `service_tier` ("flex" = may be slower → 1, "priority" → -1, others → 0). The daemon steps only the best priority among the
-    running requests and holds the rest until it finishes — a background request no longer halves a conversation's decode speed
-    (measured 2026-10-08 on DeepSeek: one stream 103 tok/s, two overlapping 45.6 tok/s each, because a batch of two runs without
-    speculation). Unparsable values are absorbed as 0; the range is clamped to ±1000."""
+def request_priority(body: dict, request=None) -> int:
+    """Scheduling priority by the fields other servers use: vLLM `priority` (an integer, lower runs first, default 0),
+    `X-Hive-Priority` HTTP header, and OpenAI `service_tier` ("flex" = may be slower → 1, "priority" → -1, others → 0).
+    The daemon steps only the best priority among the running requests and holds the rest until it finishes — a background
+    request no longer halves a conversation's decode speed. Unparsable values are absorbed as 0; clamped to ±1000."""
     v = body.get("priority")
     if isinstance(v, bool):
         v = None
     if isinstance(v, (int, float)) and math.isfinite(v):
         return max(-1000, min(1000, int(v)))
+    headers = getattr(request, "headers", None)
+    if headers is not None:
+        hv = headers.get("x-hive-priority") or headers.get("X-Hive-Priority")
+        if isinstance(hv, str) and hv.strip():
+            try:
+                fv = float(hv.strip())
+                if math.isfinite(fv):
+                    return max(-1000, min(1000, int(fv)))
+            except ValueError:
+                pass
     tier = body.get("service_tier")
     return {"flex": 1, "priority": -1}.get(tier, 0) if isinstance(tier, str) else 0
 
@@ -4744,6 +4753,7 @@ async def _drop_sessions(keys: list[str], sessions: list[str], *, disk: bool = T
             continue
         k = k.strip()
         RAG_MEMO.drop_key(k)
+        REASONING_MEMO.drop_key(k)
         mapped_all = CONV_SESSIONS.pop_key_all(k)
         if mapped_all:
             sids.update(mapped_all)
@@ -5090,6 +5100,10 @@ def _local_rag_search_sync(
 
 
 _RAG_LEAD_TAG_RE = re.compile(r"^(?:\[[^\]\n]{2,140}\]\s*)+")
+_RAG_TRAILING_META_RE = re.compile(
+    r"\n(?:\[(?:Turn|Session|Context|Current|Account|Static Local Reference|Style|System)\b[^\]\n]{0,120}\]|<system-reminder>)",
+    re.I,
+)
 _RAG_META_LINE_RE = re.compile(
     r"^(?:\ucd9c\ub825\s*\ud615\uc2dd|\uc751\ub2f5\s*\ud615\uc2dd|\uc791\uc131\s*\uaddc\uce59|\uc8fc\uc758\s*\uc0ac\ud56d|\ucc38\uace0\s*\uc0ac\ud56d|\uc544\ub798\s*(?:\ud615\uc2dd|\uaddc\uce59|\uc9c0\uce68)|\ub9c8\ud06c\ub2e4\uc6b4\s*\ud45c|\ubd88\ub9bf\s*\uc911\uc2ec|output\s*format|instructions?\s*:)",
     re.I,
@@ -5103,13 +5117,13 @@ _RAG_COT_ENTITY_RE = re.compile(r"(?:\bRFC[\s\-]?\d{3,5}\b|\b[A-Z][A-Za-z0-9\-]{
 _RAG_SKIP_PERSONAL_RE = re.compile(
     r"(?:오늘\s*날씨|내일\s*날씨|주간\s*날씨|현재\s*기온|내\s*일정|오늘\s*일정|내일\s*일정|이번\s*주\s*일정|"
     r"캘린더|내\s*메일|이메일\s*확인|안\s*읽은\s*메일|알람\s*맞춰|타이머|리마인더|할\s*일\s*목록|"
-    r"브라우저로|탭\s*열어|클릭해|스크린샷|커밋해|푸시해|재기동해|서버\s*상태)",
+    r"브라우저로|탭\s*열어|클릭해|스크린샷|커밋해|푸시해|재기동해|서버\s*상태|"
+    r"업데이트|소식|출시|릴리스|패치|신규|변경점|바뀐|유명한|맛집|숙소|호텔|식당|추천)",
     re.I,
 )
 _RAG_TECH_CUE_RE = re.compile(
-    r"(?:\bRFC[\s\-]?\d{3,5}\b|\bISO[\s\-]?\d+|\bIEEE\b|\bCVE-\d+|[A-Z]{3,}|"
-    r"원리|방정식|법칙|정리|알고리즘|복잡도|아키텍처|프로토콜|스펙|정의|역사|유래|차이점|메커니즘)",
-    re.I,
+    r"(?:(?i:\bRFC[\s\-]?\d{3,5}\b|\bISO[\s\-]?\d+|\bIEEE\b|\bCVE-\d+)|\b[A-Z][A-Z0-9/.\-]{2,}\b|"
+    r"원리|방정식|법칙|정리|알고리즘|복잡도|아키텍처|프로토콜|스펙|정의|역사|유래|차이점|메커니즘)"
 )
 
 
@@ -5159,7 +5173,8 @@ class RagMemo:
             self.path = path
             try:
                 if os.path.isfile(path):
-                    raw = json.load(open(path, encoding="utf-8"))
+                    with open(path, encoding="utf-8") as _f:
+                        raw = json.load(_f)
                     entries = raw.get("convs") if isinstance(raw, dict) else None
                     if isinstance(entries, dict):
                         for ck, turns in list(entries.items())[-self.max_convs:]:
@@ -5252,6 +5267,130 @@ class RagMemo:
 RAG_MEMO = RagMemo()
 
 
+def _assistant_content_memo_hash(text: str) -> str:
+    s = (text or "").strip()
+    if not s:
+        return ""
+    return hashlib.sha1(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+class ReasoningMemo:
+    """Preserves exact raw `(reasoning_content, content)` of final non-tool assistant turns for stateful conversations
+    on families whose chat template renders history `reasoning_content` (Muse Glimmer 1.5).
+
+    Chat clients that omit `reasoning_content` when persisting final assistant replies would otherwise lose
+    history-reasoning prefix continuity; replaying it identically across both live follow-up turns and background
+    cache-warmer reloads keeps 100% of the generated assistant KV cache warm in VRAM up to `<|eot|>` instead of
+    rewinding and re-prefilling 400-1,000 tokens on the next user turn.
+    """
+
+    def __init__(self, max_convs: int = 256, max_turns_per_conv: int = 64):
+        self.lock = threading.Lock()
+        self.path: str | None = None
+        self.max_convs = max_convs
+        self.max_turns = max_turns_per_conv
+        self.by_conv: OrderedDict[str, dict[str, list[str]]] = OrderedDict()
+
+    def load(self, path: str) -> None:
+        with self.lock:
+            self.path = path
+            try:
+                if os.path.isfile(path):
+                    with open(path, encoding="utf-8") as _f:
+                        raw = json.load(_f)
+                    entries = raw.get("convs") if isinstance(raw, dict) else None
+                    if isinstance(entries, dict):
+                        for ck, turns in list(entries.items())[-self.max_convs:]:
+                            if isinstance(ck, str) and isinstance(turns, dict):
+                                self.by_conv[ck] = turns
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _save_locked(self) -> None:
+        if not self.path:
+            return
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"v": 1, "convs": dict(self.by_conv)}, f, ensure_ascii=False)
+            os.replace(tmp, self.path)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def record_raw_completion(self, conv_key: str, raw_gen_text: str) -> None:
+        if not conv_key or not raw_gen_text or os.environ.get("HIVE_REASONING_MEMO", "1") == "0":
+            return
+        if not (adapter_family() and getattr(ENC, "PRESERVES_HISTORY_REASONING", False)):
+            return
+        extractor = getattr(ENC, "extract_turn_memo_pair", None)
+        if extractor is None:
+            return
+        pair = extractor(raw_gen_text)
+        if not pair:
+            return
+        raw_rc, raw_content = pair
+        ch = _assistant_content_memo_hash(raw_content)
+        if not ch:
+            return
+        with self.lock:
+            turns = self.by_conv.get(conv_key)
+            if turns is None:
+                turns = {}
+                self.by_conv[conv_key] = turns
+            self.by_conv.move_to_end(conv_key)
+            turns[ch] = [raw_rc, raw_content]
+            if len(turns) > self.max_turns:
+                for old_k in list(turns.keys())[:-self.max_turns]:
+                    turns.pop(old_k, None)
+            while len(self.by_conv) > self.max_convs:
+                self.by_conv.popitem(last=False)
+            self._save_locked()
+
+    def replay(self, conv_key: str, messages: list) -> tuple[list, int]:
+        if not conv_key or not isinstance(messages, list) or not messages or os.environ.get("HIVE_REASONING_MEMO", "1") == "0":
+            return messages, 0
+        if not (adapter_family() and getattr(ENC, "PRESERVES_HISTORY_REASONING", False)):
+            return messages, 0
+        with self.lock:
+            turns = self.by_conv.get(conv_key)
+            if not turns:
+                return messages, 0
+            self.by_conv.move_to_end(conv_key)
+            snap = dict(turns)
+        out: list | None = None
+        replayed = 0
+        for idx, m in enumerate(messages):
+            if not isinstance(m, dict) or m.get("role") != "assistant":
+                continue
+            if m.get("reasoning_content") or m.get("reasoning") or m.get("tool_calls"):
+                continue
+            c = m.get("content")
+            if not isinstance(c, str) or not c.strip():
+                continue
+            hit = snap.get(_assistant_content_memo_hash(c))
+            if not hit or not isinstance(hit, list) or len(hit) != 2:
+                continue
+            raw_rc, raw_content = hit
+            if raw_content.strip() != c.strip():
+                continue
+            if out is None:
+                out = list(messages)
+            nm = dict(m, reasoning_content=raw_rc, content=raw_content)
+            out[idx] = nm
+            replayed += 1
+        return (out if out is not None else messages), replayed
+
+    def drop_key(self, conv_key: str) -> None:
+        if not conv_key:
+            return
+        with self.lock:
+            if self.by_conv.pop(conv_key, None) is not None:
+                self._save_locked()
+
+
+REASONING_MEMO = ReasoningMemo()
+
+
 def _extract_rag_query(messages: list) -> tuple[int, str]:
     """Return (last_user_idx, clean_query) only when the final message is a user turn (never during tool continuations)."""
     if not messages:
@@ -5270,11 +5409,11 @@ def _extract_rag_query(messages: list) -> tuple[int, str]:
         text = ""
     if not text:
         return -1, ""
-    # Trim appended system/turn-state metadata blocks so retrieval queries reflect the user's question.
-    for marker in ("\n[Turn state", "\n[Account owner", "\n[Current time", "\n<system-reminder>", "\n[Static Local Reference"):
-        pos = text.find(marker)
-        if pos >= 0:
-            text = text[:pos].strip()
+    # Trim appended system/context metadata blocks so retrieval queries reflect the user's question.
+    text = text.replace("\r\n", "\n")
+    m_trail = _RAG_TRAILING_META_RE.search(text)
+    if m_trail:
+        text = text[:m_trail.start()].strip()
     stripped_lead = _RAG_LEAD_TAG_RE.sub("", text).strip()
     if len(stripped_lead) >= 8:
         text = stripped_lead
@@ -5350,8 +5489,8 @@ def _resolve_rag_assist(body: dict, request: Request) -> dict | None:
         (ra.get("url") if ra else None) or os.environ.get("HIVE_LOCAL_RAG_URL") or "http://127.0.0.1:8095"
     ).strip()
     env_thr = float(_num(os.environ.get("HIVE_LOCAL_RAG_CONF_THRESHOLD"), 7.6))
-    env_min = float(_num(os.environ.get("HIVE_LOCAL_RAG_MIN_SCORE"), 0.65))
-    env_topk = max(1, min(10, int(_num(os.environ.get("HIVE_LOCAL_RAG_TOP_K"), 4))))
+    env_min = float(_num(os.environ.get("HIVE_LOCAL_RAG_MIN_SCORE"), 0.85))
+    env_topk = max(1, min(10, int(_num(os.environ.get("HIVE_LOCAL_RAG_TOP_K"), 2))))
     env_timeout = max(0.1, min(10.0, float(_num(os.environ.get("HIVE_LOCAL_RAG_TIMEOUT_S"), 2.5))))
 
     if ra is not None:
@@ -5392,12 +5531,11 @@ def _resolve_rag_assist(body: dict, request: Request) -> dict | None:
 def _inject_static_rag_context(orig_msgs: list, last_user_idx: int, hits: list[dict]) -> list:
     """Place static local reference passages right before the last user turn (SWA-2048 recency window; preserves earlier KV prefix)."""
     ctx = "\n\n".join(
-        f"[{h.get('source', 'ref')} | {h.get('title', '')}]\n{str(h.get('text') or '')[:1400]}"
+        f"[{h.get('source', 'ref')} | {h.get('title', '')}]\n{str(h.get('text') or '')[:900]}"
         for h in hits
     )
     header = (
-        "[Static Local Reference Context — offline encyclopedia/technical docs; "
-        "use web_search tools for live or realtime information such as weather, prices, or current news]\n"
+        "[Static Local Reference Context — optional background reference; ignore if not directly relevant]\n"
         f"{ctx}"
     )
     aug_msgs = [dict(m) if isinstance(m, dict) else m for m in orig_msgs]
@@ -5862,13 +6000,18 @@ async def chat(request: Request):
     _early_ephemeral = is_ephemeral_request(body, request)
     _early_conv_key = "" if _early_ephemeral else conversation_key(body, request)
     if _early_conv_key and isinstance(body.get("messages"), list) and body.get("messages"):
-        _replayed_msgs, _replayed_n = RAG_MEMO.replay(_early_conv_key, list(body["messages"]))
-        if _replayed_n > 0:
-            body = dict(body, messages=_replayed_msgs)
+        _cur_m = list(body["messages"])
+        _cur_m, _replayed_rc = REASONING_MEMO.replay(_early_conv_key, _cur_m)
+        _cur_m, _replayed_n = RAG_MEMO.replay(_early_conv_key, _cur_m)
+        if _replayed_rc > 0 or _replayed_n > 0:
+            body = dict(body, messages=_cur_m)
 
     rag_cfg = _resolve_rag_assist(body, request)
     rag_stream_conf: dict | None = None
     rag_pre_meta: dict | None = None
+    rag_pre_fut = None
+    rag_pre_u_idx = -1
+    rag_pre_orig_msgs: list | None = None
     if rag_cfg is not None:
         if not body.get("stream"):
             return await _run_rag_assist_completion(body, request, rag_cfg)
@@ -5883,32 +6026,12 @@ async def chat(request: Request):
             rag_pre_meta = {"mode": rag_cfg["mode"], "triggered": False, "skipped": "memo_replayed"}
         elif last_u_idx >= 0 and rag_q and (rag_cfg.get("explicit") or not _should_skip_static_rag(rag_q)):
             if rag_cfg["mode"] == "pre":
-                _rag_err = None
-                try:
-                    _hits, _rms = await asyncio.get_running_loop().run_in_executor(
-                        None, _local_rag_search_sync, rag_cfg["url"], rag_q, rag_cfg["top_k"], rag_cfg["min_score"], rag_cfg["timeout"]
-                    )
-                except Exception as _e:
-                    _hits, _rms, _rag_err = [], 0.0, str(_e)[:120]
-                if _hits:
-                    if _early_conv_key and 0 <= last_u_idx < len(_cur_msgs):
-                        RAG_MEMO.record(_early_conv_key, last_u_idx, _cur_msgs[last_u_idx], _hits)
-                    body = dict(body, messages=_inject_static_rag_context(_cur_msgs, last_u_idx, _hits))
-                    rag_pre_meta = {
-                        "mode": "pre",
-                        "triggered": True,
-                        "rag_ms": round(_rms, 2),
-                        "hits": len(_hits),
-                        "top_score": round(float(_hits[0].get("score") or 0.0), 4),
-                    }
-                else:
-                    rag_pre_meta = {
-                        "mode": "pre",
-                        "triggered": False,
-                        "rag_ms": round(_rms, 2),
-                        "hits": 0,
-                        **({"error": _rag_err} if _rag_err else {}),
-                    }
+                # Launch retrieval concurrently with CPU prompt rendering/tokenization so 0-hit turns pay 0.0 ms serial wait.
+                rag_pre_u_idx = last_u_idx
+                rag_pre_orig_msgs = _cur_msgs
+                rag_pre_fut = asyncio.get_running_loop().run_in_executor(
+                    None, _local_rag_search_sync, rag_cfg["url"], rag_q, rag_cfg["top_k"], rag_cfg["min_score"], rag_cfg["timeout"]
+                )
             elif rag_cfg["mode"] == "conf" and rag_cfg["conf_threshold"] > 0.0:
                 rag_stream_conf = dict(rag_cfg, last_user_idx=last_u_idx, query=rag_q)
         elif last_u_idx >= 0 and rag_q:
@@ -6037,9 +6160,39 @@ async def chat(request: Request):
         t_prep = time.perf_counter()
         prep_ms["before"] = round(time.time() * 1000.0 - t_recv, 1)  # body read and parse, conversation key and head (before prepare)
         ids, images, blob, hints = await asyncio.to_thread(prepare)
+        if rag_pre_fut is not None:
+            _rag_err = None
+            try:
+                _hits, _rms = await rag_pre_fut
+            except Exception as _e:
+                _hits, _rms, _rag_err = [], 0.0, str(_e)[:120]
+            if _hits and rag_pre_orig_msgs is not None:
+                if _early_conv_key and 0 <= rag_pre_u_idx < len(rag_pre_orig_msgs):
+                    RAG_MEMO.record(_early_conv_key, rag_pre_u_idx, rag_pre_orig_msgs[rag_pre_u_idx], _hits)
+                aug_pre = _inject_static_rag_context(rag_pre_orig_msgs, rag_pre_u_idx, _hits)
+                body = dict(body, messages=aug_pre)
+                messages, cut_leaks = CUT_LEAKS.strip(aug_pre)
+                ids, images, blob, hints = await asyncio.to_thread(prepare)
+                rag_pre_meta = {
+                    "mode": "pre",
+                    "triggered": True,
+                    "rag_ms": round(_rms, 2),
+                    "hits": len(_hits),
+                    "top_score": round(float(_hits[0].get("score") or 0.0), 4),
+                }
+            else:
+                rag_pre_meta = {
+                    "mode": "pre",
+                    "triggered": False,
+                    "rag_ms": round(_rms, 2),
+                    "hits": 0,
+                    **({"error": _rag_err} if _rag_err else {}),
+                }
         lead_at = getattr(hints, "lead", 0)  # HintList.lead — read before any filtering below turns the hints into a plain list
         prep_ms["total"] = round((time.perf_counter() - t_prep) * 1000, 1)
     except Exception as e:
+        if rag_pre_fut is not None and not rag_pre_fut.done():
+            rag_pre_fut.cancel()
         log_request({"t_recv": t_recv, "t_done": time.time() * 1000.0, "endpoint": endpoint, "status": 400, "outcome": "bad_request", "error": str(e)[:300],
                      "stream": bool(body.get("stream")), "client": client_tags(request, body)})
         return JSONResponse(_err(str(e)[:300]), status_code=400)
@@ -6111,7 +6264,7 @@ async def chat(request: Request):
         # HIVE_PREFIX_LEAD: the end of the fixed leading block (HintList.lead) — hived saves a kept snapshot there when this read passes it
         **({"lead": lead_at} if not ephemeral and hints and lead_at and env_on("HIVE_PREFIX_LEAD") else {}),
         **({"ephemeral": True} if ephemeral else {}),
-        **({"priority": prio} if (prio := request_priority(body)) else {}),
+        **({"priority": prio} if (prio := request_priority(body, request)) else {}),
     }
     # Optional token logprobs and Meta DeepConf confidence tracking
     want_lp = bool(body.get("logprobs"))
@@ -6568,6 +6721,8 @@ async def chat(request: Request):
         message = {"role": "assistant", "content": parsed.get("content") or ""}
         note_cut_leak(message["content"], bool(parsed.get("tool_calls")))
         if not ephemeral and done.get("finish") == "stop" and not parsed.get("tool_calls"):
+            if conv_key:
+                REASONING_MEMO.record_raw_completion(conv_key, text)
             schedule_prerender(messages, tools, thinking_mode, effort, session, text, prerender_client(request))  # HIVE_TURN_PRERENDER (off = nothing)
         if parsed.get("reasoning_content"):
             message["reasoning_content"] = parsed["reasoning_content"]
@@ -6927,6 +7082,8 @@ async def chat(request: Request):
             req_rec["tool_args_invalid"] = bad
         note_cut_leak(content_before_tools(gen_text, thinking_mode), bool(sent))
         if not ephemeral and finish == "stop" and not tool_buf:
+            if conv_key:
+                REASONING_MEMO.record_raw_completion(conv_key, gen_text)
             schedule_prerender(messages, tools, thinking_mode, effort, session, strip_eos(gen_text), prerender_client(request))  # HIVE_TURN_PRERENDER (off = nothing)
         last = {'index': 0, 'delta': {}, 'finish_reason': finish, **({'stop_reason': done['stop_sequence']} if done.get('stop_sequence') and finish == 'stop' else {})}  # D11
         yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [last], 'usage': openai_usage(len(ids), done), **({'hanja_filter_served': bool(done.get('token_mask'))} if hanja_mode[0] == 'on' else {})})}\n\n"
@@ -7140,6 +7297,7 @@ def main():
     DAEMON = Daemon(a.sock)
     CONV_SESSIONS.load(os.path.join(os.path.dirname(os.path.abspath(a.sock)), "conv-sessions.json"))
     RAG_MEMO.load(os.path.join(os.path.dirname(os.path.abspath(a.sock)), "rag-memo.json"))
+    REASONING_MEMO.load(os.path.join(os.path.dirname(os.path.abspath(a.sock)), "reasoning-memo.json"))
     if STAGE_STATUS:
         prefill_rate_load(os.path.join(os.path.dirname(os.path.abspath(a.sock)), "prefill-rate.json"))
     import uvicorn

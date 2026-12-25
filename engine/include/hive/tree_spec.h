@@ -60,7 +60,7 @@ inline std::atomic<float>& adapt_ratio_override_flag() {
 inline float q_temp_scale() {
   static const float env_val = [] {
     const char* v = std::getenv("HIVE_TREE_Q_SCALE");
-    return (v && *v) ? std::clamp((float)std::atof(v), 0.25f, 4.0f) : 1.0f;
+    return (v && *v) ? std::clamp((float)std::atof(v), 0.25f, 4.0f) : 1.15f;
   }();
   const float ov = q_scale_override_flag().load(std::memory_order_relaxed);
   return ov > 0.f ? std::clamp(ov, 0.25f, 4.0f) : env_val;
