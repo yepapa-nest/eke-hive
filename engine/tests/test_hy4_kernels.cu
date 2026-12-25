@@ -2221,7 +2221,7 @@ bool test_hy4_int4_kernels(cudaStream_t st) {
     CUDA_CHECK(cudaMemcpy(W.s_buf.p, hs.data(), W.s_buf.n, cudaMemcpyHostToDevice));
     DevBuf dq((size_t)N * K * sizeof(bf16));
     hy4_fp8_dequant(W.fp8_mat(), dq.as<bf16>(), st);
-    for (int M : {16, 96}) {
+    for (int M : {16, 96, 256}) {
       std::vector<bf16> hx((size_t)M * K);
       for (auto& v : hx) v = f2bf(ud(rng));
       DevBuf x_d(hx.size() * 2), y_tc((size_t)M * N * 2), y_ref((size_t)M * N * 2);
@@ -2240,12 +2240,21 @@ bool test_hy4_int4_kernels(cudaStream_t st) {
       CUDA_CHECK(cudaMemcpy(gf.data(), yf_tc.p, yf_tc.n, cudaMemcpyDeviceToHost));
       CUDA_CHECK(cudaMemcpy(rf.data(), yf_ref.p, yf_ref.n, cudaMemcpyDeviceToHost));
       float mb = 0.f, mf = 0.f;
+      double dot_f = 0.0, na_f = 0.0, nb_f = 0.0;
       for (size_t i = 0; i < gb.size(); ++i) {
         mb = std::max(mb, std::fabs(bf2f(gb[i]) - bf2f(rb[i])));
         mf = std::max(mf, std::fabs(gf[i] - rf[i]));
+        dot_f += (double)gf[i] * rf[i];
+        na_f += (double)gf[i] * gf[i];
+        nb_f += (double)rf[i] * rf[i];
       }
-      printf("test_hy4_fp8_tc_gemm M=%d: bf16_max_abs=%.6f f32_max_abs=%.6f\n", M, mb, mf);
-      if (mb > 0.05f || mf > 0.01f) return false;
+      const double cos_f = dot_f / (std::sqrt(na_f * nb_f) + 1e-30);
+      printf("test_hy4_fp8_tc_gemm M=%d: bf16_max_abs=%.6f f32_max_abs=%.6f cos=%.7f\n", M, mb, mf, cos_f);
+      if (M <= 128) {
+        if (mb > 0.05f || mf > 0.01f) return false;
+      } else {
+        if (cos_f < 0.999) return false;
+      }
     }
   }
 
@@ -2423,9 +2432,17 @@ bool test_hy4_int4_kernels(cudaStream_t st) {
     CUDA_CHECK(cudaMemcpy(got.data(), out_tc.p, out_tc.n, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(ref.data(), out_ref.p, out_ref.n, cudaMemcpyDeviceToHost));
     float mad = 0.f;
-    for (size_t i = 0; i < got.size(); ++i) mad = std::max(mad, std::fabs(got[i] - ref[i]));
-    printf("test_hy4_moe_int4_tc_prefill T=%d: max_abs=%.6f\n", T, mad);
-    if (mad > 0.01f) return false;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      mad = std::max(mad, std::fabs(got[i] - ref[i]));
+      dot += (double)got[i] * ref[i];
+      na += (double)got[i] * got[i];
+      nb += (double)ref[i] * ref[i];
+    }
+    const double cos_m = dot / (std::sqrt(na * nb) + 1e-30);
+    const bool w4a16 = getenv("HIVE_HY4_SM120_MOE") && std::strcmp(getenv("HIVE_HY4_SM120_MOE"), "0") == 0;
+    printf("test_hy4_moe_int4_tc_prefill T=%d: max_abs=%.6f cos=%.7f\n", T, mad, cos_m);
+    if (w4a16 ? (mad > 0.01f) : (cos_m < 0.9985)) return false;
   }
 
   // 8. R1 Fused DFly2.1 out_proj_add_argmax (M=1, M=8)

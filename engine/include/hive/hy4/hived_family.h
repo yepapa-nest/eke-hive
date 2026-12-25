@@ -301,6 +301,10 @@ class Runtime {
                  const DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* qd = nullptr);
   void mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
                        std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf, ForwardStats* stats);
+  void mtp_draft_batch_sampled(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
+                               const std::vector<DraftSampling>& sd,
+                               std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf,
+                               std::vector<std::vector<hive::spec::Dist>>& qd, ForwardStats* stats);
   void set_verify_logits(bool on) { verify_logits_ = on; }
   void set_verify_mode(bool copy, bool full_cands) { verify_logits_ = copy; verify_full_cands_ = full_cands; }
   void set_batch_full_cands(bool on) { batch_full_cands_ = on; }
@@ -316,7 +320,7 @@ class Runtime {
   void rollback_batch(const std::vector<int>& n_keep);
   bool mtp_batch_enabled() const { return eng_->mtp_on() && mtp_batch_on_; }
   void set_mtp_batch(bool on) { mtp_batch_on_ = on; }
-  int mtp_batch_rows() const { return eng_->mtp_on() ? 64 : 0; }
+  int mtp_batch_rows() const { return eng_->mtp_on() ? 128 : 0; }
   double batch_prior_slope() const { return 0.008; }
   long graph_captures() const { return eng_->graph_captures(); }
   long graph_eager_runs() const { return eng_->graph_eager_runs(); }
@@ -344,7 +348,7 @@ class Runtime {
   size_t verify_view_size_ = 0;
   bool mtp_batch_on_ = false;
   int draft_limit_ = 7;
-  int rows_cap_ = 64;
+  int rows_cap_ = 128;
   std::vector<Seq*> last_vb_seqs_;
   static constexpr int kWarmSteps = 32;
   long warm_samples_ = 0;

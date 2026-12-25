@@ -214,7 +214,9 @@ weights, before the indexer, restore and iHC changes described above.
 | `HIVE_IMAGE_CKPT` | `1` | Conversations with pictures reuse their prefix (prompt-end checkpoints and boundary snapshots are taken for image requests too). |
 | `HIVE_CKPT_HISTORY` / `HIVE_FIRST_TAIL` | `4` / `1` | Prompt checkpoints kept per session; first-turn boundaries learned for request kinds that resend a long prompt (docs/configuration.md). |
 | `HIVE_HY4_PREFILL_TILES` | `4` | Layer-major multi-chunk prefill tiling. |
-| `HIVE_HY4_MTP_K` | `5` | DFly2 speculative draft depth (`0` disables DFly2, saving ~1.8 GiB VRAM for 16 GB cards). |
+| `HIVE_HY4_SM120_FP8` | `1` | Native SM120 FP8 Tensor Core (`m16n8k32.e4m3.e4m3`) projections for `M >= 9` without BF16 weight dequantization. |
+| `HIVE_HY4_SM120_MOE` | `1` | Native SM120 `uint4b8 -> E4M3` Tensor Core grouped MoE prefill kernels (`Hy4.1-flash-INT4`). |
+| `HIVE_HY4_MTP_K` | `5` | DFly2 / DFly2.1 speculative draft depth (`7` on `Hy4.1-flash-INT4`; `0` disables DFly, saving ~1.8 GiB VRAM for 16 GB cards). |
 | `HIVE_HY4_TOKEN_MASK` | *(unset)* | Optional binary CJK token mask; activates `HIVE_HANJA_FILTER_DEFAULT=1` (`penalty=5`). |
 
 See also: [hy4-track1-validation.md](hy4-track1-validation.md), [hy4-track2-mxfp4.md](hy4-track2-mxfp4.md), [hy4-track3-kv.md](hy4-track3-kv.md), [hy4-optimization-review.md](hy4-optimization-review.md).

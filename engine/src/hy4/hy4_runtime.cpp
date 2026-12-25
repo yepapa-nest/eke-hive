@@ -88,7 +88,7 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   }
   store_.ensure_loaded();
   eng_ = std::make_unique<Hy4Engine>(model_.hy4(), store_.experts(), std::max(opt_.max_chunk, 64));
-  rows_cap_ = std::max(opt_.max_batch, eng_->mtp_on() ? 64 : 1);
+  rows_cap_ = std::max(opt_.max_batch, eng_->mtp_on() ? 128 : 1);
   if (const char* mb = getenv("HIVE_MTP_BATCH")) {
     mtp_batch_on_ = (*mb && strcmp(mb, "0") != 0);
   } else {
@@ -728,6 +728,17 @@ void Runtime::mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t
   std::vector<const Hy4Seq*> base(seqs.size());
   for (size_t i = 0; i < seqs.size(); ++i) base[i] = seqs[i];
   eng_->dfly_draft_batch(base, toks, draft_limit_, drafts, conf);
+  if (stats) stats->ms_total = hive::mono_ms() - t0;
+}
+
+void Runtime::mtp_draft_batch_sampled(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
+                                      const std::vector<DraftSampling>& sd,
+                                      std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf,
+                                      std::vector<std::vector<hive::spec::Dist>>& qd, ForwardStats* stats) {
+  const double t0 = hive::mono_ms();
+  std::vector<const Hy4Seq*> base(seqs.size());
+  for (size_t i = 0; i < seqs.size(); ++i) base[i] = seqs[i];
+  eng_->dfly_draft_batch_sampled(base, toks, draft_limit_, sd, drafts, conf, qd);
   if (stats) stats->ms_total = hive::mono_ms() - t0;
 }
 

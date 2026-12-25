@@ -255,8 +255,8 @@ class Hy4Experts {
   std::vector<int32_t> resident_keys_by_score() const;
   int warm_from_keys(const std::vector<int32_t>& keys);
   void reset_row_stats() { std::fill(std::begin(row_hit_), std::end(row_hit_), 0); std::fill(std::begin(row_cpu_), std::end(row_cpu_), 0); }
-  int row_hit(int m) const { return row_hit_[m]; }
-  int row_cpu(int m) const { return row_cpu_[m]; }
+  int row_hit(int m) const { return (m >= 0 && m < 128) ? row_hit_[m] : 0; }
+  int row_cpu(int m) const { return (m >= 0 && m < 128) ? row_cpu_[m] : 0; }
 
  private:
   friend struct Hy4ExpertsTestAccess;
@@ -323,7 +323,7 @@ class Hy4Experts {
   int warm_left_ = 0, warm_per_step_ = 32;
   std::vector<int> step_used_;
   Hy4CacheStats stats_;
-  int row_hit_[64]{}, row_cpu_[64]{};
+  int row_hit_[128]{}, row_cpu_[128]{};
 
   // Decode pinned/device buffers (M <= 32, MK <= 512)
   int32_t* dec_row_h_ = nullptr;

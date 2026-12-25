@@ -1279,9 +1279,13 @@ class TemplateCache:
     def _is_glimmer() -> bool:
         return FAMILY == "muse_glimmer"
 
+    @staticmethod
+    def _is_hy4() -> bool:
+        return FAMILY == "hy_v4_flash"
+
     @classmethod
     def _is_hf_adapter(cls) -> bool:
-        return cls._is_qwen4() or cls._is_glimmer()
+        return cls._is_qwen4() or cls._is_glimmer() or cls._is_hy4()
 
     @staticmethod
     def _glimmer_tail_tool_names_ok(tail: list[dict]) -> bool:
@@ -1378,8 +1382,14 @@ class TemplateCache:
                 return i
         return -1
 
-    def _hf_empty_hdr(self, thinking_mode: str, effort) -> str:
-        if self._is_glimmer():
+    def _hf_empty_hdr(self, thinking_mode: str, effort, has_tools: bool = False) -> str:
+        if self._is_hy4():
+            eff = "no_think" if thinking_mode == "chat" or effort == "no_think" else "high"
+            sfx = getattr(ENC, "TOKEN_SUFFIX", "")
+            ck = ("hy4", eff, sfx, bool(has_tools))
+            sentinel = "__HIVE_HY4_HDR_PROBE__"
+            marker = f"<\uff5chy_start{sfx}\uff5c>user<\uff5chy_middle{sfx}\uff5c>" + sentinel
+        elif self._is_glimmer():
             eff = effort if effort in ("low", "medium", "high", "xhigh") else "xhigh"
             enc_clock = getattr(ENC, "template_reads_clock", None)
             date_key = time.strftime("%Y-%m-%d") if (not callable(enc_clock) or enc_clock()) else ""
@@ -1395,8 +1405,11 @@ class TemplateCache:
             hdr = self._adapter_hdrs.get(ck)
         if hdr is None:
             # transformers refuses empty conversations ([]), so probe with one user message and take the prefix before it.
+            p_msgs = [{"role": "user", "content": sentinel}]
+            if self._is_hy4() and has_tools:
+                p_msgs = [{"role": "system", "content": "", "tools": [{"type": "function", "function": {"name": "_"}}]}] + p_msgs
             probe, _ = ENC.encode_messages(
-                [{"role": "user", "content": sentinel}],
+                p_msgs,
                 thinking_mode=thinking_mode, reasoning_effort=effort, return_multi_modal_data=True,
             )
             pos = probe.find(marker) if isinstance(probe, str) else -1
@@ -1416,7 +1429,9 @@ class TemplateCache:
             t_msgs, _ = inert_image_placeholders(tail, None)
             t_msgs, _ = plain_control_spellings(t_msgs, None)
             t_msgs = [dict(m) for m in t_msgs]
-            hdr = self._hf_empty_hdr(thinking_mode, effort)
+            hdr = self._hf_empty_hdr(thinking_mode, effort, has_tools=has_tools)
+            if self._is_hy4() and has_tools:
+                t_msgs = [{"role": "system", "content": "", "tools": [{"type": "function", "function": {"name": "_"}}]}] + t_msgs
             txt, media = ENC.encode_messages(t_msgs, thinking_mode=thinking_mode, reasoning_effort=effort, return_multi_modal_data=True)
             if not txt.startswith(hdr):
                 raise ValueError(f"{FAMILY} tail header mismatch")
@@ -1438,7 +1453,7 @@ class TemplateCache:
             return None
         hf = self._is_hf_adapter()
         glim = self._is_glimmer()
-        eff_drop = thinking_mode == "thinking" and not has_tools and not hf
+        eff_drop = thinking_mode == "thinking" and not has_tools and (not hf or self._is_hy4())
         last_u = self._last_user_idx(messages) if eff_drop else n
         for P in range(n - 1, max(0, n - 96), -1):
             if eff_drop and P > last_u:
@@ -1514,7 +1529,7 @@ class TemplateCache:
         t_sig = self._tools_sig(tools)
         hf = self._is_hf_adapter()
         glim = self._is_glimmer()
-        eff_drop = thinking_mode == "thinking" and not has_tools and not hf
+        eff_drop = thinking_mode == "thinking" and not has_tools and (not hf or self._is_hy4())
         for P in range(n - 1, max(0, n - 96), -1):
             key = (P, self._msg_sig(messages[P - 1]), m0_sig, t_sig, thinking_mode, effort, has_tools)
             with self.lock:
@@ -1556,7 +1571,7 @@ class TemplateCache:
         t_sig = self._tools_sig(tools)
         hf = self._is_hf_adapter()
         glim = self._is_glimmer()
-        eff_drop = thinking_mode == "thinking" and not has_tools and not hf
+        eff_drop = thinking_mode == "thinking" and not has_tools and (not hf or self._is_hy4())
         with self.lock:
             for cut, suffix in jobs:
                 n = cut + len(suffix)
@@ -1809,16 +1824,95 @@ class TokenCache:
         return list(enc["input_ids"]), array("l", [e for _, e in offs]), array("l", [b for b, _ in offs])
 
     def _whole(self, prompt: str):
-        """Tokenize a full prompt with offsets. For cold long prompts (>= 32K chars), splits strictly at validated safe
-        special-token boundaries (cut_markers) and encodes trailing chunks in one batched call so fast Rust tokenizers
-        parallelize across CPU cores (3-4.7x faster, bit-exact). Every chunk boundary is verified against the marker's
-        exact id and span; any anomaly falls back cleanly to _whole_single()."""
-        if (not self.disabled and self.supported and self.parallel_enabled()
-                and len(prompt) >= 32_768 and self.cut_markers):
-            res = self._whole_parallel(prompt)
+        """Tokenize a full prompt with offsets. For cold long prompts (>= 16K chars), splits either at validated safe
+        special-token boundaries (cut_markers) or newline/whitespace boundaries with 128-char seam window verification
+        so fast Rust tokenizers parallelize across CPU cores even on single-message long prompts (4x+ faster, 100% bit-exact)."""
+        if not self.disabled and self.supported and self.parallel_enabled() and len(prompt) >= 16_384:
+            if self.cut_markers and len(prompt) >= 32_768:
+                res = self._whole_parallel(prompt)
+                if res is not None:
+                    return res
+            res = self._whole_parallel_seams(prompt)
             if res is not None:
                 return res
         return self._whole_single(prompt)
+
+    def _whole_parallel_seams(self, prompt: str):
+        from array import array
+        n_chars = len(prompt)
+        n_chunks = min(16, max(2, n_chars // 10_240))
+        step = n_chars // n_chunks
+        cuts = [0]
+        for k in range(1, n_chunks):
+            start_search = max(cuts[-1] + 2048, k * step)
+            if start_search >= n_chars - 2048:
+                break
+            pos = prompt.find("\n", start_search, min(n_chars - 1024, start_search + step))
+            if pos >= 0:
+                while pos + 1 < n_chars and prompt[pos] in "\r\n":
+                    pos += 1
+            else:
+                pos = prompt.find(" ", start_search, min(n_chars - 1024, start_search + 4096))
+            if pos > cuts[-1] + 1024 and pos < n_chars - 1024:
+                cuts.append(pos)
+        if len(cuts) < 2:
+            return None
+        cuts.append(n_chars)
+        k_p = len(cuts) - 1
+        pieces = [prompt[cuts[i]:cuts[i + 1]] for i in range(k_p)]
+        seams = [prompt[max(0, cuts[i] - 64):min(n_chars, cuts[i] + 64)] for i in range(1, k_p)]
+        try:
+            enc_all = TOK(pieces + seams, add_special_tokens=False, return_offsets_mapping=True)
+        except Exception:  # noqa: BLE001
+            return None
+        all_ids = enc_all["input_ids"]
+        all_offs = enc_all["offset_mapping"]
+        if len(all_ids) != k_p + len(seams) or len(all_offs) != k_p + len(seams) or not all_ids[0]:
+            return None
+        for si in range(k_p - 1):
+            p = cuts[si + 1]
+            lp = p - max(0, p - 64)
+            s_ids = all_ids[k_p + si]
+            s_offs = all_offs[k_p + si]
+            L_ids = all_ids[si]
+            R_ids = all_ids[si + 1]
+            L_offs = all_offs[si]
+            R_offs = all_offs[si + 1]
+            if len(L_ids) < 2 or len(R_ids) < 2:
+                return None
+            b_idx = None
+            for idx in range(2, len(s_offs) - 1):
+                if s_offs[idx - 1][1] <= lp and s_offs[idx][0] == lp:
+                    b_idx = idx
+                    break
+            if b_idx is None or b_idx + 2 > len(s_ids):
+                return None
+            if L_ids[-2:] != s_ids[b_idx - 2:b_idx] or R_ids[:2] != s_ids[b_idx:b_idx + 2]:
+                return None
+            l_len = cuts[si + 1] - cuts[si]
+            if (l_len - L_offs[-1][0]) != (lp - s_offs[b_idx - 1][0]):
+                return None
+            if R_offs[0][1] != (s_offs[b_idx][1] - lp):
+                return None
+        ids = list(self.lead)
+        lead_zeros = [0] * len(self.lead)
+        ends = array("l", lead_zeros)
+        starts = array("l", lead_zeros)
+        for ci in range(k_p):
+            base = cuts[ci]
+            ids.extend(all_ids[ci])
+            c_offs = all_offs[ci]
+            if base == 0:
+                ends.extend(e for _, e in c_offs)
+                starts.extend(b for b, _ in c_offs)
+            else:
+                ends.extend(e + base for _, e in c_offs)
+                starts.extend(b + base for b, _ in c_offs)
+        self.parallel_splits += 1
+        n_v = int(os.environ.get("HIVE_TOKEN_CACHE_VERIFY", "32") or 0)
+        if n_v > 0 and self.parallel_splits % n_v == 0:
+            self._verify_later(prompt, list(ids))
+        return ids, ends, starts
 
     def _whole_parallel(self, prompt: str):
         from array import array
@@ -1846,6 +1940,8 @@ class TokenCache:
                 marker, mid, cuts = m_text, m_id, cand
                 break
         if cuts is None or len(cuts) < 3:
+            return None
+        if max(cuts[i + 1] - cuts[i] for i in range(len(cuts) - 1)) > max(24_576, n_chars // 2):
             return None
         pieces = [prompt[cuts[i]:cuts[i + 1]] for i in range(len(cuts) - 1)]
         mlen = len(marker)

@@ -52,10 +52,21 @@ class Hy4Dfly {
              std::vector<float>& out_conf, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st,
              const Hy4DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* out_qd = nullptr);
 
-  // Batched proposal for `S <= 8` sequences in a single 5-layer pass + 5 batched correction/lm_head steps (1 sync total).
+  // Batched proposal for `S <= 32` sequences in a single 5-layer pass + batched correction/lm_head steps (1 sync total, CUDA-graphed).
+  // Optional `sd` + `out_qd` enables CUDA-graphed lossless speculative sampling (`RtHasDraftBatchSampled`) for T > 0 batches.
   void draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,
                    std::vector<std::vector<int32_t>>& out_tokens, std::vector<std::vector<float>>& out_conf,
-                   Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
+                   Blas& blas, DevBuf& dequant_tmp, cudaStream_t st,
+                   const std::vector<Hy4DraftSampling>* sd = nullptr,
+                   std::vector<std::vector<hive::spec::Dist>>* out_qd = nullptr);
+
+  void draft_batch_sampled(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,
+                           const std::vector<Hy4DraftSampling>& sd,
+                           std::vector<std::vector<int32_t>>& out_tokens, std::vector<std::vector<float>>& out_conf,
+                           std::vector<std::vector<hive::spec::Dist>>& out_qd,
+                           Blas& blas, DevBuf& dequant_tmp, cudaStream_t st) {
+    draft_batch(seqs, anchor_toks, n_drafts, out_tokens, out_conf, blas, dequant_tmp, st, &sd, &out_qd);
+  }
 
  private:
   static constexpr int kMaxBatch = 32;
@@ -93,11 +104,27 @@ class Hy4Dfly {
   DevBuf lc_low_d_, step_h_d_;       // DFly2.1 logit_correction low-rank [S, lc_R] and [steps*S, H]
   DevBuf lc_blk_val_d_, lc_blk_idx_d_;  // Fused out_proj_add_argmax per-block reduction workspace
   DevBuf logits_d_, conf_d_, argmax_d_;
-  // Sampled drafting (`HIVE_MTP_SAMPLE_DRAFTS=1`) top-32 GPU candidate scratch (tiny ~20 KiB)
-  static constexpr int kSampNC = 32;
-  DevBuf samp_it_d_, samp_res_d_, samp_ws_d_;
-  int32_t* samp_res_h_ = nullptr;
-  float* samp_it_h_ = nullptr;
+  // Sampled drafting (`HIVE_MTP_SAMPLE_DRAFTS=1`) CUDA-graphed top-64 GPU candidate & draw scratch
+  static constexpr int kSampNC = 64;
+  static constexpr int kMaxSteps = 16;
+  struct SampParams {
+    double u[kMaxSteps * kMaxBatch];
+    float cands_it[kMaxBatch];
+    float it[kMaxBatch];
+    float top_p[kMaxBatch];
+    float min_p[kMaxBatch];
+    int32_t top_k[kMaxBatch];
+  };
+  struct SampOut {
+    float mx[kMaxSteps * kMaxBatch];
+    int32_t argmax_id[kMaxSteps * kMaxBatch];
+    int32_t keep[kMaxSteps * kMaxBatch];
+    int32_t ids[kMaxSteps * kMaxBatch * kSampNC];
+    float probs[kMaxSteps * kMaxBatch * kSampNC];
+  };
+  DevBuf samp_cands_d_, samp_ws_d_, samp_params_d_, samp_out_d_;
+  SampParams* samp_params_h_ = nullptr;
+  SampOut* samp_out_h_ = nullptr;
   size_t logits_cap_rows_ = 0;
   void ensure_logits(int rows);
   int32_t* ids_h_ = nullptr;

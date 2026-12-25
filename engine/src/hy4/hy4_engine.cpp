@@ -357,9 +357,10 @@ Hy4Engine::Hy4Engine(Hy4Model& model, Hy4Experts& experts, int max_chunk)
   main_w_.alloc(work_cap, c);
   experts_.prepare_mxfp4(work_cap, st_);
 
-  // Largest FP8 weight matrix to dequantize during prefill: SWA linear_gate / o_proj = 16384 * 3072 * 2 = 96 MiB
+  // Largest FP8 weight matrix to dequantize during prefill: SWA linear_gate / o_proj = 16384 * 3072 * 2 = 96 MiB;
+  // 136 MiB also covers native SM120 FP8 activation + group-128 scale staging for M=8192, K=16384 (132 MiB) without realloc.
   const size_t max_fp8_bf16 = (size_t)std::max(c.swa_heads * c.v_head, c.swa_heads * c.qk_head) * c.hidden * 2;
-  dequant_tmp_.alloc(max_fp8_bf16);
+  dequant_tmp_.alloc(std::max<size_t>(max_fp8_bf16, 136ull << 20));
 
   layer_to_dfly_slot_.assign(c.n_layers, -1);
   sparse_layers_.clear();
@@ -1003,11 +1004,11 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
     float* route_w_h = panel ? panel->w_h : W.topk_w_h;
     bf16* latent_in = panel ? panel->latent_in : W.moe_lat_in_d.as<bf16>();
     bf16* shared_out = panel ? panel->sub_out : W.sub_out_d.as<bf16>();
-    const float cp = (M <= 16) ? g_cache_prior() : 0.f;
-    const bool direct_gpu = (!panel && M <= 64 && experts_.can_direct_gpu_decode(M));
+    const float cp = (!experts_.all_resident() && M <= 16) ? g_cache_prior() : 0.f;
+    const bool direct_gpu = (!panel && M <= 128 && experts_.can_direct_gpu_decode(M));
     {
       ProfTick pt(g_prof().router, st_);
-      if (M <= 2) {
+      if (M <= 16) {
         hy4_router_gemv(W.ln_d.as<bf16>(), lw.router_w.as<float>(), W.router_logits_d.as<float>(), M, c.n_routed, H, st_);
       } else {
         hy4_bf16_to_f32(W.ln_d.as<bf16>(), W.router_in_f32_d.as<float>(), M * H, st_);
@@ -1585,10 +1586,10 @@ void Hy4Engine::run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct
     hy4_linear(lw.dense_down, W.mlp_mid_d.as<bf16>(), R, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
   } else {
     const int moe_li = c.moe_idx[l];
-    const float cp = g_cache_prior();
+    const float cp = experts_.all_resident() ? 0.f : g_cache_prior();
     {
       ProfTick pt(g_prof().router, st_);
-      if (R <= 2) {
+      if (R <= 16) {
         hy4_router_gemv(W.ln_d.as<bf16>(), lw.router_w.as<float>(), W.router_logits_d.as<float>(), R, c.n_routed, H, st_);
       } else {
         hy4_bf16_to_f32(W.ln_d.as<bf16>(), W.router_in_f32_d.as<float>(), R * H, st_);
@@ -2175,6 +2176,20 @@ void Hy4Engine::dfly_draft_batch(const std::vector<const Hy4Seq*>& seqs, const s
   }
   ProfTick pt(g_prof().dfly, st_);
   dfly_->draft_batch(seqs, anchor_toks, n_drafts, out_tokens, out_conf, *blas_, dequant_tmp_, st_);
+}
+
+void Hy4Engine::dfly_draft_batch_sampled(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,
+                                         const std::vector<Hy4DraftSampling>& sd,
+                                         std::vector<std::vector<int32_t>>& out_tokens, std::vector<std::vector<float>>& out_conf,
+                                         std::vector<std::vector<hive::spec::Dist>>& out_qd) {
+  if (!dfly_ || !dfly_->enabled()) {
+    out_tokens.assign(seqs.size(), {});
+    out_conf.assign(seqs.size(), {});
+    out_qd.assign(seqs.size(), {});
+    return;
+  }
+  ProfTick pt(g_prof().dfly, st_);
+  dfly_->draft_batch_sampled(seqs, anchor_toks, n_drafts, sd, out_tokens, out_conf, out_qd, *blas_, dequant_tmp_, st_);
 }
 
 }  // namespace hive::hy4

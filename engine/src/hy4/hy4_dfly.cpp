@@ -102,8 +102,8 @@ Hy4Dfly::Hy4Dfly(Hy4Model& model, Hy4KvFmt kv_fmt) : model_(model), kv_fmt_(kv_f
     lc_low_d_.alloc((size_t)max_S * lc_R_ * 2);
     step_h_d_.alloc((size_t)max_Q * H_ * 2);
     const size_t n_blks = (size_t)(V_ + 255) / 256;
-    lc_blk_val_d_.alloc(8 * n_blks * sizeof(float));
-    lc_blk_idx_d_.alloc(8 * n_blks * sizeof(int32_t));
+    lc_blk_val_d_.alloc((size_t)max_S * n_blks * sizeof(float));
+    lc_blk_idx_d_.alloc((size_t)max_S * n_blks * sizeof(int32_t));
   }
 
   // Pre-allocate logits for S=8 * max_steps (27 MiB for DFly2.1) or S=max_S (15 MiB for DFly2); grows on demand for S>8.
@@ -111,13 +111,14 @@ Hy4Dfly::Hy4Dfly(Hy4Model& model, Hy4KvFmt kv_fmt) : model_(model), kv_fmt_(kv_f
   conf_d_.alloc((size_t)max_steps * max_S * sizeof(float));
   argmax_d_.alloc((size_t)max_steps * max_S * sizeof(int32_t));
 
-  // Sampled drafting top-k candidate scratch (1 row per sequential step)
-  const size_t samp_words = 3 + 2 * (size_t)kSampNC + 1;
-  samp_it_d_.alloc(sizeof(float));
-  samp_res_d_.alloc(samp_words * sizeof(int32_t));
-  samp_ws_d_.alloc(std::max(k::sample_cands_ws_bytes(1), k::topk_select_ws_bytes(1)));
-  samp_res_h_ = alloc_pinned<int32_t>(samp_words);
-  samp_it_h_ = alloc_pinned<float>(1);
+  // Sampled drafting CUDA-graphed top-64 candidate + draw scratch (supports S <= kMaxBatch)
+  const size_t samp_words = 3 * (size_t)max_S + 2 * (size_t)max_S * kSampNC + 1;
+  samp_cands_d_.alloc(samp_words * sizeof(int32_t));
+  samp_ws_d_.alloc(k::sample_cands_ws_bytes(max_S));
+  samp_params_d_.alloc(sizeof(SampParams));
+  samp_out_d_.alloc(sizeof(SampOut));
+  samp_params_h_ = alloc_pinned<SampParams>(1);
+  samp_out_h_ = alloc_pinned<SampOut>(1);
 
   ids_h_ = alloc_pinned<int32_t>(max_Q);
   pos3d_h_ = alloc_pinned<int32_t>(max_Q * 3);
@@ -141,7 +142,7 @@ Hy4Dfly::Hy4Dfly(Hy4Model& model, Hy4KvFmt kv_fmt) : model_(model), kv_fmt_(kv_f
 Hy4Dfly::~Hy4Dfly() {
   for (auto& entry : graphs_) if (entry.second.exec) cudaGraphExecDestroy(entry.second.exec);
   for (void* p : {(void*)ids_h_, (void*)pos3d_h_, (void*)prev_ids_h_, (void*)argmax_h_, (void*)conf_h_,
-                  (void*)samp_res_h_, (void*)samp_it_h_,
+                  (void*)samp_params_h_, (void*)samp_out_h_,
                   (void*)b_tgt_kvc_h_, (void*)b_tgt_kpe_h_, (void*)b_hist_idx_h_, (void*)b_hist_n_h_,
                   (void*)b_dense_h_}) {
     if (p) cudaFreeHost(p);
@@ -157,7 +158,7 @@ void Hy4Dfly::ensure_logits(int rows) {
 }
 
 void Hy4Dfly::prepare_graphs(DevBuf& tmp) {
-  size_t bytes = 0;
+  size_t bytes = (size_t)kMaxBatch * std::max(1, block_size_) * (size_t)std::max(H_, I_) * 2 + 65536;
   for (const auto& lw : model_.dfly().layers) {
     for (const Hy4Linear* w : {&lw.attn.linear_gate, &lw.attn.q_b, &lw.attn.o_proj, &lw.mlp_gate, &lw.mlp_up, &lw.mlp_down})
       if (w->is_fp8) bytes = std::max(bytes, (size_t)w->N * w->K * sizeof(bf16));
@@ -324,121 +325,130 @@ void Hy4Dfly::draft(const Hy4Seq& seq, int32_t anchor_tok, int n_drafts, std::ve
   }
 
   if (do_sample) {
-    // Sampled drafting (`HIVE_MTP_SAMPLE_DRAFTS=1`): run graphed final_norm + batched own_lm_head, then
-    // sample each sequential logit_correction step from top-32 GPU candidates into sparse hive::spec::Dist.
+    // Sampled drafting (`HIVE_MTP_SAMPLE_DRAFTS=1`): pre-draw `steps` uniform numbers on host, then execute
+    // final_norm + batched own_lm_head + all `steps` sequential logit_correction + sample_cands_fast +
+    // hy4_dfly_sample_draw inside ONE single CUDA Graph with ONE stream sync!
+    HIVE_CHECK(steps <= kMaxSteps, "Hy4Dfly::draft sampled steps exceeds kMaxSteps");
+    const float it = 1.0f / sd->temperature;
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    for (int step = 0; step < steps; ++step) {
+      samp_params_h_->u[step] = u01(*sd->rng);
+    }
+    samp_params_h_->cands_it[0] = it;
+    samp_params_h_->it[0] = it;
+    samp_params_h_->top_p[0] = sd->top_p;
+    samp_params_h_->min_p[0] = sd->min_p;
+    samp_params_h_->top_k[0] = sd->top_k;
+    CUDA_CHECK(cudaMemcpyAsync(samp_params_d_.p, samp_params_h_, sizeof(SampParams), cudaMemcpyHostToDevice, st));
+
+    const int NC = kSampNC;
+    int32_t* s_next = samp_cands_d_.as<int32_t>();
+    float* s_mx = reinterpret_cast<float*>(s_next + 1);
+    float* s_sum = s_mx + 1;
+    int32_t* s_idx = reinterpret_cast<int32_t*>(s_sum + 1);
+    float* s_val = reinterpret_cast<float*>(s_idx + NC);
+    int32_t* s_fb = reinterpret_cast<int32_t*>(s_val + NC);
+    const SampParams* sp_d = samp_params_d_.as<SampParams>();
+    SampOut* so_d = samp_out_d_.as<SampOut>();
+
     gpu_region(1, 1 + 2 * n_layers_ + 1, steps, st, [&] {
       hy4_rmsnorm(h_d_.as<bf16>(), dw.final_norm.as<bf16>(), h_d_.as<bf16>(), Q, H_, c.rms_eps, st);
+      const bf16* h_steps = h_d_.as<bf16>() + (size_t)slot_offset * H_;
       if (use_logit_corr_) {
-        const bf16* h_steps = h_d_.as<bf16>() + (size_t)slot_offset * H_;
         if (has_own_lm_head_) {
           hy4_linear_f32out(dw.own_lm_head, h_steps, steps, logits_d_.as<float>(), blas, dequant_tmp, st);
         } else {
           hy4_linear_f32out(model_.lm_head(), h_steps, steps, logits_d_.as<float>(), blas, dequant_tmp, st);
         }
       }
-    });
-
-    const float it = 1.0f / sd->temperature;
-    samp_it_h_[0] = it;
-    CUDA_CHECK(cudaMemcpyAsync(samp_it_d_.p, samp_it_h_, sizeof(float), cudaMemcpyHostToDevice, st));
-
-    const int NC = kSampNC;
-    const size_t samp_words = 3 + 2 * (size_t)NC + 1;
-    int32_t* s_next = samp_res_d_.as<int32_t>();
-    float* s_mx = reinterpret_cast<float*>(s_next + 1);
-    float* s_sum = s_mx + 1;
-    int32_t* s_idx = s_next + 3;
-    float* s_val = reinterpret_cast<float*>(s_idx + NC);
-    int32_t* s_fb = s_idx + 2 * NC;
-
-    out_tokens.resize(steps);
-    out_conf.resize(steps);
-    out_qd->resize(steps);
-
-    const bf16* h_steps = h_d_.as<bf16>() + (size_t)slot_offset * H_;
-    for (int step = 0; step < steps; ++step) {
-      const bf16* h_row = h_steps + (size_t)step * H_;
-      const int32_t* prev_tok_d = (step == 0) ? ids_d_.as<int32_t>() : (argmax_d_.as<int32_t>() + (step - 1));
-      float* step_logits = nullptr;
-      if (use_logit_corr_) {
-        hy4_embed_lookup(model_.embed_tokens().as<bf16>(), prev_tok_d, prev_emb_d_.as<bf16>(), 1, H_, st);
-        hy4_rmsnorm_concat2(h_row, dw.lc_hidden_norm.as<bf16>(), prev_emb_d_.as<bf16>(), dw.lc_embed_norm.as<bf16>(),
-                            hc_cat_d_.as<bf16>(), H_, c.rms_eps, st);
-        hy4_int4_gu_silu_gemv(hc_cat_d_.as<bf16>(), dw.lc_gate_proj, dw.lc_up_proj, 1, hc_mid_d_.as<bf16>(), st);
-        hy4_int4_gemv_scaled(hc_mid_d_.as<bf16>(), dw.lc_down_proj, 1,
-                             dw.lc_slot_scale.p ? dw.lc_slot_scale.as<float>() : nullptr, step, lc_low_d_.as<bf16>(), st);
-        step_logits = logits_d_.as<float>() + (size_t)step * V_;
-        hy4_int4_out_proj_add(lc_low_d_.as<bf16>(), dw.lc_out_proj, 1, step_logits, st);
-        if (dw.conf_w.p) {
-          if (conf_with_lc_) {
-            hy4_dfly_confidence_lc(h_row, H_, lc_low_d_.as<bf16>(), dw.conf_w.as<bf16>(), dw.conf_b.as<bf16>(),
-                                   conf_d_.as<float>() + step, H_, lc_R_, 1, st);
+      for (int step = 0; step < steps; ++step) {
+        const bf16* h_row = h_steps + (size_t)step * H_;
+        const int32_t* prev_tok_d = (step == 0) ? ids_d_.as<int32_t>() : (argmax_d_.as<int32_t>() + (step - 1));
+        float* step_logits = nullptr;
+        if (use_logit_corr_) {
+          hy4_embed_lookup(model_.embed_tokens().as<bf16>(), prev_tok_d, prev_emb_d_.as<bf16>(), 1, H_, st);
+          hy4_rmsnorm_concat2(h_row, dw.lc_hidden_norm.as<bf16>(), prev_emb_d_.as<bf16>(), dw.lc_embed_norm.as<bf16>(),
+                              hc_cat_d_.as<bf16>(), H_, c.rms_eps, st);
+          hy4_int4_gu_silu_gemv(hc_cat_d_.as<bf16>(), dw.lc_gate_proj, dw.lc_up_proj, 1, hc_mid_d_.as<bf16>(), st);
+          hy4_int4_gemv_scaled(hc_mid_d_.as<bf16>(), dw.lc_down_proj, 1,
+                               dw.lc_slot_scale.p ? dw.lc_slot_scale.as<float>() : nullptr, step, lc_low_d_.as<bf16>(), st);
+          step_logits = logits_d_.as<float>() + (size_t)step * V_;
+          hy4_int4_out_proj_add(lc_low_d_.as<bf16>(), dw.lc_out_proj, 1, step_logits, st);
+          if (dw.conf_w.p) {
+            if (conf_with_lc_) {
+              hy4_dfly_confidence_lc(h_row, H_, lc_low_d_.as<bf16>(), dw.conf_w.as<bf16>(), dw.conf_b.as<bf16>(),
+                                     conf_d_.as<float>() + step, H_, lc_R_, 1, st);
+            } else {
+              hy4_dfly_confidence(h_row, dw.conf_w.as<bf16>(), dw.conf_b.as<bf16>(),
+                                  conf_d_.as<float>() + step, H_, st, 1);
+            }
+          }
+        } else {
+          hy4_embed_lookup(model_.embed_tokens().as<bf16>(), prev_tok_d, prev_emb_d_.as<bf16>(), 1, H_, st);
+          hy4_rmsnorm_concat2(h_row, dw.hc_hidden_norm.as<bf16>(), prev_emb_d_.as<bf16>(), dw.hc_embed_norm.as<bf16>(),
+                              hc_cat_d_.as<bf16>(), H_, c.rms_eps, st);
+          hy4_bf16_gu_silu_gemv(hc_cat_d_.as<bf16>(), dw.hc_gate_proj.as<bf16>(), dw.hc_up_proj.as<bf16>(),
+                                hc_mid_d_.as<bf16>(), hc_g_d_.as<bf16>(), hc_u_d_.as<bf16>(), 1, hc_I_, 2 * H_, blas, st);
+          hy4_bf16_gemv(hc_mid_d_.as<bf16>(), dw.hc_down_proj.as<bf16>(), hc_out_d_.as<bf16>(), 1, H_, hc_I_, blas, st);
+          hy4_add_bf16(h_row, hc_out_d_.as<bf16>(), hc_out_d_.as<bf16>(), H_, st);
+          step_logits = logits_d_.as<float>();
+          if (has_own_lm_head_) {
+            hy4_linear_f32out(dw.own_lm_head, hc_out_d_.as<bf16>(), 1, step_logits, blas, dequant_tmp, st);
           } else {
-            hy4_dfly_confidence(h_row, dw.conf_w.as<bf16>(), dw.conf_b.as<bf16>(),
+            hy4_linear_f32out(model_.lm_head(), hc_out_d_.as<bf16>(), 1, step_logits, blas, dequant_tmp, st);
+          }
+          if (dw.conf_w.p) {
+            hy4_dfly_confidence(hc_out_d_.as<bf16>(), dw.conf_w.as<bf16>(), dw.conf_b.as<bf16>(),
                                 conf_d_.as<float>() + step, H_, st, 1);
           }
         }
-      } else {
-        hy4_embed_lookup(model_.embed_tokens().as<bf16>(), prev_tok_d, prev_emb_d_.as<bf16>(), 1, H_, st);
-        hy4_rmsnorm_concat2(h_row, dw.hc_hidden_norm.as<bf16>(), prev_emb_d_.as<bf16>(), dw.hc_embed_norm.as<bf16>(),
-                            hc_cat_d_.as<bf16>(), H_, c.rms_eps, st);
-        hy4_bf16_gu_silu_gemv(hc_cat_d_.as<bf16>(), dw.hc_gate_proj.as<bf16>(), dw.hc_up_proj.as<bf16>(),
-                              hc_mid_d_.as<bf16>(), hc_g_d_.as<bf16>(), hc_u_d_.as<bf16>(), 1, hc_I_, 2 * H_, blas, st);
-        hy4_bf16_gemv(hc_mid_d_.as<bf16>(), dw.hc_down_proj.as<bf16>(), hc_out_d_.as<bf16>(), 1, H_, hc_I_, blas, st);
-        hy4_add_bf16(h_row, hc_out_d_.as<bf16>(), hc_out_d_.as<bf16>(), H_, st);
-        step_logits = logits_d_.as<float>();
-        if (has_own_lm_head_) {
-          hy4_linear_f32out(dw.own_lm_head, hc_out_d_.as<bf16>(), 1, step_logits, blas, dequant_tmp, st);
-        } else {
-          hy4_linear_f32out(model_.lm_head(), hc_out_d_.as<bf16>(), 1, step_logits, blas, dequant_tmp, st);
-        }
-        if (dw.conf_w.p) {
-          hy4_dfly_confidence(hc_out_d_.as<bf16>(), dw.conf_w.as<bf16>(), dw.conf_b.as<bf16>(),
-                              conf_d_.as<float>() + step, H_, st, 1);
-        }
+        k::sample_cands_fast(step_logits, 1, V_, NC, sp_d->cands_it, false,
+                             samp_ws_d_.p, samp_ws_d_.n, s_next, s_mx, s_sum, s_idx, s_val, s_fb, st);
+        hy4_dfly_sample_draw(s_next, s_mx, s_sum, s_idx, s_val, s_fb,
+                             sp_d->it, sp_d->top_p, sp_d->min_p, sp_d->top_k, sp_d->u,
+                             1, NC, step,
+                             argmax_d_.as<int32_t>(), so_d->mx, so_d->argmax_id, so_d->keep,
+                             so_d->ids, so_d->probs, st);
       }
+    });
 
-      k::sample_cands_fast(step_logits, 1, V_, NC, samp_it_d_.as<float>(), false,
-                           samp_ws_d_.p, samp_ws_d_.n, s_next, s_mx, s_sum, s_idx, s_val, s_fb, st);
-      CUDA_CHECK(cudaMemcpyAsync(samp_res_h_, samp_res_d_.p, samp_words * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-      if (dw.conf_w.p) {
-        CUDA_CHECK(cudaMemcpyAsync(conf_h_ + step, conf_d_.as<float>() + step, sizeof(float), cudaMemcpyDeviceToHost, st));
-      }
-      CUDA_CHECK(cudaStreamSynchronize(st));
-      if (samp_res_h_[samp_words - 1] != 0) {
-        k::topk_select_rows_t_ws(step_logits, 1, nullptr, V_, NC, V_, s_idx, NC, samp_ws_d_.p, samp_ws_d_.n, st);
-        k::gather_vals(step_logits, s_idx, 1, NC, V_, s_val, st);
-        CUDA_CHECK(cudaMemcpyAsync(samp_res_h_ + 3, s_idx, 2 * (size_t)NC * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-        CUDA_CHECK(cudaStreamSynchronize(st));
-      }
+    const size_t n_slots = (size_t)steps;
+    CUDA_CHECK(cudaMemcpyAsync(argmax_h_, argmax_d_.p, n_slots * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    if (dw.conf_w.p) {
+      CUDA_CHECK(cudaMemcpyAsync(conf_h_, conf_d_.p, n_slots * sizeof(float), cudaMemcpyDeviceToHost, st));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(samp_out_h_->mx, so_d->mx, n_slots * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(samp_out_h_->argmax_id, so_d->argmax_id, n_slots * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(samp_out_h_->keep, so_d->keep, n_slots * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(samp_out_h_->ids, so_d->ids, n_slots * NC * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(samp_out_h_->probs, so_d->probs, n_slots * NC * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
 
-      const float mx = *reinterpret_cast<const float*>(samp_res_h_ + 1);
-      const float sum = *reinterpret_cast<const float*>(samp_res_h_ + 2);
-      const int32_t* c_idx = samp_res_h_ + 3;
-      const float* c_val = reinterpret_cast<const float*>(c_idx + NC);
-      std::vector<std::pair<float, int>> p;
-      p.reserve(NC);
-      const double denom = (sum > 0.f && std::isfinite(sum)) ? static_cast<double>(sum) : 1.0;
-      for (int i = 0; i < NC; ++i) {
-        if (c_idx[i] >= 0) {
-          const float pr = static_cast<float>(std::exp((c_val[i] - mx) * it) / denom);
-          if (pr > 0.f && std::isfinite(pr)) p.push_back({pr, c_idx[i]});
-        }
-      }
-      if (p.empty()) p.push_back({1.0f, samp_res_h_[0]});
-      std::sort(p.begin(), p.end(), hive::sampling::ByProbDesc{});
-      int keep = (sd->top_k > 0) ? std::min((int)p.size(), sd->top_k) : (int)p.size();
-      keep = hive::spec::detail::cut(p, keep, sd->top_p, sd->min_p);
-      hive::spec::Dist& dist = (*out_qd)[step];
-      dist.V = V_; dist.it = it; dist.mx = mx; dist.min_p = sd->min_p;
-      hive::spec::detail::finish_sparse(dist, p, keep);
-      const int32_t tok = hive::spec::draw(dist, *sd->rng);
-      out_tokens[step] = tok;
+    out_tokens.assign(argmax_h_, argmax_h_ + steps);
+    out_conf.resize(steps);
+    out_qd->resize(steps);
+    for (int step = 0; step < steps; ++step) {
       out_conf[step] = dw.conf_w.p ? conf_h_[step] : 5.0f;
-
-      if (step + 1 < steps) {
-        argmax_h_[step] = tok;
-        CUDA_CHECK(cudaMemcpyAsync(argmax_d_.as<int32_t>() + step, argmax_h_ + step, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+      const int keep = std::clamp<int>(samp_out_h_->keep[step], 0, NC);
+      hive::spec::Dist& dist = (*out_qd)[step];
+      if (keep <= 0) {
+        dist = hive::spec::dist_point(argmax_h_[step]);
+      } else {
+        dist.dense = false;
+        dist.V = V_;
+        dist.it = it;
+        dist.mx = samp_out_h_->mx[step];
+        dist.min_p = sd->min_p;
+        dist.argmax = samp_out_h_->argmax_id[step];
+        dist.kept.resize(keep);
+        double total = 0.0;
+        for (int i = 0; i < keep; ++i) {
+          const int32_t tid = samp_out_h_->ids[step * NC + i];
+          const float pr = samp_out_h_->probs[step * NC + i];
+          dist.kept[i] = {tid, pr};
+          total += static_cast<double>(pr);
+        }
+        dist.total = total;
       }
     }
     return;
@@ -527,10 +537,13 @@ void Hy4Dfly::draft(const Hy4Seq& seq, int32_t anchor_tok, int n_drafts, std::ve
 
 void Hy4Dfly::draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,
                           std::vector<std::vector<int32_t>>& out_tokens, std::vector<std::vector<float>>& out_conf,
-                          Blas& blas, DevBuf& dequant_tmp, cudaStream_t st) {
+                          Blas& blas, DevBuf& dequant_tmp, cudaStream_t st,
+                          const std::vector<Hy4DraftSampling>* sd,
+                          std::vector<std::vector<hive::spec::Dist>>* out_qd) {
   const int N_in = (int)seqs.size();
   out_tokens.assign(N_in, {});
   out_conf.assign(N_in, {});
+  if (out_qd) out_qd->assign(N_in, {});
   if (!enabled_ || N_in <= 0 || n_drafts <= 0) return;
 
   const int steps = std::min(n_drafts, block_size_ - 1);
@@ -548,7 +561,9 @@ void Hy4Dfly::draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vec
   if (S == 0) return;
   if (S == 1) {
     const int i = elig[0];
-    draft(*seqs[i], anchor_toks[i], n_drafts, out_tokens[i], out_conf[i], blas, dequant_tmp, st);
+    const Hy4DraftSampling* sdi = (sd && i < (int)sd->size()) ? &(*sd)[i] : nullptr;
+    std::vector<hive::spec::Dist>* qdi = out_qd ? &(*out_qd)[i] : nullptr;
+    draft(*seqs[i], anchor_toks[i], n_drafts, out_tokens[i], out_conf[i], blas, dequant_tmp, st, sdi, qdi);
     return;
   }
   HIVE_CHECK(S <= kMaxBatch, "Hy4Dfly::draft_batch S exceeds kMaxBatch");
@@ -662,12 +677,185 @@ void Hy4Dfly::draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vec
       hy4_add_bf16(h_d_.as<bf16>(), sub_d_.as<bf16>(), h_d_.as<bf16>(), M * H_, st);
 
       hy4_rmsnorm(h_d_.as<bf16>(), lw.post_attn_norm.as<bf16>(), ln_d_.as<bf16>(), M, H_, c.rms_eps, st);
-      hy4_linear(lw.mlp_gate, ln_d_.as<bf16>(), M, mlp_g_d_.as<bf16>(), blas, dequant_tmp, st);
-      hy4_linear(lw.mlp_up, ln_d_.as<bf16>(), M, mlp_u_d_.as<bf16>(), blas, dequant_tmp, st);
-      hy4_silu_mul(mlp_g_d_.as<bf16>(), mlp_u_d_.as<bf16>(), mlp_mid_d_.as<bf16>(), M, I_, st);
+      hy4_fp8_gu_silu_gemv(ln_d_.as<bf16>(), lw.mlp_gate, lw.mlp_up, mlp_mid_d_.as<bf16>(),
+                           mlp_g_d_.as<bf16>(), mlp_u_d_.as<bf16>(), M, blas, dequant_tmp, st);
       hy4_linear(lw.mlp_down, mlp_mid_d_.as<bf16>(), M, sub_d_.as<bf16>(), blas, dequant_tmp, st);
       hy4_add_bf16(h_d_.as<bf16>(), sub_d_.as<bf16>(), h_d_.as<bf16>(), M * H_, st);
     });
+  }
+
+  bool any_sample = false;
+  uint32_t sample_mask = 0;
+  if (sd != nullptr && out_qd != nullptr) {
+    for (int s = 0; s < S; ++s) {
+      const int orig = elig[s];
+      if (orig < (int)sd->size() && (*sd)[orig].temperature > 0.f && (*sd)[orig].rng != nullptr) {
+        any_sample = true;
+        sample_mask |= (1u << s);
+      }
+    }
+  }
+
+  if (any_sample) {
+    HIVE_CHECK(steps <= kMaxSteps, "Hy4Dfly::draft_batch sampled steps exceeds kMaxSteps");
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    for (int s = 0; s < S; ++s) {
+      const int orig = elig[s];
+      if ((sample_mask >> s) & 1u) {
+        const Hy4DraftSampling& d = (*sd)[orig];
+        const float it_s = 1.0f / d.temperature;
+        samp_params_h_->cands_it[s] = it_s;
+        samp_params_h_->it[s] = it_s;
+        samp_params_h_->top_p[s] = d.top_p;
+        samp_params_h_->min_p[s] = d.min_p;
+        samp_params_h_->top_k[s] = d.top_k;
+        for (int step = 0; step < steps; ++step) {
+          samp_params_h_->u[step * S + s] = u01(*d.rng);
+        }
+      } else {
+        samp_params_h_->cands_it[s] = 1.0f;
+        samp_params_h_->it[s] = 0.0f;
+        samp_params_h_->top_p[s] = 1.0f;
+        samp_params_h_->min_p[s] = 0.0f;
+        samp_params_h_->top_k[s] = 0;
+        for (int step = 0; step < steps; ++step) {
+          samp_params_h_->u[step * S + s] = 0.0;
+        }
+      }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(samp_params_d_.p, samp_params_h_, sizeof(SampParams), cudaMemcpyHostToDevice, st));
+
+    const int NC = kSampNC;
+    int32_t* s_next = samp_cands_d_.as<int32_t>();
+    float* s_mx = reinterpret_cast<float*>(s_next + S);
+    float* s_sum = s_mx + S;
+    int32_t* s_idx = reinterpret_cast<int32_t*>(s_sum + S);
+    float* s_val = reinterpret_cast<float*>(s_idx + (size_t)S * NC);
+    int32_t* s_fb = reinterpret_cast<int32_t*>(s_val + (size_t)S * NC);
+    const SampParams* sp_d = samp_params_d_.as<SampParams>();
+    SampOut* so_d = samp_out_d_.as<SampOut>();
+
+    gpu_region(S, 1 + 2 * n_layers_ + 1, steps, st, [&] {
+      hy4_rmsnorm(h_d_.as<bf16>(), dw.final_norm.as<bf16>(), h_d_.as<bf16>(), M, H_, c.rms_eps, st);
+      if (use_logit_corr_) {
+        hy4_transpose_mh_to_hm(h_d_.as<bf16>(), step_h_d_.as<bf16>(), S, Q, H_, st);
+        const bf16* h_steps = step_h_d_.as<bf16>() + (size_t)slot_offset * S * H_;
+        if (has_own_lm_head_) {
+          hy4_linear_f32out(dw.own_lm_head, h_steps, steps * S, logits_d_.as<float>(), blas, dequant_tmp, st);
+        } else {
+          hy4_linear_f32out(model_.lm_head(), h_steps, steps * S, logits_d_.as<float>(), blas, dequant_tmp, st);
+        }
+        for (int step = 0; step < steps; ++step) {
+          const bf16* h_step = h_steps + (size_t)step * S * H_;
+          const int32_t* prev_toks_d = (step == 0) ? prev_ids_d_.as<int32_t>() : (argmax_d_.as<int32_t>() + (step - 1) * S);
+          hy4_embed_lookup(model_.embed_tokens().as<bf16>(), prev_toks_d, prev_emb_d_.as<bf16>(), S, H_, st);
+          hy4_rmsnorm_concat2_batch(h_step, H_, dw.lc_hidden_norm.as<bf16>(),
+                                    prev_emb_d_.as<bf16>(), H_, dw.lc_embed_norm.as<bf16>(),
+                                    hc_cat_d_.as<bf16>(), S, H_, c.rms_eps, st);
+          hy4_int4_gu_silu_gemv(hc_cat_d_.as<bf16>(), dw.lc_gate_proj, dw.lc_up_proj, S, hc_mid_d_.as<bf16>(), st);
+          hy4_int4_gemv_scaled(hc_mid_d_.as<bf16>(), dw.lc_down_proj, S,
+                               dw.lc_slot_scale.p ? dw.lc_slot_scale.as<float>() : nullptr, step, lc_low_d_.as<bf16>(), st);
+          float* step_logits = logits_d_.as<float>() + (size_t)step * S * V_;
+          hy4_int4_out_proj_add(lc_low_d_.as<bf16>(), dw.lc_out_proj, S, step_logits, st);
+          if (dw.conf_w.p) {
+            if (conf_with_lc_) {
+              hy4_dfly_confidence_lc(h_step, H_, lc_low_d_.as<bf16>(), dw.conf_w.as<bf16>(), dw.conf_b.as<bf16>(),
+                                     conf_d_.as<float>() + step * S, H_, lc_R_, S, st);
+            } else {
+              hy4_dfly_confidence(h_step, dw.conf_w.as<bf16>(), dw.conf_b.as<bf16>(),
+                                  conf_d_.as<float>() + step * S, H_, st, S);
+            }
+          }
+          k::sample_cands_fast(step_logits, S, V_, NC, sp_d->cands_it, false,
+                               samp_ws_d_.p, samp_ws_d_.n, s_next, s_mx, s_sum, s_idx, s_val, s_fb, st);
+          hy4_dfly_sample_draw(s_next, s_mx, s_sum, s_idx, s_val, s_fb,
+                               sp_d->it, sp_d->top_p, sp_d->min_p, sp_d->top_k, sp_d->u,
+                               S, NC, step,
+                               argmax_d_.as<int32_t>(), so_d->mx, so_d->argmax_id, so_d->keep,
+                               so_d->ids, so_d->probs, st);
+        }
+      } else {
+        for (int step = 0; step < steps; ++step) {
+          const bf16* h_step_base = h_d_.as<bf16>() + (size_t)(step + slot_offset) * H_;
+          const int32_t* prev_toks_d = (step == 0) ? prev_ids_d_.as<int32_t>() : (argmax_d_.as<int32_t>() + (step - 1) * S);
+          hy4_embed_lookup(model_.embed_tokens().as<bf16>(), prev_toks_d, prev_emb_d_.as<bf16>(), S, H_, st);
+          hy4_rmsnorm_concat2_batch(h_step_base, Q * H_, dw.hc_hidden_norm.as<bf16>(),
+                                    prev_emb_d_.as<bf16>(), H_, dw.hc_embed_norm.as<bf16>(),
+                                    hc_cat_d_.as<bf16>(), S, H_, c.rms_eps, st);
+          hy4_bf16_gu_silu_gemv(hc_cat_d_.as<bf16>(), dw.hc_gate_proj.as<bf16>(), dw.hc_up_proj.as<bf16>(),
+                                hc_mid_d_.as<bf16>(), hc_g_d_.as<bf16>(), hc_u_d_.as<bf16>(), S, hc_I_, 2 * H_, blas, st);
+          hy4_bf16_gemv(hc_mid_d_.as<bf16>(), dw.hc_down_proj.as<bf16>(), hc_out_d_.as<bf16>(), S, H_, hc_I_, blas, st);
+          hy4_add_bf16_strided(h_step_base, Q * H_, hc_out_d_.as<bf16>(), H_, hc_out_d_.as<bf16>(), H_, S, H_, st);
+          float* step_logits = logits_d_.as<float>();
+          if (has_own_lm_head_) {
+            hy4_linear_f32out(dw.own_lm_head, hc_out_d_.as<bf16>(), S, step_logits, blas, dequant_tmp, st);
+          } else {
+            hy4_linear_f32out(model_.lm_head(), hc_out_d_.as<bf16>(), S, step_logits, blas, dequant_tmp, st);
+          }
+          if (dw.conf_w.p) {
+            hy4_dfly_confidence(hc_out_d_.as<bf16>(), dw.conf_w.as<bf16>(), dw.conf_b.as<bf16>(),
+                                conf_d_.as<float>() + step * S, H_, st, S);
+          }
+          k::sample_cands_fast(step_logits, S, V_, NC, sp_d->cands_it, false,
+                               samp_ws_d_.p, samp_ws_d_.n, s_next, s_mx, s_sum, s_idx, s_val, s_fb, st);
+          hy4_dfly_sample_draw(s_next, s_mx, s_sum, s_idx, s_val, s_fb,
+                               sp_d->it, sp_d->top_p, sp_d->min_p, sp_d->top_k, sp_d->u,
+                               S, NC, step,
+                               argmax_d_.as<int32_t>(), so_d->mx, so_d->argmax_id, so_d->keep,
+                               so_d->ids, so_d->probs, st);
+        }
+      }
+    });
+
+    const size_t n_out = (size_t)steps * S;
+    CUDA_CHECK(cudaMemcpyAsync(argmax_h_, argmax_d_.p, n_out * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    if (dw.conf_w.p) {
+      CUDA_CHECK(cudaMemcpyAsync(conf_h_, conf_d_.p, n_out * sizeof(float), cudaMemcpyDeviceToHost, st));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(samp_out_h_->mx, so_d->mx, n_out * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(samp_out_h_->argmax_id, so_d->argmax_id, n_out * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(samp_out_h_->keep, so_d->keep, n_out * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(samp_out_h_->ids, so_d->ids, n_out * NC * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(samp_out_h_->probs, so_d->probs, n_out * NC * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    for (int s = 0; s < S; ++s) {
+      const int orig = elig[s];
+      out_tokens[orig].resize(steps);
+      out_conf[orig].resize(steps);
+      const bool do_sample_s = ((sample_mask >> s) & 1u) != 0;
+      if (do_sample_s) (*out_qd)[orig].resize(steps);
+      for (int step = 0; step < steps; ++step) {
+        const size_t slot = (size_t)step * S + s;
+        out_tokens[orig][step] = argmax_h_[slot];
+        out_conf[orig][step] = dw.conf_w.p ? conf_h_[slot] : 5.0f;
+        if (do_sample_s) {
+          const Hy4DraftSampling& d = (*sd)[orig];
+          const int keep = std::clamp<int>(samp_out_h_->keep[slot], 0, NC);
+          hive::spec::Dist& dist = (*out_qd)[orig][step];
+          if (keep <= 0) {
+            dist = hive::spec::dist_point(argmax_h_[slot]);
+          } else {
+            dist.dense = false;
+            dist.V = V_;
+            dist.it = 1.0f / d.temperature;
+            dist.mx = samp_out_h_->mx[slot];
+            dist.min_p = d.min_p;
+            dist.argmax = samp_out_h_->argmax_id[slot];
+            dist.kept.resize(keep);
+            double total = 0.0;
+            for (int i = 0; i < keep; ++i) {
+              const int32_t tid = samp_out_h_->ids[slot * NC + i];
+              const float pr = samp_out_h_->probs[slot * NC + i];
+              dist.kept[i] = {tid, pr};
+              total += static_cast<double>(pr);
+            }
+            dist.total = total;
+          }
+        }
+      }
+    }
+    return;
   }
 
   gpu_region(S, 1 + 2 * n_layers_, steps, st, [&] {

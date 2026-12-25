@@ -367,7 +367,7 @@ Hy4Experts::Hy4Experts(const Hy4Config& c, size_t cache_bytes, int cpu_threads, 
   }
 
   auto aux = std::make_unique<ExpertsAux>();
-  constexpr int kMaxDecM = 64;
+  constexpr int kMaxDecM = 128;
   const int max_pairs = kMaxDecM * K_;
   const size_t meta_bytes = static_cast<size_t>(max_pairs) * (mxfp4_ ? sizeof(k::GroupDesc) + 8 :
       sizeof(const uint8_t*) + sizeof(int32_t) + sizeof(int32_t) + sizeof(int32_t) + sizeof(float)) + 64;
@@ -1708,7 +1708,7 @@ bool Hy4Experts::can_direct_gpu_decode(int M) const {
   if (int4_) {
     static const bool enabled = !(getenv("HIVE_HY4_INT4_DIRECT") && strcmp(getenv("HIVE_HY4_INT4_DIRECT"), "0") == 0);
     if (!enabled || !all_resident_ || asleep_ || !slots_ || lent_slots_ > 0) return false;
-    if (M < 1 || M > 64 || E_ < 1 || E_ > 512 || M * K_ > 1024) return false;
+    if (M < 1 || M > 128 || E_ < 1 || E_ > 512 || M * K_ > 2048) return false;
     return (((uintptr_t)slots_ & 15u) == 0) && ((L_.total & 15u) == 0);
   }
   static const bool enabled = !(getenv("HIVE_HY4_MX_DIRECT") && strcmp(getenv("HIVE_HY4_MX_DIRECT"), "0") == 0);
@@ -1723,7 +1723,7 @@ void Hy4Experts::record_direct_hit_stats(int n_moe_layers, int M) {
   const uint64_t pairs = static_cast<uint64_t>(n_moe_layers) * static_cast<uint64_t>(M) * static_cast<uint64_t>(K_);
   stats_.routed += pairs;
   stats_.hit += pairs;
-  for (int m = 0; m < M && m < 64; ++m) row_hit_[m] += n_moe_layers * K_;
+  for (int m = 0; m < M && m < 128; ++m) row_hit_[m] += n_moe_layers * K_;
 }
 
 void Hy4Experts::decode_layer_gpu_direct(int moe_li, int M, const int32_t* ids_d, const float* w_d,
@@ -1765,7 +1765,7 @@ void Hy4Experts::decode_layer_gpu_direct(int moe_li, int M, const int32_t* ids_d
 
 void Hy4Experts::decode_layer(int moe_li, int M, const int32_t* ids_h, const float* w_h, const bf16* x_dev,
                               float* out_f32_dev, cudaStream_t st, const bf16* x_host) {
-  HIVE_CHECK(moe_li >= 0 && moe_li < n_moe_ && M >= 1 && M <= 64, "hy4 decode_layer: invalid args");
+  HIVE_CHECK(moe_li >= 0 && moe_li < n_moe_ && M >= 1 && M <= 128, "hy4 decode_layer: invalid args");
   if (int4_) {
     if (all_resident_ && slots_ && !asleep_) {
       CUDA_CHECK(cudaMemcpyAsync(dec_row_d_.p, ids_h, static_cast<size_t>(M) * K_ * sizeof(int32_t), cudaMemcpyHostToDevice, st));
@@ -2314,7 +2314,7 @@ void Hy4Experts::prefill_layer(int moe_li, int T, const int32_t* ids_h, const fl
   HIVE_CHECK(moe_li >= 0 && moe_li < n_moe_ && T >= 0, "hy4 prefill_layer: invalid args");
   if (T == 0) return;
   if (int4_) {
-    if (T <= 64 && all_resident_ && slots_ && !asleep_) {
+    if (T <= 128 && all_resident_ && slots_ && !asleep_) {
       decode_layer(moe_li, T, ids_h, w_h, x_dev, out_f32_dev, st, nullptr);
       return;
     }

@@ -112,7 +112,7 @@ class Hy4Engine {
   void verify(Hy4Seq& seq, const int32_t* ids_h, int M);
   void rollback(Hy4Seq& seq, int n_keep);
 
-  // Batched speculative verify (`S` sequences, total rows `R = sum(M_s) <= 64`); writes logits [R, V] into `logits_d_`.
+  // Batched speculative verify (`S` sequences, total rows `R = sum(M_s) <= 128`); writes logits [R, V] into `logits_d_`.
   struct VerifySeqPart {
     Hy4Seq* seq = nullptr;
     const int32_t* ids = nullptr;
@@ -133,6 +133,10 @@ class Hy4Engine {
                   const Hy4DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* out_qd = nullptr);
   void dfly_draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,
                         std::vector<std::vector<int32_t>>& out_tokens, std::vector<std::vector<float>>& out_conf);
+  void dfly_draft_batch_sampled(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,
+                                const std::vector<Hy4DraftSampling>& sd,
+                                std::vector<std::vector<int32_t>>& out_tokens, std::vector<std::vector<float>>& out_conf,
+                                std::vector<std::vector<hive::spec::Dist>>& out_qd);
 
   // Layer yield support: allocate separate small scratch rows when pausing an outer prefill.
   void alloc_yield_rows(int cap);
@@ -159,7 +163,7 @@ class Hy4Engine {
     }
   };
 
-  static constexpr int kBatchMetaStride = 64;
+  static constexpr int kBatchMetaStride = 128;
   struct alignas(256) BatchMeta {
     const void* kv_c[kBatchMetaStride]{};
     const bf16* k_pe[kBatchMetaStride]{};

@@ -193,4 +193,16 @@ void hy4_int4_out_proj_add(const bf16* x, const Hy4Int4Linear& W, int M, float* 
 void hy4_int4_out_proj_add_argmax(const bf16* x, const Hy4Int4Linear& W, int M, const float* base_logits,
                                   int32_t* argmax_out, float* blk_val_ws, int32_t* blk_idx_ws, cudaStream_t st);
 
+// DFly2 / DFly2.1 CUDA-graphed sampled draft draw (`S` blocks x 1 warp, `NC == 64`):
+// Sorts top-64 candidates from `sample_cands_fast` by probability descending, applies `top_k`, `min_p`, `top_p` cuts,
+// re-sorts kept tokens by token id ascending (`hive::spec::Dist::kept`), draws `argmax_out[step*S + s]` using pre-drawn
+// uniform `params_u[step*S + s]`, and writes exact `{mx, argmax_id, keep, out_ids, out_probs}` for lossless verification.
+void hy4_dfly_sample_draw(const int32_t* s_next, const float* s_mx, const float* s_sum,
+                          const int32_t* s_idx, const float* s_val, const int32_t* s_fb,
+                          const float* params_it, const float* params_top_p, const float* params_min_p,
+                          const int32_t* params_top_k, const double* params_u,
+                          int S, int NC, int step,
+                          int32_t* argmax_out, float* out_mx, int32_t* out_argmax_id, int32_t* out_keep,
+                          int32_t* out_ids, float* out_probs, cudaStream_t st);
+
 }  // namespace hive::hy4
