@@ -894,6 +894,10 @@ struct GlimmerEngine::Impl {
     bool next_qkvg_prequant = false;
     bool next_qkvg_f16 = can_f16_qkvg;
     bool final_f16_ready = false;
+    const int tap_ld = 5 * c.hidden;
+    const int tap_skip = (do_df2_cap && !do_df2_batch_append && df2 && !hive::tree::hidraft_enabled())
+                             ? std::max(0, tot_rows - df2->cfg().window)
+                             : 0;
     for (int l = 0; l < c.n_layers; ++l) {
       const LayerW& ly = L[l];
       const bool is_swa = c.sliding[l];
@@ -901,7 +905,9 @@ struct GlimmerEngine::Impl {
       const int tl = c.type_index[l];
 
       const int qkvg_dim = ly.qkvg.N;
-      const bool qkvg_sk = r14_sk && (tot_rows >= 3 && tot_rows <= 16) && (qkvg_dim <= 12288) &&
+      // At qkvg_dim >= 8192 (e.g. Glimmer 8704 -> 544 CTAs = 2.9 SM120 waves), 1-kernel SK=1 (21.6 us) beats
+      // 2-kernel SK=2 (23.7 us), saving 52 kernel launches and ~109 us per decode/verify step.
+      const bool qkvg_sk = r14_sk && (tot_rows >= 3 && tot_rows <= 16) && (qkvg_dim < 8192) &&
                            ((c.hidden % 256) == 0) && ((qkvg_dim & 3) == 0) &&
                            ((size_t)2 * tot_rows * qkvg_dim * sizeof(float) <= mlp_gu_buf.n);
       w4a16_linear(ly.qkvg, hn_buf.as<bf16>(), tot_rows, qkvg_buf.as<bf16>(), true, next_qkvg_prequant, next_qkvg_f16,
@@ -946,12 +952,15 @@ struct GlimmerEngine::Impl {
 
       const bool has_next = (l + 1 < c.n_layers);
       const bf16* next_w = has_next ? L[l + 1].in_ln.as<bf16>() : final_norm.as<bf16>();
+      const int tap_slot = do_df2_cap ? df2->capture_slot(l) : -1;
+      bf16* tap_ptr = (tap_slot >= 0) ? (df2_cap_buf.as<bf16>() + (size_t)tap_slot * c.hidden) : nullptr;
       int m_pad_nxt = 0;
       uint8_t *wq_n = nullptr, *ws_n = nullptr, *xq_n = nullptr, *xs_n = nullptr;
       if (dn_sk == 1 && has_next && mxfp8_ws_ptrs(L[l + 1].qkvg, tot_rows, m_pad_nxt, wq_n, ws_n, xq_n, xs_n)) {
         k::add_postnorm_quant_mxfp8(h_buf.as<bf16>(), y_buf.as<bf16>(), c.hidden, ly.post_ff_ln.as<bf16>(),
                                     tot_rows, m_pad_nxt, c.hidden, c.post_eps,
-                                    next_w, c.eps, xq_n, xs_n, st);
+                                    next_w, c.eps, xq_n, xs_n, st,
+                                    tap_ptr, tap_ld, tap_skip);
         next_qkvg_prequant = true;
       } else {
         const bool emit_f16 = can_f16_qkvg && (has_next || (compute_logits && !last_only && (c.vocab > 0)));
@@ -960,15 +969,10 @@ struct GlimmerEngine::Impl {
                         tot_rows, c.hidden, c.post_eps, st,
                         next_w, c.eps, emit_bf16 ? hn_buf.as<bf16>() : nullptr, c.hidden,
                         emit_f16 ? x_f16.p : nullptr, emit_f16 ? f16_mpad : 0,
-                        (dn_sk > 1) ? mlp_gu_buf.as<float>() : nullptr, dn_sk);
+                        (dn_sk > 1) ? mlp_gu_buf.as<float>() : nullptr, dn_sk,
+                        tap_ptr, tap_ld, tap_skip);
         if (has_next) next_qkvg_f16 = emit_f16;
         else final_f16_ready = emit_f16;
-      }
-
-      // HF target_layer_ids name the decoder layer whose output (hidden_states[l + 1]) is tapped.
-      if (do_df2_cap) {
-        const int slot = df2->capture_slot(l);
-        if (slot >= 0) df2->capture_layer(df2_cap_buf.as<bf16>(), slot, h_buf.as<bf16>(), tot_rows);
       }
 
       if (layer_cb && *layer_cb) (*layer_cb)(l);
@@ -1110,6 +1114,7 @@ struct GlimmerEngine::Impl {
     const float attn_scale = c.attn_scale();
     bool next_qkvg_f16 = can_f16_qkvg;
     bool final_f16_ready = false;
+    const int tap_ld = 5 * c.hidden;
     for (int l = 0; l < c.n_layers; ++l) {
       const LayerW& ly = L[l];
       const bool is_swa = c.sliding[l];
@@ -1117,7 +1122,7 @@ struct GlimmerEngine::Impl {
       const int tl = c.type_index[l];
 
       const int qkvg_dim = ly.qkvg.N;
-      const bool qkvg_sk = r14_sk && (B >= 3 && B <= 16) && (qkvg_dim <= 12288) &&
+      const bool qkvg_sk = r14_sk && (B >= 3 && B <= 16) && (qkvg_dim < 8192) &&
                            ((c.hidden % 256) == 0) && ((qkvg_dim & 3) == 0) &&
                            ((size_t)2 * B * qkvg_dim * sizeof(float) <= mlp_gu_buf.n);
       w4a16_linear(ly.qkvg, hn_buf.as<bf16>(), B, qkvg_buf.as<bf16>(), true, false, next_qkvg_f16,
@@ -1164,18 +1169,16 @@ struct GlimmerEngine::Impl {
       const bf16* next_w = has_next ? L[l + 1].in_ln.as<bf16>() : final_norm.as<bf16>();
       const bool emit_f16 = can_f16_qkvg && (has_next || compute_logits);
       const bool emit_bf16 = !emit_f16 && (has_next || compute_logits);
+      const int tap_slot = do_df2 ? df2->capture_slot(l) : -1;
+      bf16* tap_ptr = (tap_slot >= 0) ? (df2_cap_buf.as<bf16>() + (size_t)tap_slot * c.hidden) : nullptr;
       k::add_postnorm(h_buf.as<bf16>(), y_buf.as<bf16>(), c.hidden, ly.post_ff_ln.as<bf16>(),
                       B, c.hidden, c.post_eps, st,
                       next_w, c.eps, emit_bf16 ? hn_buf.as<bf16>() : nullptr, c.hidden,
                       emit_f16 ? x_f16.p : nullptr, emit_f16 ? f16_mpad : 0,
-                      (dn_sk > 1) ? mlp_gu_buf.as<float>() : nullptr, dn_sk);
+                      (dn_sk > 1) ? mlp_gu_buf.as<float>() : nullptr, dn_sk,
+                      tap_ptr, tap_ld, 0);
       if (has_next) next_qkvg_f16 = emit_f16;
       else final_f16_ready = emit_f16;
-
-      if (do_df2) {
-        const int slot = df2->capture_slot(l);
-        if (slot >= 0) df2->capture_layer(df2_cap_buf.as<bf16>(), slot, h_buf.as<bf16>(), B);
-      }
     }
 
     (void)df_ring_cap;
@@ -1486,7 +1489,7 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
       CUDA_CHECK(cudaStreamSynchronize(I.st));
     }
   }
-  const int split_cap_rows = 128;
+  const int split_cap_rows = 256;
   I.split_cap_entries = split_cap_rows * 96;
   I.attn_split_buf.alloc(k::attn_split_bytes(split_cap_rows, I.c.heads, I.c.head_dim, 96));
 
@@ -1535,42 +1538,60 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
     I.run_body_gpu(1, 2, 2, 32, 1, 1, nullptr, true, false, do_df2, do_df2, ring_cap, nullptr);
     CUDA_CHECK(cudaStreamSynchronize(I.st));
 
-    auto pre_tree = [&](int B, int sp) {
-      const Impl::TreeGraphKey gk = std::make_tuple(B, sp, sp, true, do_df2, ring_cap);
+    auto pre_tree = [&](int B, int sp_s, int sp_f) {
+      const Impl::TreeGraphKey gk = std::make_tuple(B, sp_s, sp_f, true, do_df2, ring_cap);
       if (I.tree_graphs.find(gk) != I.tree_graphs.end()) return;
       Impl::GraphEntry ge;
       CUDA_CHECK(cudaStreamBeginCapture(I.st, cudaStreamCaptureModeRelaxed));
-      I.run_tree_body_gpu(B, 512, sp, sp, true, do_df2, ring_cap);
+      I.run_tree_body_gpu(B, (sp_f > 32) ? 65536 : 512, sp_s, sp_f, true, do_df2, ring_cap);
       CUDA_CHECK(cudaStreamEndCapture(I.st, &ge.graph));
       CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
       I.tree_graphs.emplace(gk, ge);
     };
-    for (int sp : {1, 4, 8}) {
-      pre_tree(32, sp);
-      pre_tree(16, sp);
+    for (int sp : {1, 4, 8, 16, 23}) {
+      pre_tree(32, sp, sp);
+      pre_tree(16, sp, sp);
+    }
+    // Pre-capture all long-context full-attention Split-K buckets (8K..32K -> 32, 32K..48K -> 47, 48K..1M -> 94)
+    for (int sp_f : {32, 94}) {
+      pre_tree(16, 23, sp_f);
+    }
+    for (int sp_f : {32, 47, 94}) {
+      pre_tree(32, 23, sp_f);
     }
 
-    auto pre_row = [&](int S, int tot_rows, int gmq, int sp) {
+    auto pre_row = [&](int S, int tot_rows, int gmq, int sp_s, int sp_f) {
       if (S > I.max_batch) return;
-      const Impl::GraphKey gk = std::make_tuple(S, tot_rows, gmq, sp, sp, true, false, do_df2, ring_cap);
+      const Impl::GraphKey gk = std::make_tuple(S, tot_rows, gmq, sp_s, sp_f, true, false, do_df2, ring_cap);
       if (I.row_graphs.find(gk) != I.row_graphs.end()) return;
       Impl::GraphEntry ge;
       CUDA_CHECK(cudaStreamBeginCapture(I.st, cudaStreamCaptureModeRelaxed));
-      I.run_body_gpu(S, tot_rows, gmq, 512, sp, sp, nullptr, true, false, do_df2, do_df2, ring_cap, nullptr);
+      I.run_body_gpu(S, tot_rows, gmq, (sp_f > 32) ? 65536 : 512, sp_s, sp_f, nullptr, true, false, do_df2, do_df2, ring_cap, nullptr);
       CUDA_CHECK(cudaStreamEndCapture(I.st, &ge.graph));
       CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
       I.row_graphs.emplace(gk, ge);
     };
-    for (int sp : {1, 2, 4}) {
-      pre_row(2, 2, 1, sp);
-      for (int r = 6; r <= 12; ++r) pre_row(2, r, 2, sp);
+    for (int sp : {1, 2, 4, 8}) {
+      pre_row(2, 2, 1, sp, sp);
+    }
+    for (int sp : {1, 2, 4, 8, 12}) {
+      pre_row(2, 16, 2, sp, sp);
+    }
+    for (int sp_f : {16, 32}) {
+      pre_row(2, 16, 2, 12, sp_f);
+      pre_row(4, 16, 2, 6, sp_f);
+    }
+    for (int sp : {1, 4, 6}) {
+      pre_row(4, 4, 1, std::min(sp, 4), std::min(sp, 4));
+      pre_row(4, 16, 2, sp, sp);
     }
     for (int sp : {1, 4}) {
-      pre_row(4, 4, 1, sp);
-      for (int r = 10; r <= 16; ++r) pre_row(4, r, 2, sp);
-      pre_row(8, 8, 1, sp);
-      pre_row(8, 16, 2, sp);
-      for (int r = 20; r <= 32; ++r) pre_row(8, r, 2, sp);
+      pre_row(8, 8, 1, sp, sp);
+      pre_row(8, 16, 2, sp, sp);
+      pre_row(8, 32, 2, sp, sp);
+    }
+    for (int sp_f : {8, 16}) {
+      pre_row(8, 32, 2, 4, sp_f);
     }
     CUDA_CHECK(cudaStreamSynchronize(I.st));
     release_kv(wseq);
@@ -1976,9 +1997,15 @@ void GlimmerEngine::prefill(GlimmerSeq& s, const int32_t* ids, int T, float* log
                             const std::vector<GlimmerImage>* images) {
   if (T <= 0) return;
   p_->kv_reclaim_cb = kv_reclaim;
+  static const int wave_chunk_env = env_int("HIVE_GLIMMER_WAVE_CHUNK", -1);
+  const int wave_chunk = (wave_chunk_env == 0)
+                             ? p_->max_chunk
+                             : ((wave_chunk_env > 0) ? std::clamp(wave_chunk_env, 512, p_->max_chunk)
+                                                     : k::attn_wave_chunk_tokens(p_->max_chunk));
   int off = 0;
   while (off < T) {
-    int n = std::min(p_->max_chunk, T - off);
+    const int chunk_cap = (s.pos >= 98304) ? wave_chunk : p_->max_chunk;
+    int n = std::min(chunk_cap, T - off);
     // Never split inside an image span
     if (images) {
       for (const auto& im : *images) {
@@ -2066,8 +2093,9 @@ void GlimmerEngine::commit_tree(GlimmerSeq& s, const hive::tree::DraftTree&, con
     memcpy(I.h_acc_nodes_pin, acc_nodes.data(), (size_t)n_keep * sizeof(int16_t));
     CUDA_CHECK(cudaMemcpyAsync(I.acc_nodes_d.p, I.h_acc_nodes_pin, (size_t)n_keep * sizeof(int16_t),
                                cudaMemcpyHostToDevice, I.st));
-    k::compact_tree_kv(s.tab_s.as<const bf16*>(), I.lay_s, (int)pos0, I.acc_nodes_d.as<int16_t>(), n_keep, I.st);
-    k::compact_tree_kv(s.tab_f.as<const bf16*>(), I.lay_f, (int)pos0, I.acc_nodes_d.as<int16_t>(), n_keep, I.st);
+    k::compact_tree_kv_both(s.tab_s.as<const bf16*>(), I.lay_s,
+                            s.tab_f.as<const bf16*>(), I.lay_f,
+                            (int)pos0, I.acc_nodes_d.as<int16_t>(), n_keep, I.st);
   }
   if (I.df2) {
     // Only project the n_keep (<=16) accepted rows into DFlash-2 ring KV (single GPU gather + fused 5-layer KV projection).

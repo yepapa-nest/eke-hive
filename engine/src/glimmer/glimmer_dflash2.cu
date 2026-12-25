@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -178,6 +180,16 @@ __device__ __forceinline__ uint32_t df_pack_bf16x2(float a, float b) {
   const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
   return *reinterpret_cast<const uint32_t*>(&h);
 }
+__device__ __forceinline__ float df_exp2f(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+__device__ __forceinline__ __half2 df_bf162_to_clamped_h2(__nv_bfloat162 v) {
+  const float2 f = __bfloat1622float2(v);
+  return __floats2half2_rn(fminf(fmaxf(f.x, -65504.f), 65504.f),
+                           fminf(fmaxf(f.y, -65504.f), 65504.f));
+}
 
 // ---- DFlash-2 CUDA kernels ---------------------------------------------------------------------------------------------
 __global__ void capture_slot_k(const bf16* __restrict__ h, bf16* __restrict__ dst, int rows, int H, int slot) {
@@ -198,15 +210,31 @@ __global__ void capture_slot_k(const bf16* __restrict__ h, bf16* __restrict__ ds
   }
 }
 
-// Gather accepted tree capture rows [n_keep, cols] on GPU (replaces n_keep separate D2D cudaMemcpyAsync calls).
+// Gather accepted tree capture rows [n_keep, cols] on GPU (optional direct padded FP16 output for DFlash-2::fc).
 __global__ void df_gather_acc_cap_k(const bf16* __restrict__ src, const int16_t* __restrict__ acc_nodes,
-                                    bf16* __restrict__ dst, int cols) {
+                                    bf16* __restrict__ dst, int cols,
+                                    __half* __restrict__ f16_out = nullptr, int n_keep = 0) {
   const int j = blockIdx.x;
+  if (f16_out && j >= n_keep) {
+    __half* fr = f16_out + (size_t)j * cols;
+    for (int c8 = threadIdx.x * 8; c8 < cols; c8 += blockDim.x * 8) {
+      *reinterpret_cast<uint4*>(fr + c8) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    return;
+  }
   const int src_row = (int)acc_nodes[j];
   const bf16* sr = src + (size_t)src_row * cols;
-  bf16* dr = dst + (size_t)j * cols;
+  bf16* dr = dst ? (dst + (size_t)j * cols) : nullptr;
+  __half* fr = f16_out ? (f16_out + (size_t)j * cols) : nullptr;
   for (int c8 = threadIdx.x * 8; c8 < cols; c8 += blockDim.x * 8) {
-    *reinterpret_cast<uint4*>(dr + c8) = *reinterpret_cast<const uint4*>(sr + c8);
+    const uint4 v = *reinterpret_cast<const uint4*>(sr + c8);
+    if (dr) *reinterpret_cast<uint4*>(dr + c8) = v;
+    if (fr) {
+      const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&v);
+      __half2 hp[4] = {df_bf162_to_clamped_h2(bp[0]), df_bf162_to_clamped_h2(bp[1]),
+                       df_bf162_to_clamped_h2(bp[2]), df_bf162_to_clamped_h2(bp[3])};
+      *reinterpret_cast<uint4*>(fr + c8) = *reinterpret_cast<const uint4*>(hp);
+    }
   }
 }
 
@@ -690,20 +718,26 @@ df_block_attn_tc_k(const bf16* __restrict__ q, const bf16* __restrict__ k_blk, c
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
 
-    const float nA = fmaxf(mA, xA);
-    const float nB = fmaxf(mB, xB);
-    const float scA = (mA == -INFINITY) ? 0.f : exp2f(mA - nA);
-    const float scB = (mB == -INFINITY) ? 0.f : exp2f(mB - nB);
-    mA = nA;
-    mB = nB;
+    float scA = 1.f, scB = 1.f;
+    if (xA > mA) {
+      scA = (mA == -INFINITY) ? 0.f : df_exp2f(mA - xA);
+      mA = xA;
+    }
+    if (xB > mB) {
+      scB = (mB == -INFINITY) ? 0.f : df_exp2f(mB - xB);
+      mB = xB;
+    }
 
     if (t > t_start) {
-      lA *= scA;
-      lB *= scB;
+      if (scA < 1.f) {
+        lA *= scA;
 #pragma unroll
-      for (int no = 0; no < NO; ++no) {
-        acc[no][0] *= scA; acc[no][1] *= scA;
-        acc[no][2] *= scB; acc[no][3] *= scB;
+        for (int no = 0; no < NO; ++no) { acc[no][0] *= scA; acc[no][1] *= scA; }
+      }
+      if (scB < 1.f) {
+        lB *= scB;
+#pragma unroll
+        for (int no = 0; no < NO; ++no) { acc[no][2] *= scB; acc[no][3] *= scB; }
       }
     }
 
@@ -711,10 +745,10 @@ df_block_attn_tc_k(const bf16* __restrict__ q, const bf16* __restrict__ k_blk, c
     float sumA = 0.f, sumB = 0.f;
 #pragma unroll
     for (int nt = 0; nt < NQ; ++nt) {
-      const float p0 = (sc[nt][0] == -INFINITY) ? 0.f : exp2f(sc[nt][0] - mA);
-      const float p1 = (sc[nt][1] == -INFINITY) ? 0.f : exp2f(sc[nt][1] - mA);
-      const float p2 = (sc[nt][2] == -INFINITY) ? 0.f : exp2f(sc[nt][2] - mB);
-      const float p3 = (sc[nt][3] == -INFINITY) ? 0.f : exp2f(sc[nt][3] - mB);
+      const float p0 = (sc[nt][0] == -INFINITY) ? 0.f : df_exp2f(sc[nt][0] - mA);
+      const float p1 = (sc[nt][1] == -INFINITY) ? 0.f : df_exp2f(sc[nt][1] - mA);
+      const float p2 = (sc[nt][2] == -INFINITY) ? 0.f : df_exp2f(sc[nt][2] - mB);
+      const float p3 = (sc[nt][3] == -INFINITY) ? 0.f : df_exp2f(sc[nt][3] - mB);
       sumA += p0 + p1;
       sumB += p2 + p3;
       const int k_half = nt >> 1;
@@ -842,9 +876,52 @@ df_attn_reduce_k(const float* __restrict__ split_buf, bf16* __restrict__ out, __
   }
 }
 
-// Gather proposal rows [1..k] from each sequence's [k+1] block into contiguous [S*k, H] (and optional padded FP16).
+inline int df2_w4a4_mode() {
+  static const int m = [] {
+    const char* v = getenv("HIVE_GLIMMER_DF2_W4A4");
+    return (v && *v) ? atoi(v) : 2;
+  }();
+  return m;
+}
+
+// In-register 2-lane warp-shuffle NVFP4 (gs=16, UE4M3 scale + E2M1x2 packed) row-major quantizer.
+// Requires (H & 31) == 0 so every active warp has all 32 lanes inside [0, rows * (H/8)) and sibling (lane ^ 1)
+// holds the adjacent 8 bf16 elements of the exact same 16-element block (STACK:0, LOCAL:0, 0 SMEM).
+__device__ __forceinline__ void df_pack_nvfp4_pair8(const __nv_bfloat162 yb[4], float ga,
+                                                    uint8_t* __restrict__ nvfp4_q,
+                                                    uint8_t* __restrict__ nvfp4_s,
+                                                    int row, int d, int H) {
+  float v[8];
+  float amax = 0.f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 f = __bfloat1622float2(yb[j]);
+    v[2 * j] = f.x;
+    v[2 * j + 1] = f.y;
+    amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+  }
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+  const __nv_fp8_storage_t se = __nv_cvt_float_to_fp8(amax * (ga / 6.f), __NV_SATFINITE, __NV_E4M3);
+  const __half_raw hr = __nv_cvt_fp8_to_halfraw(se, __NV_E4M3);
+  const float sv = __half2float(*reinterpret_cast<const __half*>(&hr));
+  const float inv = (sv > 0.f) ? (ga / sv) : 0.f;
+  uint8_t q4[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    q4[j] = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(v[2 * j] * inv, v[2 * j + 1] * inv), __NV_E2M1, cudaRoundNearest);
+  }
+  *reinterpret_cast<uint32_t*>(nvfp4_q + (size_t)row * (H >> 1) + (d >> 1)) = *reinterpret_cast<const uint32_t*>(q4);
+  if ((d & 8) == 0) {
+    nvfp4_s[(size_t)row * (H >> 4) + (d >> 4)] = (uint8_t)se;
+  }
+}
+
+// Gather proposal rows [1..k] from each sequence's [k+1] block into contiguous [S*k, H] (optional padded FP16 or fused NVFP4).
 __global__ void df_gather_prop_k(const bf16* __restrict__ src, bf16* __restrict__ dst, __half* __restrict__ f16_out,
-                                 int S, int k, int rows_pad, int blk_rows, int H) {
+                                 int S, int k, int rows_pad, int blk_rows, int H,
+                                 uint8_t* __restrict__ nvfp4_q = nullptr,
+                                 uint8_t* __restrict__ nvfp4_s = nullptr,
+                                 float nvfp4_ga = 0.f) {
   const int prop_rows = S * k;
   const int tot_rows = (f16_out && rows_pad > prop_rows) ? rows_pad : prop_rows;
   if ((H & 7) == 0) {
@@ -860,7 +937,10 @@ __global__ void df_gather_prop_k(const bf16* __restrict__ src, bf16* __restrict_
     const int s = r / k;
     const int e = r % k;
     const uint4 v = __ldg(reinterpret_cast<const uint4*>(src + (size_t)(s * blk_rows + 1 + e) * H + d));
-    *reinterpret_cast<uint4*>(dst + (size_t)r * H + d) = v;
+    if (dst) *reinterpret_cast<uint4*>(dst + (size_t)r * H + d) = v;
+    if (nvfp4_q && nvfp4_s && ((H & 255) == 0)) {
+      df_pack_nvfp4_pair8(reinterpret_cast<const __nv_bfloat162*>(&v), nvfp4_ga, nvfp4_q, nvfp4_s, r, d, H);
+    }
     if (f16_out) {
       const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&v);
       __half2 hp[4] = {df_bf162_to_h2(bp[0]), df_bf162_to_h2(bp[1]),
@@ -971,10 +1051,13 @@ __global__ void df_conv_finish_add_rmsnorm_k(bf16* __restrict__ h, const bf16* _
   }
 }
 
-// Vectorized 8-bf16 grouped 2-tap dynamic depthwise convolution (phase 0 = input, optional direct padded FP16 output, STACK:0).
+// Vectorized 8-bf16 grouped 2-tap dynamic depthwise convolution (phase 0 = input, optional direct padded FP16 or fused NVFP4 output, STACK:0).
 __global__ void df_grouped_conv_vec_k(const bf16* __restrict__ x, const bf16* __restrict__ delta,
                                       const bf16* __restrict__ base, bf16* __restrict__ y, __half* __restrict__ f16_out,
-                                      int rows, int rows_pad, int H, int block_rows, int group_size) {
+                                      int rows, int rows_pad, int H, int block_rows, int group_size,
+                                      uint8_t* __restrict__ nvfp4_q = nullptr,
+                                      uint8_t* __restrict__ nvfp4_s = nullptr,
+                                      float nvfp4_ga = 0.f) {
   const int h8 = H >> 3;
   const int tot_rows = (f16_out && rows_pad > rows) ? rows_pad : rows;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1022,6 +1105,9 @@ __global__ void df_grouped_conv_vec_k(const bf16* __restrict__ x, const bf16* __
     yb[j] = __floats2bfloat162_rn(o0, o1);
   }
   if (y) *reinterpret_cast<uint4*>(y + (size_t)row * H + d) = *reinterpret_cast<const uint4*>(yb);
+  if (nvfp4_q && nvfp4_s && ((H & 255) == 0)) {
+    df_pack_nvfp4_pair8(yb, nvfp4_ga, nvfp4_q, nvfp4_s, row, d, H);
+  }
   if (f16_out) {
     __half2 hp[4] = {df_bf162_to_h2(yb[0]), df_bf162_to_h2(yb[1]),
                      df_bf162_to_h2(yb[2]), df_bf162_to_h2(yb[3])};
@@ -1721,6 +1807,9 @@ struct GlimmerDFlash2::Impl {
   const GlimmerDFlash2State* hi_staged_owner = nullptr;
   uint64_t hi_staged_ver = 0;
   std::vector<int32_t> hi_staged_pages;
+  const GlimmerDFlash2State* last_app_state = nullptr;
+  const bf16* last_app_k0 = nullptr;
+  bool next_app_f16_ready = false;
   long n_graph_captures = 0;
 
   struct HostStage {
@@ -1990,6 +2079,50 @@ struct GlimmerDFlash2::Impl {
           blas.gemm_bf16(h_norm.as<bf16>(), w_deq.as<bf16>(), qkv_blk.as<bf16>(), wm, L[0].qkv.N, c.hidden);
         }
       }
+      if (graph_on) {
+        GlimmerDFlash2State wst;
+        wst.alloc(c.window, c.kv_dim());
+        const int wk = std::clamp(15, 1, c.block_size - 1);
+        for (int s = 0; s < 8; ++s) {
+          h_stage->pos[s] = 16;
+          h_stage->valid_lo[s] = 0;
+          h_stage->anchors[s] = 1;
+          for (int l = 0; l < 5; ++l) {
+            h_stage->ring_k[l * 8 + s] = wst.key[l].as<bf16>();
+            h_stage->ring_v[l * 8 + s] = wst.value[l].as<bf16>();
+          }
+        }
+        for (int i = 0; i < 64; ++i) h_stage->ids[i] = (i == 0) ? 1 : c.mask_token_id;
+        CUDA_CHECK(cudaMemcpyAsync(ids_d.p, h_stage->ids, 64 * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(base_pos_d.p, h_stage->pos, 8 * sizeof(int64_t), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(valid_lo_d.p, h_stage->valid_lo, 8 * sizeof(int64_t), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(anchors_d.p, h_stage->anchors, 8 * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(ring_k_ptrs_d.p, h_stage->ring_k, (size_t)5 * 8 * sizeof(bf16*), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(ring_v_ptrs_d.p, h_stage->ring_v, (size_t)5 * 8 * sizeof(bf16*), cudaMemcpyHostToDevice, st));
+        auto pre_prop = [&](int S_p, int k_p, bool w4) {
+          if (k_p > c.block_size - 1) return;
+          const int hm = w4 ? 4 : 0;
+          const auto gkey = std::make_tuple(S_p, k_p, wst.capacity, hm);
+          if (propose_graphs.find(gkey) != propose_graphs.end()) return;
+          run_propose_gpu(S_p, k_p, wst.capacity, false, false, w4);
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          GraphEntry ge;
+          CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+          run_propose_gpu(S_p, k_p, wst.capacity, false, false, w4);
+          CUDA_CHECK(cudaStreamEndCapture(st, &ge.graph));
+          CUDA_CHECK(cudaGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
+          propose_graphs.emplace(gkey, ge);
+        };
+        for (bool w4 : {false, true}) {
+          pre_prop(1, wk, w4);
+          if (df2_w4a4_mode() >= 2 || !w4) {
+            pre_prop(2, std::min(7, wk), w4);
+            pre_prop(3, std::min(4, wk), w4);
+            pre_prop(4, std::min(3, wk), w4);
+          }
+        }
+        pre_prop(8, std::min(3, wk), false);
+      }
       CUDA_CHECK(cudaStreamSynchronize(st));
     }
   }
@@ -2108,19 +2241,14 @@ struct GlimmerDFlash2::Impl {
     // Initial layer 0 input_layernorm (subsequent layers fuse conv_finish + add_res + next_rmsnorm!)
     k::rmsnorm(h_blk.as<bf16>(), c.hidden, L[0].in_norm.as<bf16>(), tot_rows, c.hidden, c.eps, h_norm.as<bf16>(), c.hidden, st);
 
-    static const int df2_w4a4 = [] {
-      const char* v = getenv("HIVE_GLIMMER_DF2_W4A4");
-      // 0=W4A16 always, 1=MLP W4A4 on T>0,
-      // 2=MLP+draft lm_head W4A4 on T>0 with exact W4A16 on T==0 greedy (default; 100% lossless proposal-only),
-      // 3=MLP+draft lm_head W4A4 on both T>0 and T==0,
-      // 4=all-W4A4 including DF2 qkv/o (proposal-only, experimental).
-      return (v && *v) ? atoi(v) : 2;
-    }();
+    const int df2_w4a4 = df2_w4a4_mode();
     static const bool df2_sk = env_on_df("HIVE_GLIMMER_R14_SK", true);
     const bool w4a4_active = (df2_w4a4 >= 3) || allow_w4a4;
-    const bool use_df_w4a4_attn = w4a4_active && (df2_w4a4 >= 4) && (tot_rows <= 16) && ((c.hidden % 128) == 0) && ((c.q_dim() % 128) == 0);
-    const bool use_df_w4a4_mlp = w4a4_active && (df2_w4a4 >= 1) && (tot_rows <= 16) && ((c.hidden % 128) == 0) && ((c.inter % 128) == 0);
-    const bool use_df_w4a4_lmh = w4a4_active && (df2_w4a4 >= 2) && (prop_rows <= 16) && ((c.hidden % 128) == 0);
+    const bool use_df_w4a4_attn = w4a4_active && (df2_w4a4 >= 4) && (tot_rows <= 16) && ((c.hidden % 256) == 0) && ((c.q_dim() % 128) == 0);
+    // Fused W4A4 5-layer MLP runs on BOTH greedy (T==0) and sampled (T>0) when df2_w4a4 >= 2, while 202K-vocab draft lm_head
+    // keeps exact W4A16 on single-stream T==0 greedy (10.1 tok/step = 630 tok/s tool calls!) and fast W4A4 on T>0 / batched!
+    const bool use_df_w4a4_mlp = ((df2_w4a4 >= 2) || w4a4_active) && (df2_w4a4 >= 1) && (tot_rows <= 16) && ((c.hidden % 256) == 0) && ((c.inter % 128) == 0);
+    const bool use_df_w4a4_lmh = w4a4_active && (df2_w4a4 >= 2) && (prop_rows <= 16) && ((c.hidden % 256) == 0);
     constexpr float kDfActGa = 32.0f;
     constexpr float kDfActScale = 1.0f / kDfActGa;
     uint8_t* df_aq = x_f16.as<uint8_t>();
@@ -2133,12 +2261,12 @@ struct GlimmerDFlash2::Impl {
       const bool qkv_f16 = use_f16 && !use_df_w4a4_attn;
       df_grouped_conv_vec_k<<<(unsigned)((tot_h8 + 255) / 256), 256, 0, st>>>(
           h_norm.as<bf16>(), conv_delta.as<bf16>(), ly.attn_conv.base.as<bf16>(),
-          qkv_f16 ? nullptr : h_conv.as<bf16>(), qkv_f16 ? x_f16.as<__half>() : nullptr,
-          tot_rows, tot_pad_f16, c.hidden, blk_rows, c.conv_group_size);
+          (qkv_f16 || use_df_w4a4_attn) ? nullptr : h_conv.as<bf16>(), qkv_f16 ? x_f16.as<__half>() : nullptr,
+          tot_rows, tot_pad_f16, c.hidden, blk_rows, c.conv_group_size,
+          use_df_w4a4_attn ? df_aq : nullptr, use_df_w4a4_attn ? df_as : nullptr, kDfActGa);
 
       // Merged QKV projection + warp-per-head barrier-free QK norm/RoPE/split
       if (use_df_w4a4_attn) {
-        hive::q27::lowp::quant_nvfp4_rm(h_conv.as<bf16>(), c.hidden, tot_rows, c.hidden, kDfActGa, df_aq, df_as, st);
         k::nvfp4_w4a4_nostall16_seg(df_aq, df_as, tot_rows, ly.qkv.view(), kDfActScale, qkv_blk.as<bf16>(), ld_qkv, st);
       } else {
         matmul_nvfp4(ly.qkv, h_conv.as<bf16>(), tot_rows, qkv_blk.as<bf16>(), qkv_f16);
@@ -2190,12 +2318,12 @@ struct GlimmerDFlash2::Impl {
       const bool gu_f16 = use_f16 && !use_df_w4a4_mlp;
       df_grouped_conv_vec_k<<<(unsigned)((tot_h8 + 255) / 256), 256, 0, st>>>(
           h_norm.as<bf16>(), conv_delta.as<bf16>(), ly.mlp_conv.base.as<bf16>(),
-          gu_f16 ? nullptr : h_conv.as<bf16>(), gu_f16 ? x_f16.as<__half>() : nullptr,
-          tot_rows, tot_pad_f16, c.hidden, blk_rows, c.conv_group_size);
+          (gu_f16 || use_df_w4a4_mlp) ? nullptr : h_conv.as<bf16>(), gu_f16 ? x_f16.as<__half>() : nullptr,
+          tot_rows, tot_pad_f16, c.hidden, blk_rows, c.conv_group_size,
+          use_df_w4a4_mlp ? df_aq : nullptr, use_df_w4a4_mlp ? df_as : nullptr, kDfActGa);
 
       // Merged gate+up projection + SwiGLU + down
       if (use_df_w4a4_mlp) {
-        hive::q27::lowp::quant_nvfp4_rm(h_conv.as<bf16>(), c.hidden, tot_rows, c.hidden, kDfActGa, df_aq, df_as, st);
         k::nvfp4_w4a4_nostall16_seg(df_aq, df_as, tot_rows, ly.gu.view(), kDfActScale, gu_blk.as<bf16>(), 2 * c.inter, st);
         k::silu_mul_gu_quant_nvfp4_rm(gu_blk.as<bf16>(), tot_rows, c.inter, kDfActGa, df_aq, df_as, st);
         if (df2_sk && ly.down.N <= 8192 && ly.down.K >= 8192 &&
@@ -2223,15 +2351,19 @@ struct GlimmerDFlash2::Impl {
     const bool prop_f16 = !use_df_w4a4_lmh && (prop_rows >= 3 && prop_rows <= 64 && (c.hidden % 256) == 0);
     const int prop_pad = prop_f16 ? k::w4a16_f16_mpad(prop_rows) : prop_rows;
     const size_t prop_elems = ((c.hidden & 7) == 0) ? ((size_t)prop_pad * (c.hidden >> 3)) : ((size_t)prop_pad * c.hidden);
+    // Note: prop_h is STILL required downstream for selector projection (sel_proj * prop_h_d), while fused df_aq/df_as eliminates quant_nvfp4_rm!
     df_gather_prop_k<<<(unsigned)((prop_elems + 255) / 256), 256, 0, st>>>(
         h_norm.as<bf16>(), prop_h.as<bf16>(), prop_f16 ? x_f16.as<__half>() : nullptr,
-        S, k, prop_pad, blk_rows, c.hidden);
+        S, k, prop_pad, blk_rows, c.hidden,
+        use_df_w4a4_lmh ? df_aq : nullptr, use_df_w4a4_lmh ? df_as : nullptr, kDfActGa);
 
     // Target lm_head + exact Top-16 in kLogitsChunk (256) row chunks (caps logits_d at 206 MiB even at c=64!).
     // For mc > 64 with shared MXFP8 lm_head cache, run 1-pass cuBLASLt MXFP8 FP32 GEMM instead of looping 64-row W4A16.
     auto run_lm_head_chunk = [&](const bf16* x_in, int mc, bool f16_ok) {
       if (use_df_w4a4_lmh && mc <= 16) {
-        hive::q27::lowp::quant_nvfp4_rm(x_in, c.hidden, mc, c.hidden, kDfActGa, df_aq, df_as, st);
+        if (x_in != prop_h.as<bf16>()) {
+          hive::q27::lowp::quant_nvfp4_rm(x_in, c.hidden, mc, c.hidden, kDfActGa, df_aq, df_as, st);
+        }
         k::nvfp4_w4a4_nostall16_f32(df_aq, df_as, mc, target_lm_head, kDfActScale,
                                     logits_d.as<float>(), c.vocab, c.output_multiplier, c.softcap, st);
         return;
@@ -2314,14 +2446,20 @@ void GlimmerDFlash2::capture_layer(bf16* capture_buf, int slot, const bf16* h, i
 void GlimmerDFlash2::append(GlimmerDFlash2State& state, int64_t start, const bf16* capture_buf, int rows) {
   if (rows <= 0) return;
   Impl& I = *p_;
+  const bool src_f16_ready = I.next_app_f16_ready;
+  I.next_app_f16_ready = false;
   const bool want_hi = hive::tree::hidraft_enabled();
 
-  for (int l = 0; l < 5; ++l) {
-    I.h_stage->app_ring_k[l] = state.key[l].as<bf16>();
-    I.h_stage->app_ring_v[l] = state.value[l].as<bf16>();
+  if (I.last_app_state != &state || I.last_app_k0 != state.key[0].as<bf16>()) {
+    for (int l = 0; l < 5; ++l) {
+      I.h_stage->app_ring_k[l] = state.key[l].as<bf16>();
+      I.h_stage->app_ring_v[l] = state.value[l].as<bf16>();
+    }
+    CUDA_CHECK(cudaMemcpyAsync(I.app_ring_k_ptrs_d.p, I.h_stage->app_ring_k, 5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+    CUDA_CHECK(cudaMemcpyAsync(I.app_ring_v_ptrs_d.p, I.h_stage->app_ring_v, 5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+    I.last_app_state = &state;
+    I.last_app_k0 = state.key[0].as<bf16>();
   }
-  CUDA_CHECK(cudaMemcpyAsync(I.app_ring_k_ptrs_d.p, I.h_stage->app_ring_k, 5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.app_ring_v_ptrs_d.p, I.h_stage->app_ring_v, 5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
   if (!want_hi) {
     const int keep = std::min(rows, I.c.window);
@@ -2329,7 +2467,14 @@ void GlimmerDFlash2::append(GlimmerDFlash2State& state, int64_t start, const bf1
     const int64_t pos0 = start + skip;
     const bf16* src = capture_buf + (size_t)skip * (5 * I.c.hidden);
 
-    I.matmul_nvfp4(I.fc, src, keep, I.ctx_proj.as<bf16>());
+    static const bool fc_sk = env_on_df("HIVE_GLIMMER_R14_SK", true);
+    if (fc_sk && keep >= 3 && keep <= 16 && (I.fc.K % 256) == 0 && (I.fc.N & 3) == 0 &&
+        (size_t)2 * keep * I.fc.N * sizeof(float) <= I.gu_blk.n) {
+      k::nvfp4_w4a16_gemv(I.fc.view(), src, I.fc.K, keep, I.ctx_proj.as<bf16>(), nullptr, I.fc.N, I.st,
+                          1.f, 0.f, I.x_f16.p, src_f16_ready && skip == 0, I.gu_blk.as<float>(), 2, true);
+    } else {
+      I.matmul_nvfp4(I.fc, src, keep, I.ctx_proj.as<bf16>(), src_f16_ready && skip == 0);
+    }
     const bool kv_f16 = (keep >= 3 && keep <= 64 && (I.c.hidden % 256) == 0);
     k::rmsnorm(I.ctx_proj.as<bf16>(), I.c.hidden, I.hidden_norm.as<bf16>(), keep, I.c.hidden, I.c.eps,
                kv_f16 ? nullptr : I.ctx_norm.as<bf16>(), I.c.hidden, I.st,
@@ -2411,7 +2556,12 @@ void GlimmerDFlash2::append_accepted_tree(GlimmerDFlash2State& state, int64_t st
   if (n_keep <= 0) return;
   Impl& I = *p_;
   if (need_gather) {
-    df_gather_acc_cap_k<<<n_keep, 256, 0, I.st>>>(capture_buf, acc_nodes_d, gather_buf, 5 * I.c.hidden);
+    const bool direct_f16 = !hive::tree::hidraft_enabled() && (n_keep >= 3 && n_keep <= 64) && ((5 * I.c.hidden) % 256 == 0);
+    const int grid_rows = direct_f16 ? k::w4a16_f16_mpad(n_keep) : n_keep;
+    df_gather_acc_cap_k<<<grid_rows, 256, 0, I.st>>>(
+        capture_buf, acc_nodes_d, direct_f16 ? nullptr : gather_buf, 5 * I.c.hidden,
+        direct_f16 ? I.x_f16.as<__half>() : nullptr, n_keep);
+    I.next_app_f16_ready = direct_f16;
     append(state, start, gather_buf, n_keep);
   } else {
     append(state, start, capture_buf, n_keep);
@@ -2420,6 +2570,7 @@ void GlimmerDFlash2::append_accepted_tree(GlimmerDFlash2State& state, int64_t st
 
 void GlimmerDFlash2::prepare_append_batch(GlimmerDFlash2State* const* states, const int64_t* starts, const int* n_q_arr, int S) {
   Impl& I = *p_;
+  I.last_app_state = nullptr;
   int tot = 0;
   for (int s = 0; s < S; ++s) {
     for (int q = 0; q < n_q_arr[s]; ++q) {
@@ -2462,6 +2613,7 @@ void GlimmerDFlash2::advance_append_batch(GlimmerDFlash2State* const* states, co
 
 void GlimmerDFlash2::prepare_append_tree(GlimmerDFlash2State& state, int64_t pos0, const int16_t* depth, int B) {
   Impl& I = *p_;
+  I.last_app_state = nullptr;
   HIVE_CHECK(B >= 1 && B <= Impl::kMaxDraftRows, "glimmer-dflash2: append_tree exceeds scratch");
   for (int i = 0; i < B; ++i) {
     I.h_stage->app_row_seq[i] = 0;
@@ -2499,12 +2651,16 @@ void GlimmerDFlash2::append_tree_gpu(const bf16* capture_buf, int B, int ring_ca
 void GlimmerDFlash2::compact_ring_kv(GlimmerDFlash2State& state, int64_t pos0, const int16_t* acc_nodes_d, int n_keep) {
   Impl& I = *p_;
   if (n_keep > 1) {
-    for (int l = 0; l < 5; ++l) {
-      I.h_stage->app_ring_k[l] = state.key[l].as<bf16>();
-      I.h_stage->app_ring_v[l] = state.value[l].as<bf16>();
+    if (I.last_app_state != &state || I.last_app_k0 != state.key[0].as<bf16>()) {
+      for (int l = 0; l < 5; ++l) {
+        I.h_stage->app_ring_k[l] = state.key[l].as<bf16>();
+        I.h_stage->app_ring_v[l] = state.value[l].as<bf16>();
+      }
+      CUDA_CHECK(cudaMemcpyAsync(I.app_ring_k_ptrs_d.p, I.h_stage->app_ring_k, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+      CUDA_CHECK(cudaMemcpyAsync(I.app_ring_v_ptrs_d.p, I.h_stage->app_ring_v, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+      I.last_app_state = &state;
+      I.last_app_k0 = state.key[0].as<bf16>();
     }
-    CUDA_CHECK(cudaMemcpyAsync(I.app_ring_k_ptrs_d.p, I.h_stage->app_ring_k, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
-    CUDA_CHECK(cudaMemcpyAsync(I.app_ring_v_ptrs_d.p, I.h_stage->app_ring_v, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
     df_compact_ring_kv_k<<<5, I.c.kv_dim() >> 3, 0, I.st>>>(
         I.app_ring_k_ptrs_d.as<bf16*>(), I.app_ring_v_ptrs_d.as<bf16*>(),
         I.c.kv_dim(), state.capacity, pos0, acc_nodes_d, n_keep);
@@ -2543,7 +2699,11 @@ void GlimmerDFlash2::propose_batch(const GlimmerDFlash2State* const* states, con
   CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
   CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
-  const bool batch_w4a4 = (S == 1 && specs != nullptr && !specs->empty() && (*specs)[0].temperature > 0.f);
+  const int w4_mode = df2_w4a4_mode();
+  const bool any_sampled = (specs != nullptr && !specs->empty() && (*specs)[0].temperature > 0.f);
+  // Use W4A4_1X8 draft lm_head + fused gather quant on batched S >= 2 (tot_rows <= 16) and T > 0 sampled requests,
+  // while keeping exact W4A16_M16_DBL on single-stream T == 0 greedy!
+  const bool batch_w4a4 = (tot_rows <= 16) && ((w4_mode >= 3) || (w4_mode >= 2 && (S >= 2 || any_sampled)));
   if (I.graph_on && S <= 16) {
     const auto gkey = std::make_tuple(S, k, ring_cap, batch_w4a4 ? 4 : 0);
     auto it = I.propose_graphs.find(gkey);
@@ -2716,7 +2876,7 @@ bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, in
   CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
   CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
-  const bool allow_w4a4 = (temperature > 0.f);
+  const bool allow_w4a4 = (temperature > 0.f) || (df2_w4a4_mode() >= 3);
   const int hi_mode = (use_hidraft ? 2 : 0) | (tap_q ? 1 : 0) | (allow_w4a4 ? 4 : 0);
   if (I.graph_on) {
     const auto gkey = std::make_tuple(1, k, ring_cap, hi_mode);
@@ -2750,7 +2910,7 @@ bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, in
 
   static const float base_tree_temp = [] {
     const char* v = getenv("HIVE_GLIMMER_TREE_TEMP");
-    return (v && *v) ? std::max(0.25f, (float)std::atof(v)) : 2.5f;
+    return (v && *v) ? std::max(0.25f, (float)std::atof(v)) : 1.5f;
   }();
   static const int max_branch = [] {
     const char* v = getenv("HIVE_GLIMMER_TREE_BRANCH");
@@ -2806,35 +2966,66 @@ bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, in
     const char* v = getenv("HIVE_GLIMMER_TREE_PRUNE");
     return (v && *v) ? std::max(0.f, (float)atof(v)) : 0.f;
   }();
-  const int neural_budget = (suffix && !suffix->empty() && eff_budget >= 24) ? (eff_budget - std::min<int>((int)suffix->size(), 8)) : eff_budget;
   float e16 = 1.f, etot = 1.f;
   const float min_exp = (tree_prune_gain > 0.f && temperature > 0.f) ? (0.5f * min_prob) : 0.f;
   out_tree = hive::tree::build_dflash2_tree(anchor, I.h_stage->cands, I.h_stage->scores, k, 16,
-                                            neural_budget, eff_temp, max_branch, min_prob,
+                                            eff_budget, eff_temp, max_branch, min_prob,
                                             temperature, rng,
-                                            (temperature > 0.f) ? spine_min_prob : 0.f, min_spine_depth,
+                                            (temperature > 0.f) ? spine_min_prob : std::max(spine_min_prob, 0.04f),
+                                            (temperature > 0.f) ? min_spine_depth : std::max(min_spine_depth, 5),
                                             min_exp, &e16, &etot, opts);
   const int adapt_prose_b = hive::tree::adapt_prose_budget();
   const float adapt_prose_r = hive::tree::adapt_prose_ratio();
+  static const bool tree_roofline = env_on_df("HIVE_GLIMMER_TREE_ROOFLINE", true);
   static const float adapt_greedy_r = [] {
     const char* v = getenv("HIVE_TREE_ADAPT_GREEDY_RATIO");
-    return (v && *v) ? std::clamp((float)std::atof(v), 0.f, 3.0f) : 0.f;
+    return (v && *v) ? std::clamp((float)std::atof(v), 0.f, 3.0f) : -1.f;
   }();
-  if (suffix == nullptr || suffix->empty()) {
-    if (temperature > 0.f) {
-      if (adapt_prose_b >= 8 && adapt_prose_b <= 16 && out_tree.size() > adapt_prose_b && etot < e16 * adapt_prose_r) {
-        out_tree.truncate(adapt_prose_b);
-      } else if (tree_prune_gain > 0.f && out_tree.size() > 16 && e16 < 2.8f && (etot - e16) < tree_prune_gain) {
-        out_tree.truncate(16);
-      }
-    } else if (adapt_greedy_r >= 1.0f && out_tree.size() > 16 && etot < e16 * adapt_greedy_r) {
-      // Cost-aware T==0 single-tile verify (100% lossless): skip the +12% 2nd 16-node verify tile when nodes 16..31
-      // contribute less than the step-time ratio (e.g. high-confidence greedy Math/Code/JSON chains).
-      out_tree.truncate(16);
+  // Context-length-aware SM120 roofline cost model: B=16 runs 1 global Split-K wave + M<=16 nostall16/SK=4 GEMMs,
+  // whereas B=32 runs 2 global Split-K waves + cuBLASLt M_pad=64 GEMMs (T_32/T_16 rises from ~1.21 at 0K to ~1.37 at 210K).
+  const float ctx_k = (float)std::max<int64_t>(0, state.length) * (1.f / 1024.f);
+  const float t16_ms = (ctx_k <= 32.f) ? (12.8f + 0.020f * ctx_k) : (13.44f + 0.015f * (ctx_k - 32.f));
+  const float t32_ms = (ctx_k <= 32.f) ? (15.5f + 0.032f * ctx_k) : (16.52f + 0.031f * (ctx_k - 32.f));
+  const float roofline_scale = tree_roofline ? ((t32_ms / t16_ms) * (12.8f / 15.5f)) : 1.0f;
+
+  int target_b = eff_budget;
+  if (temperature > 0.f) {
+    const float eff_prose_r = adapt_prose_r * roofline_scale;
+    if (adapt_prose_b >= 8 && adapt_prose_b <= 16 && out_tree.size() > adapt_prose_b && etot < e16 * eff_prose_r) {
+      target_b = adapt_prose_b;
+    } else if (tree_prune_gain > 0.f && out_tree.size() > 16 && e16 < 2.8f && (etot - e16) < tree_prune_gain) {
+      target_b = 16;
+    }
+  } else {
+    const float base_gr = (adapt_greedy_r >= 0.f) ? adapt_greedy_r : ((tree_roofline && ctx_k >= 96.f) ? 1.16f : 0.f);
+    const float eff_greedy_r = base_gr * roofline_scale;
+    if ((eff_greedy_r >= 1.0f && out_tree.size() > 16 && etot < e16 * eff_greedy_r) ||
+        (tree_roofline && out_tree.size() > 16 && e16 >= 8.0f && etot < e16 * 1.08f)) {
+      target_b = 16;
     }
   }
+
   if (suffix && !suffix->empty()) {
-    hive::tree::merge_suffix_branch(out_tree, *suffix, eff_budget);
+    // Merge suffix branch INSIDE target_b (e.g. 16 on long context / confident trees, or 32 on broad trees)
+    // so incidental 6-gram suffix hits in 100K-250K histories never force B=32 2-wave global KV reads!
+    const int max_sfx = (target_b <= 16) ? std::min<int>((int)suffix->size(), 3)
+                                         : std::min<int>((int)suffix->size(), (target_b >= 24) ? 8 : 3);
+    int cur = 0, shared = 0;
+    for (int si = 0; si < (int)suffix->size(); ++si) {
+      const int ex = out_tree.find_child(cur, (*suffix)[(size_t)si]);
+      if (ex >= 0 && ex < target_b) {
+        cur = ex;
+        ++shared;
+      } else {
+        break;
+      }
+    }
+    const int need_new = std::min(max_sfx, (int)suffix->size() - shared);
+    const int keep_neural = std::max(4, target_b - std::max(0, need_new));
+    if (out_tree.size() > keep_neural) out_tree.truncate(keep_neural);
+    hive::tree::merge_suffix_branch(out_tree, *suffix, target_b);
+  } else if (out_tree.size() > target_b) {
+    out_tree.truncate(target_b);
   }
   return out_tree.size() >= 2;
 }

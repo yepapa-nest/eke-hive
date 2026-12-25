@@ -27,9 +27,14 @@ bool env_on_or(const char* name, bool def) {
 }
 
 int batch_draft_k(int S, int k_max, int env_cap) {
-  (void)S;
   if (env_cap > 0) return std::min(k_max, env_cap);
-  return k_max;
+  if (S <= 1) return k_max;
+  // Pack S * (k + 1) <= 16 for S = 2..4 (M <= 16 nostall16 + SK=4 TensorCore fast path),
+  // and S * (k + 1) <= 32 for S = 5..8 so 52L o_proj keeps SK=2 and draft+target lm_head stay in 1-tile M=32!
+  if (S == 2) return std::min(k_max, 7);
+  if (S == 3) return std::min(k_max, 4);
+  if (S <= 8) return std::min(k_max, 3);
+  return std::min(k_max, 2);
 }
 
 // Convert DFlash-2 draft probabilities p in [0, 1] to log-odds log(p / (1 - p)) matching hive::mtpg::bucket().
@@ -764,6 +769,14 @@ void Runtime::cands_slice(int row0, int mc, int total_M, bool argmax_only, bool 
 
 void Runtime::cands(int M, bool argmax_only) {
   cands_slice(0, M, M, argmax_only);
+}
+
+size_t Runtime::prefill_chunk_cap(size_t pos, size_t cap) const {
+  static const int wave_chunk_env = env_int_or("HIVE_GLIMMER_WAVE_CHUNK", -1);
+  if (wave_chunk_env == 0 || pos < 98304 || cap <= 1024) return cap;
+  const int lim = (int)std::min<size_t>(cap, (size_t)model_.eng().max_chunk());
+  const int wc = (wave_chunk_env > 0) ? std::clamp(wave_chunk_env, 512, lim) : k::attn_wave_chunk_tokens(lim);
+  return (wc > 0 && (size_t)wc < cap) ? (size_t)wc : cap;
 }
 
 int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images,

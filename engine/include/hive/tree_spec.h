@@ -60,7 +60,7 @@ inline std::atomic<float>& adapt_ratio_override_flag() {
 inline float q_temp_scale() {
   static const float env_val = [] {
     const char* v = std::getenv("HIVE_TREE_Q_SCALE");
-    return (v && *v) ? std::clamp((float)std::atof(v), 0.25f, 4.0f) : 1.15f;
+    return (v && *v) ? std::clamp((float)std::atof(v), 0.25f, 4.0f) : 1.0f;
   }();
   const float ov = q_scale_override_flag().load(std::memory_order_relaxed);
   return ov > 0.f ? std::clamp(ov, 0.25f, 4.0f) : env_val;
@@ -78,7 +78,7 @@ inline float adapt_prose_ratio() {
 inline bool hidraft_enabled() {
   static const bool env_val = [] {
     const char* v = std::getenv("HIVE_GLIMMER_HIDRAFT");
-    return !(v && std::strcmp(v, "0") == 0);
+    return v && *v && std::strcmp(v, "0") != 0;
   }();
   const int ov = hidraft_override_flag().load(std::memory_order_relaxed);
   return ov < 0 ? env_val : (ov > 0);
@@ -87,7 +87,7 @@ inline bool hidraft_enabled() {
 inline bool traversal_enabled() {
   static const bool env_val = [] {
     const char* v = std::getenv("HIVE_TREE_TRAVERSAL");
-    return v && *v && std::strcmp(v, "0") != 0;
+    return !(v && std::strcmp(v, "0") == 0);
   }();
   const int ov = traversal_override_flag().load(std::memory_order_relaxed);
   return ov < 0 ? env_val : (ov > 0);
@@ -144,8 +144,10 @@ struct DraftTree {
     anc_mask.resize((size_t)max_nodes);
     node_q.resize((size_t)max_nodes);
     children.resize((size_t)max_nodes);
-    for (auto& ch : children) {
+    for (int i = 0; i < max_nodes; ++i) {
+      auto& ch = children[(size_t)i];
       ch.erase(std::remove_if(ch.begin(), ch.end(), [max_nodes](int16_t c) { return (int)c >= max_nodes; }), ch.end());
+      if (ch.empty()) node_q[(size_t)i] = {};
     }
   }
 
@@ -270,6 +272,9 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
   const bool use_ze = (ext != nullptr && ext->use_ze && sample_temp > 0.f);
   const bool do_sample = (!use_ze && sample_temp > 0.f && sample_rng != nullptr);
   const float inv_st = (sample_temp > 0.f) ? (1.f / (sample_temp * q_temp_scale())) : 1.f;
+  // Calibrated target-temperature inverse scale for true expected acceptance gain (out_e16 / out_etot),
+  // decoupled from flattened exploration `eff_temp` (1.6..2.5) used for tree frontier ordering.
+  const float inv_true = (sample_temp > 0.f) ? std::min(1.25f, 1.f / sample_temp) : 1.0f;
   const hive::pmi::PmiTable* pmi = (ext && ext->pmi && ext->pmi->valid()) ? ext->pmi : nullptr;
 
   // Per-node trigram context (prev2, prev1) for DForkTree PMI rescoring.
@@ -303,6 +308,7 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
 
   struct Frontier {
     float path_prob;
+    float true_prob;
     int par_node;
     int step;      // 0..k-1
     int cand_idx;  // 0..K-1
@@ -317,10 +323,12 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
   const int eff_min_spine = (opt_mode && sample_temp > 0.f) ? std::min(min_spine_depth, 2) : min_spine_depth;
 
   std::priority_queue<Frontier> pq;
-  auto push_children = [&](int par_node, float par_prob, int step, int prev_c, int skip_cand, bool on_spine) {
+  auto push_children = [&](int par_node, float par_prob, float par_true_prob, int step, int prev_c, int skip_cand, bool on_spine) {
     if (step >= k) return;
     float probs[32];
     int order[32];
+    float tprobs[32];
+    int torder[32];
     const int k_clamped = std::min(K, 32);
     if (use_ze) {
       // ZE mode: weight children by LSE-normalized exponential-race weights exp(ze_lw) at (ze_seed, ze_abs_pos + step).
@@ -330,25 +338,29 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
                                 ext->ze_seed, ext->ze_abs_pos + (int64_t)step, ext->ze_beta, ze_lw);
       for (int c = 0; c < k_clamped; ++c) {
         probs[c] = std::isfinite(ze_lw[c]) ? std::exp(ze_lw[c]) : 0.f;
+        tprobs[c] = probs[c];
         order[c] = c;
       }
       std::sort(order, order + k_clamped, [&](int a, int b) { return probs[a] > probs[b]; });
     } else if (opt_mode && do_sample) {
       // OPT-Tree sampled mode: use exact target-temperature probabilities so side forks maximize true expected acceptance.
       row_probs_t(step, prev_c, inv_st, par_node, on_spine, probs, order);
+      row_probs_t(step, prev_c, inv_true, par_node, on_spine, tprobs, torder);
     } else {
       row_probs(step, prev_c, par_node, on_spine, probs, order);
+      row_probs_t(step, prev_c, inv_true, par_node, on_spine, tprobs, torder);
     }
     const int root_lim = opt_mode ? k_clamped : ((eff_spine_minp > 0.f) ? std::max(eff_max_branch, 6) : std::max(eff_max_branch, 4));
     const int lim = std::min(k_clamped, (step == 0) ? root_lim : eff_max_branch);
+    const float tile_min_p = (cap >= 16) ? std::min(eff_min_prob, 0.0005f) : eff_min_prob;
     int pushed = 0;
     for (int r = 0; r < k_clamped && pushed < lim; ++r) {
       const int c = order[r];
       if (c == skip_cand) continue;
       const float cp = par_prob * probs[c];
       if (min_expand_prob > 0.f && cp < min_expand_prob) break;
-      if (pushed > 0 && cp < eff_min_prob) break;
-      pq.push({cp, par_node, step, c, cands[(size_t)step * K + c]});
+      if (pushed > 0 && cp < tile_min_p) break;
+      pq.push({cp, par_true_prob * tprobs[c], par_node, step, c, cands[(size_t)step * K + c]});
       ++pushed;
     }
   };
@@ -492,9 +504,16 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     int prev_c = 0;
     float cur_prob = 1.0f;
     float fork_prob = 1.0f;
+    float true_spine_prob = 1.0f;
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     for (int step = 0; step < k && tree.size() < cap; ++step) {
-      if (eff_spine_minp > 0.f && step >= std::max(1, eff_min_spine) && cur_prob < eff_spine_minp) break;
+      const float surv_p = (do_sample || use_ze) ? cur_prob : true_spine_prob;
+      if (eff_spine_minp > 0.f && step >= std::max(1, eff_min_spine) && surv_p < eff_spine_minp) {
+        if (!do_sample && !use_ze) {
+          push_children(cur_node, fork_prob, true_spine_prob, step, prev_c, -1, false);
+        }
+        break;
+      }
       float probs[32];
       int order[32];
       row_probs_t(step, prev_c, (do_sample || use_ze) ? inv_st : inv_t, cur_node, true, probs, order);
@@ -535,17 +554,22 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       const int32_t chosen_tok = cands[(size_t)step * K + chosen_c];
       float fprobs[32];
       int forder[32];
+      float tprobs[32];
+      int torder[32];
       if (do_sample && std::fabs(inv_st - inv_t) > 1e-5f) row_probs(step, prev_c, cur_node, true, fprobs, forder);
+      row_probs_t(step, prev_c, inv_true, cur_node, true, tprobs, torder);
       const float step_fork_p = use_ze ? chosen_p : ((do_sample && !opt_mode && std::fabs(inv_st - inv_t) > 1e-5f) ? fprobs[chosen_c] : probs[chosen_c]);
-      push_children(cur_node, fork_prob, step, prev_c, chosen_c, false);
+      const float step_true_p = use_ze ? chosen_p : tprobs[chosen_c];
+      push_children(cur_node, fork_prob, true_spine_prob, step, prev_c, chosen_c, false);
       const int nxt = tree.add_child(cur_node, chosen_tok, cap);
       if (nxt < 0) break;
       n_prev2[nxt] = n_prev1[cur_node];
       n_prev1[nxt] = chosen_tok;
       cur_prob *= chosen_p;
       fork_prob *= step_fork_p;
-      etot_acc += fork_prob;
-      if (nxt < 16) e16_acc += fork_prob;
+      true_spine_prob *= step_true_p;
+      etot_acc += true_spine_prob;
+      if (nxt < 16) e16_acc += true_spine_prob;
       cur_node = nxt;
       prev_c = chosen_c;
     }
@@ -555,15 +579,16 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
   while (!pq.empty() && tree.size() < cap) {
     const Frontier f = pq.top();
     pq.pop();
+    if (tree.size() >= 16 && f.path_prob < eff_min_prob) continue;
     if (tree.find_child(f.par_node, f.token) >= 0) continue;
     const int nid = tree.add_child(f.par_node, f.token, cap);
     if (nid < 0) break;
     n_prev2[nid] = n_prev1[f.par_node];
     n_prev1[nid] = f.token;
-    etot_acc += f.path_prob;
-    if (nid < 16) e16_acc += f.path_prob;
+    etot_acc += f.true_prob;
+    if (nid < 16) e16_acc += f.true_prob;
     if (f.step + 1 < k) {
-      push_children(nid, f.path_prob, f.step + 1, f.cand_idx, -1, false);
+      push_children(nid, f.path_prob, f.true_prob, f.step + 1, f.cand_idx, -1, false);
     }
   }
   if (out_e16) *out_e16 = e16_acc;

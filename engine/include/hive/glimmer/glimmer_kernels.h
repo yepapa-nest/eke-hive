@@ -100,7 +100,8 @@ void rmsnorm(const bf16* x, int ldx, const bf16* w, int M, int K, float eps, bf1
 void add_postnorm(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int K, float post_eps, cudaStream_t st,
                   const bf16* next_w = nullptr, float next_eps = 1e-5f, bf16* next_out = nullptr, int ldo = 0,
                   void* next_f16_out = nullptr, int m_pad_f16 = 0,
-                  const float* y_partial_f32 = nullptr, int sk_splits = 1);
+                  const float* y_partial_f32 = nullptr, int sk_splits = 1,
+                  bf16* tap_out = nullptr, int tap_ld = 0, int tap_row_skip = 0);
 
 // Fused residual + post-norm + next pre-norm + NVFP4 activation quantization (row-major or cuBLASLt swizzled):
 //   Updates h in place and directly quantizes bf16(rmsnorm(h, next_w, next_eps)) into (q, s), skipping hn_buf HBM write+read.
@@ -113,7 +114,8 @@ void add_postnorm_quant_nvfp4(bf16* h, const bf16* y, int ldy, const bf16* post_
 // Fused residual + post-norm + next pre-norm + MXFP8 (VEC32_UE8M0 swizzled) activation quantization for M > 64 prefill.
 void add_postnorm_quant_mxfp8(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int M_pad, int K,
                               float post_eps, const bf16* next_w, float next_eps,
-                              uint8_t* xq, uint8_t* xs_swz, cudaStream_t st);
+                              uint8_t* xq, uint8_t* xs_swz, cudaStream_t st,
+                              bf16* tap_out = nullptr, int tap_ld = 0, int tap_row_skip = 0);
 
 // SwiGLU activation: out[m, i] = bf16(silu(gate[m, i]) * up[m, i]).
 void silu_mul(const bf16* gate, int ldg, const bf16* up, int ldu, int M, int I, bf16* out, int ldo, cudaStream_t st);
@@ -207,6 +209,7 @@ void qk_norm_rope_kv_write(const bf16* q_in, int ldq_in, bf16* q_out,
 // window > 0 enforces sliding window [q_pos - (window - 1), q_pos]; window == 0 is full causal [0, q_pos].
 // split_buf is temporary fp32 scratch for decode Split-K (size from attn_split_bytes()).
 size_t attn_split_bytes(int max_rows, int H, int D, int max_splits = 96);
+int attn_wave_chunk_tokens(int max_chunk);
 int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf,
                        int n_seqs = 1, int total_rows = 0, int split_cap_entries = 0);
 void attn_paged_bf16(const bf16* q, bf16* out, int rows, int H, const KvLayout& L, int type_layer,
@@ -228,5 +231,8 @@ void attn_verify_tree_paged_bf16(const bf16* q, bf16* out, int B, int H, const K
 // for j = 1..n_keep-1 across all layers of KvLayout L (strictly increasing acc_nodes[j] >= j guarantees no hazards).
 void compact_tree_kv(const bf16* const* pages_d, const KvLayout& L, int pos0,
                      const int16_t* acc_nodes_d, int n_keep, cudaStream_t st);
+void compact_tree_kv_both(const bf16* const* pages_s_d, const KvLayout& Ls,
+                          const bf16* const* pages_f_d, const KvLayout& Lf,
+                          int pos0, const int16_t* acc_nodes_d, int n_keep, cudaStream_t st);
 
 }  // namespace hive::glimmer::k

@@ -22,6 +22,7 @@ import urllib.request
 from typing import Any
 
 TOK = None
+_TOK_ADDS_BOS: bool = False
 FAMILY = "muse_glimmer"
 REWINDS = True
 
@@ -121,9 +122,15 @@ def _xml_unescape(s: str) -> str:
 
 
 def init(tok, cfg: dict, ckpt: str | None = None) -> None:
-    global TOK, STOP_IDS, EOS_TEXTS, _PATCH, _MERGE, _TEMPORAL, _MAX_IMAGE_TOKENS
+    global TOK, _TOK_ADDS_BOS, STOP_IDS, EOS_TEXTS, _PATCH, _MERGE, _TEMPORAL, _MAX_IMAGE_TOKENS
     global _RESCALE_FACTOR, _IMAGE_MEAN, _IMAGE_STD
     TOK = tok
+    _TOK_ADDS_BOS = False
+    if tok is not None:
+        try:
+            _TOK_ADDS_BOS = len(tok.encode("x")) > len(tok.encode("x", add_special_tokens=False))
+        except Exception:
+            _TOK_ADDS_BOS = False
     vc = cfg.get("vision_config") or {}
     if vc:
         _PATCH = int(vc.get("patch_size", _PATCH))
@@ -332,6 +339,8 @@ def encode_messages(
     if kwargs.get("response_format") is not None:
         tpl_kwargs["response_format"] = kwargs["response_format"]
     prompt = TOK.apply_chat_template(norm_msgs, **tpl_kwargs)
+    if _TOK_ADDS_BOS and prompt.startswith("<|begin_of_text|>"):
+        prompt = prompt[len("<|begin_of_text|>"):]
     if return_multi_modal_data:
         return prompt, {"images": media}
     return prompt
@@ -538,19 +547,26 @@ def image_part_patches(data: bytes) -> tuple[bytes, int, int]:
     arr = np.asarray(img, dtype=np.uint8)
     lut = _get_bf16_lut()
     gh, gw = th // _PATCH, tw // _PATCH
-    c0 = lut[0][arr[:, :, 0]]
-    c1 = lut[1][arr[:, :, 1]]
-    c2 = lut[2][arr[:, :, 2]]
-    x_bf16 = np.stack((c0, c1, c2), axis=0)  # [3, H, W]
-    frame = x_bf16.reshape(3, gh, _PATCH, gw, _PATCH).transpose(1, 3, 0, 2, 4)  # [gh, gw, 3, P, P]
-    # Duplicate along temporal axis (temporal_patch_size=2): [gh, gw, 2, 3, P, P]
-    patches = np.ascontiguousarray(np.repeat(frame[:, :, None, :, :, :], _TEMPORAL, axis=2))
-    return patches.tobytes(), gh, gw
+    out = np.empty((gh, gw, _TEMPORAL, 3, _PATCH, _PATCH), dtype=np.uint16)
+    if _IMAGE_MEAN[0] == _IMAGE_MEAN[1] == _IMAGE_MEAN[2] and _IMAGE_STD[0] == _IMAGE_STD[1] == _IMAGE_STD[2]:
+        bf = lut[0][arr]  # 1 contiguous SIMD lookup [th, tw, 3] instead of 3 strided gathers + stack
+        np.copyto(out[:, :, 0], bf.reshape(gh, _PATCH, gw, _PATCH, 3).transpose(0, 2, 4, 1, 3))
+    else:
+        for ch in range(3):
+            np.copyto(out[:, :, 0, ch], lut[ch][arr[:, :, ch]].reshape(gh, _PATCH, gw, _PATCH).transpose(0, 2, 1, 3))
+    for t_idx in range(1, _TEMPORAL):
+        out[:, :, t_idx] = out[:, :, 0]
+    return memoryview(out).tobytes(), gh, gw
 
 
 def prepare_inputs(prompt: str, media: list[dict], tok):
+    try:
+        tok_adds_bos = len(tok.encode("x")) > len(tok.encode("x", add_special_tokens=False))
+    except Exception:
+        tok_adds_bos = False
+    add_spec = tok_adds_bos and not prompt.startswith("<|begin_of_text|>")
     if not media:
-        return tok.encode(prompt, add_special_tokens=False), [], b""
+        return tok.encode(prompt, add_special_tokens=add_spec), [], b""
     pieces = [image_part_patches(image_part_bytes(p)) for p in media]
     parts = prompt.split(IMAGE_PAD)
     if len(parts) != len(pieces) + 1:
@@ -558,7 +574,7 @@ def prepare_inputs(prompt: str, media: list[dict], tok):
     expanded = parts[0] + "".join(
         (IMAGE_PAD * image_token_count(gh, gw)) + after for (_, gh, gw), after in zip(pieces, parts[1:])
     )
-    ids = tok.encode(expanded, add_special_tokens=False)
+    ids = tok.encode(expanded, add_special_tokens=add_spec)
     img_id = int(tok.convert_tokens_to_ids(IMAGE_PAD))
 
     metas, blobs, i = [], [], 0

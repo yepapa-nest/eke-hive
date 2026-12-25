@@ -2010,6 +2010,32 @@ attn_verify_tree_tc_splitk_k(const bf16* __restrict__ q, bf16* __restrict__ out,
   }
 }
 
+// Single-launch in-place sequential KV compaction across BOTH sliding (39L) and global (13L) KvLayouts (52 CTAs total).
+__global__ void compact_tree_kv_both_k(const bf16* const* __restrict__ pages_s, KvLayout Ls,
+                                       const bf16* const* __restrict__ pages_f, KvLayout Lf,
+                                       int pos0, const int16_t* __restrict__ acc_nodes, int n_keep) {
+  const int blk = blockIdx.x;
+  const bool is_s = (blk < Ls.n_layers);
+  const KvLayout L = is_s ? Ls : Lf;
+  const int tl = is_s ? blk : (blk - Ls.n_layers);
+  const bf16* const* pages = is_s ? pages_s : pages_f;
+  const int tid = threadIdx.x;
+  const int vecs = (2 * L.Hkv * L.head_elems()) >> 3;
+  if (tl >= L.n_layers || tid >= vecs) return;
+  for (int j = 1; j < n_keep; ++j) {
+    const int src_node = (int)acc_nodes[j];
+    if (src_node != j) {
+      const int sp = pos0 + src_node;
+      const int dp = pos0 + j;
+      const bf16* src_pg = pages[sp >> 6];
+      bf16* dst_pg = const_cast<bf16*>(pages[dp >> 6]);
+      const uint4 v = *reinterpret_cast<const uint4*>(src_pg + L.k_off_elems(sp & 63, tl) + tid * 8);
+      *reinterpret_cast<uint4*>(dst_pg + L.k_off_elems(dp & 63, tl) + tid * 8) = v;
+    }
+    __syncthreads();
+  }
+}
+
 // In-place sequential KV compaction across all layers of one KvLayout (1 CTA per layer, 64 threads BF16 / 36 threads FP8).
 __global__ void compact_tree_kv_k(const bf16* const* __restrict__ pages, KvLayout L, int pos0,
                                   const int16_t* __restrict__ acc_nodes, int n_keep) {
@@ -2071,10 +2097,20 @@ int align_gqa16_tc_splits(int max_k_len, int base_ctas) {
   const int bc = std::max(1, base_ctas);
   const int w1 = std::min(94, std::max(33, sms / bc));
   const int w2 = std::min(94, std::max(w1, (2 * sms) / bc));
-  return (max_k_len <= 65536) ? w1 : w2;
+  // At bc <= 2 (B <= 16), w1 == w2 == 94 (188 CTAs = 1 exact SM120 wave).
+  // At bc == 4 (B == 32 or S == 2), 2 waves (sp = 94 -> 376 CTAs) beats 1 wave (sp = 47) by 28% at >= 48K (76.4 vs 106.5 us @ 64K).
+  return (bc <= 2 || max_k_len > 49152) ? w2 : w1;
 }
 
 }  // namespace
+
+int attn_wave_chunk_tokens(int max_chunk) {
+  const int sms = glimmer_device_sm_count();
+  // 16 query tokens/tile * 2 KV heads/tile => (sms * 16) tokens launches 2 * sms CTAs = 2.000 exact SM waves.
+  // Round sms down to multiple of 4 so chunk size is also an exact multiple of kPage=64 (188 * 16 = 3,008 = 47 * 64).
+  const int wc = (sms & ~3) * 16;
+  return (wc >= 1024 && wc <= max_chunk) ? wc : max_chunk;
+}
 
 int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_split_buf,
                        int n_seqs, int total_rows, int split_cap_entries) {
@@ -2085,33 +2121,90 @@ int attn_choose_splits(int max_q_per_seq, int max_k_len, int window, bool has_sp
                          : 94;
   if (max_q_per_seq > 16) {
     if (split_cap_entries <= 0 || total_rows <= 0 || eff_k < 2048) return 1;
+    const int sms = glimmer_device_sm_count();
     const int max_mt = (max_q_per_seq + 15) / 16;
-    const int base_ctas = n_seqs * max_mt * 2;  // Hkv=2
-    if (base_ctas >= 188) return 1;
-    const int target_ctas = (eff_k >= 16384) ? 376 : 188;
-    const int want_sp = (target_ctas + base_ctas - 1) / base_ctas;
+    const int base_ctas = std::max(1, n_seqs) * max_mt * 2;  // Hkv=2
     const int max_sp_work = std::max(1, eff_k / 1024);
-    const int sp = std::min({want_sp, cap_sp, max_sp_work, 94});
-    return std::max(1, sp);
+    const int search_cap = (base_ctas >= sms) ? 8 : ((base_ctas >= 32) ? 32 : 94);
+    const int hi_sp = std::min({cap_sp, max_sp_work, search_cap, 94});
+    if (hi_sp <= 1) return 1;
+
+    const float denom_k = (float)std::max(2048, eff_k);
+    const float launch_pen = 96.0f / denom_k;
+    const float per_sp_pen = (0.25f * (float)total_rows + 16.0f) / denom_k;
+
+    if (base_ctas >= sms) {
+      // Eliminate 2x partial-wave straggler cliff on incremental long-context prefills (e.g. M=1,505..2,200 -> 192..276 CTAs on 188 SMs).
+      if (eff_k < 8192) return 1;
+      const int waves1 = (base_ctas + sms - 1) / sms;
+      const float ideal_waves = (float)base_ctas / (float)sms;
+      if ((float)waves1 <= ideal_waves * 1.08f) return 1;
+      int best_sp = 1;
+      float best_cost = (float)waves1;
+      for (int s_try = 2; s_try <= hi_sp; ++s_try) {
+        const int waves = (base_ctas * s_try + sms - 1) / sms;
+        const float cost = ((float)waves / (float)s_try) + launch_pen + per_sp_pen * (float)(s_try - 1);
+        if (cost < best_cost) {
+          best_cost = cost;
+          best_sp = s_try;
+        }
+      }
+      return (best_cost < (float)waves1 * 0.93f) ? best_sp : 1;
+    }
+
+    const int target_ctas = (eff_k >= 16384) ? (2 * sms) : sms;
+    const int max_target_sp = std::min(hi_sp, std::max(1, (target_ctas + base_ctas - 1) / base_ctas + 3));
+    int best_sp = 1;
+    float best_cost = 1.0f;
+    for (int s_try = 2; s_try <= max_target_sp; ++s_try) {
+      const int waves = (base_ctas * s_try + sms - 1) / sms;
+      const float cost = ((float)waves / (float)s_try) + launch_pen + per_sp_pen * (float)(s_try - 1);
+      if (cost < best_cost) {
+        best_cost = cost;
+        best_sp = s_try;
+      }
+    }
+    return best_sp;
   }
   int sp = 1;
   if (max_q_per_seq == 1) {
     if (eff_k <= 256) sp = (n_seqs <= 2 && eff_k > 64) ? 2 : 1;
     else if (eff_k <= 512) sp = (n_seqs <= 2) ? 4 : 1;
-    else if (window > 0) sp = (n_seqs == 1) ? 8 : ((n_seqs <= 8) ? 4 : 1);
-    else if (eff_k <= 2048) sp = (n_seqs == 1) ? 8 : ((n_seqs <= 8) ? 4 : 1);
-    else if (eff_k <= 16384) sp = (n_seqs <= 8) ? 16 : 8;
-    else if (eff_k <= 32768) sp = (n_seqs <= 8) ? 32 : 16;
+    else if (eff_k <= 1024) sp = (n_seqs == 1) ? 8 : ((n_seqs <= 8) ? 4 : 1);
+    else if (window > 0) sp = (n_seqs == 1) ? ((eff_k >= 1792) ? 23 : 16) : ((n_seqs == 2) ? 8 : ((n_seqs <= 8) ? 4 : 1));
+    else if (eff_k < 1792) sp = (n_seqs == 1) ? 16 : ((n_seqs == 2) ? 8 : ((n_seqs <= 8) ? 4 : 1));
+    else if (eff_k <= 8192) sp = (n_seqs == 1) ? 23 : ((n_seqs <= 8) ? 16 : 8);
+    else if (eff_k <= 32768) sp = (n_seqs == 1) ? 32 : ((n_seqs <= 8) ? 32 : 16);
     else sp = align_gqa16_tc_splits(eff_k, std::max(1, n_seqs) * 2);
   } else {
+    // SM120-tuned Split-K for GQA4 (sp <= 32) and GQA16 (sp > 32) verify/tree kernels:
+    //   n_seqs == 1: sp=23 saturates 188 SMs on SWA-2048 (13.25 us vs 16.68 us @ sp=8 -> -134 us/step across 39L)
+    //                and 2K..8K global; sp=32 cuts 8K..32K global by 24% (33.51 us vs 43.91 us @ 16K -> -135 us/step).
     if (eff_k <= 256) sp = 1;
     else if (eff_k <= 512) sp = (n_seqs == 1) ? 4 : ((n_seqs == 2) ? 2 : 1);
-    else if (window > 0) sp = (n_seqs == 1) ? 8 : ((n_seqs <= 8) ? 4 : 1);
-    else if (eff_k <= 2048) sp = (n_seqs == 1) ? 8 : ((n_seqs <= 8) ? 4 : 1);
-    else if (eff_k <= 16384) sp = (n_seqs <= 8) ? 16 : 4;
-    else if (eff_k <= 32768) sp = (n_seqs <= 8) ? 32 : 8;
-    else {
-      // Align 1-CTA/SM (96 KiB SMEM) GQA=16 Split-K to full SM waves (e.g. 47 splits on 188 SMs for 32K..64K).
+    else if (eff_k <= 1024) sp = (n_seqs == 1) ? 8 : ((n_seqs <= 8) ? 4 : 1);
+    else if (window > 0) {
+      if (n_seqs == 1) sp = (eff_k >= 1792) ? 23 : 16;
+      else if (n_seqs == 2) sp = (eff_k >= 1792) ? 12 : 8;
+      else if (n_seqs <= 4) sp = 6;
+      else if (n_seqs <= 8) sp = 4;
+      else sp = 1;
+    } else if (eff_k < 1792) {
+      if (n_seqs == 1) sp = 16;
+      else if (n_seqs == 2) sp = 8;
+      else if (n_seqs <= 4) sp = 6;
+      else if (n_seqs <= 8) sp = 4;
+      else sp = 1;
+    } else if (eff_k <= 8192) {
+      if (n_seqs == 1) sp = 23;
+      else if (n_seqs <= 4) sp = 16;
+      else if (n_seqs <= 8) sp = 8;
+      else sp = 4;
+    } else if (eff_k <= 32768) {
+      if (n_seqs <= 4) sp = 32;
+      else if (n_seqs <= 8) sp = 16;
+      else sp = 8;
+    } else {
       const int base_ctas = std::max(1, n_seqs) * 2;
       sp = align_gqa16_tc_splits(eff_k, base_ctas);
     }
@@ -2250,6 +2343,18 @@ void compact_tree_kv(const bf16* const* pages_d, const KvLayout& L, int pos0,
   if (n_keep <= 1 || L.n_layers <= 0) return;
   const int vecs = (2 * L.Hkv * L.head_elems()) >> 3;
   compact_tree_kv_k<<<L.n_layers, vecs, 0, st>>>(pages_d, L, pos0, acc_nodes_d, n_keep);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void compact_tree_kv_both(const bf16* const* pages_s_d, const KvLayout& Ls,
+                          const bf16* const* pages_f_d, const KvLayout& Lf,
+                          int pos0, const int16_t* acc_nodes_d, int n_keep, cudaStream_t st) {
+  const int tot_layers = Ls.n_layers + Lf.n_layers;
+  if (n_keep <= 1 || tot_layers <= 0) return;
+  const int vecs_s = (2 * Ls.Hkv * (int)Ls.head_elems()) >> 3;
+  const int vecs_f = (2 * Lf.Hkv * (int)Lf.head_elems()) >> 3;
+  const int vecs = std::max(vecs_s, vecs_f);
+  compact_tree_kv_both_k<<<tot_layers, vecs, 0, st>>>(pages_s_d, Ls, pages_f_d, Lf, pos0, acc_nodes_d, n_keep);
   CUDA_CHECK(cudaGetLastError());
 }
 

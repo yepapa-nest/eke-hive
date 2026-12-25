@@ -46,6 +46,8 @@ struct Mxfp8Mat {
 struct Nvfp4Owned {
   DevBuf packed;
   DevBuf scales;
+  DevBuf mxfp8_q;
+  DevBuf mxfp8_s;
   DevBuf b;   // BF16 [N] (optional)
   int N = 0, K = 0;
   float scale2 = 1.f;
@@ -401,6 +403,60 @@ __global__ void permute_rows_k(const bf16* __restrict__ src, const int32_t* __re
   }
 }
 
+// Fused inverse-window row permute + Shared-Memory Cached LayerNorm (1 global read + 1 write instead of 4!).
+__global__ void __launch_bounds__(256)
+permute_layernorm_k(const bf16* __restrict__ src, const int32_t* __restrict__ idx,
+                    const bf16* __restrict__ w, const bf16* __restrict__ b,
+                    int N, int K, float eps, bf16* __restrict__ out) {
+  extern __shared__ __align__(16) bf16 sH[];
+  __shared__ float red[8];
+  const int p = blockIdx.x;
+  if (p >= N) return;
+  const bf16* xr = src + (size_t)idx[p] * K;
+  bf16* yr = out + (size_t)p * K;
+  float sum = 0.f;
+  for (int i = threadIdx.x * 8; i < K; i += blockDim.x * 8) {
+    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xr + i));
+    *reinterpret_cast<uint4*>(sH + i) = xv;
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(xp[j]);
+      sum += f.x + f.y;
+    }
+  }
+  const float mean = cu::block_allreduce<8>(sum, red, 0.f) / (float)K;
+  float var = 0.f;
+  for (int i = threadIdx.x * 8; i < K; i += blockDim.x * 8) {
+    const uint4 xv = *reinterpret_cast<const uint4*>(sH + i);
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(xp[j]);
+      const float d0 = f.x - mean, d1 = f.y - mean;
+      var += d0 * d0 + d1 * d1;
+    }
+  }
+  const float rs = rsqrtf(cu::block_allreduce<8>(var, red, 0.f) / (float)K + eps);
+  for (int i = threadIdx.x * 8; i < K; i += blockDim.x * 8) {
+    const uint4 xv = *reinterpret_cast<const uint4*>(sH + i);
+    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w + i));
+    const uint4 bv = __ldg(reinterpret_cast<const uint4*>(b + i));
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    __nv_bfloat162 yp[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 fx = __bfloat1622float2(xp[j]);
+      const float2 fw = __bfloat1622float2(wp[j]);
+      const float2 fb = __bfloat1622float2(bp[j]);
+      yp[j] = __floats2bfloat162_rn((fx.x - mean) * rs * fw.x + fb.x, (fx.y - mean) * rs * fw.y + fb.y);
+    }
+    *reinterpret_cast<uint4*>(yr + i) = *reinterpret_cast<const uint4*>(yp);
+  }
+}
+
 __global__ void add_bias_vec8_k(bf16* __restrict__ y, const bf16* __restrict__ b, int N, int C) {
   const int c8 = C >> 3;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -683,11 +739,17 @@ __device__ __forceinline__ uint32_t vt_pack_bf16x2(float a, float b) {
   const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
   return *reinterpret_cast<const uint32_t*>(&h);
 }
+__device__ __forceinline__ float vt_exp2f(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
 
 __global__ void __launch_bounds__(128, 3)
 vision_flash_attn_96_k(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v,
                        const VisTile* __restrict__ tiles, int n_tiles, int heads, float scale_log2e,
-                       bf16* __restrict__ out) {
+                       bf16* __restrict__ out,
+                       uint8_t* __restrict__ yq_out = nullptr, uint8_t* __restrict__ ys_swz_out = nullptr) {
   constexpr int HD = 96;
   constexpr int M = 64;
   constexpr int KT = 32;
@@ -816,20 +878,26 @@ vision_flash_attn_96_k(const bf16* __restrict__ q, const bf16* __restrict__ k, c
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
     xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
 
-    const float nA = fmaxf(mA, xA);
-    const float nB = fmaxf(mB, xB);
-    const float scA = (mA == -INFINITY) ? 0.f : exp2f(mA - nA);
-    const float scB = (mB == -INFINITY) ? 0.f : exp2f(mB - nB);
-    mA = nA;
-    mB = nB;
+    float scA = 1.f, scB = 1.f;
+    if (xA > mA) {
+      scA = (mA == -INFINITY) ? 0.f : vt_exp2f(mA - xA);
+      mA = xA;
+    }
+    if (xB > mB) {
+      scB = (mB == -INFINITY) ? 0.f : vt_exp2f(mB - xB);
+      mB = xB;
+    }
 
     if (t > 0) {
-      lA *= scA;
-      lB *= scB;
+      if (scA < 1.f) {
+        lA *= scA;
 #pragma unroll
-      for (int no = 0; no < NO; ++no) {
-        acc[no][0] *= scA; acc[no][1] *= scA;
-        acc[no][2] *= scB; acc[no][3] *= scB;
+        for (int no = 0; no < NO; ++no) { acc[no][0] *= scA; acc[no][1] *= scA; }
+      }
+      if (scB < 1.f) {
+        lB *= scB;
+#pragma unroll
+        for (int no = 0; no < NO; ++no) { acc[no][2] *= scB; acc[no][3] *= scB; }
       }
     }
 
@@ -837,10 +905,10 @@ vision_flash_attn_96_k(const bf16* __restrict__ q, const bf16* __restrict__ k, c
     float sumA = 0.f, sumB = 0.f;
 #pragma unroll
     for (int nt = 0; nt < NQ; ++nt) {
-      const float p0 = (s[nt][0] == -INFINITY) ? 0.f : exp2f(s[nt][0] - mA);
-      const float p1 = (s[nt][1] == -INFINITY) ? 0.f : exp2f(s[nt][1] - mA);
-      const float p2 = (s[nt][2] == -INFINITY) ? 0.f : exp2f(s[nt][2] - mB);
-      const float p3 = (s[nt][3] == -INFINITY) ? 0.f : exp2f(s[nt][3] - mB);
+      const float p0 = (s[nt][0] == -INFINITY) ? 0.f : vt_exp2f(s[nt][0] - mA);
+      const float p1 = (s[nt][1] == -INFINITY) ? 0.f : vt_exp2f(s[nt][1] - mA);
+      const float p2 = (s[nt][2] == -INFINITY) ? 0.f : vt_exp2f(s[nt][2] - mB);
+      const float p3 = (s[nt][3] == -INFINITY) ? 0.f : vt_exp2f(s[nt][3] - mB);
       sumA += p0 + p1;
       sumB += p2 + p3;
       const int k_half = nt >> 1;
@@ -879,6 +947,77 @@ vision_flash_attn_96_k(const bf16* __restrict__ q, const bf16* __restrict__ k, c
 
   const float invA = (lA > 0.f) ? (1.f / lA) : 0.f;
   const float invB = (lB > 0.f) ? (1.f / lB) : 0.f;
+  if (yq_out && ys_swz_out) {
+    // Register-fused 3-block (HD=96 = 3*32) MXFP8 VEC32_UE8M0 swizzled epilogue: lanes c=0..3 already hold
+    // all 32 elements of block kb = h*3 + bg, eliminating 50 act_quant_mxfp8_swz_k launches + 50 o_buf HBM roundtrips!
+    const int nb = (heads * HD) >> 5;
+    const int n_ktiles = (nb + 3) >> 2;
+    if (r0 + rowA < N) {
+      const int grow = seg_start + r0 + rowA;
+      const size_t tr = (size_t)(grow >> 7);
+      const size_t rin = (size_t)(grow & 127);
+      uint8_t* yq_row = yq_out + (size_t)grow * stride;
+#pragma unroll
+      for (int bg = 0; bg < 3; ++bg) {
+        const int kb = h * 3 + bg;
+        float2 fv[4];
+        float amax = 0.f;
+#pragma unroll
+        for (int s_no = 0; s_no < 4; ++s_no) {
+          const int no = bg * 4 + s_no;
+          fv[s_no] = __bfloat1622float2(__floats2bfloat162_rn(acc[no][0] * invA, acc[no][1] * invA));
+          amax = fmaxf(amax, fmaxf(fabsf(fv[s_no].x), fabsf(fv[s_no].y)));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const uint8_t e8 = vt_f32_ceil_pow2_e8m0(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+        const float inv_s = (e8 == 0u) ? 0.0f : __int_as_float((254 - (int)e8) << 23);
+#pragma unroll
+        for (int s_no = 0; s_no < 4; ++s_no) {
+          *reinterpret_cast<uint16_t*>(yq_row + (size_t)kb * 32 + s_no * 8 + 2 * c) =
+              vt_cvt_f32x2_e4m3x2(fv[s_no].x * inv_s, fv[s_no].y * inv_s);
+        }
+        if (c == 0) {
+          const size_t soff =
+              (((tr * (size_t)n_ktiles + (size_t)(kb >> 2)) * 32u + (rin & 31u)) * 4u + (rin >> 5)) * 4u + (size_t)(kb & 3);
+          ys_swz_out[soff] = e8;
+        }
+      }
+    }
+    if (r0 + rowB < N) {
+      const int grow = seg_start + r0 + rowB;
+      const size_t tr = (size_t)(grow >> 7);
+      const size_t rin = (size_t)(grow & 127);
+      uint8_t* yq_row = yq_out + (size_t)grow * stride;
+#pragma unroll
+      for (int bg = 0; bg < 3; ++bg) {
+        const int kb = h * 3 + bg;
+        float2 fv[4];
+        float amax = 0.f;
+#pragma unroll
+        for (int s_no = 0; s_no < 4; ++s_no) {
+          const int no = bg * 4 + s_no;
+          fv[s_no] = __bfloat1622float2(__floats2bfloat162_rn(acc[no][2] * invB, acc[no][3] * invB));
+          amax = fmaxf(amax, fmaxf(fabsf(fv[s_no].x), fabsf(fv[s_no].y)));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const uint8_t e8 = vt_f32_ceil_pow2_e8m0(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+        const float inv_s = (e8 == 0u) ? 0.0f : __int_as_float((254 - (int)e8) << 23);
+#pragma unroll
+        for (int s_no = 0; s_no < 4; ++s_no) {
+          *reinterpret_cast<uint16_t*>(yq_row + (size_t)kb * 32 + s_no * 8 + 2 * c) =
+              vt_cvt_f32x2_e4m3x2(fv[s_no].x * inv_s, fv[s_no].y * inv_s);
+        }
+        if (c == 0) {
+          const size_t soff =
+              (((tr * (size_t)n_ktiles + (size_t)(kb >> 2)) * 32u + (rin & 31u)) * 4u + (rin >> 5)) * 4u + (size_t)(kb & 3);
+          ys_swz_out[soff] = e8;
+        }
+      }
+    }
+    return;
+  }
   bf16* O_base = out + (size_t)seg_start * stride + (size_t)h * HD;
   if (r0 + rowA < N) {
     bf16* oa = O_base + (size_t)(r0 + rowA) * stride;
@@ -915,7 +1054,8 @@ struct GlimmerVision::Impl {
 
   // Scratch (allocated lazily and reused across images)
   int max_p = 0;
-  DevBuf w_deq;      // max(1536*8960) bf16 = 26.25 MiB (also holds MXFP8 weight quant + swizzled scales for fc1)
+  int cached_gh = 0, cached_gw = 0, cached_n_win_tiles = 0, cached_n_full_tiles = 0;
+  DevBuf w_deq;      // max(1536*8960) bf16 = 26.25 MiB (fallback when fc1 MXFP8 cache is off)
   DevBuf act_q_buf;  // [cap, max(Hv, Iv)] fp8
   DevBuf act_s_buf;  // swizzled UE8M0 scales for [cap, max(Hv, Iv)]
   DevBuf h_a, h_b, hn, q_buf, k_buf, v_buf, o_buf, mlp_buf, shuf_buf, ad1_buf, ad2_buf, out_buf;
@@ -947,6 +1087,13 @@ struct GlimmerVision::Impl {
     w_bytes = patch_w.n + pos_tab.n + ln_pre_w.n + ln_pre_b.n + ln_post_w.n + ln_post_b.n +
               adapter_fc1.n + adapter_fc2.n + proj_w.n;
 
+    const char* fc1_cv = getenv("HIVE_GLIMMER_VISION_FC1_CACHE");
+    size_t free_b = 0, total_b = 0;
+    const bool ok_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+    const bool cache_fc1 = use_mxfp8_tc &&
+                           ((fc1_cv && *fc1_cv) ? (std::atoi(fc1_cv) != 0) : (ok_mem && free_b >= (16ull << 30)));
+    bool any_uncached_fc1 = false;
+
     L.resize(c.v_layers);
     for (int i = 0; i < c.v_layers; ++i) {
       const std::string p = "model.vision_tower.layers." + std::to_string(i);
@@ -958,12 +1105,23 @@ struct GlimmerVision::Impl {
       ly.qkv = load_mxfp8_concat(ckpt, {p + ".attn.q_proj", p + ".attn.k_proj", p + ".attn.v_proj"}, st);
       ly.proj = load_mxfp8(ckpt, p + ".attn.proj", st);
       ly.fc1 = load_nvfp4(ckpt, p + ".mlp.fc1");
+      if (cache_fc1 && (ly.fc1.K % 128) == 0 && (ly.fc1.N % 16) == 0) {
+        ly.fc1.mxfp8_q.alloc((size_t)ly.fc1.N * ly.fc1.K);
+        ly.fc1.mxfp8_s.alloc(k::mxfp8_swz_bytes(ly.fc1.N, ly.fc1.K));
+        k::nvfp4_to_mxfp8_swz(ly.fc1.view(), ly.fc1.mxfp8_q.as<uint8_t>(), ly.fc1.mxfp8_s.as<uint8_t>(), st);
+      } else {
+        any_uncached_fc1 = true;
+      }
       ly.fc2 = load_mxfp8(ckpt, p + ".mlp.fc2", st);
       w_bytes += ly.norm1_w.n + ly.norm1_b.n + ly.norm2_w.n + ly.norm2_b.n +
                  ly.qkv.q.n + ly.qkv.sc.n + ly.qkv.sc_swz.n + ly.proj.q.n + ly.proj.sc.n + ly.proj.sc_swz.n +
-                 ly.fc1.packed.n + ly.fc1.scales.n + ly.fc2.q.n + ly.fc2.sc.n + ly.fc2.sc_swz.n;
+                 ly.fc1.packed.n + ly.fc1.scales.n + ly.fc1.mxfp8_q.n + ly.fc1.mxfp8_s.n +
+                 ly.fc2.q.n + ly.fc2.sc.n + ly.fc2.sc_swz.n;
     }
-    w_deq.alloc((size_t)c.v_inter * c.v_hidden * sizeof(bf16));
+    if (any_uncached_fc1 || !use_mxfp8_tc) {
+      w_deq.alloc((size_t)c.v_inter * c.v_hidden * sizeof(bf16));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st));
   }
 
   void alloc_buf(DevBuf& buf, size_t bytes) {
@@ -983,6 +1141,8 @@ struct GlimmerVision::Impl {
     const int P_pad = (P + 15) & ~15;
     if (P_pad <= max_p) return;
     max_p = 0;
+    cached_gh = 0;
+    cached_gw = 0;
     const int cap = (std::max(P_pad, 4096) + 15) & ~15;
     const int S = cap / 4 + 16;
     const int Hv = c.v_hidden, Iv = c.v_inter;
@@ -1040,7 +1200,13 @@ struct GlimmerVision::Impl {
   void linear_nvfp4(const Nvfp4Owned& W, const bf16* x, int P, bf16* y, bool add_b = true, bool x_already_quant = false) {
     const int P_pad = (P + 15) & ~15;
     bool ok = false;
-    if (use_mxfp8_tc && (W.K % 128) == 0 && (W.N % 16) == 0) {
+    if (use_mxfp8_tc && W.mxfp8_q.p && W.mxfp8_s.p && (W.K % 128) == 0 && (W.N % 16) == 0) {
+      if (!x_already_quant) {
+        k::act_quant_mxfp8_swz(x, P, P_pad, W.K, act_q_buf.as<uint8_t>(), act_s_buf.as<uint8_t>(), st);
+      }
+      ok = blas.gemm_mxfp8(act_q_buf.as<uint8_t>(), act_s_buf.as<uint8_t>(),
+                           W.mxfp8_q.as<uint8_t>(), W.mxfp8_s.as<uint8_t>(), y, nullptr, P_pad, W.N, W.K);
+    } else if (use_mxfp8_tc && (W.K % 128) == 0 && (W.N % 16) == 0) {
       const size_t wq_bytes = ((size_t)W.N * W.K + 255u) & ~size_t(255u);
       const size_t ws_bytes = k::mxfp8_swz_bytes(W.N, W.K);
       if (w_deq.n >= wq_bytes + ws_bytes) {
@@ -1054,6 +1220,7 @@ struct GlimmerVision::Impl {
       }
     }
     if (!ok) {
+      if (w_deq.n < (size_t)W.N * W.K * sizeof(bf16)) alloc_buf(w_deq, (size_t)W.N * W.K * sizeof(bf16));
       k::nvfp4_w4a16_dequant(W.view(), w_deq.as<bf16>(), st);
       blas.gemm_bf16(x, w_deq.as<bf16>(), y, P, W.N, W.K);
     }
@@ -1077,41 +1244,47 @@ void GlimmerVision::encode(const bf16* patches_dev, int gh, int gw, bf16* dst) {
   I.ensure_scratch(P);
   const int Hv = I.c.v_hidden, Iv = I.c.v_inter;
 
-  // Build window_index, inv_window_index, pos_wh (w+1, h+1) in window order, and VisTile worklists on host
-  const int win_p = I.c.v_pos_h;  // 32 patches per window side (window_size / patch_size)
-  const int nh_w = (gh + win_p - 1) / win_p;
-  const int nw_w = (gw + win_p - 1) / win_p;
-  std::vector<int32_t> win_idx, inv_idx(P), pos_wh;
-  win_idx.reserve(P);
-  pos_wh.reserve(P * 2);
-  std::vector<VisTile> win_tiles, full_tiles;
+  // Build & upload window_index, inv_window_index, pos_wh, and VisTile worklists only when (gh, gw) changes!
+  if (gh != I.cached_gh || gw != I.cached_gw) {
+    const int win_p = I.c.v_pos_h;  // 32 patches per window side (window_size / patch_size)
+    const int nh_w = (gh + win_p - 1) / win_p;
+    const int nw_w = (gw + win_p - 1) / win_p;
+    std::vector<int32_t> win_idx, inv_idx(P), pos_wh;
+    win_idx.reserve(P);
+    pos_wh.reserve(P * 2);
+    std::vector<VisTile> win_tiles, full_tiles;
 
-  int seg_start = 0;
-  for (int wy = 0; wy < nh_w; ++wy) {
-    const int y0 = wy * win_p, y1 = std::min(gh, y0 + win_p);
-    for (int wx = 0; wx < nw_w; ++wx) {
-      const int x0 = wx * win_p, x1 = std::min(gw, x0 + win_p);
-      const int len = (y1 - y0) * (x1 - x0);
-      for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-          const int orig = y * gw + x;
-          inv_idx[orig] = (int32_t)win_idx.size();
-          win_idx.push_back(orig);
-          pos_wh.push_back(x + 1);
-          pos_wh.push_back(y + 1);
+    int seg_start = 0;
+    for (int wy = 0; wy < nh_w; ++wy) {
+      const int y0 = wy * win_p, y1 = std::min(gh, y0 + win_p);
+      for (int wx = 0; wx < nw_w; ++wx) {
+        const int x0 = wx * win_p, x1 = std::min(gw, x0 + win_p);
+        const int len = (y1 - y0) * (x1 - x0);
+        for (int y = y0; y < y1; ++y) {
+          for (int x = x0; x < x1; ++x) {
+            const int orig = y * gw + x;
+            inv_idx[orig] = (int32_t)win_idx.size();
+            win_idx.push_back(orig);
+            pos_wh.push_back(x + 1);
+            pos_wh.push_back(y + 1);
+          }
         }
+        for (int r0 = 0; r0 < len; r0 += 64) win_tiles.push_back({seg_start, len, r0});
+        seg_start += len;
       }
-      for (int r0 = 0; r0 < len; r0 += 64) win_tiles.push_back({seg_start, len, r0});
-      seg_start += len;
     }
-  }
-  for (int r0 = 0; r0 < P; r0 += 64) full_tiles.push_back({0, P, r0});
+    for (int r0 = 0; r0 < P; r0 += 64) full_tiles.push_back({0, P, r0});
 
-  CUDA_CHECK(cudaMemcpyAsync(I.win_idx_d.p, win_idx.data(), (size_t)P * 4, cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.inv_idx_d.p, inv_idx.data(), (size_t)P * 4, cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.pos_wh_d.p, pos_wh.data(), (size_t)P * 8, cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.full_tiles_d.p, full_tiles.data(), full_tiles.size() * sizeof(VisTile), cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.win_tiles_d.p, win_tiles.data(), win_tiles.size() * sizeof(VisTile), cudaMemcpyHostToDevice, I.st));
+    CUDA_CHECK(cudaMemcpyAsync(I.win_idx_d.p, win_idx.data(), (size_t)P * 4, cudaMemcpyHostToDevice, I.st));
+    CUDA_CHECK(cudaMemcpyAsync(I.inv_idx_d.p, inv_idx.data(), (size_t)P * 4, cudaMemcpyHostToDevice, I.st));
+    CUDA_CHECK(cudaMemcpyAsync(I.pos_wh_d.p, pos_wh.data(), (size_t)P * 8, cudaMemcpyHostToDevice, I.st));
+    CUDA_CHECK(cudaMemcpyAsync(I.full_tiles_d.p, full_tiles.data(), full_tiles.size() * sizeof(VisTile), cudaMemcpyHostToDevice, I.st));
+    CUDA_CHECK(cudaMemcpyAsync(I.win_tiles_d.p, win_tiles.data(), win_tiles.size() * sizeof(VisTile), cudaMemcpyHostToDevice, I.st));
+    I.cached_gh = gh;
+    I.cached_gw = gw;
+    I.cached_n_win_tiles = (int)win_tiles.size();
+    I.cached_n_full_tiles = (int)full_tiles.size();
+  }
 
   // 1. Patch embedding + bilinear pos embed + ln_pre + window permute
   I.blas.gemm_bf16(patches_dev, I.patch_w.as<bf16>(), I.h_a.as<bf16>(), P, Hv, I.c.v_patch_dim());
@@ -1159,15 +1332,21 @@ void GlimmerVision::encode(const bf16* patches_dev, int gh, int gw, bf16* dst) {
 
     const bool is_win = I.c.v_window_attn[l];
     const VisTile* td = is_win ? I.win_tiles_d.as<VisTile>() : I.full_tiles_d.as<VisTile>();
-    const int nt = is_win ? (int)win_tiles.size() : (int)full_tiles.size();
+    const int nt = is_win ? I.cached_n_win_tiles : I.cached_n_full_tiles;
+    const bool fuse_attn_mxfp8 = mxfp8_qkv && I.use_mxfp8_tc && ly.proj.sc_swz.p &&
+                                 (ly.proj.K == Hv) && (ly.proj.N % 16) == 0;
     vision_flash_attn_96_k<<<dim3(nt, I.c.v_heads), 128, 0, I.st>>>(
-        I.q_buf.as<bf16>(), I.k_buf.as<bf16>(), I.v_buf.as<bf16>(), td, nt, I.c.v_heads, scale_log2e, I.o_buf.as<bf16>());
+        I.q_buf.as<bf16>(), I.k_buf.as<bf16>(), I.v_buf.as<bf16>(), td, nt, I.c.v_heads, scale_log2e,
+        fuse_attn_mxfp8 ? nullptr : I.o_buf.as<bf16>(),
+        fuse_attn_mxfp8 ? I.act_q_buf.as<uint8_t>() : nullptr,
+        fuse_attn_mxfp8 ? I.act_s_buf.as<uint8_t>() : nullptr);
 
-    I.linear_mxfp8(ly.proj, I.o_buf.as<bf16>(), P, I.hn.as<bf16>(), false, false);
+    I.linear_mxfp8(ly.proj, fuse_attn_mxfp8 ? nullptr : I.o_buf.as<bf16>(), P, I.hn.as<bf16>(), false, fuse_attn_mxfp8);
 
     const size_t fc1_wq_b = ((size_t)ly.fc1.N * ly.fc1.K + 255u) & ~size_t(255u);
     const bool mxfp8_fc1 = I.use_mxfp8_tc && (ly.fc1.K % 128) == 0 && (ly.fc1.N % 16) == 0 &&
-                           (I.w_deq.n >= fc1_wq_b + k::mxfp8_swz_bytes(ly.fc1.N, ly.fc1.K));
+                           ((ly.fc1.mxfp8_q.p && ly.fc1.mxfp8_s.p) ||
+                            (I.w_deq.n >= fc1_wq_b + k::mxfp8_swz_bytes(ly.fc1.N, ly.fc1.K)));
     if (mxfp8_fc1) {
       layernorm_quant_mxfp8_swz_k<<<rows_s, 256, ln_smem, I.st>>>(
           I.h_a.as<bf16>(), I.hn.as<bf16>(), ly.proj.b.as<bf16>(), ly.norm2_w.as<bf16>(), ly.norm2_b.as<bf16>(),
@@ -1201,12 +1380,13 @@ void GlimmerVision::encode(const bf16* patches_dev, int gh, int gw, bf16* dst) {
     }
   }
 
-  // 3. Inverse window permute + ln_post + 2x2 pixel shuffle + adapter (fc1->gelu->fc2->gelu) + projection + perception_emb_norm
-  permute_rows_k<<<P, 256, 0, I.st>>>(I.h_a.as<bf16>(), I.inv_idx_d.as<int32_t>(), I.h_b.as<bf16>(), P, Hv);
-  layernorm_k<<<P, 256, 0, I.st>>>(I.h_b.as<bf16>(), I.ln_post_w.as<bf16>(), I.ln_post_b.as<bf16>(), Hv, I.c.v_eps, I.h_a.as<bf16>());
+  // 3. Fused inverse window permute + ln_post + 2x2 pixel shuffle + adapter (fc1->gelu->fc2->gelu) + projection + perception_emb_norm
+  permute_layernorm_k<<<P, 256, ln_smem, I.st>>>(
+      I.h_a.as<bf16>(), I.inv_idx_d.as<int32_t>(), I.ln_post_w.as<bf16>(), I.ln_post_b.as<bf16>(),
+      P, Hv, I.c.v_eps, I.h_b.as<bf16>());
 
   const int S = (gh / 2) * (gw / 2);
-  pixel_shuffle_2x2_k<<<S, 256, 0, I.st>>>(I.h_a.as<bf16>(), I.shuf_buf.as<bf16>(), gh, gw, Hv);
+  pixel_shuffle_2x2_k<<<S, 256, 0, I.st>>>(I.h_b.as<bf16>(), I.shuf_buf.as<bf16>(), gh, gw, Hv);
 
   I.blas.gemm_bf16(I.shuf_buf.as<bf16>(), I.adapter_fc1.as<bf16>(), I.ad1_buf.as<bf16>(), S, I.c.v_proj_hidden, I.c.v_out_hidden);
   const size_t tot_ad8 = (size_t)S * (I.c.v_proj_hidden >> 3);

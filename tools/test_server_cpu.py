@@ -3719,4 +3719,97 @@ class ConfStreamRagRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(by_outcome["rag_retry"]["rag_assist"]["triggered"])
 
 
+class ParallelTailReuseTests(unittest.TestCase):
+    def setUp(self):
+        self.saved_tok = s.TOK
+
+    def tearDown(self):
+        s.TOK = self.saved_tok
+
+    def test_parallel_headless_whole_and_shared_prefix_tail_reuse_are_bit_exact(self):
+        import re
+        from types import SimpleNamespace
+
+        def _at(txt: str):
+            return SimpleNamespace(content=txt, special=True, lstrip=False, rstrip=False)
+
+        class _BatchBpeTok:
+            is_fast = True
+            added_tokens_decoder = {
+                900: _at("<|bos|>"),
+                901: _at("<|start|>"),
+                902: _at("<|end|>"),
+            }
+            _pat = re.compile(r"<\|bos\|>|<\|start\|>|<\|end\|>|[A-Za-z0-9_]+|\s+|[^\w\s]", re.UNICODE)
+
+            def _enc_one(self, text: str, add_special_tokens: bool = True):
+                ids = [900] if add_special_tokens else []
+                offs = [(0, 0)] if add_special_tokens else []
+                sp = {"<|bos|>": 900, "<|start|>": 901, "<|end|>": 902}
+                for m in self._pat.finditer(text):
+                    tok_s = m.group(0)
+                    b, e = m.span()
+                    if tok_s in sp:
+                        ids.append(sp[tok_s])
+                    else:
+                        ids.append(1000 + (zlib_crc(tok_s) % 50000))
+                    offs.append((b, e))
+                return ids, offs
+
+            def encode(self, text: str, add_special_tokens: bool = True):
+                return self._enc_one(text, add_special_tokens=add_special_tokens)[0]
+
+            def __call__(self, text_or_list, add_special_tokens: bool = True, return_offsets_mapping: bool = False):
+                if isinstance(text_or_list, list):
+                    all_ids, all_offs = [], []
+                    for piece in text_or_list:
+                        i, o = self._enc_one(piece, add_special_tokens=add_special_tokens)
+                        all_ids.append(i)
+                        all_offs.append(o)
+                    out = {"input_ids": all_ids}
+                    if return_offsets_mapping:
+                        out["offset_mapping"] = all_offs
+                    return out
+                i, o = self._enc_one(text_or_list, add_special_tokens=add_special_tokens)
+                out = {"input_ids": i}
+                if return_offsets_mapping:
+                    out["offset_mapping"] = o
+                return out
+
+        def zlib_crc(st: str) -> int:
+            import zlib
+            return zlib.crc32(st.encode("utf-8")) & 0xFFFFFFFF
+
+        s.TOK = _BatchBpeTok()
+        tc = s.TokenCache()
+        sys_block = "<|start|>system\n" + ("System tool schema line with json fields and descriptions.\n" * 600) + "<|end|>"
+        room_a_tail = "".join(
+            f"<|start|>user\nTurn {i} question: " + ("alpha beta gamma delta\n" * 60) + "<|end|>"
+            for i in range(18)
+        )
+        # Include an oversized >25 KB single message inside room B's tail so hybrid marker + seam splitting exercises both kinds.
+        big_tool = "<|start|>tool\n" + ("{\"row\": 42, \"payload\": \"long structured observation\"}\n" * 520) + "<|end|>"
+        room_b_tail = (
+            "".join(f"<|start|>user\nRoom B turn {i}: " + ("ko en code tokens\n" * 55) + "<|end|>" for i in range(12))
+            + big_tool
+            + "<|start|>assistant\n"
+        )
+        p_a = sys_block + room_a_tail
+        p_b = sys_block + room_b_tail
+
+        ids_a, ends_a = tc.tokenize("room-a", p_a)
+        ref_a, ref_offs_a = s.TOK._enc_one(p_a, add_special_tokens=True)
+        self.assertEqual(ids_a, ref_a)
+        self.assertEqual(list(ends_a), [e for _, e in ref_offs_a])
+        self.assertGreaterEqual(tc.parallel_splits, 1)
+
+        splits_before = tc.parallel_splits
+        ids_b, ends_b = tc.tokenize("room-b", p_b)
+        ref_b, ref_offs_b = s.TOK._enc_one(p_b, add_special_tokens=True)
+        self.assertEqual(ids_b, ref_b)
+        self.assertEqual(list(ends_b), [e for _, e in ref_offs_b])
+        self.assertEqual(tc.hits, 1, "room-b reused shared 36KB system prefix from room-a via head_buckets")
+        self.assertGreater(tc.parallel_splits, splits_before, "long shared-prefix tail used parallel headless encoder")
+
+
 if __name__=='__main__': unittest.main()

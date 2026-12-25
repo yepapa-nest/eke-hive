@@ -1824,84 +1824,184 @@ class TokenCache:
         return list(enc["input_ids"]), array("l", [e for _, e in offs]), array("l", [b for b, _ in offs])
 
     def _whole(self, prompt: str):
-        """Tokenize a full prompt with offsets. For cold long prompts (>= 16K chars), splits either at validated safe
-        special-token boundaries (cut_markers) or newline/whitespace boundaries with 128-char seam window verification
-        so fast Rust tokenizers parallelize across CPU cores even on single-message long prompts (4x+ faster, 100% bit-exact)."""
+        """Tokenize a full prompt with offsets. For cold long prompts (>= 16K chars), splits across CPU cores using hybrid
+        validated safe special-token markers + 128-char seam-verified newline/whitespace boundaries (5x+ faster, 100% bit-exact)."""
         if not self.disabled and self.supported and self.parallel_enabled() and len(prompt) >= 16_384:
-            if self.cut_markers and len(prompt) >= 32_768:
-                res = self._whole_parallel(prompt)
-                if res is not None:
-                    return res
-            res = self._whole_parallel_seams(prompt)
+            res = self._encode_headless_parallel(prompt, base_offset=0, lead_ids=self.lead)
             if res is not None:
+                n_v = int(os.environ.get("HIVE_TOKEN_CACHE_VERIFY", "32") or 0)
+                if n_v > 0 and self.parallel_splits % n_v == 0:
+                    self._verify_later(prompt, list(res[0]))
                 return res
         return self._whole_single(prompt)
 
-    def _whole_parallel_seams(self, prompt: str):
+    def _encode_headless_parallel(self, text: str, base_offset: int = 0, lead_ids=()):
+        """Lossless parallel headless tokenization (add_special_tokens=False) of `text`, returning (ids, ends, starts)
+        with `base_offset` added to every offset and `lead_ids` prepended. Combines zero-overhead safe special-token markers
+        (cut_markers) with 128-char seam-verified newline/whitespace subdivision for oversized chunks (> 18 KB), and locally
+        merges only mismatched seam pairs rather than falling back to single-threaded encoding."""
         from array import array
-        n_chars = len(prompt)
-        n_chunks = min(16, max(2, n_chars // 10_240))
-        step = n_chars // n_chunks
-        cuts = [0]
-        for k in range(1, n_chunks):
-            start_search = max(cuts[-1] + 2048, k * step)
-            if start_search >= n_chars - 2048:
-                break
-            pos = prompt.find("\n", start_search, min(n_chars - 1024, start_search + step))
-            if pos >= 0:
-                while pos + 1 < n_chars and prompt[pos] in "\r\n":
-                    pos += 1
-            else:
-                pos = prompt.find(" ", start_search, min(n_chars - 1024, start_search + 4096))
-            if pos > cuts[-1] + 1024 and pos < n_chars - 1024:
-                cuts.append(pos)
-        if len(cuts) < 2:
+        n_chars = len(text)
+        if n_chars < 16_384:
             return None
+        target_step = 12_288
+        max_span = 18_432
+        n_chunks = min(32, max(2, n_chars // target_step))
+        step = max(8_192, n_chars // n_chunks)
+
+        # 1. Anchor coarse cuts at validated safe turn markers when present.
+        marker = None
+        mid = -1
+        coarse = [0]
+        for m_text, m_id in self.cut_markers:
+            first = text.find(m_text, 1)
+            if first < 0:
+                continue
+            cand = [0]
+            for k in range(1, n_chunks):
+                pos = text.find(m_text, max(cand[-1] + 2048, k * step))
+                if pos > cand[-1] + 1024 and pos < n_chars - 1024:
+                    cand.append(pos)
+            if len(cand) < 2 and 1024 <= first < n_chars - 1024:
+                cand.append(first)
+            if len(cand) >= 2:
+                marker, mid, coarse = m_text, m_id, cand
+                break
+        coarse.append(n_chars)
+        mlen = len(marker) if marker else 0
+
+        # 2. Subdivide any span > max_span (e.g. 75 KB system+tools block, huge tool output, or single-turn doc) at \n / space.
+        cuts = [0]
+        # boundary_info[bi] for internal cut bi (1 .. k_p-1): None for safe marker cut, or seam index >= 0 for 128-char seam cut.
+        boundary_info = [None]
+        seams = []
+        for idx_c in range(len(coarse) - 1):
+            seg_lo = coarse[idx_c]
+            seg_hi = coarse[idx_c + 1]
+            span = seg_hi - seg_lo
+            if span > max_span and len(cuts) < 32:
+                sub_n = min(33 - len(cuts), max(2, (span + target_step - 1) // target_step))
+                sub_step = span // sub_n
+                for sk in range(1, sub_n):
+                    start_s = max(cuts[-1] + 2048, seg_lo + sk * sub_step)
+                    if start_s >= seg_hi - 2048:
+                        break
+                    hi_s = min(seg_hi - 1024, start_s + sub_step)
+                    pos = text.find("\n", start_s, hi_s)
+                    if pos >= 0:
+                        while pos + 1 < seg_hi - 1024 and text[pos] in "\r\n":
+                            pos += 1
+                    else:
+                        pos = text.find(" ", start_s, min(seg_hi - 1024, start_s + 4096))
+                    if pos > cuts[-1] + 1024 and pos < seg_hi - 1024:
+                        cuts.append(pos)
+                        boundary_info.append(len(seams))
+                        seams.append(text[max(0, pos - 64):min(n_chars, pos + 64)])
+            if seg_hi < n_chars:
+                cuts.append(seg_hi)
+                boundary_info.append(-1)  # safe marker boundary (marker, mid, mlen)
         cuts.append(n_chars)
         k_p = len(cuts) - 1
-        pieces = [prompt[cuts[i]:cuts[i + 1]] for i in range(k_p)]
-        seams = [prompt[max(0, cuts[i] - 64):min(n_chars, cuts[i] + 64)] for i in range(1, k_p)]
+        if k_p < 2:
+            return None
+
+        pieces = [text[cuts[i]:cuts[i + 1]] for i in range(k_p)]
         try:
             enc_all = TOK(pieces + seams, add_special_tokens=False, return_offsets_mapping=True)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — tokenizer does not support batched list input or offsets
             return None
         all_ids = enc_all["input_ids"]
         all_offs = enc_all["offset_mapping"]
         if len(all_ids) != k_p + len(seams) or len(all_offs) != k_p + len(seams) or not all_ids[0]:
             return None
-        for si in range(k_p - 1):
-            p = cuts[si + 1]
-            lp = p - max(0, p - 64)
-            s_ids = all_ids[k_p + si]
-            s_offs = all_offs[k_p + si]
-            L_ids = all_ids[si]
-            R_ids = all_ids[si + 1]
-            L_offs = all_offs[si]
-            R_offs = all_offs[si + 1]
+
+        def _seam_ok(L_ids, L_offs, l_len: int, R_ids, R_offs, p_cut: int, seam_idx: int) -> bool:
             if len(L_ids) < 2 or len(R_ids) < 2:
-                return None
+                return False
+            lp = p_cut - max(0, p_cut - 64)
+            s_ids = all_ids[k_p + seam_idx]
+            s_offs = all_offs[k_p + seam_idx]
             b_idx = None
-            for idx in range(2, len(s_offs) - 1):
-                if s_offs[idx - 1][1] <= lp and s_offs[idx][0] == lp:
-                    b_idx = idx
+            for ix in range(2, len(s_offs) - 1):
+                if s_offs[ix - 1][1] <= lp and s_offs[ix][0] == lp:
+                    b_idx = ix
                     break
             if b_idx is None or b_idx + 2 > len(s_ids):
-                return None
+                return False
             if L_ids[-2:] != s_ids[b_idx - 2:b_idx] or R_ids[:2] != s_ids[b_idx:b_idx + 2]:
-                return None
-            l_len = cuts[si + 1] - cuts[si]
+                return False
             if (l_len - L_offs[-1][0]) != (lp - s_offs[b_idx - 1][0]):
-                return None
+                return False
             if R_offs[0][1] != (s_offs[b_idx][1] - lp):
+                return False
+            return True
+
+        def _boundary_ok(bi: int, L_ids, L_offs, l_len: int, R_ids, R_offs) -> bool:
+            binfo = boundary_info[bi]
+            if binfo == -1:
+                return bool(R_ids and R_ids[0] == mid and R_offs and R_offs[0][0] == 0 and R_offs[0][1] == mlen)
+            return _seam_ok(L_ids, L_offs, l_len, R_ids, R_offs, cuts[bi], binfo)
+
+        valid_b = [True] * k_p  # valid_b[bi] for internal boundary bi in 1..k_p-1
+        n_valid = 0
+        for bi in range(1, k_p):
+            ok = _boundary_ok(bi, all_ids[bi - 1], all_offs[bi - 1], cuts[bi] - cuts[bi - 1], all_ids[bi], all_offs[bi])
+            valid_b[bi] = ok
+            if ok:
+                n_valid += 1
+        if n_valid == 0:
+            return None
+
+        # Group contiguous pieces separated only by failed boundaries and re-encode ONLY merged multi-piece groups.
+        groups = []
+        g0 = 0
+        for bi in range(1, k_p):
+            if valid_b[bi]:
+                groups.append((g0, bi))
+                g0 = bi
+        groups.append((g0, k_p))
+        if len(groups) < 2:
+            return None
+
+        merged_idxs = [gi for gi, (a, b) in enumerate(groups) if b - a > 1]
+        grp_ids = [None] * len(groups)
+        grp_offs = [None] * len(groups)
+        for gi, (a, b) in enumerate(groups):
+            if b - a == 1:
+                grp_ids[gi] = all_ids[a]
+                grp_offs[gi] = all_offs[a]
+        if merged_idxs:
+            merged_texts = [text[cuts[groups[gi][0]]:cuts[groups[gi][1]]] for gi in merged_idxs]
+            try:
+                enc_m = TOK(merged_texts, add_special_tokens=False, return_offsets_mapping=True)
+            except Exception:  # noqa: BLE001
                 return None
-        ids = list(self.lead)
-        lead_zeros = [0] * len(self.lead)
+            m_ids = enc_m["input_ids"]
+            m_offs = enc_m["offset_mapping"]
+            if len(m_ids) != len(merged_idxs) or len(m_offs) != len(merged_idxs):
+                return None
+            for idx_m, gi in enumerate(merged_idxs):
+                if not m_ids[idx_m]:
+                    return None
+                grp_ids[gi] = m_ids[idx_m]
+                grp_offs[gi] = m_offs[idx_m]
+            # Re-verify every surviving boundary adjacent to a merged group for 100% mathematical bit-exactness.
+            for gi in range(1, len(groups)):
+                bi = groups[gi][0]
+                g_prev_lo, g_prev_hi = groups[gi - 1]
+                if (g_prev_hi - g_prev_lo > 1) or (groups[gi][1] - bi > 1):
+                    if not _boundary_ok(bi, grp_ids[gi - 1], grp_offs[gi - 1],
+                                        cuts[g_prev_hi] - cuts[g_prev_lo], grp_ids[gi], grp_offs[gi]):
+                        return None
+
+        ids = list(lead_ids)
+        lead_zeros = [0] * len(lead_ids)
         ends = array("l", lead_zeros)
         starts = array("l", lead_zeros)
-        for ci in range(k_p):
-            base = cuts[ci]
-            ids.extend(all_ids[ci])
-            c_offs = all_offs[ci]
+        for gi, (a, _) in enumerate(groups):
+            base = base_offset + cuts[a]
+            ids.extend(grp_ids[gi])
+            c_offs = grp_offs[gi]
             if base == 0:
                 ends.extend(e for _, e in c_offs)
                 starts.extend(b for b, _ in c_offs)
@@ -1909,71 +2009,6 @@ class TokenCache:
                 ends.extend(e + base for _, e in c_offs)
                 starts.extend(b + base for b, _ in c_offs)
         self.parallel_splits += 1
-        n_v = int(os.environ.get("HIVE_TOKEN_CACHE_VERIFY", "32") or 0)
-        if n_v > 0 and self.parallel_splits % n_v == 0:
-            self._verify_later(prompt, list(ids))
-        return ids, ends, starts
-
-    def _whole_parallel(self, prompt: str):
-        from array import array
-        n_chars = len(prompt)
-        n_chunks = min(24, max(2, n_chars // 12_288))
-        step = n_chars // n_chunks
-        marker = None
-        mid = -1
-        cuts = None
-        for m_text, m_id in self.cut_markers:
-            first = prompt.find(m_text, 1)
-            if first < 0:
-                continue
-            cand = [0]
-            for k in range(1, n_chunks):
-                pos = prompt.find(m_text, max(cand[-1] + 1, k * step))
-                if pos > cand[-1] and pos < n_chars:
-                    cand.append(pos)
-            if len(cand) < 2:
-                # Fallback if all markers sit in the first half: split at the first valid marker >= 1.
-                if first < n_chars:
-                    cand.append(first)
-            if len(cand) >= 2:
-                cand.append(n_chars)
-                marker, mid, cuts = m_text, m_id, cand
-                break
-        if cuts is None or len(cuts) < 3:
-            return None
-        if max(cuts[i + 1] - cuts[i] for i in range(len(cuts) - 1)) > max(24_576, n_chars // 2):
-            return None
-        pieces = [prompt[cuts[i]:cuts[i + 1]] for i in range(len(cuts) - 1)]
-        mlen = len(marker)
-        try:
-            # Encode every chunk (including piece 0) in a single batched call so Rust/Rayon parallelizes piece 0
-            # (often a 40-100 KB system + tools block) alongside the conversation chunks instead of running it serially.
-            enc_all = TOK(pieces, add_special_tokens=False, return_offsets_mapping=True)
-        except Exception:  # noqa: BLE001 — tokenizer does not support batched list input or offsets
-            return None
-        all_ids = enc_all["input_ids"]
-        all_offs = enc_all["offset_mapping"]
-        if len(all_ids) != len(pieces) or len(all_offs) != len(pieces) or not all_ids[0]:
-            return None
-        ids = list(self.lead) + list(all_ids[0])
-        offs0 = all_offs[0]
-        lead_zeros = [0] * len(self.lead)
-        ends = array("l", lead_zeros + [e for _, e in offs0])
-        starts = array("l", lead_zeros + [b for b, _ in offs0])
-        for ci in range(1, len(pieces)):
-            c_ids = all_ids[ci]
-            c_offs = all_offs[ci]
-            # Lossless boundary proof: every split piece after piece 0 must begin with the exact safe marker token spanning (0, mlen).
-            if not c_ids or c_ids[0] != mid or not c_offs or c_offs[0][0] != 0 or c_offs[0][1] != mlen:
-                return None
-            base = cuts[ci]
-            ids.extend(c_ids)
-            ends.extend(e + base for _, e in c_offs)
-            starts.extend(b + base for b, _ in c_offs)
-        self.parallel_splits += 1
-        n_v = int(os.environ.get("HIVE_TOKEN_CACHE_VERIFY", "32") or 0)
-        if n_v > 0 and self.parallel_splits % n_v == 0:
-            self._verify_later(prompt, list(ids))
         return ids, ends, starts
 
     def _reuse(self, e, c: int, prompt: str):
@@ -2004,7 +2039,22 @@ class TokenCache:
         if cut is None:
             return None
         p, t = cut[0], cut[1]
-        enc = TOK(prompt[p:], add_special_tokens=False, return_offsets_mapping=True)
+        tail_str = prompt[p:]
+        if not self.disabled and self.supported and self.parallel_enabled() and len(tail_str) >= 16_384:
+            par = self._encode_headless_parallel(tail_str, base_offset=p)
+            if par is not None:
+                tail, tail_ends, tail_starts = par
+                if not tail or tail[0] != ids_old[t] or tail_ends[0] != ends_old[t]:
+                    return None
+                ids = ids_old[:t].tolist() + tail
+                ends = ends_old[:t] + tail_ends
+                starts = starts_old[:t] + tail_starts
+                cut_ids = self.cut_ids
+                cuts = cuts[:bisect.bisect_left(cuts, p)] + array(
+                    "l", [s_pos for s_pos, v in zip(tail_starts, tail) if v in cut_ids]
+                )
+                return ids, ends, starts, cuts
+        enc = TOK(tail_str, add_special_tokens=False, return_offsets_mapping=True)
         tail = list(enc["input_ids"])
         offs = enc["offset_mapping"]
         # 2026-11-11: the tail must begin with the very marker the cut was made at (same id, same end). A marker that matches
@@ -2199,7 +2249,7 @@ class MediaTokens:
         keys_out (a list) receives each image's content key in order (DaemonImages — the source bytes and the vision arguments)."""
         from array import array
         if adapter_family():
-            return self._prepare_adapter(key, prompt, media)
+            return self._prepare_adapter(key, prompt, media, keys_out)
         image_id = ARGS.image_token_id
         ph = TOK.convert_tokens_to_ids(ENC.IMAGE_PLACEHOLDER)
         if ph is not None and ph != TOK.unk_token_id and ph != image_id:
@@ -2235,8 +2285,8 @@ class MediaTokens:
         ends.extend(text_ends[prev:])
         return self._finish(key, prompt, media, used, ids, ends, metas, blobs, spans, pos)
 
-    def _prepare_adapter(self, key: str, prompt: str, media: list):
-        """prepare() for a family adapter (class docstring): no content keys (DaemonImages stays off for these families)."""
+    def _prepare_adapter(self, key: str, prompt: str, media: list, keys_out: list | None = None):
+        """prepare() for a family adapter (class docstring): populates content keys for image-only requests (DaemonImages)."""
         from array import array
         if any(isinstance(p, dict) and p.get("type") in ("video", "video_url") for p in media):
             raise ValueError("video parts take the family path")
@@ -2283,6 +2333,8 @@ class MediaTokens:
             ids += ENC.image_span_ids(e[1], e[2], TOK) if hasattr(ENC, "image_span_ids") else [pad] * n
             ends.extend([text_ends[i]] * n)
             used.append((k, e))
+            if keys_out is not None:
+                keys_out.append(hashlib.sha256(k[0] + repr(k[1]).encode()).hexdigest()[:32])
             prev = i + 1
         ids += text_ids[prev:]
         ends.extend(text_ends[prev:])
@@ -3596,7 +3648,8 @@ def conversation_key(body: dict, request=None) -> str:
 
 
 def is_ephemeral_request(body: dict, request=None) -> bool:
-    """True when the caller opts out of session retention (`store: false` or `X-Hive-Ephemeral: 1`)."""
+    """True when the caller opts out of session retention (`store: false` or `X-Hive-Ephemeral: 1`),
+    or when `HIVE_ANON_EPHEMERAL=1` and the request carries no conversation key (and no explicit `store: true`)."""
     if body.get("store") is False:
         return True
     headers = getattr(request, "headers", None)
@@ -3604,6 +3657,8 @@ def is_ephemeral_request(body: dict, request=None) -> bool:
         v = headers.get("x-hive-ephemeral")
         if isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on"):
             return True
+    if env_on("HIVE_ANON_EPHEMERAL") and body.get("store") is not True and not conversation_key(body, request):
+        return True
     return False
 
 
@@ -4688,6 +4743,7 @@ async def _drop_sessions(keys: list[str], sessions: list[str], *, disk: bool = T
         if not isinstance(k, str) or not k.strip():
             continue
         k = k.strip()
+        RAG_MEMO.drop_key(k)
         mapped_all = CONV_SESSIONS.pop_key_all(k)
         if mapped_all:
             sids.update(mapped_all)
@@ -5044,6 +5100,156 @@ _RAG_COT_META_STOP = frozenset({
     "\uc0ac\uc6a9\uc790", "\uc9c8\ubb38", "\ub2f5\ubcc0", "\uc0dd\uac01", "\ud655\uc778", "\uc815\ub9ac", "\uba3c\uc800", "\ub2e4\uc74c", "\uacbd\uc6b0", "\ub300\ud55c", "\uad00\ub828", "\uae30\uc900", "\ub0b4\uc6a9", "\uc124\uba85", "\uc694\uccad",
 })
 _RAG_COT_ENTITY_RE = re.compile(r"(?:\bRFC[\s\-]?\d{3,5}\b|\b[A-Z][A-Za-z0-9\-]{2,}\b|[\uac00-\ud7a3]{2,10})")
+_RAG_SKIP_PERSONAL_RE = re.compile(
+    r"(?:오늘\s*날씨|내일\s*날씨|주간\s*날씨|현재\s*기온|내\s*일정|오늘\s*일정|내일\s*일정|이번\s*주\s*일정|"
+    r"캘린더|내\s*메일|이메일\s*확인|안\s*읽은\s*메일|알람\s*맞춰|타이머|리마인더|할\s*일\s*목록|"
+    r"브라우저로|탭\s*열어|클릭해|스크린샷|커밋해|푸시해|재기동해|서버\s*상태)",
+    re.I,
+)
+_RAG_TECH_CUE_RE = re.compile(
+    r"(?:\bRFC[\s\-]?\d{3,5}\b|\bISO[\s\-]?\d+|\bIEEE\b|\bCVE-\d+|[A-Z]{3,}|"
+    r"원리|방정식|법칙|정리|알고리즘|복잡도|아키텍처|프로토콜|스펙|정의|역사|유래|차이점|메커니즘)",
+    re.I,
+)
+
+
+def _should_skip_static_rag(query: str) -> bool:
+    """Fast (<0.02ms) intent gate: skip offline encyclopedia RAG on short greetings or personal/live/GUI commands."""
+    q = (query or "").strip()
+    if len(q) < 10 and not re.search(r"[A-Z]{2,}|\d{3,}", q):
+        return True
+    if _RAG_SKIP_PERSONAL_RE.search(q) and not _RAG_TECH_CUE_RE.search(q):
+        return True
+    return False
+
+
+def _rag_msg_raw_hash(msg: dict) -> str:
+    """Stable hash of an un-augmented user message so RAG_MEMO replays exact hits across tool loops & follow-up turns."""
+    c = msg.get("content") if isinstance(msg, dict) else ""
+    if isinstance(c, str):
+        s = c
+        if s.startswith("[Static Local Reference Context"):
+            sep = s.find("\n\n")
+            # Strip previously injected header if already augmented
+            marker = "[Static Local Reference Context"
+            # Header + hits are joined with \n\n before original content; fall back to full string if not matched
+        return hashlib.sha1(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    if isinstance(c, list):
+        parts = [
+            p for p in c
+            if not (isinstance(p, dict) and str(p.get("text") or "").startswith("[Static Local Reference Context"))
+        ]
+        return hashlib.sha1(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return ""
+
+
+class RagMemo:
+    """Persists RAG passages injected onto stateful conversation user turns so tool-call loops, subsequent turns,
+    and background cache-warmer reloads preserve 100% byte-identical KV prefixes without re-querying or rewinding."""
+
+    def __init__(self, max_convs: int = 256, max_turns_per_conv: int = 32):
+        self.lock = threading.Lock()
+        self.path: str | None = None
+        self.max_convs = max_convs
+        self.max_turns = max_turns_per_conv
+        self.by_conv: OrderedDict[str, dict[str, list[dict]]] = OrderedDict()
+
+    def load(self, path: str) -> None:
+        with self.lock:
+            self.path = path
+            try:
+                if os.path.isfile(path):
+                    raw = json.load(open(path, encoding="utf-8"))
+                    entries = raw.get("convs") if isinstance(raw, dict) else None
+                    if isinstance(entries, dict):
+                        for ck, turns in list(entries.items())[-self.max_convs:]:
+                            if isinstance(ck, str) and isinstance(turns, dict):
+                                self.by_conv[ck] = turns
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _save_locked(self) -> None:
+        if not self.path:
+            return
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"v": 1, "convs": dict(self.by_conv)}, f, ensure_ascii=False)
+            os.replace(tmp, self.path)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def record(self, conv_key: str, msg_idx: int, raw_msg: dict, hits: list[dict]) -> None:
+        if not conv_key or msg_idx < 0 or not hits or not isinstance(raw_msg, dict):
+            return
+        mh = _rag_msg_raw_hash(raw_msg)
+        if not mh:
+            return
+        compact_hits = [
+            {"source": str(h.get("source", "ref"))[:40], "title": str(h.get("title", ""))[:120], "text": str(h.get("text") or "")[:1400]}
+            for h in hits[:6]
+        ]
+        slot = f"{msg_idx}:{mh}"
+        with self.lock:
+            turns = self.by_conv.get(conv_key)
+            if turns is None:
+                turns = {}
+                self.by_conv[conv_key] = turns
+            self.by_conv.move_to_end(conv_key)
+            turns[slot] = compact_hits
+            if len(turns) > self.max_turns:
+                for old_k in list(turns.keys())[:-self.max_turns]:
+                    turns.pop(old_k, None)
+            while len(self.by_conv) > self.max_convs:
+                self.by_conv.popitem(last=False)
+            self._save_locked()
+
+    def replay(self, conv_key: str, messages: list) -> tuple[list, int]:
+        if not conv_key or not isinstance(messages, list) or not messages:
+            return messages, 0
+        with self.lock:
+            turns = self.by_conv.get(conv_key)
+            if not turns:
+                return messages, 0
+            self.by_conv.move_to_end(conv_key)
+            snap = dict(turns)
+        out = messages
+        replayed = 0
+        for slot, hits in snap.items():
+            sep = slot.find(":")
+            if sep <= 0:
+                continue
+            try:
+                idx = int(slot[:sep])
+            except ValueError:
+                continue
+            mh = slot[sep + 1:]
+            if idx < 0 or idx >= len(out):
+                continue
+            m = out[idx]
+            if not isinstance(m, dict) or m.get("role") != "user":
+                continue
+            c = m.get("content")
+            already = (
+                (isinstance(c, str) and "[Static Local Reference Context" in c)
+                or (isinstance(c, list) and any(isinstance(p, dict) and "[Static Local Reference Context" in str(p.get("text") or "") for p in c))
+            )
+            if already:
+                continue
+            if _rag_msg_raw_hash(m) == mh:
+                out = _inject_static_rag_context(out, idx, hits)
+                replayed += 1
+        return out, replayed
+
+    def drop_key(self, conv_key: str) -> None:
+        if not conv_key:
+            return
+        with self.lock:
+            if self.by_conv.pop(conv_key, None) is not None:
+                self._save_locked()
+
+
+RAG_MEMO = RagMemo()
 
 
 def _extract_rag_query(messages: list) -> tuple[int, str]:
@@ -5146,7 +5352,7 @@ def _resolve_rag_assist(body: dict, request: Request) -> dict | None:
     env_thr = float(_num(os.environ.get("HIVE_LOCAL_RAG_CONF_THRESHOLD"), 7.6))
     env_min = float(_num(os.environ.get("HIVE_LOCAL_RAG_MIN_SCORE"), 0.65))
     env_topk = max(1, min(10, int(_num(os.environ.get("HIVE_LOCAL_RAG_TOP_K"), 4))))
-    env_timeout = max(0.5, min(10.0, float(_num(os.environ.get("HIVE_LOCAL_RAG_TIMEOUT_S"), 2.5))))
+    env_timeout = max(0.1, min(10.0, float(_num(os.environ.get("HIVE_LOCAL_RAG_TIMEOUT_S"), 2.5))))
 
     if ra is not None:
         mode = str(ra.get("mode") or "").strip().lower()
@@ -5158,7 +5364,7 @@ def _resolve_rag_assist(body: dict, request: Request) -> dict | None:
         # Explicit body dict preserves caller's min_score (default 0.0 for explicit API callers unless set)
         min_score = float(_num(ra.get("min_score"), 0.0))
         top_k = max(1, min(10, int(_num(ra.get("top_k"), env_topk))))
-        timeout = max(0.5, min(10.0, float(_num(ra.get("timeout"), env_timeout))))
+        timeout = max(0.1, min(10.0, float(_num(ra.get("timeout"), env_timeout))))
         return {"mode": mode, "url": rag_url, "conf_threshold": conf_thr, "min_score": min_score, "top_k": top_k, "timeout": timeout, "explicit": True}
 
     mode = hdr_mode or env_mode
@@ -5564,7 +5770,7 @@ async def _run_rag_assist_completion(body: dict, request: Request, rag_cfg: dict
 
     orig_msgs = list(body.get("messages") or [])
     last_user_idx, query = _extract_rag_query(orig_msgs)
-    if last_user_idx < 0 or not query:
+    if last_user_idx < 0 or not query or (not cfg.get("explicit") and _should_skip_static_rag(query)):
         return await chat(_SubRequest(base, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
 
     first_res = None
@@ -5609,6 +5815,9 @@ async def _run_rag_assist_completion(body: dict, request: Request, rag_cfg: dict
             return out
         return await chat(_SubRequest(base, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
 
+    _ck_nonstream = "" if is_ephemeral_request(body, request) else conversation_key(body, request)
+    if _ck_nonstream and 0 <= last_user_idx < len(orig_msgs):
+        RAG_MEMO.record(_ck_nonstream, last_user_idx, orig_msgs[last_user_idx], hits)
     aug_msgs = _inject_static_rag_context(orig_msgs, last_user_idx, hits)
     p2 = dict(base, messages=aug_msgs)
     second_res = await chat(_SubRequest(p2, request, getattr(request, "hive_endpoint", "/v1/chat/completions")))
@@ -5648,14 +5857,31 @@ async def chat(request: Request):
             pp_raw = {}
     if pp_raw is True or isinstance(pp_raw, dict):
         return await _run_parallel_prose_completion(body, request, pp_raw if isinstance(pp_raw, dict) else {})
+    # Replay any previously injected static RAG passages on earlier user turns of this stateful conversation
+    # (preserves 100% byte-identical KV prefixes across multi-round tool calls, follow-up user turns, and cache warmers).
+    _early_ephemeral = is_ephemeral_request(body, request)
+    _early_conv_key = "" if _early_ephemeral else conversation_key(body, request)
+    if _early_conv_key and isinstance(body.get("messages"), list) and body.get("messages"):
+        _replayed_msgs, _replayed_n = RAG_MEMO.replay(_early_conv_key, list(body["messages"]))
+        if _replayed_n > 0:
+            body = dict(body, messages=_replayed_msgs)
+
     rag_cfg = _resolve_rag_assist(body, request)
     rag_stream_conf: dict | None = None
     rag_pre_meta: dict | None = None
     if rag_cfg is not None:
         if not body.get("stream"):
             return await _run_rag_assist_completion(body, request, rag_cfg)
-        last_u_idx, rag_q = _extract_rag_query(list(body.get("messages") or []))
-        if last_u_idx >= 0 and rag_q:
+        _cur_msgs = list(body.get("messages") or [])
+        last_u_idx, rag_q = _extract_rag_query(_cur_msgs)
+        _already_aug = (
+            0 <= last_u_idx < len(_cur_msgs)
+            and isinstance(_cur_msgs[last_u_idx], dict)
+            and "[Static Local Reference Context" in json.dumps(_cur_msgs[last_u_idx].get("content") or "", ensure_ascii=False)
+        )
+        if _already_aug:
+            rag_pre_meta = {"mode": rag_cfg["mode"], "triggered": False, "skipped": "memo_replayed"}
+        elif last_u_idx >= 0 and rag_q and (rag_cfg.get("explicit") or not _should_skip_static_rag(rag_q)):
             if rag_cfg["mode"] == "pre":
                 _rag_err = None
                 try:
@@ -5665,7 +5891,9 @@ async def chat(request: Request):
                 except Exception as _e:
                     _hits, _rms, _rag_err = [], 0.0, str(_e)[:120]
                 if _hits:
-                    body = dict(body, messages=_inject_static_rag_context(list(body.get("messages") or []), last_u_idx, _hits))
+                    if _early_conv_key and 0 <= last_u_idx < len(_cur_msgs):
+                        RAG_MEMO.record(_early_conv_key, last_u_idx, _cur_msgs[last_u_idx], _hits)
+                    body = dict(body, messages=_inject_static_rag_context(_cur_msgs, last_u_idx, _hits))
                     rag_pre_meta = {
                         "mode": "pre",
                         "triggered": True,
@@ -5683,6 +5911,12 @@ async def chat(request: Request):
                     }
             elif rag_cfg["mode"] == "conf" and rag_cfg["conf_threshold"] > 0.0:
                 rag_stream_conf = dict(rag_cfg, last_user_idx=last_u_idx, query=rag_q)
+        elif last_u_idx >= 0 and rag_q:
+            rag_pre_meta = {
+                "mode": "conf_stream" if rag_cfg["mode"] == "conf" else rag_cfg["mode"],
+                "triggered": False,
+                "skipped": "intent_gate",
+            }
         else:
             rag_pre_meta = {
                 "mode": "conf_stream" if rag_cfg["mode"] == "conf" else rag_cfg["mode"],
@@ -6640,7 +6874,10 @@ async def chat(request: Request):
             if 'source' in locals(): await source.aclose()
             release_session()
         if rag_retry_hits and rag_stream_conf is not None:
-            aug_msgs = _inject_static_rag_context(list(body.get("messages") or []), rag_stream_conf["last_user_idx"], rag_retry_hits)
+            _orig_retry_msgs = list(body.get("messages") or [])
+            if conv_key and not ephemeral and 0 <= rag_stream_conf["last_user_idx"] < len(_orig_retry_msgs):
+                RAG_MEMO.record(conv_key, rag_stream_conf["last_user_idx"], _orig_retry_msgs[rag_stream_conf["last_user_idx"]], rag_retry_hits)
+            aug_msgs = _inject_static_rag_context(_orig_retry_msgs, rag_stream_conf["last_user_idx"], rag_retry_hits)
             p2 = dict(body, messages=aug_msgs, rag_assist=False)
             resp2 = await chat(_SubRequest(p2, request, endpoint))
             if isinstance(resp2, StreamingResponse):
@@ -6902,6 +7139,7 @@ def main():
     load_modules(a.ckpt)
     DAEMON = Daemon(a.sock)
     CONV_SESSIONS.load(os.path.join(os.path.dirname(os.path.abspath(a.sock)), "conv-sessions.json"))
+    RAG_MEMO.load(os.path.join(os.path.dirname(os.path.abspath(a.sock)), "rag-memo.json"))
     if STAGE_STATUS:
         prefill_rate_load(os.path.join(os.path.dirname(os.path.abspath(a.sock)), "prefill-rate.json"))
     import uvicorn

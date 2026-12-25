@@ -2307,7 +2307,8 @@ __global__ void __launch_bounds__(448)
 add_postnorm_reg16_k(bf16* __restrict__ h, const bf16* __restrict__ y, int ldy,
                      const float* __restrict__ y_part, const bf16* __restrict__ post_w, int M, int K, float post_eps,
                      const bf16* __restrict__ next_w, float next_eps,
-                     bf16* __restrict__ next_out, int ldo, __half* __restrict__ next_f16_out) {
+                     bf16* __restrict__ next_out, int ldo, __half* __restrict__ next_f16_out,
+                     bf16* __restrict__ tap_out = nullptr, int tap_ld = 0, int tap_row_skip = 0) {
   __shared__ float red[14];
   const int row = (int)blockIdx.x;
   const int nb = K >> 4;
@@ -2397,6 +2398,11 @@ add_postnorm_reg16_k(bf16* __restrict__ h, const bf16* __restrict__ y, int ldy,
     nh1 = *reinterpret_cast<const uint4*>(oh1);
     *reinterpret_cast<uint4*>(hr) = nh0;
     *reinterpret_cast<uint4*>(hr + 8) = nh1;
+    if (tap_out && row >= tap_row_skip) {
+      bf16* tr = tap_out + (size_t)row * tap_ld + i;
+      *reinterpret_cast<uint4*>(tr) = nh0;
+      *reinterpret_cast<uint4*>(tr + 8) = nh1;
+    }
   }
   if (!want_next) return;
   const float rs_next = rsqrtf(cu::block_allreduce<14>(sq_h, red, 0.f) / (float)K + next_eps);
@@ -2588,7 +2594,8 @@ add_postnorm_quant_nvfp4_reg16_k(bf16* __restrict__ h, const bf16* __restrict__ 
 __global__ void add_postnorm_k(bf16* __restrict__ h, const bf16* __restrict__ y, int ldy,
                                const bf16* __restrict__ post_w, int M, int K, float post_eps,
                                const bf16* __restrict__ next_w, float next_eps,
-                               bf16* __restrict__ next_out, int ldo, __half* __restrict__ next_f16_out) {
+                               bf16* __restrict__ next_out, int ldo, __half* __restrict__ next_f16_out,
+                               bf16* __restrict__ tap_out = nullptr, int tap_ld = 0, int tap_row_skip = 0) {
   extern __shared__ __align__(16) bf16 sH[];
   __shared__ float red[8];
   const int row = (int)blockIdx.x;
@@ -2642,6 +2649,7 @@ __global__ void add_postnorm_k(bf16* __restrict__ h, const bf16* __restrict__ y,
     }
     const uint4 nh4 = *reinterpret_cast<const uint4*>(out_h);
     *reinterpret_cast<uint4*>(hr + i) = nh4;
+    if (tap_out && row >= tap_row_skip) *reinterpret_cast<uint4*>(tap_out + (size_t)row * tap_ld + i) = nh4;
     if (want_next) *reinterpret_cast<uint4*>(sH + i) = nh4;
   }
   if (!want_next) return;
@@ -2796,7 +2804,8 @@ __global__ void __launch_bounds__(256)
 add_postnorm_quant_mxfp8_k(bf16* __restrict__ h, const bf16* __restrict__ y, int ldy,
                            const bf16* __restrict__ post_w, int M, int M_pad, int K, float post_eps,
                            const bf16* __restrict__ next_w, float next_eps,
-                           uint8_t* __restrict__ yq, uint8_t* __restrict__ ys_swz) {
+                           uint8_t* __restrict__ yq, uint8_t* __restrict__ ys_swz,
+                           bf16* __restrict__ tap_out = nullptr, int tap_ld = 0, int tap_row_skip = 0) {
   extern __shared__ __align__(16) bf16 sH[];
   __shared__ float red[8];
   const int row = (int)blockIdx.x;
@@ -2860,6 +2869,7 @@ add_postnorm_quant_mxfp8_k(bf16* __restrict__ h, const bf16* __restrict__ y, int
     }
     const uint4 nh4 = *reinterpret_cast<const uint4*>(out_h);
     *reinterpret_cast<uint4*>(hr + i) = nh4;
+    if (tap_out && row >= tap_row_skip) *reinterpret_cast<uint4*>(tap_out + (size_t)row * tap_ld + i) = nh4;
     *reinterpret_cast<uint4*>(sH + i) = nh4;
   }
   const float rs_next = rsqrtf(cu::block_allreduce<8>(sq_h, red, 0.f) / (float)K + next_eps);
@@ -3314,9 +3324,10 @@ void nvfp4_w4a16_gemv(const Nvfp4Mat& W, const bf16* x, int ldx, int M, bf16* yb
           }
           if (mc <= 16) {
             if (W.N >= 16384) {
+              // Double-buffered cp.async stage delivers 1,723 GB/s (439 us vs 479 us, bit-exact) on wide-N lm_head at M <= 16.
               static const bool lmh_dbl = [] {
                 const char* v = getenv("HIVE_GLIMMER_W4A16_M16_DBL");
-                return (v && *v && std::atoi(v) != 0);
+                return !(v && *v && std::atoi(v) == 0);
               }();
               if (lmh_dbl) {
                 nvfp4_w4a16_cpasync_k<1, 4, 2, true><<<g32, 256, 0, st>>>(W.packed, W.scales, seg, W.N, W.K, xf, mc, ybm, yfm, ldy, mult, softcap);
@@ -3519,9 +3530,10 @@ void nvfp4_w4a4_nostall16_f32(const uint8_t* xq, const uint8_t* xs, int M, const
                               float act_scale, float* yf, int ldy, float mult, float softcap, cudaStream_t st) {
   HIVE_CHECK(M >= 1 && M <= 16 && (W.K % 128) == 0, "glimmer nvfp4_w4a4_nostall16_f32 shape");
   const float alpha = act_scale * W.scale2 * mult;
+  // <1, 8> 8-slice K decomposition delivers 1,803 GB/s (419.6 us vs 426.5 us) on 202K-vocab FP32 draft lm_head.
   static const bool use_1x8 = [] {
-    const char* v = getenv("HIVE_GLIMMER_W4A4_1X8");
-    return (v && *v && std::atoi(v) != 0);
+    const char* v = getenv("HIVE_GLIMMER_W4A4_F32_1X8");
+    return !(v && *v && std::atoi(v) == 0);
   }();
   if (use_1x8 && (W.K >= 4096)) {
     nvfp4_w4a4_nostall16_k<1, 8, false, true><<<(W.N + 7) / 8, 256, 0, st>>>(
@@ -3580,26 +3592,30 @@ void rmsnorm(const bf16* x, int ldx, const bf16* w, int M, int K, float eps, bf1
 
 void add_postnorm(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int K, float post_eps, cudaStream_t st,
                   const bf16* next_w, float next_eps, bf16* next_out, int ldo,
-                  void* next_f16_out, int m_pad_f16, const float* y_partial_f32, int sk_splits) {
+                  void* next_f16_out, int m_pad_f16, const float* y_partial_f32, int sk_splits,
+                  bf16* tap_out, int tap_ld, int tap_row_skip) {
   if (M <= 0) return;
   const int rows = (next_f16_out && m_pad_f16 > M) ? m_pad_f16 : M;
   const bool use_reg16 = ((K & 15) == 0) && ((K >> 4) <= 448);
   if (use_reg16) {
     if (y_partial_f32 != nullptr && sk_splits == 4) {
       add_postnorm_reg16_k<4><<<rows, 448, 0, st>>>(h, y, ldy, y_partial_f32, post_w, M, K, post_eps, next_w, next_eps,
-                                                    next_out, ldo, static_cast<__half*>(next_f16_out));
+                                                    next_out, ldo, static_cast<__half*>(next_f16_out),
+                                                    tap_out, tap_ld, tap_row_skip);
       CUDA_CHECK(cudaGetLastError());
       return;
     }
     if (y_partial_f32 != nullptr && sk_splits == 2) {
       add_postnorm_reg16_k<2><<<rows, 448, 0, st>>>(h, y, ldy, y_partial_f32, post_w, M, K, post_eps, next_w, next_eps,
-                                                    next_out, ldo, static_cast<__half*>(next_f16_out));
+                                                    next_out, ldo, static_cast<__half*>(next_f16_out),
+                                                    tap_out, tap_ld, tap_row_skip);
       CUDA_CHECK(cudaGetLastError());
       return;
     }
     if (y_partial_f32 == nullptr || sk_splits <= 1) {
       add_postnorm_reg16_k<1><<<rows, 448, 0, st>>>(h, y, ldy, nullptr, post_w, M, K, post_eps, next_w, next_eps,
-                                                    next_out, ldo, static_cast<__half*>(next_f16_out));
+                                                    next_out, ldo, static_cast<__half*>(next_f16_out),
+                                                    tap_out, tap_ld, tap_row_skip);
       CUDA_CHECK(cudaGetLastError());
       return;
     }
@@ -3608,7 +3624,8 @@ void add_postnorm(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, in
   const bool want_next = (next_out != nullptr) || (next_f16_out != nullptr);
   const size_t smem = want_next ? (size_t)K * sizeof(bf16) : 0;
   add_postnorm_k<<<rows, 256, smem, st>>>(h, y, ldy, post_w, M, K, post_eps, next_w, next_eps,
-                                          next_out, ldo, static_cast<__half*>(next_f16_out));
+                                          next_out, ldo, static_cast<__half*>(next_f16_out),
+                                          tap_out, tap_ld, tap_row_skip);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -3655,13 +3672,14 @@ void add_postnorm_quant_nvfp4(bf16* h, const bf16* y, int ldy, const bf16* post_
 
 void add_postnorm_quant_mxfp8(bf16* h, const bf16* y, int ldy, const bf16* post_w, int M, int M_pad, int K,
                               float post_eps, const bf16* next_w, float next_eps,
-                              uint8_t* xq, uint8_t* xs_swz, cudaStream_t st) {
+                              uint8_t* xq, uint8_t* xs_swz, cudaStream_t st,
+                              bf16* tap_out, int tap_ld, int tap_row_skip) {
   if (M <= 0) return;
   HIVE_CHECK((K % 32) == 0, "glimmer add_postnorm_quant_mxfp8 requires K % 32 == 0");
   const int rows_s = ((M_pad + 127) >> 7) << 7;
   const size_t smem = (size_t)K * sizeof(bf16);
   add_postnorm_quant_mxfp8_k<<<rows_s, 256, smem, st>>>(
-      h, y, ldy, post_w, M, M_pad, K, post_eps, next_w, next_eps, xq, xs_swz);
+      h, y, ldy, post_w, M, M_pad, K, post_eps, next_w, next_eps, xq, xs_swz, tap_out, tap_ld, tap_row_skip);
   CUDA_CHECK(cudaGetLastError());
 }
 

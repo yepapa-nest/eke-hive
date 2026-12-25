@@ -229,6 +229,7 @@ class Runtime {
   void ensure_vision() { model_.eng().ensure_vision(); }
   void release_vision_if_idle() {}
   int max_batch() const { return opt_.max_batch; }
+  size_t prefill_chunk_cap(size_t pos, size_t cap) const;
   int prefill_tile() const { return 1; }
   int prefill_slots() const { return 1; }
   int host_slots() const { return 0; }

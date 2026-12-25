@@ -309,6 +309,10 @@ template <class R, class S> void rt_trim_seq(R& r, S& q) { if constexpr (RtHasTr
 //   prefix of a request that shares only part of it, instead of restoring a snapshot, and needs no per-turn boundary snapshots.
 template <class R, class S> concept RtHasRewind = requires(const R& r, S& q) { { r.rewind(q, size_t{}) } -> std::convertible_to<bool>; };
 template <class R, class S> bool rt_rewind(const R& r, S& q, size_t n) { if constexpr (RtHasRewind<R, S>) return r.rewind(q, n); else return false; }
+template <class R> size_t rt_prefill_chunk_cap(const R& r, size_t pos, size_t cap) {
+  if constexpr (requires { { r.prefill_chunk_cap(pos, cap) } -> std::convertible_to<size_t>; }) return r.prefill_chunk_cap(pos, cap);
+  else return cap;
+}
 template <class R> void rt_set_kv_reclaim(R& r, std::function<bool()> f) { if constexpr (RtHasKvReclaim<R>) r.set_kv_reclaim(std::move(f)); }
 template <class R> concept RtHasLightReclaim = requires(R& r) { { r.reclaim_light_vram() } -> std::convertible_to<bool>; };
 template <class R> bool rt_reclaim_light(R& r) { if constexpr (RtHasLightReclaim<R>) return r.reclaim_light_vram(); else return false; }
@@ -2753,6 +2757,7 @@ int main(int argc, char** argv) {
       const size_t predicted = prefill_ms_per_token>0 ? (size_t)std::min<double>(chunk_now,prefill_budget_ms/prefill_ms_per_token) : stream_floor;
       chunk_now=std::min(chunk_now,std::max<size_t>(stream_floor,predicted));
     }
+    if (!next_span_j(J, J.i)) chunk_now = rt_prefill_chunk_cap(rt, J.i, chunk_now);
     return chunk_now;
   };
   auto sig_upto_j = [&](PJob& J, size_t h) { std::vector<Session::ImgSig> v; for (const auto& r : J.req_sig) if ((size_t)r.end <= h) v.push_back(r); return v; };
@@ -4467,7 +4472,7 @@ int main(int argc, char** argv) {
       const bool tree_handled = [&](auto& rt_t) -> bool {
       if constexpr (RtHasTreeSpec<std::remove_reference_t<decltype(rt_t)>, Seq, ForwardStats>) {
         constexpr bool tree_can_mask = RtHasRowMask<std::remove_reference_t<decltype(rt_t)>>;
-        if (tree_spec_on() && rt_t.tree_spec_enabled() && !A.pres.enabled() && !A.tool.on && !A.jmask.active() &&
+        if (tree_spec_on() && rt_t.tree_spec_enabled() && !A.pres.enabled() && !A.tool.in_span() && !A.jmask.active() &&
             (!A.mstate.on || tree_can_mask) && !(A.lguard.force_think_end && A.in_think)) {
           int max_d = std::min({rt_t.mtp_block(), mtp_max, A.max_tokens - A.n});
           if (A.think_cap > 0 && A.in_think) max_d = std::min(max_d, std::max(0, A.think_cap - A.think_n));
@@ -4547,7 +4552,7 @@ int main(int argc, char** argv) {
                 lazy_tree = cands_decide;
                 if (lazy_tree) rt_set_verify_mode(rt_t, false, tree_full_cands);
               }
-              if (!lazy_tree) rt_set_verify_logits(rt_t, tree_full_cands);
+              if (!lazy_tree) rt_set_verify_logits(rt_t, tree_full_cands || A.tool.on);
               if constexpr (tree_can_mask) {
                 if (A.mstate.on) {
                   std::vector<hive::tmask::State> mst((size_t)B);
@@ -4653,8 +4658,16 @@ int main(int argc, char** argv) {
                 }
                 cont = emit(A, vr.emitted_tokens[i], dts.valid ? &dts : nullptr);
                 if (!cont) break;
+                if (A.tool.in_span()) break;
               }
               if ((int)vr.accepted_nodes.size() > n_keep) vr.accepted_nodes.resize(n_keep);
+              if (cont && A.tool.in_span() && !vr.accepted_nodes.empty()) {
+                const int bni = vr.accepted_nodes.back();
+                const float* rp = ensure_trow(bni);
+                if (rp) {
+                  vr.bonus_tok = A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+                }
+              }
               rt_t.commit_tree(seq, dtree, vr.accepted_nodes);
               for (int i = 0; i < n_keep; ++i) A.S->tokens.push_back(dtree.tok[vr.accepted_nodes[i]]);
               if (use_v5) {
