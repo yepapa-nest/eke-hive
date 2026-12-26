@@ -13,6 +13,7 @@ EMBED_HOST="${HIVE_EMBED_HOST:-127.0.0.1}"
 EMBED_PORT="${HIVE_EMBED_PORT:-8013}"
 EMBED_MODEL="${HIVE_EMBED_MODEL:-intfloat/multilingual-e5-small}"
 EMBED_THREADS="${HIVE_EMBED_THREADS:-16}"
+EMBED_MAX_LENGTH="${HIVE_EMBED_MAX_LENGTH:-72}"
 EMBED_PYTHON="${HIVE_EMBED_PYTHON:-python3}"
 RAG_PYTHON="${HIVE_RAG_PYTHON:-python3}"
 
@@ -35,7 +36,8 @@ if [[ "$EMBED_ON" != "0" ]]; then
     --host "$EMBED_HOST" \
     --port "$EMBED_PORT" \
     --model "$EMBED_MODEL" \
-    --threads "$EMBED_THREADS" &
+    --threads "$EMBED_THREADS" \
+    --max-length "$EMBED_MAX_LENGTH" &
   EMBED_PID=$!
   for _ in $(seq 1 60); do
     if curl -fsS "${EMBED_URL}/health" >/dev/null 2>&1; then

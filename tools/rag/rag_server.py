@@ -28,6 +28,8 @@ import re
 import sqlite3
 import threading
 import time
+import http.client
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +42,20 @@ PHRASE_RE = re.compile(
     r"\b([A-Z][A-Za-z0-9'\-]*(?:\s+(?:of|the|di|de|la|le|da|von|van|on|in|and|for|to))?(?:\s+[A-Z][A-Za-z0-9'\-]*){1,4})\b"
 )
 DISAMBIG_RE = re.compile(r"\((?:disambiguation|동음이의)\)$", re.I)
+LEGAL_CUE_RE = re.compile(
+    r"(?:법률|법령|시행령|시행규칙|조례|규칙|훈령|예규|고시|지침|세칙|규정|약관|"
+    r"조항|제\s*\d+\s*조|제\s*\d+\s*항|판례|판결|대법원|헌법재판소|헌재|전원합의체|대판|"
+    r"\d{2,4}[가나다라마바사아자차카타파하도노모두누부수우주추쿠투푸후]\d+|"
+    r"과태료|벌금|징역|형사|민사|행정처분|행정심판|소송|손해배상|위자료|소멸시효|내용증명|압류|가압류|"
+    r"근로기준|연차|유급휴가|퇴직금|통상임금|평균임금|주휴수당|최저임금|해고|부당해고|산재|육아휴직|4대보험|"
+    r"임대차|전세|월세|보증금|대항력|우선변제|확정일자|명도|계약서|위약금|청약철회|환불|"
+    r"세법|세율|소득세|법인세|부가가치세|부가세|양도세|양도소득세|상속세|증여세|취득세|종부세|연말정산|세액공제|소득공제|원천징수|"
+    r"개인정보|가명정보|정보통신망|저작권|특허|상표권|부정경쟁|공정거래|하도급|"
+    r"국세청|공정위|금융감독원|금감원|고용노동부|노동청|경찰청|검찰|법원|법무부|개인정보보호위원회|"
+    r"민법|형법|상법|헌법|노동법|도로교통법|건축법|의료법|약사법|전자상거래법|표시광고법|관세법|출입국|"
+    r"상속|유류분|이혼|양육비|친권|위반|불법|합법|처벌|고소|고발|신고의무|인허가|면허)"
+)
+ARTICLE_NO_RE = re.compile(r"제\s*(\d+)\s*조")
 
 # Strictly function/question words (never drop domain nouns like "numbers", "paper", "problem", "capital")
 STOPWORDS = frozenset({
@@ -64,7 +80,8 @@ STOPWORDS = frozenset({
     "설명", "설명하라", "설명해", "설명해줘", "설명해주세요", "설명해주고", "설명 부탁",
     "알려", "알려주", "알려줘", "알려줘요", "알려주세요",
     "정리", "정리해", "정리해서", "정리해줘", "정리해주세요",
-    "비교", "비교해", "비교해서", "비교해주세요", "요약", "요약해", "요약해서", "요약해주세요",
+    "비교", "비교해", "비교해서", "비교해주세요", "요약", "요약해", "요약해서", "요약해줘", "요약해주세요",
+    "방금", "보낸", "이야기한", "진행", "상황", "최근", "흐름",
     "작성", "작성해", "작성해주세요", "확인", "확인해", "확인해주세요", "찾아", "찾아줘", "찾아주세요",
     "말해", "말해줘", "말해주세요", "부탁", "부탁해", "부탁합니다", "부탁드립니다",
     "해주세요", "해줘", "해줘요", "주실래요", "줄래", "궁금", "궁금해", "궁금합니다",
@@ -108,7 +125,9 @@ def strip_ko_suffix(tok: str) -> str:
         elif jong > 0 and last in ("은", "이", "을", "과"):
             cur = cur[:-1]
         elif jong == 0 and last in ("는", "가", "를", "와"):
-            cur = cur[:-1]
+            # Protect common Sino-Korean nouns ending in -가 (휴가, 국가, 평가, 주가, 물가, 허가, 추가, 증가, 불가, 참가, 작가)
+            if not (last == "가" and cur.endswith(("휴가", "국가", "평가", "주가", "물가", "허가", "인가", "추가", "증가", "불가", "참가", "작가", "단가", "원가", "시가", "종가", "부가", "전문가"))):
+                cur = cur[:-1]
         elif last == "에" and len(cur) >= 4:
             cur = cur[:-1]
     return cur
@@ -235,6 +254,29 @@ def fts_prefix(term: str) -> str:
 
 
 _BGE_DOWN_UNTIL: float = 0.0
+_BGE_TLS = threading.local()
+
+
+def _get_bge_conn(bge_url: str, timeout: float) -> tuple[http.client.HTTPConnection, str]:
+    parsed = urllib.parse.urlparse(bge_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path.rstrip("/") + "/v1/embeddings"
+    key = (parsed.scheme, host, port)
+    cached = getattr(_BGE_TLS, "conn", None)
+    if cached is not None and cached[0] == key:
+        conn = cached[1]
+        conn.timeout = timeout
+        return conn, path
+    if cached is not None:
+        try:
+            cached[1].close()
+        except Exception:
+            pass
+    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, port, timeout=timeout)
+    _BGE_TLS.conn = (key, conn)
+    return conn, path
 
 
 def embed_texts(bge_url: str, texts: list[str], timeout: float = 1.2) -> list[list[float]] | None:
@@ -244,23 +286,34 @@ def embed_texts(bge_url: str, texts: list[str], timeout: float = 1.2) -> list[li
     now = time.monotonic()
     if now < _BGE_DOWN_UNTIL:
         return None
-    try:
-        payload = json.dumps({"model": "bge-m3", "input": texts}).encode("utf-8")
-        req = urllib.request.Request(
-            bge_url.rstrip("/") + "/v1/embeddings",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        rows = data.get("data") or []
-        rows.sort(key=lambda r: int(r.get("index", 0)))
-        vecs = [r.get("embedding") for r in rows]
-        return vecs if len(vecs) == len(texts) and all(isinstance(v, list) and v for v in vecs) else None
-    except Exception:
-        _BGE_DOWN_UNTIL = time.monotonic() + 30.0
-        return None
+    payload = json.dumps({"model": "bge-m3", "input": texts}).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+    for attempt in range(2):
+        try:
+            conn, path = _get_bge_conn(bge_url, timeout)
+            conn.request("POST", path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            data = json.loads(raw.decode("utf-8"))
+            rows = data.get("data") or []
+            rows.sort(key=lambda r: int(r.get("index", 0)))
+            vecs = [r.get("embedding") for r in rows]
+            return vecs if len(vecs) == len(texts) and all(isinstance(v, list) and v for v in vecs) else None
+        except Exception:
+            cached = getattr(_BGE_TLS, "conn", None)
+            if cached is not None:
+                try:
+                    cached[1].close()
+                except Exception:
+                    pass
+                _BGE_TLS.conn = None
+            if attempt == 0:
+                continue
+            _BGE_DOWN_UNTIL = time.monotonic() + 30.0
+            return None
+    return None
 
 
 def cosine(a: list[float], b: list[float]) -> float:
@@ -386,6 +439,17 @@ class MultiShardRAG:
                 if rows:
                     self._add_rows(rows, seen_ids, hits, boost=1.0, exact=(len(s_terms) == 1 or (no_compound_hit and ti == 0)))
 
+            # Tier 1.5 (legal): prioritize exact article number + primary legal noun when specified
+            if grp == "legal":
+                art_nums = ARTICLE_NO_RE.findall(query)
+                if art_nums:
+                    non_art = [t for t in s_terms if not ARTICLE_NO_RE.search(t) and len(t) >= 2]
+                    if non_art:
+                        for an in art_nums[:2]:
+                            fq_art = f'title : ("제{an}조" AND {fts_escape(non_art[0])})'
+                            rows = self._fts_query(conn, fq_art, per_shard)
+                            self._add_rows(rows, seen_ids, hits, boost=2.2)
+
             # Tier 2: High-precision FTS5 `title:` phrase / multi-term AND
             for p in phrases[:4]:
                 p_toks = [t for t in re.findall(r"[0-9A-Za-z가-힣]+", p) if (len(t) >= 2 or t.isdigit()) and t not in STOPWORDS]
@@ -457,6 +521,17 @@ class MultiShardRAG:
 
         except Exception:
             pass
+        if grp == "legal" and hits:
+            art_nums = ARTICLE_NO_RE.findall(query)
+            wants_sub = ("시행령" in query) or ("시행규칙" in query)
+            for h in hits:
+                t_str = str(h.get("title") or "")
+                if art_nums:
+                    t_arts = ARTICLE_NO_RE.findall(t_str)
+                    if any(a in t_arts for a in art_nums):
+                        h["bm25"] += 25.0
+                if not wants_sub and ("시행령" in t_str or "시행규칙" in t_str):
+                    h["bm25"] = max(0.0, h["bm25"] - 10.0)
         return hits
 
     def search(self, query: str, top_k: int = 5, use_rerank: bool = True, min_score: float = 0.0) -> dict[str, Any]:
@@ -481,13 +556,16 @@ class MultiShardRAG:
 
         has_ko = bool(HANGUL_RE.search(query))
         has_latin = any(not HANGUL_RE.search(t) for t in terms)
+        has_legal = has_ko and bool(LEGAL_CUE_RE.search(query))
 
         active_shards: list[str] = []
         for p in shards:
             grp = shard_group(p)
             if grp == "enwiki" and not has_latin:
                 continue
-            if grp in ("kowiki", "legal") and not has_ko:
+            if grp == "kowiki" and not has_ko:
+                continue
+            if grp == "legal" and not has_legal:
                 continue
             active_shards.append(p)
         if not active_shards:
@@ -523,7 +601,20 @@ class MultiShardRAG:
         ranked: list[dict] = []
         # Guarantee top special-shard (rfc/local_docs/arxiv/devdocs) hits reach reranking alongside wiki hits,
         # and deduplicate identical normalized titles across shards (preferring query language).
-        legal_top = sorted(grouped["legal"].values(), key=lambda x: (x["exact_title"], x.get("_norm_bm", 0.0), x["bm25"]), reverse=True)[:2]
+        # Source-diverse legal_top (up to 2 from primary legal source + 1 each from other legal sources)
+        legal_top: list[dict] = []
+        if has_legal and grouped["legal"]:
+            lsrc_cnt: dict[str, int] = {}
+            ranked_legal = sorted(grouped["legal"].values(), key=lambda x: (x["exact_title"], x["bm25"]), reverse=True)
+            primary_lsrc = str(ranked_legal[0].get("source") or "") if ranked_legal else ""
+            for h in ranked_legal:
+                lsrc = str(h.get("source") or "")
+                cap_src = 2 if lsrc == primary_lsrc else 1
+                if lsrc_cnt.get(lsrc, 0) < cap_src:
+                    lsrc_cnt[lsrc] = lsrc_cnt.get(lsrc, 0) + 1
+                    legal_top.append(h)
+                    if len(legal_top) >= 4:
+                        break
         special_top = sorted(grouped["special"].values(), key=lambda x: (x["exact_title"], x.get("_norm_bm", 0.0), x["bm25"]), reverse=True)[:2]
         ordered_pool = sorted(
             pool_items,
@@ -535,18 +626,32 @@ class MultiShardRAG:
             ),
             reverse=True,
         )
-        for h in ordered_pool[:4] + legal_top + special_top + ordered_pool[4:]:
+        rerank_cap = 6 if (has_legal or bool(special_top)) else 5
+        for h in ordered_pool[:2] + legal_top + special_top + ordered_pool[2:]:
             norm_t = re.sub(r"[\s_\-–—]+", "", str(h.get("title") or "").lower())
             if not norm_t or norm_t in seen_titles:
                 continue
             seen_titles.add(norm_t)
             ranked.append(h)
-            if len(ranked) >= 6:
+            if len(ranked) >= rerank_cap:
                 break
 
+        # Fast lexical pre-gate: skip CPU reranker on pure Tier-4 fallback noise
+        has_plausible = False
+        if ranked:
+            top_bm = max(float(h.get("bm25") or 0.0) for h in ranked)
+            if any(h.get("exact_title") for h in ranked) or top_bm >= 28.0:
+                has_plausible = True
+            else:
+                for h in ranked:
+                    tl = str(h.get("title") or "").lower()
+                    if sum(1 for tm in terms[:6] if len(tm) >= 2 and tm in tl) >= 2:
+                        has_plausible = True
+                        break
+
         reranked = False
-        if use_rerank and self.bge_url and ranked:
-            texts = [query[:180]] + [f"{h['title']}\n{h['text'][:160]}" for h in ranked]
+        if use_rerank and self.bge_url and ranked and has_plausible:
+            texts = [query[:140]] + [f"{h['title']}\n{h['text'][:130]}" for h in ranked]
             vecs = embed_texts(self.bge_url, texts, timeout=0.45)
             if vecs:
                 qv = vecs[0]

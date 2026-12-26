@@ -12,10 +12,11 @@ Client request -> hive_server.py (pre-retrieval gate, fail-open)
                       ▼ HTTP POST http://127.0.0.1:8095/search (~20-50 ms)
                tools/rag/rag_server.py
                  ├─ Multi-shard SQLite FTS5 (auto-discovers *.db, zero-downtime hot-reload)
-                 ├─ Multilingual query parser (Korean particle stripping, stopword filtering)
-                 └─ Optional semantic reranker (0 B VRAM, CPU FP32)
+                 ├─ Domain & language-aware routing (legal shards gated on legal cues, exact article lookup)
+                 ├─ Fast lexical pre-gate (skips CPU rerank on casual/non-matching queries in 1-12 ms)
+                 └─ Optional semantic reranker (0 B VRAM, CPU FP32, Keep-Alive HTTP, offline-first cache)
                        │
-                       ▼ HTTP POST http://127.0.0.1:8013/v1/embeddings (~40 ms, LRU cached)
+                       ▼ HTTP POST http://127.0.0.1:8013/v1/embeddings (~15-35 ms, LRU cached)
                  tools/rag/embed_server.py (intfloat/multilingual-e5-small on CPU)
 ```
 

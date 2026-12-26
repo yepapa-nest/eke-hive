@@ -37,8 +37,12 @@ def create_app(model_id: str, cache_dir: str | None, threads: int, max_length: i
     kw: dict[str, Any] = {}
     if cache_dir:
         kw["cache_dir"] = cache_dir
-    tok = AutoTokenizer.from_pretrained(model_id, **kw)
-    mod = AutoModel.from_pretrained(model_id, dtype=torch.float32, **kw).eval()
+    try:
+        tok = AutoTokenizer.from_pretrained(model_id, local_files_only=True, **kw)
+        mod = AutoModel.from_pretrained(model_id, dtype=torch.float32, local_files_only=True, **kw).eval()
+    except Exception:
+        tok = AutoTokenizer.from_pretrained(model_id, **kw)
+        mod = AutoModel.from_pretrained(model_id, dtype=torch.float32, **kw).eval()
     is_e5 = "e5" in model_id.lower()
 
     def _encode_uncached(texts: list[str]) -> list[list[float]]:
@@ -118,7 +122,7 @@ def main() -> None:
     ap.add_argument("--model", default=os.environ.get("HIVE_EMBED_MODEL", "intfloat/multilingual-e5-small"))
     ap.add_argument("--cache-dir", default=os.environ.get("HIVE_EMBED_CACHE_DIR", ""))
     ap.add_argument("--threads", type=int, default=int(os.environ.get("HIVE_EMBED_THREADS", "16")))
-    ap.add_argument("--max-length", type=int, default=128)
+    ap.add_argument("--max-length", type=int, default=int(os.environ.get("HIVE_EMBED_MAX_LENGTH", "72")))
     args = ap.parse_args()
     app = create_app(args.model, args.cache_dir or None, args.threads, args.max_length)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
