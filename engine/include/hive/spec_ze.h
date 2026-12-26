@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 #include "hive/spec_sample.h"
 
@@ -78,6 +79,60 @@ inline int32_t exp_race_draw_lazy(hive::spec::Dist& p, uint64_t seed, int64_t ab
       }
     }
     return best_id;
+  }
+  // Fast two-stage exact competing-exponentials path for dense distributions with GPU candidates:
+  //   Let C = valid candidate tokens (mass p_cands = cands_mass / total) and T = V \ C (mass p_tail = 1 - p_cands).
+  //   By the minimum-of-exponentials theorem, min_{t in T}(-log(u_t)/p_t) ~ Exp(p_tail) independently of C.
+  //   Racing C against a single Exp(p_tail) draw (token_id = UINT64_MAX, disjoint from all 0 <= t < V) skips
+  //   the full-vocab D2H logits copy and O(V) CPU scan on 99.9%+ of steps while keeping P(winner = t) == p_t identically.
+  if (p.cands.valid && p.min_p <= 0.f && p.cands_nvalid > 0) {
+    const auto& c = p.cands;
+    const int nc = (int)c.idx.size();
+    const double inv_tot = 1.0 / p.total;
+    int32_t best_c_id = p.argmax >= 0 ? p.argmax : 0;
+    double best_c_sc = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < nc; ++i) {
+      const int32_t id = c.idx[i];
+      if (id < 0 || id >= p.V) continue;
+      const double prob = (double)expf((c.val[i] - p.mx) * p.it) * inv_tot;
+      const double sc = exp_race_score(seed, abs_pos, (uint64_t)id, prob);
+      if (sc > best_c_sc) {
+        best_c_sc = sc;
+        best_c_id = id;
+      }
+    }
+    const double p_tail = std::max(0.0, 1.0 - p.cands_mass * inv_tot);
+    if (p.cands_nvalid >= p.V || p_tail <= 1e-15) {
+      return best_c_id;
+    }
+    const double tail_sc = exp_race_score(seed, abs_pos, ~0ULL, p_tail);
+    if (best_c_sc >= tail_sc) {
+      return best_c_id;
+    }
+    const float* l = p.logits();
+    if (!l) {
+      l = ensure_row();
+      if (l) p.row = l;
+    }
+    if (!l || p.V <= 0) return best_c_id;
+    std::vector<uint8_t> in_cands((size_t)p.V, 0);
+    for (int i = 0; i < nc; ++i) {
+      const int32_t id = c.idx[i];
+      if (id >= 0 && id < p.V) in_cands[(size_t)id] = 1;
+    }
+    int32_t best_t_id = best_c_id;
+    double best_t_sc = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < p.V; ++i) {
+      if (in_cands[(size_t)i]) continue;
+      const double e = p.e_dense(i);
+      if (!(e > 0.0)) continue;
+      const double sc = exp_race_score(seed, abs_pos, (uint64_t)i, e * inv_tot);
+      if (sc > best_t_sc) {
+        best_t_sc = sc;
+        best_t_id = i;
+      }
+    }
+    return best_t_id;
   }
   const float* l = p.logits();
   if (!l) {

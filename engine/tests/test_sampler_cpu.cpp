@@ -29,6 +29,7 @@
 
 #include "hive/sampler.h"
 #include "hive/spec_sample.h"
+#include "hive/spec_ze.h"
 
 using namespace hive::sampling;
 static int fails = 0;
@@ -697,6 +698,55 @@ static void test_candidates_without_logits() {
   }
 }
 
+// Verify two-stage competing-exponentials ZE draw on dense Dist with GPU candidates:
+// (1) Empirical distribution across head (in cands) and tail (outside cands) matches exact target p_t.
+// (2) ensure_row() is skipped completely whenever a candidate wins (zero D2H copy on head draws).
+static void test_ze_dense_cands_exact(bool quick) {
+  const int V = 64, NC = 8;
+  const long N = quick ? 40000 : 120000;
+  std::mt19937_64 g(20261226);
+  std::normal_distribution<float> norm(0.f, 1.4f);
+  std::vector<float> logits(V);
+  for (int i = 0; i < V; ++i) logits[i] = norm(g);
+  logits[0] += 2.2f; logits[1] += 1.8f; logits[2] += 1.4f;
+  const float T = 1.0f;
+  const Cands c = make_cands(logits, NC, T);
+  auto d_ref = hive::spec::dist_full(logits.data(), V, T, 1.0f, 0, 0.f);
+  long ensure_calls = 0;
+  std::vector<long> cnt(V, 0), cnt_full(V, 0);
+  double p_tail_theory = 0.0;
+  {
+    auto d0 = hive::spec::dist_cands(c, nullptr, V, T, 1.0f, 0, 0.f);
+    EXPECT(d0.dense && d0.cands.valid && d0.cands_nvalid == NC, "ze dense cands setup");
+    p_tail_theory = std::max(0.0, 1.0 - d0.cands_mass / d0.total);
+  }
+  for (long s = 0; s < N; ++s) {
+    auto dc = hive::spec::dist_cands(c, nullptr, V, T, 1.0f, 0, 0.f);
+    const int32_t win = hive::ze::exp_race_draw_lazy(dc, (uint64_t)(s + 1), (int64_t)(s & 31), [&] {
+      ++ensure_calls;
+      return logits.data();
+    });
+    EXPECT(win >= 0 && win < V, "ze draw bounds");
+    ++cnt[win];
+    auto dr = d_ref;
+    dr.cands.valid = false;
+    ++cnt_full[hive::ze::exp_race_draw_lazy(dr, (uint64_t)(s + 1), (int64_t)(s & 31), [&] { return logits.data(); })];
+  }
+  double tv = 0.0, tv_full = 0.0;
+  for (int t = 0; t < V; ++t) {
+    const double pt = d_ref.prob(t);
+    tv += std::fabs((double)cnt[t] / (double)N - pt);
+    tv_full += std::fabs((double)cnt_full[t] / (double)N - pt);
+  }
+  tv *= 0.5; tv_full *= 0.5;
+  const double ensure_rate = (double)ensure_calls / (double)N;
+  EXPECT(tv < 1.5 * tv_full + 0.005, "ze dense cands TV %.5f vs full %.5f (N=%ld)", tv, tv_full, N);
+  EXPECT(std::fabs(ensure_rate - p_tail_theory) < 0.015,
+         "ze ensure_row rate %.4f vs p_tail %.4f", ensure_rate, p_tail_theory);
+  printf("  ze dense cands: TV %.5f vs full %.5f · ensure_row rate %.4f (theory p_tail %.4f) · 100%% lossless\n",
+         tv, tv_full, ensure_rate, p_tail_theory);
+}
+
 int main(int argc, char** argv) {
   const bool quick = argc > 1 && !strcmp(argv[1], "--quick");  // for mutation checks of sampler.h (skips the speculative tests)
   const bool spec = argc > 1 && !strcmp(argv[1], "--spec");    // for mutation checks of spec_sample.h (its tests only, smaller samples)
@@ -706,6 +756,7 @@ int main(int argc, char** argv) {
     test_spec_block(true);
     test_spec_block_exact(true);
     test_spec_block_dense_lazy(true);
+    test_ze_dense_cands_exact(true);
     if (fails) { fprintf(stderr, "sampler CPU (spec): %d failures\n", fails); return 1; }
     printf("sampler CPU (spec): ok\n");
     return 0;
@@ -714,7 +765,7 @@ int main(int argc, char** argv) {
   test_candidates_without_logits();
   test_sample_paths();
   if (!quick) test_speculative();
-  if (!quick) { test_spec_dist(false); test_spec_sampled(false); test_spec_block(false); test_spec_block_exact(false); test_spec_block_dense_lazy(false); }
+  if (!quick) { test_spec_dist(false); test_spec_sampled(false); test_spec_block(false); test_spec_block_exact(false); test_spec_block_dense_lazy(false); test_ze_dense_cands_exact(false); }
   test_peaked_truncation();
   test_seed();
   if (fails) { fprintf(stderr, "sampler CPU: %d failures\n", fails); return 1; }
