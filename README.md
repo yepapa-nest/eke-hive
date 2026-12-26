@@ -528,6 +528,8 @@ Details: [docs/configuration.md](docs/configuration.md#http-request-fields). GLM
 | [docs/limitations.md](docs/limitations.md) | Known limitations |
 | [docs/ml5.md](docs/ml5.md) | The Mistral Large 5 family (`hived_ml5`): Mistral 5 Nano (95B-A7B) & Flash (422B-A24B), R6 batched DSA & verify CUDA graph, SM120 prefill/vision TC kernels, async delta checkpointing, benchmarks and quality tables |
 | [docs/glimmer.md](docs/glimmer.md) | The Muse Glimmer 1.5 family (`hived_glimmer`): 30B Dense NVFP4 + DFlash-2 + 50L ViT-G/14, Hybrid SpecInfer+Sequoia tree verify, 15 ms in-place 503K restore, R1–R3 benchmarks and quality tables |
+| [docs/dflash-distill.md](docs/dflash-distill.md) | Offline lossless DFlash-2 distillation toolkit (`tools/dflash_distill/` + `glimmer_distill_capture`): BF16-native adaptation, bounded `TV+JS` speculative loss, Korean distilled artifact & A/B benchmarks |
+| [docs/rag.md](docs/rag.md) | Model-agnostic Local Hybrid RAG platform (`tools/rag/` + `scripts/hive-rag-start.sh`): zero-VRAM CPU multilingual reranker, multi-shard SQLite FTS5 hot-mount, Markdown/Git indexer |
 | [docs/hy4.md](docs/hy4.md) | The Tencent Hy4 Flash family: MXFP4 100% VRAM & 32/16 GB offload, 1M FP4 KV, CUDA graphs, benchmarks and DeepSeek comparison |
 | [docs/glm.md](docs/glm.md) | The GLM-5.3-Flash family: setup, correctness, performance and its switches |
 | [docs/qwen.md](docs/qwen.md) | The Qwen3.8-Flash-Next family: model layout, routing with a partial expert cache, PLE in RAM or on the SSD, its switches |

@@ -2057,6 +2057,32 @@ void GlimmerEngine::verify_batch(GlimmerSeq* const* seqs, const int* M_arr, int 
                nullptr, false, false, /*keep_final_norm=*/!compute_logits);
 }
 
+void GlimmerEngine::capture_distill_features(GlimmerSeq& s, const int32_t* ids, int T,
+                                             uint16_t* taps_out, uint16_t* final_h_out) {
+  HIVE_CHECK(p_->df2 != nullptr, "glimmer: capture_distill_features requires DFlash-2 assistant_dir");
+  if (T <= 0) return;
+  Impl& I = *p_;
+  const int H = I.c.hidden;
+  const int chunk_cap = std::min(I.max_chunk, 1024);
+  int off = 0;
+  while (off < T) {
+    const int n = std::min(T - off, chunk_cap);
+    GlimmerSeq* sp[1] = {&s};
+    I.run_rows(sp, &n, 1, ids + off, nullptr, /*compute_logits=*/false, /*last_only=*/false,
+               nullptr, nullptr, /*skip_df2_append=*/false, /*do_trim_swa=*/false, /*keep_final_norm=*/true);
+    if (taps_out) {
+      CUDA_CHECK(cudaMemcpyAsync(taps_out + (size_t)off * 5 * H, I.df2_cap_buf.p,
+                                 (size_t)n * 5 * H * sizeof(uint16_t), cudaMemcpyDeviceToHost, I.st));
+    }
+    if (final_h_out) {
+      CUDA_CHECK(cudaMemcpyAsync(final_h_out + (size_t)off * H, I.hn_buf.p,
+                                 (size_t)n * H * sizeof(uint16_t), cudaMemcpyDeviceToHost, I.st));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(I.st));
+    off += n;
+  }
+}
+
 void GlimmerEngine::rollback_batch(const int* n_keep, int S) {
   HIVE_CHECK(S == (int)p_->last_v_seqs.size(), "glimmer: rollback_batch count mismatch");
   for (int s = 0; s < S; ++s) {

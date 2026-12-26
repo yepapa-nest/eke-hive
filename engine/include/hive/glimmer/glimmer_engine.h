@@ -103,6 +103,9 @@ class GlimmerEngine {
   void decode(GlimmerSeq* const* seqs, const int32_t* ids, int M, float* logits_host);
   void verify_batch(GlimmerSeq* const* seqs, const int* M_arr, int S, const int32_t* ids, float* logits_host,
                     bool compute_logits = true);
+  // Capture exact 5-layer DFlash-2 tap hidden states ([T, 5 * hidden] bf16) and post-final_norm hidden states
+  // ([T, hidden] bf16) for offline DFlash-2 teacher distillation without modifying the serving path.
+  void capture_distill_features(GlimmerSeq& s, const int32_t* ids, int T, uint16_t* taps_out, uint16_t* final_h_out);
   void compute_logits_slice(int row0, int count);
   int max_logits_rows() const;
   void rollback_batch(const int* n_keep, int S);
