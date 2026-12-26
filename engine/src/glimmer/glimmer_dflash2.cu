@@ -2819,11 +2819,15 @@ bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, in
   const int blk_rows = k + 1;
   const int ring_cap = state.capacity;
 
-  // HiDraft (arXiv:2612.14420): select up to 23 top distant 64-token pages when seq length >= 4096.
+  // HiDraft (arXiv:2612.14420): select up to 23 top distant 64-token pages when seq length >= HIVE_GLIMMER_HIDRAFT_MIN_CTX (default 32768).
+  static const int64_t hi_min_ctx = [] {
+    const char* v = getenv("HIVE_GLIMMER_HIDRAFT_MIN_CTX");
+    return (v && *v) ? std::max<int64_t>(HiDraftStore::kMinLen, std::atoll(v)) : 32768;
+  }();
   bool use_hidraft = false;
   const bool want_hi = hive::tree::hidraft_enabled() && state.hidraft != nullptr;
-  const bool tap_q = want_hi && state.length >= 2048;
-  if (want_hi && state.length >= HiDraftStore::kMinLen) {
+  const bool tap_q = want_hi && state.length >= std::max<int64_t>(2048, hi_min_ctx - 2048);
+  if (want_hi && state.length >= hi_min_ctx) {
     std::vector<int32_t> sel_pages;
     const int n_sel = state.hidraft->select_pages(state.length, sel_pages);
     if (n_sel > 0) {

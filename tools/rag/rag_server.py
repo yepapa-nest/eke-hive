@@ -49,13 +49,21 @@ LEGAL_CUE_RE = re.compile(
     r"과태료|벌금|징역|형사|민사|행정처분|행정심판|소송|손해배상|위자료|소멸시효|내용증명|압류|가압류|"
     r"근로기준|연차|유급휴가|퇴직금|통상임금|평균임금|주휴수당|최저임금|해고|부당해고|산재|육아휴직|4대보험|"
     r"임대차|전세|월세|보증금|대항력|우선변제|확정일자|명도|계약서|위약금|청약철회|환불|"
-    r"세법|세율|소득세|법인세|부가가치세|부가세|양도세|양도소득세|상속세|증여세|취득세|종부세|연말정산|세액공제|소득공제|원천징수|"
+    r"세법|세율|소득세|법인세|부가가치세|부가세|양도세|양도소득세|상속세|증여세|취득세|재산세|종부세|연말정산|세액공제|소득공제|원천징수|ISA|IRP|연금저축|금융소득|해외주식|배당소득|실업급여|구직급여|피부양자|건강보험|예금자보호|전세보증|장기보유|"
     r"개인정보|가명정보|정보통신망|저작권|특허|상표권|부정경쟁|공정거래|하도급|"
     r"국세청|공정위|금융감독원|금감원|고용노동부|노동청|경찰청|검찰|법원|법무부|개인정보보호위원회|"
     r"민법|형법|상법|헌법|노동법|도로교통법|건축법|의료법|약사법|전자상거래법|표시광고법|관세법|출입국|"
     r"상속|유류분|이혼|양육비|친권|위반|불법|합법|처벌|고소|고발|신고의무|인허가|면허)"
 )
 ARTICLE_NO_RE = re.compile(r"제\s*(\d+)\s*조")
+MED_CUE_RE = re.compile(
+    r"(?:의약품|약물|복약|복용|부작용|효능|금기|병용|성분|용법|용량|처방|식약처|DUR|"
+    r"진통제|해열제|소염제|항생제|항히스타민|위장약|혈압약|당뇨약|고지혈증|수면제|항응고제|영양제|"
+    r"타이레놀|아세트아미노펜|이부프로펜|덱시부프로펜|나프록센|아스피린|메트포르민|스타틴|아토르바스타틴|로수바스타틴|"
+    r"암로디핀|로사르탄|발사르탄|오메프라졸|에소메프라졸|파모티딘|케이캡|펙수클루|세티리진|로라타딘|펙소페나딘|"
+    r"아목시실린|시프로플록사신|독시사이클린|레보티록신|씬지로이드|와파린|졸피뎀|멜라토닌|비타민|오메가3|마그네슘|철분제|"
+    r"혈압|혈당|당화혈색소|콜레스테롤|중성지방|간수치|신부전|고혈압|당뇨병|갑상선|건강검진|정상치|임부)"
+)
 
 # Strictly function/question words (never drop domain nouns like "numbers", "paper", "problem", "capital")
 STOPWORDS = frozenset({
@@ -233,7 +241,9 @@ def shard_group(db_path: str) -> str:
         return "enwiki"
     if fn.startswith("kowiki"):
         return "kowiki"
-    if fn.startswith(("kr_law", "kr_admrule", "kr_precedent", "kr_guides", "kr_legal", "kr_tax", "kr_med")):
+    if fn.startswith("kr_med"):
+        return "med"
+    if fn.startswith(("kr_law", "kr_admrule", "kr_precedent", "kr_guides", "kr_legal", "kr_tax")):
         return "legal"
     return "special"
 
@@ -457,7 +467,7 @@ class MultiShardRAG:
                     fq_pt = "title : (" + " AND ".join(fts_escape(t) for t in p_toks[:4]) + ")"
                     rows = self._fts_query(conn, fq_pt, per_shard)
                     self._add_rows(rows, seen_ids, hits, boost=1.8)
-                    if grp in ("special", "legal") and len(hits) < per_shard:
+                    if grp in ("special", "legal", "med") and len(hits) < per_shard:
                         fq_pb = " AND ".join(fts_escape(t) for t in p_toks[:4])
                         rows = self._fts_query(conn, fq_pb, per_shard)
                         self._add_rows(rows, seen_ids, hits, boost=1.55)
@@ -557,6 +567,7 @@ class MultiShardRAG:
         has_ko = bool(HANGUL_RE.search(query))
         has_latin = any(not HANGUL_RE.search(t) for t in terms)
         has_legal = has_ko and bool(LEGAL_CUE_RE.search(query))
+        has_med = has_ko and bool(MED_CUE_RE.search(query))
 
         active_shards: list[str] = []
         for p in shards:
@@ -567,6 +578,8 @@ class MultiShardRAG:
                 continue
             if grp == "legal" and not has_legal:
                 continue
+            if grp == "med" and not has_med:
+                continue
             active_shards.append(p)
         if not active_shards:
             active_shards = shards
@@ -574,7 +587,7 @@ class MultiShardRAG:
         per_shard = max(4, top_k)
         futs = [(p, self.pool.submit(self._search_one, p, query, terms, phrases, per_shard)) for p in active_shards]
 
-        grouped: dict[str, dict[tuple[str, str], dict]] = {"enwiki": {}, "kowiki": {}, "legal": {}, "special": {}}
+        grouped: dict[str, dict[tuple[str, str], dict]] = {"enwiki": {}, "kowiki": {}, "legal": {}, "med": {}, "special": {}}
         for p, f in futs:
             grp = shard_group(p)
             bucket = grouped[grp]
@@ -586,7 +599,7 @@ class MultiShardRAG:
         # Normalize per-group BM25 using NON-exact BM25 max so synthetic exact_title score (90)
         # never suppresses genuinely relevant non-exact articles in the same shard group!
         pool_items: list[dict] = []
-        quotas = {"enwiki": 3, "kowiki": 3, "legal": 4, "special": 3}
+        quotas = {"enwiki": 3, "kowiki": 3, "legal": 4, "med": 4, "special": 3}
         for grp, cap in quotas.items():
             items = sorted(grouped[grp].values(), key=lambda x: (x["exact_title"], x["bm25"]), reverse=True)[:cap]
             if items:
@@ -615,6 +628,7 @@ class MultiShardRAG:
                     legal_top.append(h)
                     if len(legal_top) >= 4:
                         break
+        med_top = sorted(grouped["med"].values(), key=lambda x: (x["exact_title"], x["bm25"]), reverse=True)[:3] if has_med else []
         special_top = sorted(grouped["special"].values(), key=lambda x: (x["exact_title"], x.get("_norm_bm", 0.0), x["bm25"]), reverse=True)[:2]
         ordered_pool = sorted(
             pool_items,
@@ -626,8 +640,8 @@ class MultiShardRAG:
             ),
             reverse=True,
         )
-        rerank_cap = 6 if (has_legal or bool(special_top)) else 5
-        for h in ordered_pool[:2] + legal_top + special_top + ordered_pool[2:]:
+        rerank_cap = 6 if (has_legal or has_med or bool(special_top)) else 5
+        for h in ordered_pool[:2] + med_top + legal_top + special_top + ordered_pool[2:]:
             norm_t = re.sub(r"[\s_\-–—]+", "", str(h.get("title") or "").lower())
             if not norm_t or norm_t in seen_titles:
                 continue
