@@ -3893,6 +3893,8 @@ class LowLatencyChatPipelineTests(unittest.TestCase):
         self.assertTrue(s._should_skip_static_rag("근처 유명한 식당 추천해줘"))
         self.assertFalse(s._should_skip_static_rag("HTTP/3 RFC 9114 QUIC 멀티플렉싱 원리 설명해줘"))
         self.assertFalse(s._should_skip_static_rag("러더퍼드 산란 공식과 알파 입자 산란 실험 원리는?"))
+        self.assertFalse(s._should_skip_static_rag("근로기준법 제60조 연차유급휴가 개정 내용 알려줘"))
+        self.assertFalse(s._should_skip_static_rag("아세트아미노펜 복약 부작용과 1일 최대 용량은?"))
 
         idx, clean_q = s._extract_rag_query([
             {"role": "user", "content": "최신 패키지 릴리스 변경점이 뭐야?\n\n[Context metadata]\n- locale: ko-KR"}

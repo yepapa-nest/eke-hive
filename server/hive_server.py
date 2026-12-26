@@ -5079,6 +5079,9 @@ class _SubRequest:
         return False
 
 
+_RAG_DOWN_UNTIL: float = 0.0
+
+
 def _local_rag_search_sync(
     rag_url: str,
     query: str,
@@ -5086,7 +5089,11 @@ def _local_rag_search_sync(
     min_score: float = 0.0,
     timeout: float = 2.5,
 ) -> tuple[list[dict], float]:
+    global _RAG_DOWN_UNTIL
     import urllib.request
+    now_m = time.monotonic()
+    if now_m < _RAG_DOWN_UNTIL:
+        return [], 0.0
     t0 = time.perf_counter()
     url = rag_url.rstrip("/") + "/search"
     payload: dict = {"query": query, "top_k": top_k}
@@ -5094,9 +5101,16 @@ def _local_rag_search_sync(
         payload["min_score"] = min_score
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        out = json.loads(resp.read().decode("utf-8"))
-    return list(out.get("hits") or []), (time.perf_counter() - t0) * 1000.0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            out = json.loads(resp.read().decode("utf-8"))
+        return list(out.get("hits") or []), (time.perf_counter() - t0) * 1000.0
+    except OSError as exc:
+        # Fast fail-open backoff when no local RAG server is listening on the target port
+        if getattr(exc, "errno", None) in (61, 111) or "Connection refused" in str(exc):
+            _RAG_DOWN_UNTIL = time.monotonic() + 30.0
+            return [], (time.perf_counter() - t0) * 1000.0
+        raise
 
 
 _RAG_LEAD_TAG_RE = re.compile(r"^(?:\[[^\]\n]{2,140}\]\s*)+")
@@ -5123,7 +5137,10 @@ _RAG_SKIP_PERSONAL_RE = re.compile(
 )
 _RAG_TECH_CUE_RE = re.compile(
     r"(?:(?i:\bRFC[\s\-]?\d{3,5}\b|\bISO[\s\-]?\d+|\bIEEE\b|\bCVE-\d+)|\b[A-Z][A-Z0-9/.\-]{2,}\b|"
-    r"원리|방정식|법칙|정리|알고리즘|복잡도|아키텍처|프로토콜|스펙|정의|역사|유래|차이점|메커니즘)"
+    r"원리|방정식|법칙|정리|알고리즘|복잡도|아키텍처|프로토콜|스펙|정의|역사|유래|차이점|메커니즘|"
+    r"법률|시행령|시행규칙|조항|제\d+조|훈령|예규|고시|판례|대법원|과태료|위반|"
+    r"세율|공제|연말정산|양도세|소득세|상속세|증여세|퇴직금|연차|주휴수당|임대차|"
+    r"복약|부작용|효능|금기|성분|용법|혈압|혈당|콜레스테롤)"
 )
 
 

@@ -164,6 +164,17 @@ for i in $(seq 1 120); do
   sleep 5
 done
 
+# Auto-enable calibrated local Hybrid RAG for all models when a local RAG service is listening on :8095
+if [ -z "${HIVE_LOCAL_RAG_DEFAULT:-}" ] && command -v curl >/dev/null 2>&1; then
+  _rag_probe_url="${HIVE_LOCAL_RAG_URL:-http://127.0.0.1:8095}"
+  if curl -sf --max-time 0.3 "${_rag_probe_url%/}/health" >/dev/null 2>&1; then
+    export HIVE_LOCAL_RAG_DEFAULT=pre
+    : "${HIVE_LOCAL_RAG_URL:=$_rag_probe_url}"; export HIVE_LOCAL_RAG_URL
+    : "${HIVE_LOCAL_RAG_MIN_SCORE:=0.85}"; export HIVE_LOCAL_RAG_MIN_SCORE
+    : "${HIVE_LOCAL_RAG_TOP_K:=2}"; export HIVE_LOCAL_RAG_TOP_K
+    : "${HIVE_LOCAL_RAG_TIMEOUT_S:=0.50}"; export HIVE_LOCAL_RAG_TIMEOUT_S
+  fi
+fi
 hive_env_args
 # HIVE_GPU=none: CPU only — no GPU is attached and the family's CPU daemon runs (hived_qwen_cpu · hived_glm_cpu · hived_ds_cpu · hived_q27_cpu)
 GPU_ARGS=(--gpus "device=$HIVE_GPU")
