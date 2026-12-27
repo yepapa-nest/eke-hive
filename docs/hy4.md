@@ -85,6 +85,10 @@ Measured on **RTX PRO 6000 Blackwell (96 GB @ 450 W)** with the official `Hy4.1-
   - `1K` (`1,073 tok`): **`179.3 ms` (`6,258.1 tok/s`, `+22.4%` vs R5)** · `4K` (`4,247 tok`): **`669.5 ms` (`6,484.3 tok/s`, `+9.0%`)** · `16K` (`16,913 tok`): **`2.71 s` (`6,308.1 tok/s`, `+7.9%`)** · `32K` (`33,765 tok`): **`5.40 s` (`6,300.2 tok/s`, `+7.5%`)** · `64K` (`67,458 tok`): **`11.00 s` (`6,178.3 tok/s`, `+7.3%`, server prep `219.8 -> 81.1 ms`, `-63.1%`)**.
 - **Single-Stream Decode (`c=1`, 512 output tokens)**: 6-workload average **`161.5 tok/s` (`+6.2%`, `2.59 tok/step`, `69.9%` MTP accept)** — Math derivation (`T=0`) **`200.8 tok/s` (`+9.0%`)**, Thinking `high` (`T=0.7`) **`187.0 tok/s` (`+9.5%`)**, JSON schema (`T=0`) **`167.5 tok/s`**, CUDA C++ code (`T=0`) **`159.3 tok/s` (`+9.3%`)**, Korean prose (`T=0`) **`136.8 tok/s`**, Korean sampled chat (`T=0.7`) **`117.4 tok/s` (`+9.2%`)**.
 - **Concurrency Scaling (`c=2..16`, 256 tokens/stream)**: `c=2` **`166.8 tok/s`** (`TTFT p50 157.4 ms`), `c=4` **`246.4 tok/s`** (`221.8 ms`), `c=8` **`327.8 tok/s`** (`396.6 ms`, `83.1%` MTP accept), **`c=16` `427.4 tok/s` (`+29.3%`, TTFT p50 `3,094.1 -> 751.2 ms` [`-75.7%`], max `7,435.4 -> 1,534.8 ms` [`4.84x` faster])**. Under simultaneous `16K` cold prefill + `c=2` active decode, prefill wall time drops **`3.31 -> 3.00 s` (`-9.4%`)** while concurrent decoders sustain **`57.9 / 56.2 tok/s` (`+4.8%`)**.
+- **R7 Lossless Engine + On-Policy DFly2.1 Update (2026-12-28)**:
+  - **118 GiB Engram 2 MB THP (`HIVE_HY4_ENGRAM_THP=1`)**: `MADV_HUGEPAGE` on the 63.5B host-resident UVA Engram tables (`118.02 GiB` / 100% `AnonHugePages`), reducing TLB misses on long-context prefill and high-concurrency decode.
+  - **Single-CUDA-Graph + Staged DFly2.1 (`HIVE_MTP_DRAFT_STAGE=3`) & Fused Sampled Head**: unifies `Hy4Dfly::draft` and `draft_batch` into **1 CUDA graph** per step (`17 -> 1` host launches single-stream; `42 -> 5` small memcpys + 1 graph batched), fuses `hy4_int4_out_proj_add_write_max` + `sample_cands_fast_from_max` (removing the extra full-vocab `sc_argmax` read pass), and exposes staged drafting (`draft_stage`) with `HIVE_SUFFIX_DRAFT_SAMPLED=1`.
+  - **Measured R7 (450 W, with balanced 4-domain on-policy FP8/BF16 DFly2.1 distillation, target 220B weights untouched, `12/12` QA, `0` Hanja/Kana leaks)**: JSON schema `167.5 -> 193.1 tok/s` (`+15.3%`, `3.31 tok/step`), Korean prose `136.8 -> 144.9 tok/s` (`+5.9%`), Korean sampled chat `117.4 -> 120.3 tok/s` (`+2.5%`, `+11.9%` vs R5), concurrency all-green (`c=2` **`177.1`**, `c=4` **`248.5`**, `c=8` **`333.1`**, **`c=16` `428.4 tok/s`** [`+29.6%` vs R5]), mixed `16K` prefill + `c=2` decode **`2.98 s`** wall (`58.1 / 57.6 tok/s`).
 
 ---
 
@@ -228,7 +232,10 @@ weights, before the indexer, restore and iHC changes described above.
 | `HIVE_HY4_PREFILL_TILES` | `4` | Layer-major multi-chunk prefill tiling. |
 | `HIVE_HY4_SM120_FP8` | `1` | Native SM120 FP8 Tensor Core (`m16n8k32.e4m3.e4m3`) projections for `M >= 9` without BF16 weight dequantization. |
 | `HIVE_HY4_SM120_MOE` | `1` | Native SM120 `uint4b8 -> E4M3` Tensor Core grouped MoE prefill kernels (`Hy4.1-flash-INT4`). |
+| `HIVE_HY4_ENGRAM_THP` | `1` | Advise 2 MB Transparent Huge Pages (`MADV_HUGEPAGE`) on the 118 GiB host UVA Engram tables (`0` disables). |
 | `HIVE_HY4_MTP_K` | `5` | DFly2 / DFly2.1 speculative draft depth (`7` on `Hy4.1-flash-INT4`; `0` disables DFly, saving ~1.8 GiB VRAM for 16 GB cards). |
+| `HIVE_MTP_DRAFT_STAGE` | `3` | Staged single-request DFly2.1 draft chain: draft the first `N` tokens, then extend one at a time while the gate allows more (`0` drafts the full chain at once). |
+| `HIVE_SUFFIX_DRAFT_SAMPLED` | `1` | Enable lossless point-mass exact suffix drafting at `temperature > 0` (`hive/spec_sample.h` `dist_point`). |
 | `HIVE_HY4_TOKEN_MASK` | *(unset)* | Optional binary CJK token mask; activates `HIVE_HANJA_FILTER_DEFAULT=1` (`penalty=5`). |
 
 See also: [hy4-track1-validation.md](hy4-track1-validation.md), [hy4-track2-mxfp4.md](hy4-track2-mxfp4.md), [hy4-track3-kv.md](hy4-track3-kv.md), [hy4-optimization-review.md](hy4-optimization-review.md).

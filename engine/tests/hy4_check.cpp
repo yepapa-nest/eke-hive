@@ -35,7 +35,7 @@ bool check_graph_telemetry(const R& rt, long regions) {
 }
 
 int main(int argc, char** argv) {
-  std::string ckpt, ids_str = "120000", ref_bin, dump_bin, ids_file;
+  std::string ckpt, ids_str = "120000", ref_bin, dump_bin, ids_file, capture_in, capture_out;
   double max_abs = 0.05, min_cos = 0.99999;
   std::vector<int> append_rows;
   int restore_steps = 0;  // --restore-check N: save a session image, decode N tokens, restore it three ways and decode again
@@ -75,6 +75,7 @@ int main(int argc, char** argv) {
     else if (a == "--cache-mb" && i + 1 < argc) cache_mb = atoi(argv[++i]);
     else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = atoi(argv[++i]);
     else if (a == "--dfly") use_dfly = true;
+    else if (a == "--capture-dfly" && i + 2 < argc) { capture_in = argv[++i]; capture_out = argv[++i]; use_dfly = true; }
     else { fprintf(stderr, "unknown or incomplete option: %s\n", a.c_str()); return 1; }
   }
   if (ckpt.empty()) {
@@ -121,6 +122,65 @@ int main(int argc, char** argv) {
   printf("[hy4_check] loaded in %.1f s · cache slots %d · engram RAM %.1f GiB · expert RAM %.1f GiB\n",
          (hive::mono_ms() - t0) / 1e3, store.n_slots(),
          store.engram_host_bytes() / 1073741824.0, store.experts_host_bytes() / 1073741824.0);
+
+  if (!capture_in.empty()) {
+    FILE* fin = fopen(capture_in.c_str(), "rb");
+    if (!fin) { fprintf(stderr, "cannot open %s\n", capture_in.c_str()); return 1; }
+    uint32_t n_seqs = 0;
+    if (fread(&n_seqs, 4, 1, fin) != 1) return 1;
+    std::vector<std::vector<int32_t>> seqs(n_seqs);
+    for (uint32_t s = 0; s < n_seqs; ++s) {
+      uint32_t L = 0;
+      if (fread(&L, 4, 1, fin) != 1) return 1;
+      seqs[s].resize(L);
+      if (fread(seqs[s].data(), 4, L, fin) != L) return 1;
+    }
+    fclose(fin);
+
+    FILE* fout = fopen(capture_out.c_str(), "wb");
+    if (!fout) { fprintf(stderr, "cannot open %s\n", capture_out.c_str()); return 1; }
+    const auto& cfg = model.hy4().cfg();
+    const uint32_t hdr[5] = {0x31464448u, n_seqs, (uint32_t)cfg.hidden, (uint32_t)cfg.dfly_layers, (uint32_t)(cfg.kv_lora + cfg.qk_rope)};
+    fwrite(hdr, 4, 5, fout);
+    auto seq = rt.new_seq();
+
+    // Parity check on seq 0 at pos=64 using C++ Hy4Dfly before capturing!
+    if (n_seqs > 0 && seqs[0].size() >= 72 && rt.mtp_enabled()) {
+      ForwardStats pst;
+      rt.reset_seq(*seq);
+      rt.forward(*seq, seqs[0].data(), 64, nullptr, &pst);
+      std::vector<int32_t> drf;
+      std::vector<float> cf;
+      rt.mtp_draft(*seq, seqs[0][64], drf, cf, &pst);
+      printf("[capture-parity] pos=64 anchor=%d drafts=", seqs[0][64]);
+      for (size_t i = 0; i < drf.size(); ++i) printf("%s%d", i ? "," : "", drf[i]);
+      printf(" conf=");
+      for (size_t i = 0; i < cf.size(); ++i) printf("%s%.4f", i ? "," : "", cf[i]);
+      printf("\n");
+      fflush(stdout);
+    }
+
+    std::vector<hive::bf16> h_buf, kv_buf;
+    int64_t tot_tok = 0;
+    const double tc0 = hive::mono_ms();
+    for (uint32_t s = 0; s < n_seqs; ++s) {
+      const uint32_t L = (uint32_t)seqs[s].size();
+      rt.engine().capture_prefill(*seq, seqs[s].data(), (int)L, h_buf, kv_buf);
+      fwrite(&L, 4, 1, fout);
+      fwrite(seqs[s].data(), 4, L, fout);
+      fwrite(h_buf.data(), 2, h_buf.size(), fout);
+      fwrite(kv_buf.data(), 2, kv_buf.size(), fout);
+      tot_tok += L;
+      if ((s + 1) % 100 == 0 || s + 1 == n_seqs) {
+        const double sec = (hive::mono_ms() - tc0) / 1e3;
+        printf("[capture] %u/%u seqs · %lld tok · %.1f s (%.0f tok/s)\n",
+               s + 1, n_seqs, (long long)tot_tok, sec, tot_tok / std::max(0.1, sec));
+        fflush(stdout);
+      }
+    }
+    fclose(fout);
+    return 0;
+  }
 
   auto seq = rt.new_seq();
   std::vector<float> logits;
@@ -274,7 +334,10 @@ int main(int argc, char** argv) {
         }
       }
     }
-    const long regions = (2 * model.hy4().cfg().dfly_layers + 2) * (dfly_batch > 1 ? 2 : 1);
+    const long single_regions = model.hy4().cfg().dfly_enable_logit_correction && model.hy4().cfg().dfly_sample_from_anchor
+                                    ? 1L
+                                    : (2L * model.hy4().cfg().dfly_layers + 2L);
+    const long regions = single_regions + (dfly_batch > 1 ? 1L : 0L);
     if (!check_graph_telemetry(rt, regions)) return 2;
   }
   return 0;

@@ -1622,15 +1622,23 @@ void hy4_dfly_mla_attn(const bf16* q_abs, const bf16* q_pe,
   CUDA_CHECK(cudaGetLastError());
 }
 
-void hy4_dfly_mla_attn_batch(const bf16* q_abs, const bf16* q_pe,
-                             const void* const* tgt_kv_c_ptrs_d, const bf16* const* tgt_k_pe_ptrs_d,
-                             const int32_t* const* hist_idx_ptrs_d, const int32_t* hist_n_d,
-                             const uint8_t* dense_hist_d, int max_hist_n,
-                             const bf16* draft_kv_c, const bf16* draft_k_pe,
-                             const float* sinks, int S, int Q, int n_heads, float scale, bf16* o_lat, cudaStream_t st, Hy4KvFmt kv_fmt) {
+int hy4_dfly_mla_splits(int S, int Q, int n_heads, int max_hist_n) {
+  if (S <= 0 || Q <= 0 || n_heads <= 0) return 1;
+  const int n_splits = choose_splits(S * Q, n_heads, max_hist_n + Q);
+  // Pre-allocate split-K scratch outside CUDA Graph capture.
+  if (n_splits > 1) (void)splitk_scratch();
+  return n_splits;
+}
+
+void hy4_dfly_mla_attn_batch_splits(const bf16* q_abs, const bf16* q_pe,
+                                    const void* const* tgt_kv_c_ptrs_d, const bf16* const* tgt_k_pe_ptrs_d,
+                                    const int32_t* const* hist_idx_ptrs_d, const int32_t* hist_n_d,
+                                    const uint8_t* dense_hist_d, int n_splits,
+                                    const bf16* draft_kv_c, const bf16* draft_k_pe,
+                                    const float* sinks, int S, int Q, int n_heads, float scale, bf16* o_lat, cudaStream_t st, Hy4KvFmt kv_fmt) {
   if (S <= 0 || Q <= 0 || n_heads <= 0) return;
   const int M = S * Q;
-  const int n_splits = choose_splits(M, n_heads, max_hist_n + Q);
+  n_splits = std::max(1, n_splits);
   const int n_hg = (n_heads + kMlaHeadsPerBlk - 1) / kMlaHeadsPerBlk;
   float* po = nullptr;
   float* pml = nullptr;
@@ -1649,6 +1657,18 @@ void hy4_dfly_mla_attn_batch(const bf16* q_abs, const bf16* q_pe,
     mla_splitk_reduce_k<<<dim3(M, n_heads), 128, 0, st>>>(po, pml, sinks, n_heads, n_splits, o_lat);
   }
   CUDA_CHECK(cudaGetLastError());
+}
+
+void hy4_dfly_mla_attn_batch(const bf16* q_abs, const bf16* q_pe,
+                             const void* const* tgt_kv_c_ptrs_d, const bf16* const* tgt_k_pe_ptrs_d,
+                             const int32_t* const* hist_idx_ptrs_d, const int32_t* hist_n_d,
+                             const uint8_t* dense_hist_d, int max_hist_n,
+                             const bf16* draft_kv_c, const bf16* draft_k_pe,
+                             const float* sinks, int S, int Q, int n_heads, float scale, bf16* o_lat, cudaStream_t st, Hy4KvFmt kv_fmt) {
+  const int n_splits = hy4_dfly_mla_splits(S, Q, n_heads, max_hist_n);
+  hy4_dfly_mla_attn_batch_splits(q_abs, q_pe, tgt_kv_c_ptrs_d, tgt_k_pe_ptrs_d,
+                                 hist_idx_ptrs_d, hist_n_d, dense_hist_d, n_splits,
+                                 draft_kv_c, draft_k_pe, sinks, S, Q, n_heads, scale, o_lat, st, kv_fmt);
 }
 
 }  // namespace hive::hy4

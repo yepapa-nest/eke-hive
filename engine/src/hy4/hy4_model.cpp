@@ -5,6 +5,9 @@
 #include "hive/hy4/hy4_kernels.h"
 
 #include <numa.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -643,6 +646,15 @@ void Hy4Model::load_engrams(int load_threads) {
       ew.numa_interleaved = false;
     }
     HIVE_CHECK(ew.host_table != nullptr, "hy4: engram host RAM allocation failed");
+
+#if defined(__linux__)
+    {
+      const char* thp_env = getenv("HIVE_HY4_ENGRAM_THP");
+      if (!(thp_env && std::strcmp(thp_env, "0") == 0)) {
+        (void)madvise(ew.host_table, ew.host_bytes, MADV_HUGEPAGE);
+      }
+    }
+#endif
 
     // Parallel memcpy across load_threads threads
     uint8_t* dst_bytes = reinterpret_cast<uint8_t*>(ew.host_table);

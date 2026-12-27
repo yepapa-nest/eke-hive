@@ -192,6 +192,11 @@ void hy4_int4_out_proj_add(const bf16* x, const Hy4Int4Linear& W, int M, float* 
 // `blk_val_ws` and `blk_idx_ws` each hold `M * ceil(N / 256)` elements.
 void hy4_int4_out_proj_add_argmax(const bf16* x, const Hy4Int4Linear& W, int M, const float* base_logits,
                                   int32_t* argmax_out, float* blk_val_ws, int32_t* blk_idx_ws, cudaStream_t st);
+// Fused INT4 low-rank out_proj (`K = 128`, `N = V`) + in-place add to `logits_inout` + exact row argmax & max
+// (eliminates `sc_argmax_part/final` full-vocab read pass during sampled drafting).
+void hy4_int4_out_proj_add_write_max(const bf16* x, const Hy4Int4Linear& W, int M, float* logits_inout,
+                                     int32_t* argmax_out, float* max_out,
+                                     float* blk_val_ws, int32_t* blk_idx_ws, cudaStream_t st);
 
 // DFly2 / DFly2.1 CUDA-graphed sampled draft draw (`S` blocks x 1 warp, `NC == 64`):
 // Sorts top-64 candidates from `sample_cands_fast` by probability descending, applies `top_k`, `min_p`, `top_p` cuts,

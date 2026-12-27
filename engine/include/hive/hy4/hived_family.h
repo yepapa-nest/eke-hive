@@ -299,6 +299,8 @@ class Runtime {
   void set_draft_limit(int k) { draft_limit_ = std::max(0, std::min(k, eng_->mtp_k())); }
   void mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std::vector<float>& conf, ForwardStats* stats,
                  const DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* qd = nullptr);
+  int mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts, std::vector<float>& conf,
+                      ForwardStats* stats, const DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* qd = nullptr);
   void mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
                        std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf, ForwardStats* stats);
   void mtp_draft_batch_sampled(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
@@ -326,6 +328,7 @@ class Runtime {
   long graph_eager_runs() const { return eng_->graph_eager_runs(); }
   long graph_replays() const { return eng_->graph_replays(); }
   long timing_warmup_samples() const { return warm_samples_; }
+  Hy4Engine& engine() { return *eng_; }
 
  private:
   void apply_penalties_dev(int M);

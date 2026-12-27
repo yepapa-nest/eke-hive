@@ -2059,6 +2059,25 @@ void sample_cands_fast(const float* logits, int M, int V, int NC, const float* i
   sc_select_final_kernel<<<M, 512, 0, st>>>(row_cut, row_cnt, buf_idx, buf_val, NC, out_idx, out_val, fallback_flag);
 }
 
+void sample_cands_fast_from_max(const float* logits, int M, int V, int NC, const float* inv_temp, void* ws, size_t ws_bytes,
+                                const float* row_max, float* out_sum, int32_t* out_idx, float* out_val, int32_t* fallback_flag, cudaStream_t st) {
+  if (NC <= 0) return;
+  const ScLayout L = sc_layout(M);
+  HIVE_CHECK(L.total <= ws_bytes, "sample_cands_fast_from_max workspace too small");
+  uint8_t* base = static_cast<uint8_t*>(ws);
+  auto* part_sum = reinterpret_cast<float*>(base + L.off_psum);
+  auto* part_hist = reinterpret_cast<int32_t*>(base + L.off_phist);
+  auto* buf_idx = reinterpret_cast<int32_t*>(base + L.off_bidx);
+  auto* buf_val = reinterpret_cast<float*>(base + L.off_bval);
+  auto* row_cut = reinterpret_cast<int32_t*>(base + L.off_cut);
+  auto* row_cnt = reinterpret_cast<int32_t*>(base + L.off_cnt);
+  CUDA_CHECK(cudaMemsetAsync(fallback_flag, 0, sizeof(int32_t), st));
+  sc_sumexp_hist_part_kernel<<<dim3(kScBlocks, M), 256, 0, st>>>(logits, V, row_max, inv_temp, part_sum, part_hist);
+  sc_sumexp_hist_final_kernel<<<M, 256, 0, st>>>(part_sum, part_hist, row_max, NC, out_sum, row_cut, row_cnt, fallback_flag);
+  sc_gather_part_kernel<<<dim3(kScBlocks, M), 256, 0, st>>>(logits, V, row_max, row_cut, row_cnt, buf_idx, buf_val);
+  sc_select_final_kernel<<<M, 512, 0, st>>>(row_cut, row_cnt, buf_idx, buf_val, NC, out_idx, out_val, fallback_flag);
+}
+
 void hc_mean_rows(const bf16* h, int hc, int dim, int row0, int n, bf16* dst, int dst_stride, int col_off, cudaStream_t st) {
   if (n <= 0) return;
   hc_mean_rows_kernel<<<grid1d((size_t)n * dim), 256, 0, st>>>(h, hc, dim, row0, n, dst, dst_stride, col_off);

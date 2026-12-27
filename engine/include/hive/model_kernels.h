@@ -257,5 +257,8 @@ void gather_vals(const float* logits, const int32_t* idx, int M, int NC, int V, 
 size_t sample_cands_ws_bytes(int max_M);
 void sample_cands_fast(const float* logits, int M, int V, int NC, const float* inv_temp, bool argmax_only, void* ws, size_t ws_bytes,
                        int32_t* out_argmax, float* out_max, float* out_sum, int32_t* out_idx, float* out_val, int32_t* fallback_flag, cudaStream_t st);
+// Variant when caller already computed exact `out_max` (e.g. fused into out_proj_add_write_max): skips the initial argmax/max scan.
+void sample_cands_fast_from_max(const float* logits, int M, int V, int NC, const float* inv_temp, void* ws, size_t ws_bytes,
+                                const float* row_max, float* out_sum, int32_t* out_idx, float* out_val, int32_t* fallback_flag, cudaStream_t st);
 
 }  // namespace hive::k

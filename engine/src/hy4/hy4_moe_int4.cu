@@ -1412,12 +1412,13 @@ hy4_int4_out_proj_add_k128_k(const uint32_t* __restrict__ W, const bf16* __restr
 }
 
 // Fused INT4 low-rank out_proj (K = 128, N = V) + base_logits add + block-level argmax (Stage 1 of 2).
-// Eliminates writing 483 KiB logits to DRAM and re-reading them in a separate argmax_rows kernel!
-template <int MM>
+// When WriteLogits == false (greedy), eliminates writing 483 KiB logits to DRAM and re-reading them.
+// When WriteLogits == true (sampled), updates logits in-place AND computes exact block (max, argmax) in one pass!
+template <int MM, bool WriteLogits = false>
 __global__ void __launch_bounds__(256)
 hy4_int4_out_proj_add_argmax_s1_k(const uint32_t* __restrict__ W, const bf16* __restrict__ S,
                                   int N, const bf16* __restrict__ x, int M,
-                                  const float* __restrict__ base_logits,
+                                  float* __restrict__ logits_inout,
                                   float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
   __shared__ float sx[MM][128];
   __shared__ float wv[8];
@@ -1465,7 +1466,10 @@ hy4_int4_out_proj_add_argmax_s1_k(const uint32_t* __restrict__ W, const bf16* __
 #pragma unroll
     for (int m = 0; m < MM; ++m) {
       if constexpr (MM > 1) { if (m >= M) break; }
-      vals[m] = __ldg(base_logits + static_cast<size_t>(m) * N + n) + acc[m] * sc;
+      const size_t off = static_cast<size_t>(m) * N + n;
+      const float v = __ldg(logits_inout + off) + acc[m] * sc;
+      vals[m] = v;
+      if constexpr (WriteLogits) logits_inout[off] = v;
     }
   }
 
@@ -1499,7 +1503,7 @@ hy4_int4_out_proj_add_argmax_s1_k(const uint32_t* __restrict__ W, const bf16* __
 
 __global__ void __launch_bounds__(512)
 hy4_argmax_blk_reduce_k(const float* __restrict__ blk_val, const int32_t* __restrict__ blk_idx,
-                        int n_blocks, int32_t* __restrict__ argmax_out) {
+                        int n_blocks, int32_t* __restrict__ argmax_out, float* __restrict__ max_out) {
   __shared__ float wv[16];
   __shared__ int32_t wi[16];
   const int m = blockIdx.x;
@@ -1530,6 +1534,7 @@ hy4_argmax_blk_reduce_k(const float* __restrict__ blk_val, const int32_t* __rest
       if (wv[q] > best_v || (wv[q] == best_v && wi[q] < best_i)) { best_v = wv[q]; best_i = wi[q]; }
     }
     argmax_out[m] = best_i;
+    if (max_out) max_out[m] = best_v;
   }
 }
 
@@ -1755,18 +1760,43 @@ void hy4_int4_out_proj_add_argmax(const bf16* x, const Hy4Int4Linear& W, int M, 
   for (int m0 = 0; m0 < M; m0 += 8) {
     const int mb = std::min(8, M - m0);
     const bf16* xs = x + static_cast<size_t>(m0) * W.K;
-    const float* bs = base_logits + static_cast<size_t>(m0) * W.N;
+    float* bs = const_cast<float*>(base_logits) + static_cast<size_t>(m0) * W.N;
     if (mb == 1) {
-      hy4_int4_out_proj_add_argmax_s1_k<1><<<n_blocks, 256, 0, st>>>(
+      hy4_int4_out_proj_add_argmax_s1_k<1, false><<<n_blocks, 256, 0, st>>>(
           W.q_u32(), W.s_bf16(), W.N, xs, mb, bs, blk_val_ws, blk_idx_ws);
     } else if (mb <= 4) {
-      hy4_int4_out_proj_add_argmax_s1_k<4><<<n_blocks, 256, 0, st>>>(
+      hy4_int4_out_proj_add_argmax_s1_k<4, false><<<n_blocks, 256, 0, st>>>(
           W.q_u32(), W.s_bf16(), W.N, xs, mb, bs, blk_val_ws, blk_idx_ws);
     } else {
-      hy4_int4_out_proj_add_argmax_s1_k<8><<<n_blocks, 256, 0, st>>>(
+      hy4_int4_out_proj_add_argmax_s1_k<8, false><<<n_blocks, 256, 0, st>>>(
           W.q_u32(), W.s_bf16(), W.N, xs, mb, bs, blk_val_ws, blk_idx_ws);
     }
-    hy4_argmax_blk_reduce_k<<<mb, 512, 0, st>>>(blk_val_ws, blk_idx_ws, n_blocks, argmax_out + m0);
+    hy4_argmax_blk_reduce_k<<<mb, 512, 0, st>>>(blk_val_ws, blk_idx_ws, n_blocks, argmax_out + m0, nullptr);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void hy4_int4_out_proj_add_write_max(const bf16* x, const Hy4Int4Linear& W, int M, float* logits_inout,
+                                     int32_t* argmax_out, float* max_out,
+                                     float* blk_val_ws, int32_t* blk_idx_ws, cudaStream_t st) {
+  if (M <= 0 || W.N <= 0 || W.K <= 0) return;
+  HIVE_CHECK(W.K == 128, "hy4_int4_out_proj_add_write_max: K must be 128");
+  const int n_blocks = (W.N + 255) / 256;
+  for (int m0 = 0; m0 < M; m0 += 8) {
+    const int mb = std::min(8, M - m0);
+    const bf16* xs = x + static_cast<size_t>(m0) * W.K;
+    float* ls = logits_inout + static_cast<size_t>(m0) * W.N;
+    if (mb == 1) {
+      hy4_int4_out_proj_add_argmax_s1_k<1, true><<<n_blocks, 256, 0, st>>>(
+          W.q_u32(), W.s_bf16(), W.N, xs, mb, ls, blk_val_ws, blk_idx_ws);
+    } else if (mb <= 4) {
+      hy4_int4_out_proj_add_argmax_s1_k<4, true><<<n_blocks, 256, 0, st>>>(
+          W.q_u32(), W.s_bf16(), W.N, xs, mb, ls, blk_val_ws, blk_idx_ws);
+    } else {
+      hy4_int4_out_proj_add_argmax_s1_k<8, true><<<n_blocks, 256, 0, st>>>(
+          W.q_u32(), W.s_bf16(), W.N, xs, mb, ls, blk_val_ws, blk_idx_ws);
+    }
+    hy4_argmax_blk_reduce_k<<<mb, 512, 0, st>>>(blk_val_ws, blk_idx_ws, n_blocks, argmax_out + m0, max_out + m0);
   }
   CUDA_CHECK(cudaGetLastError());
 }

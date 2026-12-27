@@ -124,6 +124,13 @@ void hy4_dfly_mla_attn(const bf16* q_abs, const bf16* q_pe,
                        const float* sinks, int Q, int n_heads, float scale, bf16* o_lat, cudaStream_t st, Hy4KvFmt kv_fmt = Hy4KvFmt::BF16);
 
 // Batched DFly2 draft attention (`S` sequences x `Q` rows packed contiguously as `[S*Q, ...]`).
+int hy4_dfly_mla_splits(int S, int Q, int n_heads, int max_hist_n);
+void hy4_dfly_mla_attn_batch_splits(const bf16* q_abs, const bf16* q_pe,
+                                    const void* const* tgt_kv_c_ptrs_d, const bf16* const* tgt_k_pe_ptrs_d,
+                                    const int32_t* const* hist_idx_ptrs_d, const int32_t* hist_n_d,
+                                    const uint8_t* dense_hist_d, int n_splits,
+                                    const bf16* draft_kv_c, const bf16* draft_k_pe,
+                                    const float* sinks, int S, int Q, int n_heads, float scale, bf16* o_lat, cudaStream_t st, Hy4KvFmt kv_fmt = Hy4KvFmt::BF16);
 void hy4_dfly_mla_attn_batch(const bf16* q_abs, const bf16* q_pe,
                              const void* const* tgt_kv_c_ptrs_d, const bf16* const* tgt_k_pe_ptrs_d,
                              const int32_t* const* hist_idx_ptrs_d, const int32_t* hist_n_d,

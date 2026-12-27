@@ -105,6 +105,12 @@ class Hy4Engine {
   void prefill(Hy4Seq& seq, const int32_t* ids_h, int M, const std::vector<Hy4ImageSpan>* images,
                Hy4Vision* vision, bool want_logits, std::function<void(int, int)> on_layer = {});
 
+  // Offline DFly2.1 distillation capture (requires M <= max_chunk_ and kv_fmt_ == BF16):
+  // Runs full target prefill on `ids_h[0..M-1]` and downloads:
+  //   `h_out`:  [M, H] BF16 (pre-lm_head hidden states after hc_head + final norm)
+  //   `kv_out`: [5, M, kv_lora + qk_rope] BF16 (target sparse MLA KV at the 5 dfly target layers)
+  void capture_prefill(Hy4Seq& seq, const int32_t* ids_h, int M, std::vector<bf16>& h_out, std::vector<bf16>& kv_out);
+
   // Batched decode: `B <= 32` sequences, 1 token each (`ids_h[0..B-1]`); writes logits [B, V] into `logits_d_`.
   void decode_batch(std::vector<Hy4Seq*>& seqs, const int32_t* ids_h);
 
@@ -131,6 +137,9 @@ class Hy4Engine {
   void dfly_draft(const Hy4Seq& seq, int32_t anchor_tok, int n_drafts,
                   std::vector<int32_t>& out_tokens, std::vector<float>& out_conf,
                   const Hy4DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* out_qd = nullptr);
+  int dfly_draft_stage(const Hy4Seq& seq, int32_t anchor_tok, int k0, int k1, int total_steps,
+                       std::vector<int32_t>& out_tokens, std::vector<float>& out_conf,
+                       const Hy4DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* out_qd = nullptr);
   void dfly_draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,
                         std::vector<std::vector<int32_t>>& out_tokens, std::vector<std::vector<float>>& out_conf);
   void dfly_draft_batch_sampled(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,

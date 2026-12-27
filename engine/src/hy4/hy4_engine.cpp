@@ -1408,6 +1408,37 @@ void Hy4Engine::prefill(Hy4Seq& seq, const int32_t* ids_h, int M, const std::vec
   }
 }
 
+void Hy4Engine::capture_prefill(Hy4Seq& seq, const int32_t* ids_h, int M, std::vector<bf16>& h_out, std::vector<bf16>& kv_out) {
+  const Hy4Config& c = model_.cfg();
+  WorkBufs& W = wb();
+  HIVE_CHECK(M > 0 && M <= W.cap, "Hy4Engine::capture_prefill M out of range");
+  HIVE_CHECK(kv_fmt_ == Hy4KvFmt::BF16, "Hy4Engine::capture_prefill requires HIVE_HY4_KV_COMPRESS=none (BF16 KV)");
+  reset_seq(seq);
+  prefill(seq, ids_h, M, nullptr, nullptr, false);
+  // Collapse 4-stream iHC + final norm for ALL M rows
+  hy4_ihc_head(W.streams(), model_.hc_head(), M, c.hidden, c.rms_eps, c.hc_eps,
+               W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.sub_out_d.as<bf16>(), *blas_, st_);
+  hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), M, c.hidden, c.rms_eps, st_);
+  h_out.resize((size_t)M * c.hidden);
+  CUDA_CHECK(cudaMemcpyAsync(h_out.data(), W.ln_d.p, h_out.size() * sizeof(bf16), cudaMemcpyDeviceToHost, st_));
+  const int n_df = c.dfly_layers;
+  const int kv_dim = c.kv_lora + c.qk_rope;
+  kv_out.resize((size_t)n_df * M * kv_dim);
+  std::vector<bf16> kvc_tmp((size_t)M * c.kv_lora);
+  std::vector<bf16> kpe_tmp((size_t)M * c.qk_rope);
+  CUDA_CHECK(cudaStreamSynchronize(st_));
+  for (int li = 0; li < n_df; ++li) {
+    const int si = c.sparse_idx[c.dfly_target_layers[li]];
+    CUDA_CHECK(cudaMemcpy(kvc_tmp.data(), seq.sp_kv_c[si].p, (size_t)M * c.kv_lora * sizeof(bf16), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(kpe_tmp.data(), seq.sp_k_pe[si].p, (size_t)M * c.qk_rope * sizeof(bf16), cudaMemcpyDeviceToHost));
+    bf16* dst = kv_out.data() + (size_t)li * M * kv_dim;
+    for (int m = 0; m < M; ++m) {
+      std::memcpy(dst + (size_t)m * kv_dim, kvc_tmp.data() + (size_t)m * c.kv_lora, (size_t)c.kv_lora * sizeof(bf16));
+      std::memcpy(dst + (size_t)m * kv_dim + c.kv_lora, kpe_tmp.data() + (size_t)m * c.qk_rope, (size_t)c.qk_rope * sizeof(bf16));
+    }
+  }
+}
+
 void Hy4Engine::run_batch_layer_pre_attn(int l, int R, WorkBufs& W) {
   const Hy4Config& c = model_.cfg();
   const Hy4LayerWeights& lw = model_.layer(l);
@@ -2165,6 +2196,14 @@ void Hy4Engine::dfly_draft(const Hy4Seq& seq, int32_t anchor_tok, int n_drafts,
   }
   ProfTick pt(g_prof().dfly, st_);
   dfly_->draft(seq, anchor_tok, n_drafts, out_tokens, out_conf, *blas_, dequant_tmp_, st_, sd, out_qd);
+}
+
+int Hy4Engine::dfly_draft_stage(const Hy4Seq& seq, int32_t anchor_tok, int k0, int k1, int total_steps,
+                                std::vector<int32_t>& out_tokens, std::vector<float>& out_conf,
+                                const Hy4DraftSampling* sd, std::vector<hive::spec::Dist>* out_qd) {
+  if (!dfly_ || !dfly_->enabled()) return 0;
+  ProfTick pt(g_prof().dfly, st_);
+  return dfly_->draft_stage(seq, anchor_tok, k0, k1, total_steps, out_tokens, out_conf, *blas_, dequant_tmp_, st_, sd, out_qd);
 }
 
 void Hy4Engine::dfly_draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,

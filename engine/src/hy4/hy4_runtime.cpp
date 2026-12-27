@@ -722,6 +722,14 @@ void Runtime::mtp_draft(Seq& seq, int32_t tok, std::vector<int32_t>& drafts, std
   if (stats) stats->ms_total = hive::mono_ms() - t0;
 }
 
+int Runtime::mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<int32_t>& drafts, std::vector<float>& conf,
+                             ForwardStats* stats, const DraftSampling* sd, std::vector<hive::spec::Dist>* qd) {
+  const double t0 = hive::mono_ms();
+  const int n = eng_->dfly_draft_stage(seq, tok, k0, k1, draft_limit_, drafts, conf, sd, qd);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+  return n;
+}
+
 void Runtime::mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
                               std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf, ForwardStats* stats) {
   const double t0 = hive::mono_ms();

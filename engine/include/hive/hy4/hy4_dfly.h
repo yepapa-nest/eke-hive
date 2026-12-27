@@ -52,6 +52,15 @@ class Hy4Dfly {
              std::vector<float>& out_conf, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st,
              const Hy4DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* out_qd = nullptr);
 
+  // Staged single-sequence DFly2.1 proposal (`steps` k0 .. k1-1 out of `total_steps`):
+  //   k0 == 0 runs the 5-layer transformer + batched own_lm_head + logit_correction[0..k1-1] in ONE CUDA Graph.
+  //   k0 > 0 reuses resident `h_d_` + `logits_d_` and runs ONLY logit_correction[k0..k1-1] in ONE tiny CUDA Graph.
+  //   Returns total drafts produced (`k1`) or `0` if staging is unsupported (non-DFly2.1).
+  int draft_stage(const Hy4Seq& seq, int32_t anchor_tok, int k0, int k1, int total_steps,
+                  std::vector<int32_t>& out_tokens, std::vector<float>& out_conf,
+                  Blas& blas, DevBuf& dequant_tmp, cudaStream_t st,
+                  const Hy4DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* out_qd = nullptr);
+
   // Batched proposal for `S <= 32` sequences in a single 5-layer pass + batched correction/lm_head steps (1 sync total, CUDA-graphed).
   // Optional `sd` + `out_qd` enables CUDA-graphed lossless speculative sampling (`RtHasDraftBatchSampled`) for T > 0 batches.
   void draft_batch(const std::vector<const Hy4Seq*>& seqs, const std::vector<int32_t>& anchor_toks, int n_drafts,
@@ -74,11 +83,18 @@ class Hy4Dfly {
     cudaGraphExec_t exec = nullptr;
     bool seen = false, disabled = false;
   };
-  std::map<int, GraphRegion> graphs_;
+  std::map<uint64_t, GraphRegion> graphs_;
   void* graph_tmp_ = nullptr;
   long graph_captures_ = 0, graph_eager_ = 0, graph_replays_ = 0;
   void prepare_graphs(DevBuf& dequant_tmp);
-  void gpu_region(int batch, int region, int steps, cudaStream_t st, const std::function<void()>& body);
+  void gpu_region(int batch, int region, int aux, int steps, cudaStream_t st, const std::function<void()>& body);
+
+  // Active staged DFly2.1 state (`draft_stage` k0 == 0 -> k0 > 0 continuation)
+  const Hy4Seq* stage_seq_ = nullptr;
+  int64_t stage_pos_ = -1;
+  int stage_steps_ = 0;
+  int stage_done_ = 0;
+  bool stage_do_sample_ = false;
 
   Hy4Model& model_;
   Hy4KvFmt kv_fmt_;
