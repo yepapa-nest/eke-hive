@@ -200,6 +200,7 @@ class Runtime {
   ~Runtime();
   std::unique_ptr<Seq> new_seq() const;
   void reset_seq(Seq& s) const;
+  using BoundedRewind = void;  // 16-token SWA ring rollback slack; keep deferred prompt checkpoints for longer multi-turn rewinds
   bool rewind(Seq& s, size_t n) const;
   void trim_seq(Seq& s) const { reset_seq(s); }
   size_t seq_vram_bytes(const Seq& s) const { return eng_->seq_vram_bytes(s); }

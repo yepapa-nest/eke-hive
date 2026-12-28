@@ -567,14 +567,16 @@ bool Hy4Engine::rewind(Hy4Seq& seq, int64_t target_pos) {
   if (target_pos < 0 || target_pos > seq.pos) return false;
   if (target_pos == seq.pos) return true;
   const Hy4Config& c = model_.cfg();
-  // Text-only rewind (rope_delta == 0, no images) when SWA ring & indexer tail still hold all history intact.
-  if (seq.rope_delta != 0 || !seq.image_stamps.empty()) return false;
+  // Text-only rewind (rope_delta == 0) when SWA ring & indexer tail still hold all history intact.
+  // Note: seq.image_stamps tracks saved/loaded SeqImage stamps (not vision images); forget stamps above target_pos on rewind.
+  if (seq.rope_delta != 0) return false;
   const int64_t back = seq.pos - target_pos;
   const bool swa_ok = (seq.pos <= Hy4Seq::kSwaRing) || (back <= Hy4Seq::kSwaRing - c.sliding_window);
   const bool idx_ok = (seq.pos <= Hy4Seq::kIdxTokRing) || (back <= Hy4Seq::kIdxTokRing - c.index_kpool) ||
                       (target_pos % c.index_kpool == 0);
   if (!swa_ok || !idx_ok) return false;
   CUDA_CHECK(cudaStreamSynchronize(st_));
+  seq.forget_images_above(target_pos);
   seq.pos = target_pos;
   seq.tokens.resize((size_t)target_pos);
   seq.pos_3d_h.resize((size_t)target_pos);

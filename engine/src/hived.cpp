@@ -308,6 +308,11 @@ template <class R, class S> void rt_trim_seq(R& r, S& q) { if constexpr (RtHasTr
 // A family whose KV can be cut back to any earlier position it still covers (Gemma: paged KV) continues the live state from the common
 //   prefix of a request that shares only part of it, instead of restoring a snapshot, and needs no per-turn boundary snapshots.
 template <class R, class S> concept RtHasRewind = requires(const R& r, S& q) { { r.rewind(q, size_t{}) } -> std::convertible_to<bool>; };
+// A family with a small fixed SWA ring rollback margin (e.g. Hy4's 16-token ring slack) declares `using BoundedRewind = void;` so short
+//   rollbacks still take the zero-copy live rewind path while hived keeps taking deferred delta prompt checkpoints and interval snapshots
+//   for longer multi-turn rewinds (restored in ~1-2 ms via rings-only H2D copy).
+template <class R, class S> concept RtHasBoundedRewind = RtHasRewind<R, S> && requires { typename R::BoundedRewind; };
+template <class R, class S> concept RtSkipsPromptCkpt = RtHasRewind<R, S> && !RtHasBoundedRewind<R, S>;
 template <class R, class S> bool rt_rewind(const R& r, S& q, size_t n) { if constexpr (RtHasRewind<R, S>) return r.rewind(q, n); else return false; }
 template <class R> size_t rt_prefill_chunk_cap(const R& r, size_t pos, size_t cap) {
   if constexpr (requires { { r.prefill_chunk_cap(pos, cap) } -> std::convertible_to<size_t>; }) return r.prefill_chunk_cap(pos, cap);
@@ -3665,9 +3670,9 @@ int main(int argc, char** argv) {
     // HIVE_PREFIX_INTERVAL: the same requests that may take boundary snapshots (a rewinding family continues a changed history from its
     //   live or archived state instead; ephemeral one-shot requests do not persist mid-prefill snapshots)
     J.interval_ok = prefix_interval > 0 && prefix_share && !A->ephemeral && !fake_head && (!has_images || image_ckpt) &&
-                    !RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>;
+                    !RtSkipsPromptCkpt<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>;
     J.last_snap_at = common;
-    if (history && J.extra_left <= 0 && !hints.empty() && !RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>) {
+    if (history && J.extra_left <= 0 && !hints.empty() && !RtSkipsPromptCkpt<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>) {
       size_t deepest = 0;
       for (size_t h : hints) if (ids.size() - h > 16) deepest = h;  // a conversation boundary, not the generation-suffix hint
       if (deepest > common && deepest - common >= J.chunk_cap) {
@@ -3822,8 +3827,8 @@ int main(int argc, char** argv) {
     //   moved to a host image when evicted). Measured 2026-10-18, Gemma: each turn's checkpoint copied ~0.5 GB of sliding-window KV, and when
     //   the scratch slot did not fit under the VRAM limit the copy ran on the engine thread — the first token of a 60-turn conversation grew
     //   from 56 to ~230 ms; one-token turn judgments over 256 tokens checkpointed too and stalled the engine 2.4 s.
-    constexpr bool kRewinds = RtHasRewind<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>;
-    if (!A->ephemeral && !kRewinds && prefill_complete && !reused_exact && (all_images.empty() || image_ckpt) && (int)ids.size() >= ckpt_min_tokens && !fake_head) {
+    constexpr bool kSkipsCkpt = RtSkipsPromptCkpt<std::remove_cvref_t<decltype(rt)>, std::remove_cvref_t<decltype(*S->seq)>>;
+    if (!A->ephemeral && !kSkipsCkpt && prefill_complete && !reused_exact && (all_images.empty() || image_ckpt) && (int)ids.size() >= ckpt_min_tokens && !fake_head) {
       if (J.last_boundary_full) {
         A->ckpt_base = J.last_boundary;  // a snapshot with skipped upper layers holds unfinished rows — never a base
         if (J.last_boundary && ids.size() > (size_t)J.last_boundary->pos && ids.size() - (size_t)J.last_boundary->pos <= 16) {
