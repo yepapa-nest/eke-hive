@@ -105,6 +105,31 @@ struct State {
   // The next row is constrained: the token after the emitted ones lies in a name span and the node has somewhere to go.
   bool in_span() const { return on && !in_think && mode == Mode::kName && node >= 0 && trie.first[node + 1] > trie.first[node]; }
 
+  // True if the current position or any position after feeding toks[0 .. n-1] lies in a constrained name span.
+  // Restores all state fields so block speculative verification can check lookahead in O(n) with zero allocations.
+  bool touches_span(const int32_t* toks, int n) const {
+    if (!on) return false;
+    if (in_span()) return true;
+    const bool sv_think = in_think;
+    const Mode sv_mode = mode;
+    const uint8_t sv_seen = seen;
+    const int32_t sv_node = node;
+    const long sv_spans = spans, sv_left = left;
+    State* self = const_cast<State*>(this);
+    bool hit = false;
+    for (int i = 0; i < n; ++i) {
+      self->feed(toks[i]);
+      if (in_span()) { hit = true; break; }
+    }
+    self->in_think = sv_think;
+    self->mode = sv_mode;
+    self->seen = sv_seen;
+    self->node = sv_node;
+    self->spans = sv_spans;
+    self->left = sv_left;
+    return hit;
+  }
+
   // The request's rule (temperature → top_k → top_p → min_p → multinomial) over the node's tokens only: the model's own distribution
   //   conditioned on the allowed tokens (temperature ≤ 0 = the best allowed token). Call only while in_span().
   int32_t sample(const float* row, int vocab, float temperature, float top_p, int top_k, float min_p, std::mt19937_64& rng) {

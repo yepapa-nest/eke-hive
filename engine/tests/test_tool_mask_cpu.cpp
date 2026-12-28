@@ -98,6 +98,13 @@ int main() {
     // a node without edges does not constrain
     State z = fresh(); z.trie.first = {0, 0}; z.trie.tok.clear(); z.trie.next.clear(); z.mode = Mode::kName; z.node = 0;
     EXPECT(!z.in_span(), "no edges: not constrained");
+    // touches_span lookahead: detects entering Mode::kName without mutating state
+    State lk = fresh();
+    const int32_t prose[] = {X, X, LT, DSML, INVOKE, NAME, EQ};
+    EXPECT(!lk.touches_span(prose, 7) && lk.mode == Mode::kText && lk.seen == 0, "invoke outside calls block is free text");
+    const int32_t enter[] = {LT, DSML, CALLS, GT, LT, DSML, INVOKE, NAME, EQ};
+    EXPECT(!lk.touches_span(enter, 8) && lk.mode == Mode::kText && lk.seen == 0 && lk.spans == 0, "prefix before eq_quote stays outside span");
+    EXPECT(lk.touches_span(enter, 9) && lk.mode == Mode::kText && lk.seen == 0 && lk.spans == 0, "eq_quote enters name span and state is restored");
   }
   if (fails) { fprintf(stderr, "tool mask: %d failures\n", fails); return 1; }
   puts("tool mask: ok");

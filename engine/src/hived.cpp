@@ -4750,7 +4750,7 @@ int main(int argc, char** argv) {
       std::vector<int32_t> drafts; std::vector<float> conf;
       ForwardStats dst{};
       const bool dev_pen = rt_has_row_penalty(rt);
-      const bool want_sd = sample_drafts_on() && A.temperature > 0.f && (dev_pen || !A.pres.active()) && !A.tool.on && !A.jmask.active();   // (grammar-constrained rows keep the greedy rule; device penalties keep lossless sampled drafts active)
+      const bool want_sd = sample_drafts_on() && A.temperature > 0.f && (dev_pen || !A.pres.active()) && !A.tool.in_span() && !A.jmask.active();   // (grammar-constrained spans keep the constrained rule; outside tool-name spans, lossless sampled drafts stay active)
       std::vector<hive::spec::Dist> qd;   // the distribution each draft was drawn from (empty = greedy drafts)
       // Hybrid exact suffix drafter (hive/suffix_draft.h, greedy only): on code edits / structured repetition, propose continuations in ~10 us on CPU and skip the GPU MTP forward.
       //   HIVE_SUFFIX_DRAFT_SAMPLED (default off): also on a sampled request — each copied token is a point-mass draft (hive/spec_sample.h
@@ -4938,7 +4938,7 @@ int main(int argc, char** argv) {
         // Block verification (HIVE_MTP_BLOCK_VERIFY, default on; hive/spec_sample.h block_accept_lazy): verifies both sparse p and dense p
         //   (with sparse q in O(|q.kept|) without full-vocab scans), keeping the longest surviving prefix with the exact target distribution.
         bool block_done = false;
-        if (sd && k >= 2 && block_verify_on() && !A.jmask.on) {
+        if (sd && k >= 2 && block_verify_on() && !A.jmask.on && !A.tool.touches_span(drafts.data(), k)) {
           static thread_local std::vector<hive::spec::Dist> pd;
           pd.clear();
           bool ok = true;
@@ -4969,7 +4969,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < k && !block_done; ++i) {
           int32_t t;
           ++n_cmp;
-          if (sd && !A.jmask.active()) {
+          if (sd && !A.jmask.active() && !A.tool.in_span()) {
             snapshot_cands(rt, i, rc);
             const float* rowp = vrows.empty() ? lazy_ptr[i] : vrows.data() + (size_t)i * V;
             hive::spec::Dist p = hive::spec::dist_cands(rc, rowp, V, A.temperature, A.top_p, A.top_k, A.min_p);
@@ -5092,7 +5092,7 @@ int main(int argc, char** argv) {
           Active& As = *stepping[s];
           Seq& q = *As.S->seq;
           if (!q.mtp_hidden_valid) continue;  // no hidden state -> one row without drafts
-          const bool sfx_sd = suffix_sampled_on() && sample_drafts_on() && As.temperature > 0.f && !As.tool.on && !As.jmask.on;   // HIVE_SUFFIX_DRAFT_SAMPLED: point-mass drafts (see the single path)
+          const bool sfx_sd = suffix_sampled_on() && sample_drafts_on() && As.temperature > 0.f && !As.tool.in_span() && !As.jmask.active();   // HIVE_SUFFIX_DRAFT_SAMPLED: point-mass drafts (see the single path)
           const bool b_sfx_adapt = suffix_adaptive_on();
           if (hive::suffix::enabled() && (As.temperature <= 0.f || sfx_sd) && !As.pres.active() && (!b_sfx_adapt || As.sfx_adapt.should_try())) {
             if (hive::suffix::draft(As.S->tokens, step_ids[s], std::min(rt.mtp_block(), mtp_max), bdr[s], bcf[s]) > 0) {
@@ -5112,7 +5112,7 @@ int main(int argc, char** argv) {
           if constexpr (RtHasDraftBatchSampled<std::remove_reference_t<decltype(rt)>, Seq, ForwardStats>) {
             for (int idx : at) {
               Active& As = *stepping[idx];
-              if (sample_drafts_on() && As.temperature > 0.f && (dev_pen_b || !As.pres.active()) && !As.tool.on && !As.jmask.active()) any_want_sd = true;
+              if (sample_drafts_on() && As.temperature > 0.f && (dev_pen_b || !As.pres.active()) && !As.tool.in_span() && !As.jmask.active()) any_want_sd = true;
             }
           }
           if (any_want_sd) {
@@ -5122,7 +5122,7 @@ int main(int argc, char** argv) {
             std::vector<std::vector<hive::spec::Dist>> qdv;
             for (size_t j = 0; j < at.size(); ++j) {
               Active& As = *stepping[at[j]];
-              const bool want_sd = sample_drafts_on() && As.temperature > 0.f && (dev_pen_b || !As.pres.active()) && !As.tool.on && !As.jmask.active();
+              const bool want_sd = sample_drafts_on() && As.temperature > 0.f && (dev_pen_b || !As.pres.active()) && !As.tool.in_span() && !As.jmask.active();
               if (want_sd) { s_temp[j] = As.temperature; s_tp[j] = As.top_p; s_tk[j] = As.top_k; s_mp[j] = As.min_p; s_rng[j] = &As.rng; }
             }
             rt_draft_batch_sampled(rt, qv, tv2, s_temp, s_tp, s_tk, s_mp, s_rng, dv, cv, qdv, &dst);
@@ -5142,7 +5142,7 @@ int main(int argc, char** argv) {
         if (!q.mtp_hidden_valid) continue;  // no hidden state -> one row without drafts
         ForwardStats dst{};
         Active& As = *stepping[s];
-        const bool want_sd = sample_drafts_on() && As.temperature > 0.f && (rt_has_row_penalty(rt) || !As.pres.active()) && !As.tool.on && !As.jmask.active();
+        const bool want_sd = sample_drafts_on() && As.temperature > 0.f && (rt_has_row_penalty(rt) || !As.pres.active()) && !As.tool.in_span() && !As.jmask.active();
         rt_mtp_draft(rt, q, step_ids[s], bdr[s], bcf[s], &dst, want_sd, As.temperature, As.top_p, As.top_k, As.min_p, As.rng, bqd[s]);
         draft_routed += dst.n_routed; draft_hit += dst.n_hit; draft_cpu += dst.n_cpu; draft_dma_rows += dst.n_dma_rows;
         ++n_drafts_made;
@@ -5251,8 +5251,14 @@ int main(int argc, char** argv) {
           auto sample_at = [&](int r) {
             float* rp = brows.empty() ? blazy_ptr[r] : brows.data() + (size_t)r * V;
             const int rv = rp ? V : 0;
-            if (A.tool.in_span() && rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
-            if (A.jmask.active() && rp) return A.jmask.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+            if (A.tool.in_span()) {
+              if (!rp && candidates_only) rp = ensure_brow(r);
+              if (rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+            }
+            if (A.jmask.active()) {
+              if (!rp && candidates_only) rp = ensure_brow(r);
+              if (rp) return A.jmask.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
+            }
             snapshot_cands(rt, r, rc);
             if (!dev_pen_vb && A.pres.active()) {
               return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
@@ -5268,7 +5274,7 @@ int main(int argc, char** argv) {
           };
           const bool sd = A.temperature > 0.f && (dev_pen_vb || !A.pres.active()) && bqd[s].size() >= (size_t)ch.k[s] && (candidates_only || !brows.empty());   // bqd[s] is filled only when the drafts were sampled
           bool block_done = false;   // block verification: the same rule and conditions as the single path
-          if (sd && ch.k[s] >= 2 && block_verify_on() && !A.jmask.on) {
+          if (sd && ch.k[s] >= 2 && block_verify_on() && !A.jmask.on && !A.tool.touches_span(bdr[s].data(), ch.k[s])) {
             static thread_local std::vector<hive::spec::Dist> pd;
             pd.clear();
             const int kb = ch.k[s];
@@ -5301,7 +5307,7 @@ int main(int argc, char** argv) {
           for (int i = 0; i < ch.k[s] && !block_done; ++i) {  // same acceptance rule as the single path
             int32_t t;
             ++bcmp[s];
-            if (sd && !A.jmask.active()) {
+            if (sd && !A.jmask.active() && !A.tool.in_span()) {
               const int r = brow0[s] + i;
               snapshot_cands(rt, r, rc);
               const float* rowp = brows.empty() ? blazy_ptr[r] : brows.data() + (size_t)r * V;
