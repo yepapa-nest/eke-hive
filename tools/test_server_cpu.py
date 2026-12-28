@@ -3991,6 +3991,35 @@ class LowLatencyChatPipelineTests(unittest.TestCase):
         self.assertEqual(idx, 0)
         self.assertEqual(clean_q, "최신 패키지 릴리스 변경점이 뭐야?")
 
+        # Trailing system/developer attachment blocks after a user turn still resolve the user turn, while tool/assistant continuations do not.
+        idx2, clean_q2 = s._extract_rag_query([
+            {"role": "system", "content": "top sys"},
+            {"role": "user", "content": "근로기준법 제60조 연차유급휴가 개정 내용 알려줘"},
+            {"role": "system", "content": "# Environment\nPrimary working directory: /workspace"},
+        ])
+        self.assertEqual(idx2, 1)
+        self.assertIn("근로기준법 제60조", clean_q2)
+        idx3, _ = s._extract_rag_query([
+            {"role": "user", "content": "근로기준법 제60조 연차유급휴가 개정 내용 알려줘"},
+            {"role": "tool", "content": "ok"},
+            {"role": "system", "content": "# Environment"},
+        ])
+        self.assertEqual(idx3, -1)
+
+        # GET /v1/hive/requests lists active/recent stage entries when STAGE_STATUS is enabled.
+        saved_stage_on = s.STAGE_STATUS
+        saved_stages = dict(s.STAGES)
+        try:
+            s.STAGE_STATUS = True
+            s.STAGES.clear()
+            s.STAGES["chatcmpl-test1"] = {"stage": "prefill", "prompt_tokens": 128, "_t": 1.0}
+            listed = asyncio.run(s.list_stage_requests())
+            self.assertEqual(listed, {"requests": [{"id": "chatcmpl-test1", "stage": "prefill", "prompt_tokens": 128}]})
+        finally:
+            s.STAGE_STATUS = saved_stage_on
+            s.STAGES.clear()
+            s.STAGES.update(saved_stages)
+
         class _Req:
             headers = {"x-hive-rag": "pre"}
 

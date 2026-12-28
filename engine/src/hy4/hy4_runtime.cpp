@@ -619,12 +619,12 @@ float* Runtime::verify_row(int row) {
 void Runtime::stats_delta(ForwardStats* st, const Hy4CacheStats& before) const {
   if (!st) return;
   const Hy4CacheStats& now = store_.experts().stats();
-  st->n_routed = (int)(now.routed - before.routed);
-  st->n_hit = (int)(now.hit - before.hit);
-  st->n_cpu = (int)(now.cpu - before.cpu);
-  st->n_streamed = (int)(now.streamed - before.streamed);
-  st->n_promoted = (int)(now.promoted - before.promoted);
-  st->ms_cpu_span = now.ms_cpu - before.ms_cpu;
+  st->n_routed += (int)(now.routed - before.routed);
+  st->n_hit += (int)(now.hit - before.hit);
+  st->n_cpu += (int)(now.cpu - before.cpu);
+  st->n_streamed += (int)(now.streamed - before.streamed);
+  st->n_promoted += (int)(now.promoted - before.promoted);
+  st->ms_cpu_span += now.ms_cpu - before.ms_cpu;
 }
 
 void Runtime::layer_yield_point() {
@@ -685,7 +685,7 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
   }
 
   stats_delta(stats, before);
-  if (stats) stats->ms_total = hive::mono_ms() - t0;
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
   return next_id;
 }
 

@@ -4530,6 +4530,13 @@ class StageText:
         return (self.stage, self.tool) != before
 
 
+@app.get("/v1/hive/requests")
+async def list_stage_requests():
+    if not STAGE_STATUS:
+        return {"requests": []}
+    return {"requests": [{"id": rid, **{k: v for k, v in st.items() if not k.startswith("_")}} for rid, st in list(STAGES.items())]}
+
+
 @app.get("/v1/hive/requests/{rid}")
 async def stage_status(rid: str):
     st = STAGES.get(rid) if STAGE_STATUS else None
@@ -5409,11 +5416,23 @@ REASONING_MEMO = ReasoningMemo()
 
 
 def _extract_rag_query(messages: list) -> tuple[int, str]:
-    """Return (last_user_idx, clean_query) only when the final message is a user turn (never during tool continuations)."""
+    """Return (last_user_idx, clean_query) only when the final conversational turn is a user turn (skipping trailing system reminders; never during tool/assistant continuations)."""
     if not messages:
         return -1, ""
-    last = messages[-1]
-    if not isinstance(last, dict) or last.get("role") != "user":
+    target_idx = -1
+    last = None
+    for idx in range(len(messages) - 1, -1, -1):
+        cand = messages[idx]
+        if not isinstance(cand, dict):
+            continue
+        role = cand.get("role")
+        if role in ("system", "developer"):
+            continue
+        if role == "user":
+            target_idx = idx
+            last = cand
+        break
+    if target_idx < 0 or last is None:
         return -1, ""
     c = last.get("content")
     if isinstance(c, str):
@@ -5462,7 +5481,7 @@ def _extract_rag_query(messages: list) -> tuple[int, str]:
                     text = " ".join(picked)
     if len(text) < 8:
         return -1, ""
-    return len(messages) - 1, text[:320]
+    return target_idx, text[:320]
 
 
 def _enrich_rag_query_from_cot(base_query: str, cot_text: str) -> str:
