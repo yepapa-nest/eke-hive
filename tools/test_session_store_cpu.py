@@ -241,9 +241,16 @@ def run(exe, td):
     M2 = M + t.tokens(10, 1699)
     r = h.generate('MP', M2, 3)
     t.done_ok(ck, 'many-pack checkpoint restores after restart', r, M2, 3, len(M))
-    st_mp = store_stats(h)
+    # Wait for the follow-up turn's async incremental pack write to finish before checking for leaked pack fds.
+    st_mp = wait_writes(h, 1)
     ck.true('many-pack restore had 0 load_fail', st_mp.get('load_fail', -1) == 0 and st_mp.get('loads', 0) >= 1, json.dumps(st_mp))
-    open_packs = [p for p in Path(f'/proc/{h.proc.pid}/fd').iterdir() if '.pack' in str(os.readlink(p))]
+    open_packs = []
+    for p in Path(f'/proc/{h.proc.pid}/fd').iterdir():
+        try:
+            if '.pack' in str(os.readlink(p)):
+                open_packs.append(p)
+        except OSError:
+            pass
     ck.true('zero pack fds remain open after load', len(open_packs) == 0, f'open_packs={len(open_packs)}')
     kill(h)
     # 8c. HIVE_STORE_MIN_DELTA (default 512): small follow-up turns skip redundant SSD ckpt writes; a turn crossing >= 512 persists
