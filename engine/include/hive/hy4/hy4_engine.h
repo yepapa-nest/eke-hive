@@ -25,6 +25,8 @@
 #include "hive/hy4/hy4_model.h"
 #include "hive/hy4/hy4_kv_fmt.h"
 #include "hive/hy4/hy4_vision.h"
+#include "hive/tree_spec.h"
+#include "hive/vision_cache.h"
 
 namespace hive::hy4 {
 
@@ -146,6 +148,13 @@ class Hy4Engine {
                                 const std::vector<Hy4DraftSampling>& sd,
                                 std::vector<std::vector<int32_t>>& out_tokens, std::vector<std::vector<float>>& out_conf,
                                 std::vector<std::vector<hive::spec::Dist>>& out_qd);
+
+  // Lossless tree speculative drafting, verification, and linear path commit (`RtHasTreeSpec`, `B <= 64`).
+  bool dfly_draft_tree(const Hy4Seq& seq, int32_t anchor_tok, const std::vector<int32_t>* sfx,
+                       int budget, int max_depth, float sample_temp, std::mt19937_64* sample_rng,
+                       hive::tree::DraftTree& out_tree, const hive::tree::TreeBuildOpts* opts = nullptr);
+  void verify_tree(Hy4Seq& seq, const hive::tree::DraftTree& tree);
+  void commit_tree(Hy4Seq& seq, const hive::tree::DraftTree& tree, const std::vector<int16_t>& acc_nodes);
 
   // Layer yield support: allocate separate small scratch rows when pausing an outer prefill.
   void alloc_yield_rows(int cap);
@@ -291,11 +300,17 @@ class Hy4Engine {
   void indexer_score_select(WorkBufs& W, const void* groups, const int32_t* slots,
                             int row0, int M, int num_groups);
   void ensure_logits_buf(int rows);
+  void ensure_tree_bufs();
+  void run_tree_layer_pre_attn(int l, int B, WorkBufs& W);
+  void run_tree_layer_sparse_mid(Hy4Seq& seq, int l, int B, int pos0, int max_depth, WorkBufs& W);
+  void run_verify_tree_graphed(Hy4Seq& seq, int B, int pos0, int max_depth, WorkBufs& W);
+  void run_layer_tree(Hy4Seq& seq, int l, int B, int pos0, int max_depth, WorkBufs& W);
 
   Hy4KvFmt kv_fmt_ = Hy4KvFmt::BF16;
   Hy4Model& model_;
   Hy4Experts& experts_;
   std::unique_ptr<Hy4Dfly> dfly_;
+  hive::VisionEmbedCache vis_cache_;
   cudaStream_t st_ = nullptr;
   cudaEvent_t router_ready_ev_ = nullptr;  // signals topk+latent_x D2H ready BEFORE Shared Expert finishes
   std::unique_ptr<Blas> blas_;
@@ -325,6 +340,10 @@ class Hy4Engine {
   std::vector<Hy4Seq*> last_vb_seqs_;
   std::vector<int> last_vb_row0_;
   std::vector<int> last_vb_ms_;
+  bool tree_bufs_ready_ = false;
+  std::vector<DevBuf> tree_swa_kvc_d_, tree_swa_kpe_d_;
+  std::vector<DevBuf> tree_sp_kvc_d_, tree_sp_kpe_d_, tree_sp_idx_tok_d_;
+  DevBuf tree_depth_d_, tree_anc_mask_d_, tree_acc_d_;
 
   // Main decode/verify multi-layer CUDA graph cache (active when 100% MXFP4 resident, R <= 8)
   struct DecGraphEntry {

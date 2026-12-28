@@ -160,6 +160,8 @@ void hy4_router_topk(const float* logits_f32, const float* bias_f32, int M, int 
 void hy4_split_q_b(const bf16* q_b, int M, int n_heads, bf16* q_nope_hm, bf16* q_pe_mh, cudaStream_t st);
 // Extract ONLY `q_pe_mh [M, n_heads, 64]` from `q_b [M, n_heads, 256]` (used with zero-transpose strided GEMM for q_abs).
 void hy4_extract_q_pe(const bf16* q_b, int M, int n_heads, bf16* q_pe_mh, cudaStream_t st);
+// Fast 128-bit GPU content digest over device buffer `[data_d, nbytes)` (~10 us for 12.5 MB 1080p patches).
+void hy4_hash128_dev(const void* data_d, size_t nbytes, uint64_t seed, uint64_t out_h[2], cudaStream_t st);
 // Transpose `[H, M, D]` <-> `[M, H, D]` (used for batched cuBLAS absorbed MLA projections).
 void hy4_transpose_hm_to_mh(const bf16* in_hm, bf16* out_mh, int H, int M, int D, cudaStream_t st);
 void hy4_transpose_mh_to_hm(const bf16* in_mh, bf16* out_hm, int M, int H, int D, cudaStream_t st);
@@ -209,6 +211,18 @@ void hy4_int4_out_proj_add_argmax(const bf16* x, const Hy4Int4Linear& W, int M, 
 void hy4_int4_out_proj_add_write_max(const bf16* x, const Hy4Int4Linear& W, int M, float* logits_inout,
                                      int32_t* argmax_out, float* max_out,
                                      float* blk_val_ws, int32_t* blk_idx_ws, cudaStream_t st);
+// Fused INT4 low-rank out_proj (`K = 128`, `N = V`) + shared `base_logits [V]` add + exact sorted top-16 `(ids, logits)`
+// across `M <= 4` parent branches (reads `W` and `base_logits` once, zero DRAM logit writes).
+// `blk_val_ws` and `blk_idx_ws` each hold at least `M * ceil(N / 256) * 8` elements.
+void hy4_int4_out_proj_branch_top16(const bf16* x, const Hy4Int4Linear& W, int M, const float* base_logits,
+                                    int32_t* out_ids16, float* out_vals16,
+                                    float* blk_val_ws, int32_t* blk_idx_ws, cudaStream_t st);
+// Copy `M` (`1` or `2`) top-16 rows into `hist_ids/hist_vals` at `out_slot`, and pick `next_prev_tok_d[0]` on GPU
+// (argmax when `inv_temp <= 0`, or exact 16-way softmax CDF draw using `u_d[step]` when `inv_temp > 0`).
+void hy4_tree_spine_pick(const int32_t* top_ids16, const float* top_vals16, int M,
+                         float inv_temp, const double* u_d, int step, int out_slot,
+                         int32_t* hist_ids, float* hist_vals,
+                         int32_t* chosen_idx_d, int32_t* next_prev_tok_d, cudaStream_t st);
 
 // DFly2 / DFly2.1 CUDA-graphed sampled draft draw (`S` blocks x 1 warp, `NC == 64`):
 // Sorts top-64 candidates from `sample_cands_fast` by probability descending, applies `top_k`, `min_p`, `top_p` cuts,

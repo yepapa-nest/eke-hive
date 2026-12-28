@@ -115,6 +115,39 @@ void hy4_kv_write_ring(const bf16* kv_c_in, const bf16* k_pe_in, bf16* ring_kv_c
 void hy4_kv_write_batch(const bf16* kv_c_in, const bf16* k_pe_in, void* const* kv_c_ptrs_d, bf16* const* k_pe_ptrs_d,
                         const int32_t* seq_pos_d, int M, int ring_cap_or_0, cudaStream_t st, Hy4KvFmt kv_fmt = Hy4KvFmt::BF16);
 
+// ---- Lossless Tree Speculative Verification MLA Attention & Compaction (`B <= 64` tree nodes) ----
+// Tree SWA MLA: query `q` at logical slot `pos0 + tree_depth_d[q]` attends to history `[max(0, slot - window + 1) .. pos0 - 1]`
+// in `ring_kv_c/ring_k_pe` PLUS in-tree ancestors `j in [0..q]` with `(tree_anc_mask_d[q] >> j) & 1` in `tree_kv_c/tree_k_pe`.
+void hy4_mla_swa_tree_attn(const bf16* q_abs, const bf16* q_pe,
+                           const bf16* ring_kv_c, const bf16* ring_k_pe,
+                           const bf16* tree_kv_c, const bf16* tree_k_pe,
+                           const int16_t* tree_depth_d, const uint64_t* tree_anc_mask_d,
+                           const float* sinks, int B, int pos0, int ring_cap, int window,
+                           int n_heads, float scale, bf16* o_lat, cudaStream_t st);
+// CUDA-Graph-safe SWA tree attention reading `ring_kv_c = ring_kv_c_ptrs_d[0]`, `ring_k_pe = ring_k_pe_ptrs_d[0]`,
+// and `pos0 = pos0_d[0]` directly from device memory.
+void hy4_mla_swa_tree_attn_graphed(const bf16* q_abs, const bf16* q_pe,
+                                   const void* const* ring_kv_c_ptrs_d, const bf16* const* ring_k_pe_ptrs_d,
+                                   const bf16* tree_kv_c, const bf16* tree_k_pe,
+                                   const int32_t* pos0_d,
+                                   const int16_t* tree_depth_d, const uint64_t* tree_anc_mask_d,
+                                   const float* sinks, int B, int ring_cap, int window,
+                                   int n_heads, float scale, bf16* o_lat, cudaStream_t st);
+
+// Tree Sparse MLA: query `q` attends to history `< pos0` (either dense `[0 .. pos0 - 1]` when `topk_idx == nullptr`,
+// or indexer-selected slots `< hist_grouped_end` from `topk_idx[q]` plus unpooled tail `[hist_grouped_end .. pos0 - 1]`)
+// PLUS in-tree ancestors `j in [0..q]` with `(tree_anc_mask_d[q] >> j) & 1` in BF16 `tree_kv_c/tree_k_pe`.
+void hy4_mla_sparse_tree_attn(const bf16* q_abs, const bf16* q_pe,
+                              const void* hist_kv_c, const bf16* hist_k_pe,
+                              const bf16* tree_kv_c, const bf16* tree_k_pe,
+                              const int16_t* tree_depth_d, const uint64_t* tree_anc_mask_d,
+                              const float* sinks, const int32_t* topk_idx, int index_topk,
+                              int hist_grouped_end, int B, int pos0, int n_heads, float scale,
+                              bf16* o_lat, cudaStream_t st, Hy4KvFmt kv_fmt = Hy4KvFmt::BF16);
+
+// Gather `K` accepted tree rows (`dst[k, D] = src[acc_nodes_d[k], D]`, `D` divisible by 8 BF16s).
+void hy4_tree_gather_bf16(const bf16* src, const int16_t* acc_nodes_d, int K, int D, bf16* dst, cudaStream_t st);
+
 // DFly2 draft attention (B=1, Q=6 rows: attends over target history `hist_idx[0..hist_n-1]` in `tgt_kv_c/k_pe`
 // PLUS causal draft rows `0..q` in `draft_kv_c/k_pe [Q, 512/64]`, with learnable sinks).
 void hy4_dfly_mla_attn(const bf16* q_abs, const bf16* q_pe,

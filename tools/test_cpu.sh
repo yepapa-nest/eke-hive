@@ -43,6 +43,8 @@ python3 tools/test_qwen_ple_ssd_cpu.py  # HIVE_QWEN_PLE=ssd: single-file and mul
 python3 tools/test_qwen_ple_shared_cpu.py  # HIVE_QWEN_PLE_SHARED=1: multi-process shared RAM PLE table publish/attach byte-identical (fp8 + nvfp4)
 python3 tools/test_qwen_kv_fp8_cpu.py  # HIVE_QWEN_KV_FP8: QSA E4M3 + per-64 FP32-scale layout, source contracts, and attention numerical fidelity
 python3 tools/test_suffix_draft_cpu.py  # HIVE_SUFFIX_DRAFT: exact suffix drafter match/tie-break/latency checks
+T=$(mktemp -d)/eagle3_spec; g++ -std=c++20 -O2 -Iengine/include engine/tests/test_eagle3_spec_cpu.cpp -o "$T" && "$T"  # EAGLE-3 multi-layer tap spec, d2t mapping, conditioned tree builder, V5Drafter::draft_multi
+python3 tools/distill_eagle3_drafter.py --self-test  # EAGLE-3 TTT distillation CLI metadata & synthetic KL rollout check
 python3 tools/test_loop_guard_cpu.py  # HIVE_LOOP_GUARD: exact periodic repetition loop detector, thinking escape, stop, and non-trigger checks
 python3 tools/test_json_mask_cpu.py  # response_format json_object / json_schema: RFC 8259 streaming PDA + schema + thinking span checks
 T=$(mktemp -d)/ckpt_quant; g++ -std=c++20 -O1 -pthread -Iengine/include -Iengine/third_party engine/tests/test_ckpt_quant_cpu.cpp engine/src/ckpt_quant.cpp engine/src/safetensors.cpp -o "$T" && "$T"  # CSF, MXFP8, NVFP4 and block FP8 expansion

@@ -113,6 +113,25 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   } else {
     draft_limit_ = eng_->mtp_k();
   }
+  const Hy4Config& hcfg = model_.hy4().cfg();
+  const bool can_tree = eng_->mtp_on() && hcfg.dfly_enable_logit_correction && hcfg.dfly_sample_from_anchor;
+  if (const char* ts = getenv("HIVE_HY4_TREE_SPEC"); ts && *ts) {
+    tree_spec_on_ = can_tree && (strcmp(ts, "0") != 0);
+  } else {
+    tree_spec_on_ = can_tree;
+  }
+  if (const char* tb = getenv("HIVE_HY4_TREE_BUDGET"); tb && *tb) {
+    tree_budget_ = std::clamp(atoi(tb), 2, hive::tree::kMaxTreeNodes);
+  } else {
+    // Allow up to 24 nodes for O(1) V5 Suffix Automaton bursts (>440 tok/s), while Hy4Dfly::propose_tree
+    // confidence-gates neural micro-trees to <= 8 nodes to stay inside the 512-expert MoE bandwidth sweet spot.
+    tree_budget_ = 24;
+  }
+  if (const char* tm = getenv("HIVE_HY4_TREE_MODE"); tm && *tm) {
+    tree_always_ = (strcmp(tm, "always") == 0 || strcmp(tm, "neural") == 0 || strcmp(tm, "1") == 0);
+  } else {
+    tree_always_ = false;
+  }
 
   const int NC = std::max(1, opt_.sampler_cands);
   const int V = model_.hy4().cfg().vocab;
@@ -214,9 +233,10 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   const double sparse_1m = (double)model_.hy4().cfg().n_sparse *
       (1048576ull * (hy4_kv_c_row_bytes(fmt) + 64 * sizeof(bf16)) +
        262144ull * hy4_idx_grp_row_bytes(fmt) + Hy4Seq::kIdxTokRing * 128 * sizeof(bf16)) / (1ull << 30);
-  fprintf(stderr, "[hy4] runtime: family %s | max batch %d | chunk %d | context %lld | dfly %s (k=%d, batch=%s) | sampler candidates %d | sparse KV %s (1M: %.4f GiB)\n",
+  fprintf(stderr, "[hy4] runtime: family %s | max batch %d | chunk %d | context %lld | dfly %s (k=%d, batch=%s, tree=%s/%d) | sampler candidates %d | sparse KV %s (1M: %.4f GiB)\n",
           kFamily, opt_.max_batch, std::max(opt_.max_chunk, 64), (long long)opt_.max_ctx,
           eng_->mtp_on() ? "on" : "off", draft_limit_, mtp_batch_on_ ? "on" : "off",
+          !tree_spec_on_ ? "off" : (tree_always_ ? "always" : "hybrid"), tree_budget_,
           opt_.sampler_cands, hy4_kv_fmt_name(fmt), sparse_1m);
 }
 
@@ -857,6 +877,51 @@ void Runtime::rollback_batch(const std::vector<int>& n_keep) {
   for (Seq* s : last_vb_seqs_) {
     s->mtp_hidden_valid = s->h_last_valid && eng_->mtp_on();
   }
+}
+
+bool Runtime::mtp_draft_tree(Seq& seq, int32_t tok, const std::vector<int32_t>* sfx, int budget, int max_depth,
+                             float temp, std::mt19937_64* rng, hive::tree::DraftTree& tree, ForwardStats* stats,
+                             const hive::tree::TreeBuildOpts* opts) {
+  if (!tree_always_ && (!sfx || (int)sfx->size() < 2)) {
+    return false;
+  }
+  const double t0 = hive::mono_ms();
+  const int k = std::min(max_depth, draft_limit_);
+  const bool ok = eng_->dfly_draft_tree(seq, tok, sfx, budget, k, temp, rng, tree, opts);
+  if (stats) stats->ms_total += hive::mono_ms() - t0;
+  return ok;
+}
+
+void Runtime::forward_verify_tree(Seq& seq, const hive::tree::DraftTree& tree,
+                                  std::vector<float>& logits_rows, ForwardStats* stats) {
+  const double t0 = hive::mono_ms();
+  const Hy4CacheStats before = store_.experts().stats();
+  store_.experts().reset_row_stats();
+  const int B = tree.size();
+
+  if (since_prefill_ < kWarmSteps) ++warm_samples_;
+  eng_->verify_tree(seq, tree);
+  ++since_prefill_;
+
+  cands_dev(B, !verify_full_cands_);
+  copy_verify_logits(B, logits_rows);
+
+  stats_delta(stats, before);
+  if (stats) {
+    stats->ms_total += hive::mono_ms() - t0;
+    stats->row_hit.resize(B);
+    stats->row_cpu.resize(B);
+    stats->row_dma.assign(B, 0);
+    for (int r = 0; r < B; ++r) {
+      stats->row_hit[r] = store_.experts().row_hit(r);
+      stats->row_cpu[r] = store_.experts().row_cpu(r);
+    }
+  }
+}
+
+void Runtime::commit_tree(Seq& seq, const hive::tree::DraftTree& tree, const std::vector<int16_t>& acc_nodes) {
+  eng_->commit_tree(seq, tree, acc_nodes);
+  seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
 }
 
 }  // namespace hive::hy4::fam

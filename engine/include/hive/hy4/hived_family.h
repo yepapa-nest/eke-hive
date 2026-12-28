@@ -25,6 +25,7 @@
 #include "hive/layer_yield.h"
 #include "hive/presence.h"
 #include "hive/token_mask.h"
+#include "hive/tree_spec.h"
 
 namespace hive::hy4::fam {
 
@@ -321,6 +322,14 @@ class Runtime {
   // samples all rows before that call, avoiding a second full-vocabulary copy.
   std::span<float> forward_verify_batch_view(std::vector<VerifyPart>& parts, ForwardStats* stats);
   void rollback_batch(const std::vector<int>& n_keep);
+  bool tree_spec_enabled() const { return eng_->mtp_on() && tree_spec_on_; }
+  int tree_budget() const { return tree_budget_; }
+  bool mtp_draft_tree(Seq& seq, int32_t tok, const std::vector<int32_t>* sfx, int budget, int max_depth,
+                      float temp, std::mt19937_64* rng, hive::tree::DraftTree& tree, ForwardStats* stats,
+                      const hive::tree::TreeBuildOpts* opts = nullptr);
+  void forward_verify_tree(Seq& seq, const hive::tree::DraftTree& tree,
+                           std::vector<float>& logits_rows, ForwardStats* stats);
+  void commit_tree(Seq& seq, const hive::tree::DraftTree& tree, const std::vector<int16_t>& acc_nodes);
   bool mtp_batch_enabled() const { return eng_->mtp_on() && mtp_batch_on_; }
   void set_mtp_batch(bool on) { mtp_batch_on_ = on; }
   int mtp_batch_rows() const { return eng_->mtp_on() ? 128 : 0; }
@@ -351,6 +360,9 @@ class Runtime {
   bool verify_view_ = false;
   size_t verify_view_size_ = 0;
   bool mtp_batch_on_ = false;
+  bool tree_spec_on_ = false;
+  bool tree_always_ = false;
+  int tree_budget_ = 16;
   int draft_limit_ = 7;
   int rows_cap_ = 128;
   std::vector<Seq*> last_vb_seqs_;

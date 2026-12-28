@@ -1222,99 +1222,226 @@ __global__ void kv_write_batch_k(const bf16* __restrict__ kv_c_in, const bf16* _
   }
 }
 
-// Contiguous SWA prefill: 16 query rows x 32 keys, one head per CTA.
-// Only QK uses BF16 MMA. Probabilities and PV stay FP32, avoiding an extra
-// BF16 probability rounding absent from the SIMT reference.
-constexpr int kTcQ = 16, kTcK = 32, kTcD = kKvLat + kRopeDim;
-static_assert(kTcK * kTcD * sizeof(bf16) + kTcQ * kTcK * sizeof(float) <= 48 * 1024,
-              "SWA prefill must fit the default shared-memory limit");
-__global__ void __launch_bounds__(128) mla_swa_prefill_tc_k(
-    const bf16* q_abs, const bf16* q_pe, const bf16* ring_c, const bf16* ring_pe,
-    const bf16* cur_c, const bf16* cur_pe, const float* sinks,
-    int M, int pos0, int ring_cap, int n_heads, float scale, bf16* out) {
-  __shared__ bf16 keys[kTcK][kTcD];
-  __shared__ float scores[kTcQ][kTcK];
-  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-  const int r = lane / 4, q = lane % 4;
-  const int m0 = blockIdx.x * kTcQ, head = blockIdx.y;
-  float acc[4][16] = {};
-  float mx[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+// Contiguous Multi-Query Tensor-Core SWA FlashAttention Prefill (16 query rows x 32 keys, 1 head/CTA, 2 CTAs/SM):
+//   - Preloads Q [16, 576] into SMEM ONCE via cp.async (eliminates 17x redundant global Q loads per block!)
+//   - Reuses every 512-window KV row across 16 adjacent queries in SMEM (16x global KV bandwidth reduction vs 1-query CTA!)
+//   - Uses BF16 Tensor Core mma.m16n8k16 + ldmatrix.trans for BOTH QK^T and PV (58.8 KiB dynamic SMEM -> 2 CTAs/SM on SM120!).
+constexpr int kTcQ = 16, kTcK = 32, kTcCStride = 520, kTcPStride = 72;
+struct alignas(16) SwaTcSmem {
+  bf16 q_c[kTcQ][kTcCStride];     // 16,640 B
+  bf16 q_p[kTcQ][kTcPStride];     //  2,304 B
+  bf16 k_c[kTcK][kTcCStride];     // 33,280 B
+  bf16 k_p[kTcK][kTcPStride];     //  4,608 B
+  union {
+    float scores[kTcQ][kTcK];     //  2,048 B
+    bf16 probs[kTcQ][kTcK];       //  1,024 B
+  } sp;
+  float alpha[kTcQ];              //     64 B
+  float norm[kTcQ];               //     64 B
+};
+static_assert(sizeof(SwaTcSmem) <= 64 * 1024, "SWA TC prefill SMEM must fit 2 CTAs/SM on SM120 (<= 64 KiB)");
+
+__global__ void __launch_bounds__(128, 2) mla_swa_prefill_tc_k(
+    const bf16* __restrict__ q_abs, const bf16* __restrict__ q_pe,
+    const bf16* __restrict__ ring_c, const bf16* __restrict__ ring_pe,
+    const bf16* __restrict__ cur_c, const bf16* __restrict__ cur_pe,
+    const float* __restrict__ sinks,
+    int M, int pos0, int ring_cap, int n_heads, float scale, bf16* __restrict__ out) {
+  extern __shared__ __align__(16) uint8_t swa_dyn_mem[];
+  SwaTcSmem& S = *reinterpret_cast<SwaTcSmem*>(swa_dyn_mem);
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int r = lane >> 2, q = lane & 3;
+  const int m0 = static_cast<int>(blockIdx.x) * kTcQ;
+  const int head = static_cast<int>(blockIdx.y);
+  const int d0 = warp * 128;
+
+  // 1. Preload Q [16, 512] + Q_pe [16, 64] ONCE into shared memory via 16-byte cp.async.
+  for (int i = tid; i < kTcQ * (kKvLat / 8); i += 128) {
+    const int qr = i >> 6, c8 = (i & 63) << 3;
+    bf16* dst = &S.q_c[qr][c8];
+    if (m0 + qr < M) {
+      mla_flash::copy16(dst, q_abs + ((size_t)(m0 + qr) * n_heads + head) * kKvLat + c8);
+    } else {
+      *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+  if (tid < kTcQ * (kRopeDim / 8)) {
+    const int qr = tid >> 3, c8 = (tid & 7) << 3;
+    bf16* dst = &S.q_p[qr][c8];
+    if (m0 + qr < M) {
+      mla_flash::copy16(dst, q_pe + ((size_t)(m0 + qr) * n_heads + head) * kRopeDim + c8);
+    } else {
+      *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+  mla_flash::commit();
+  mla_flash::wait<0>();
+  __syncthreads();
+
+  // Each warp accumulates 128 latent output columns (`16` tiles of n=8 x m=16 queries).
+  float acc[16][4] = {};
+  float mx[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
   float den[4] = {};
+
   const int first = max(0, pos0 + m0 - 511);
   const int last = pos0 + min(M, m0 + kTcQ) - 1;
+
   for (int base = first; base <= last; base += kTcK) {
-    for (int i = tid; i < kTcK * (kTcD / 2); i += 128) {
-      const int kr = i / (kTcD / 2), d = 2 * (i % (kTcD / 2));
+    // Stage 32 keys (kv_c [32, 512] + k_pe [32, 64]) into SMEM via 16-byte cp.async.
+    for (int i = tid; i < kTcK * (kKvLat / 8); i += 128) {
+      const int kr = i >> 6, c8 = (i & 63) << 3;
       const int token = base + kr;
-      uint32_t v = 0;
+      bf16* dst = &S.k_c[kr][c8];
       if (token <= last) {
-        const bool current = token >= pos0;
-        const int row = current ? token - pos0 : token % ring_cap;
-        const bf16* src = d < kKvLat ? (current ? cur_c : ring_c) + (size_t)row * kKvLat + d
-                                    : (current ? cur_pe : ring_pe) + (size_t)row * kRopeDim + d - kKvLat;
-        v = tc::pair(src);
+        const bool current = (token >= pos0);
+        const int row = current ? (token - pos0) : (token % ring_cap);
+        const bf16* src = (current ? cur_c : ring_c) + (size_t)row * kKvLat + c8;
+        mla_flash::copy16(dst, src);
+      } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
       }
-      *reinterpret_cast<uint32_t*>(&keys[kr][d]) = v;
     }
+    for (int i = tid; i < kTcK * (kRopeDim / 8); i += 128) {
+      const int kr = i >> 3, c8 = (i & 7) << 3;
+      const int token = base + kr;
+      bf16* dst = &S.k_p[kr][c8];
+      if (token <= last) {
+        const bool current = (token >= pos0);
+        const int row = current ? (token - pos0) : (token % ring_cap);
+        const bf16* src = (current ? cur_pe : ring_pe) + (size_t)row * kRopeDim + c8;
+        mla_flash::copy16(dst, src);
+      } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    mla_flash::commit();
+    mla_flash::wait<0>();
     __syncthreads();
+
+    // QK^T: each warp computes 16 queries x 8 keys (`warp * 8 .. warp * 8 + 7`) across all 576 dims.
     float dot[4] = {};
-    for (int d = 0; d < kTcD; d += 16) {
-      uint32_t a[4] = {};
-      const int stride = d < kKvLat ? kKvLat : kRopeDim;
-      const bf16* src = d < kKvLat ? q_abs : q_pe;
-      const int col = (d < kKvLat ? d : d - kKvLat) + 2 * q;
-      if (m0 + r < M) {
-        const bf16* row = src + ((size_t)(m0 + r) * n_heads + head) * stride + col;
-        a[0] = tc::pair(row); a[2] = tc::pair(row + 8);
-      }
-      if (m0 + r + 8 < M) {
-        const bf16* row = src + ((size_t)(m0 + r + 8) * n_heads + head) * stride + col;
-        a[1] = tc::pair(row); a[3] = tc::pair(row + 8);
-      }
-      const uint32_t b[2] = {tc::pair(&keys[warp * 8 + r][d + 2 * q]),
-                              tc::pair(&keys[warp * 8 + r][d + 2 * q + 8])};
+#pragma unroll
+    for (int d = 0; d < kKvLat; d += 16) {
+      const uint32_t a[4] = {
+          tc::pair(&S.q_c[r][d + 2 * q]),
+          tc::pair(&S.q_c[r + 8][d + 2 * q]),
+          tc::pair(&S.q_c[r][d + 8 + 2 * q]),
+          tc::pair(&S.q_c[r + 8][d + 8 + 2 * q]),
+      };
+      const uint32_t b[2] = {
+          tc::pair(&S.k_c[warp * 8 + r][d + 2 * q]),
+          tc::pair(&S.k_c[warp * 8 + r][d + 8 + 2 * q]),
+      };
+      tc::mma(dot, a, b);
+    }
+#pragma unroll
+    for (int d = 0; d < kRopeDim; d += 16) {
+      const uint32_t a[4] = {
+          tc::pair(&S.q_p[r][d + 2 * q]),
+          tc::pair(&S.q_p[r + 8][d + 2 * q]),
+          tc::pair(&S.q_p[r][d + 8 + 2 * q]),
+          tc::pair(&S.q_p[r + 8][d + 8 + 2 * q]),
+      };
+      const uint32_t b[2] = {
+          tc::pair(&S.k_p[warp * 8 + r][d + 2 * q]),
+          tc::pair(&S.k_p[warp * 8 + r][d + 8 + 2 * q]),
+      };
       tc::mma(dot, a, b);
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const int qr = r + (j / 2) * 8, kr = warp * 8 + 2 * q + j % 2;
-      const int pos = pos0 + m0 + qr, key = base + kr;
-      scores[qr][kr] = m0 + qr < M && key <= pos && key >= pos - 511 ? dot[j] * scale : -INFINITY;
+      const int qr = r + (j >> 1) * 8;
+      const int kr = warp * 8 + 2 * q + (j & 1);
+      const int pos = pos0 + m0 + qr;
+      const int key = base + kr;
+      S.sp.scores[qr][kr] = (m0 + qr < M && key <= pos && key >= pos - 511) ? (dot[j] * scale) : -INFINITY;
     }
     __syncthreads();
+
+    // Online softmax over 32 keys (4 queries/warp, 1 lane/key) -> BF16 probs[16][32] + per-query alpha[16].
+    float p_reg[4];
 #pragma unroll
     for (int qi = 0; qi < 4; ++qi) {
       const int qr = warp + qi * 4;
-      float v = scores[qr][lane];
+      const float v = S.sp.scores[qr][lane];
       float tile_max = v;
 #pragma unroll
-      for (int shift = 16; shift > 0; shift /= 2) tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, shift));
+      for (int shift = 16; shift > 0; shift >>= 1) {
+        tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, shift));
+      }
       const float next_max = fmaxf(mx[qi], tile_max);
-      const float alpha = isfinite(next_max) ? expf(mx[qi] - next_max) : 0.f;
-      const float p = isfinite(v) ? expf(v - next_max) : 0.f;
-      scores[qr][lane] = p;
-      const float sum = warp_sum(p);
-      den[qi] = den[qi] * alpha + sum;
+      const float alpha = __expf(mx[qi] - next_max);
+      const float p = (v > -1e29f) ? __expf(v - next_max) : 0.f;
+      den[qi] = den[qi] * alpha + warp_sum(p);
       mx[qi] = next_max;
-      __syncwarp();
+      p_reg[qi] = p;
+      if (lane == 0) S.alpha[qr] = alpha;
+    }
+    __syncthreads();  // all warps finished reading S.sp.scores before overwriting S.sp.probs
 #pragma unroll
-      for (int d = 0; d < 16; ++d) acc[qi][d] *= alpha;
-      for (int kr = 0; kr < kTcK; ++kr) {
-        const float prob = scores[qr][kr];
+    for (int qi = 0; qi < 4; ++qi) {
+      S.sp.probs[warp + qi * 4][lane] = f2bf(p_reg[qi]);
+    }
+    __syncthreads();
+
+    // Rescale Warp's PV accumulators (top row = r, bottom row = r + 8) and execute BF16 Tensor Core PV MMAs!
+    const float a_top = S.alpha[r];
+    const float a_bot = S.alpha[r + 8];
 #pragma unroll
-        for (int d = 0; d < 16; ++d) acc[qi][d] = fmaf(prob, bf2f(keys[kr][lane + 32 * d]), acc[qi][d]);
+    for (int t = 0; t < 16; ++t) {
+      acc[t][0] *= a_top; acc[t][1] *= a_top;
+      acc[t][2] *= a_bot; acc[t][3] *= a_bot;
+    }
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int k_off = ks * 16;
+      const uint32_t P[4] = {
+          tc::pair(&S.sp.probs[r][k_off + 2 * q]),
+          tc::pair(&S.sp.probs[r + 8][k_off + 2 * q]),
+          tc::pair(&S.sp.probs[r][k_off + 8 + 2 * q]),
+          tc::pair(&S.sp.probs[r + 8][k_off + 8 + 2 * q]),
+      };
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        uint32_t b[4];
+        mla_flash::load4<true>(b, &S.k_c[k_off + (lane & 15)][d0 + i * 16 + 8 * (lane >> 4)]);
+        const uint32_t b0[2] = {b[0], b[1]}, b1[2] = {b[2], b[3]};
+        tc::mma(acc[2 * i], P, b0);
+        tc::mma(acc[2 * i + 1], P, b1);
       }
     }
     __syncthreads();
   }
+
+  // Overflow-safe sink normalization and coalesced BF16 output store.
+  const float sink = sinks ? sinks[head] : -INFINITY;
+  if (lane == 0) {
 #pragma unroll
-  for (int qi = 0; qi < 4; ++qi) {
-    const int row = m0 + warp + qi * 4;
-    if (row < M) {
-      const float denom = den[qi] + expf(sinks[head] - mx[qi]);
+    for (int qi = 0; qi < 4; ++qi) {
+      const int qr = warp + qi * 4;
+      const float m_fin = fmaxf(mx[qi], sink);
+      const float alpha = __expf(mx[qi] - m_fin);
+      const float z = den[qi] * alpha + (sinks ? __expf(sink - m_fin) : 0.f);
+      S.norm[qr] = (z > 0.f) ? (alpha / z) : 0.f;
+    }
+  }
+  __syncthreads();
+
+  const float n_top = S.norm[r];
+  const float n_bot = S.norm[r + 8];
+  if (m0 + r < M) {
+    bf16* dst = out + ((size_t)(m0 + r) * n_heads + head) * kKvLat + d0 + 2 * q;
 #pragma unroll
-      for (int d = 0; d < 16; ++d)
-        out[((size_t)row * n_heads + head) * kKvLat + lane + 32 * d] = f2bf(acc[qi][d] / denom);
+    for (int i = 0; i < 16; ++i) {
+      *reinterpret_cast<uint32_t*>(dst + i * 8) = mla_flash::pack(acc[i][0] * n_top, acc[i][1] * n_top);
+    }
+  }
+  if (m0 + r + 8 < M) {
+    bf16* dst = out + ((size_t)(m0 + r + 8) * n_heads + head) * kKvLat + d0 + 2 * q;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      *reinterpret_cast<uint32_t*>(dst + i * 8) = mla_flash::pack(acc[i][2] * n_bot, acc[i][3] * n_bot);
     }
   }
 }
@@ -1466,7 +1593,12 @@ void hy4_mla_swa_prefill_tc(const bf16* q_abs, const bf16* q_pe, const bf16* rin
                             bf16* o_lat, cudaStream_t st, const bf16* cur_kv_c, const bf16* cur_k_pe) {
   HIVE_CHECK(M > 0 && pos0 >= 0 && ring_cap >= 512 && n_heads > 0 && cur_kv_c && cur_k_pe,
              "hy4_mla_swa_prefill_tc: invalid shape or current chunk");
-  mla_swa_prefill_tc_k<<<dim3((M + kTcQ - 1) / kTcQ, n_heads), 128, 0, st>>>(
+  static const bool configured = [] {
+    CUDA_CHECK(cudaFuncSetAttribute(mla_swa_prefill_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(SwaTcSmem)));
+    return true;
+  }();
+  (void)configured;
+  mla_swa_prefill_tc_k<<<dim3((M + kTcQ - 1) / kTcQ, n_heads), 128, sizeof(SwaTcSmem), st>>>(
       q_abs, q_pe, ring_kv_c, ring_k_pe, cur_kv_c, cur_k_pe, sinks, M, pos0, ring_cap, n_heads, scale, o_lat);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1670,6 +1802,418 @@ void hy4_dfly_mla_attn_batch(const bf16* q_abs, const bf16* q_pe,
   hy4_dfly_mla_attn_batch_splits(q_abs, q_pe, tgt_kv_c_ptrs_d, tgt_k_pe_ptrs_d,
                                  hist_idx_ptrs_d, hist_n_d, dense_hist_d, n_splits,
                                  draft_kv_c, draft_k_pe, sinks, S, Q, n_heads, scale, o_lat, st, kv_fmt);
+}
+
+namespace {
+
+__global__ void __launch_bounds__(256)
+mla_swa_tree_attn_k(const bf16* __restrict__ q_abs, const bf16* __restrict__ q_pe,
+                    const bf16* __restrict__ ring_kv_c, const bf16* __restrict__ ring_k_pe,
+                    const bf16* __restrict__ tree_kv_c, const bf16* __restrict__ tree_k_pe,
+                    const int16_t* __restrict__ tree_depth_d, const uint64_t* __restrict__ tree_anc_mask_d,
+                    const float* __restrict__ sinks, int pos0, int ring_cap, int window,
+                    int n_heads, float scale, int n_splits, bf16* __restrict__ o_lat,
+                    float* __restrict__ part_o, float* __restrict__ part_ml) {
+  const int m = static_cast<int>(blockIdx.x);
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int tid = threadIdx.x;
+  const int h = static_cast<int>(blockIdx.y) * kMlaHeadsPerBlk + warp;
+  const int sp = static_cast<int>(blockIdx.z);
+  const bool active = (h < n_heads);
+  const size_t qh = static_cast<size_t>(m) * n_heads + (active ? h : 0);
+
+  MlaWarpState st;
+  if (active) mla_warp_init(st, q_abs + qh * kKvLat, q_pe + qh * kRopeDim, sinks, h, scale, lane, n_splits == 1);
+
+  const int d = static_cast<int>(tree_depth_d[m]);
+  const uint64_t anc = tree_anc_mask_d[m];
+  const int slot = pos0 + d;
+  const int s_start = (slot - window + 1 > 0) ? (slot - window + 1) : 0;
+  const int n_hist = (pos0 > s_start) ? (pos0 - s_start) : 0;
+  const int total = n_hist + (m + 1);
+  const int per = (total + n_splits - 1) / n_splits;
+  const int beg = sp * per;
+  const int end = (beg + per < total) ? (beg + per) : total;
+
+  __shared__ uint4 s_kc[kMlaTileK][64];
+  __shared__ uint4 s_kp[kMlaTileK][8];
+  __shared__ uint8_t s_ok[kMlaTileK];
+
+  auto resolve = [&](int vidx, bool& is_tree, int& idx_out) -> bool {
+    if (vidx < n_hist) {
+      is_tree = false;
+      idx_out = (s_start + vidx) % ring_cap;
+      return true;
+    }
+    is_tree = true;
+    const int j = vidx - n_hist;
+    idx_out = j;
+    return (j >= 0 && j <= m) && (((anc >> j) & 1ULL) != 0) &&
+           (pos0 + static_cast<int>(tree_depth_d[j]) >= s_start);
+  };
+
+  for (int j0 = beg; j0 < end; j0 += kMlaTileK) {
+    const int tk = (j0 + kMlaTileK <= end) ? kMlaTileK : (end - j0);
+    if (tid < kMlaTileK) {
+      bool is_t = false;
+      int idx_o = 0;
+      s_ok[tid] = (tid < tk && resolve(j0 + tid, is_t, idx_o)) ? 1 : 0;
+    }
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      const int idx = pass * 256 + tid;
+      const int k = idx >> 6;
+      const int c = idx & 63;
+      if (k < tk) {
+        bool is_t = false;
+        int idx_o = 0;
+        if (resolve(j0 + k, is_t, idx_o)) {
+          const bf16* src = is_t ? (tree_kv_c + static_cast<size_t>(idx_o) * kKvLat)
+                                 : (ring_kv_c + static_cast<size_t>(idx_o) * kKvLat);
+          s_kc[k][c] = __ldg(reinterpret_cast<const uint4*>(src) + c);
+        }
+      }
+    }
+    if (tid < 64) {
+      const int k = tid >> 3;
+      const int c = tid & 7;
+      if (k < tk) {
+        bool is_t = false;
+        int idx_o = 0;
+        if (resolve(j0 + k, is_t, idx_o)) {
+          const bf16* src = is_t ? (tree_k_pe + static_cast<size_t>(idx_o) * kRopeDim)
+                                 : (ring_k_pe + static_cast<size_t>(idx_o) * kRopeDim);
+          s_kp[k][c] = __ldg(reinterpret_cast<const uint4*>(src) + c);
+        }
+      }
+    }
+    __syncthreads();
+
+    if (active) {
+      for (int k = 0; k < tk; ++k) {
+        if (!s_ok[k]) continue;
+        mla_warp_step_smem(st, s_kc[k], s_kp[k], lane);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (active) mla_warp_finish(st, qh, sp, n_splits, lane, o_lat, part_o, part_ml);
+}
+
+__global__ void __launch_bounds__(256)
+mla_swa_tree_attn_graphed_k(const bf16* __restrict__ q_abs, const bf16* __restrict__ q_pe,
+                            const void* const* __restrict__ ring_kv_c_ptrs_d,
+                            const bf16* const* __restrict__ ring_k_pe_ptrs_d,
+                            const bf16* __restrict__ tree_kv_c, const bf16* __restrict__ tree_k_pe,
+                            const int32_t* __restrict__ pos0_d,
+                            const int16_t* __restrict__ tree_depth_d, const uint64_t* __restrict__ tree_anc_mask_d,
+                            const float* __restrict__ sinks, int ring_cap, int window,
+                            int n_heads, float scale, int n_splits, bf16* __restrict__ o_lat,
+                            float* __restrict__ part_o, float* __restrict__ part_ml) {
+  const bf16* ring_kv_c = static_cast<const bf16*>(ring_kv_c_ptrs_d[0]);
+  const bf16* ring_k_pe = ring_k_pe_ptrs_d[0];
+  const int pos0 = pos0_d[0];
+
+  const int m = static_cast<int>(blockIdx.x);
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int tid = threadIdx.x;
+  const int h = static_cast<int>(blockIdx.y) * kMlaHeadsPerBlk + warp;
+  const int sp = static_cast<int>(blockIdx.z);
+  const bool active = (h < n_heads);
+  const size_t qh = static_cast<size_t>(m) * n_heads + (active ? h : 0);
+
+  MlaWarpState st;
+  if (active) mla_warp_init(st, q_abs + qh * kKvLat, q_pe + qh * kRopeDim, sinks, h, scale, lane, n_splits == 1);
+
+  const int d = static_cast<int>(tree_depth_d[m]);
+  const uint64_t anc = tree_anc_mask_d[m];
+  const int slot = pos0 + d;
+  const int s_start = (slot - window + 1 > 0) ? (slot - window + 1) : 0;
+  const int n_hist = (pos0 > s_start) ? (pos0 - s_start) : 0;
+  const int total = n_hist + (m + 1);
+  const int per = (total + n_splits - 1) / n_splits;
+  const int beg = sp * per;
+  const int end = (beg + per < total) ? (beg + per) : total;
+
+  __shared__ uint4 s_kc[kMlaTileK][64];
+  __shared__ uint4 s_kp[kMlaTileK][8];
+  __shared__ uint8_t s_ok[kMlaTileK];
+
+  auto resolve = [&](int vidx, bool& is_tree, int& idx_out) -> bool {
+    if (vidx < n_hist) {
+      is_tree = false;
+      idx_out = (s_start + vidx) % ring_cap;
+      return true;
+    }
+    is_tree = true;
+    const int j = vidx - n_hist;
+    idx_out = j;
+    return (j >= 0 && j <= m) && (((anc >> j) & 1ULL) != 0) &&
+           (pos0 + static_cast<int>(tree_depth_d[j]) >= s_start);
+  };
+
+  for (int j0 = beg; j0 < end; j0 += kMlaTileK) {
+    const int tk = (j0 + kMlaTileK <= end) ? kMlaTileK : (end - j0);
+    if (tid < kMlaTileK) {
+      bool is_t = false;
+      int idx_o = 0;
+      s_ok[tid] = (tid < tk && resolve(j0 + tid, is_t, idx_o)) ? 1 : 0;
+    }
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      const int idx = pass * 256 + tid;
+      const int k = idx >> 6;
+      const int c = idx & 63;
+      if (k < tk) {
+        bool is_t = false;
+        int idx_o = 0;
+        if (resolve(j0 + k, is_t, idx_o)) {
+          const bf16* src = is_t ? (tree_kv_c + static_cast<size_t>(idx_o) * kKvLat)
+                                 : (ring_kv_c + static_cast<size_t>(idx_o) * kKvLat);
+          s_kc[k][c] = __ldg(reinterpret_cast<const uint4*>(src) + c);
+        }
+      }
+    }
+    if (tid < 64) {
+      const int k = tid >> 3;
+      const int c = tid & 7;
+      if (k < tk) {
+        bool is_t = false;
+        int idx_o = 0;
+        if (resolve(j0 + k, is_t, idx_o)) {
+          const bf16* src = is_t ? (tree_k_pe + static_cast<size_t>(idx_o) * kRopeDim)
+                                 : (ring_k_pe + static_cast<size_t>(idx_o) * kRopeDim);
+          s_kp[k][c] = __ldg(reinterpret_cast<const uint4*>(src) + c);
+        }
+      }
+    }
+    __syncthreads();
+
+    if (active) {
+      for (int k = 0; k < tk; ++k) {
+        if (!s_ok[k]) continue;
+        mla_warp_step_smem(st, s_kc[k], s_kp[k], lane);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (active) mla_warp_finish(st, qh, sp, n_splits, lane, o_lat, part_o, part_ml);
+}
+
+template <Hy4KvFmt FMT>
+__global__ void __launch_bounds__(256)
+mla_sparse_tree_attn_k(const bf16* __restrict__ q_abs, const bf16* __restrict__ q_pe,
+                       const uint8_t* __restrict__ hist_kv_c, const bf16* __restrict__ hist_k_pe,
+                       const bf16* __restrict__ tree_kv_c, const bf16* __restrict__ tree_k_pe,
+                       const uint64_t* __restrict__ tree_anc_mask_d,
+                       const float* __restrict__ sinks, const int32_t* __restrict__ topk_idx,
+                       int index_topk, int hist_grouped_end, int pos0,
+                       int n_heads, float scale, int n_splits, bf16* __restrict__ o_lat,
+                       float* __restrict__ part_o, float* __restrict__ part_ml) {
+  const int m = static_cast<int>(blockIdx.x);
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int tid = threadIdx.x;
+  const int h = static_cast<int>(blockIdx.y) * kMlaHeadsPerBlk + warp;
+  const int sp = static_cast<int>(blockIdx.z);
+  const bool active = (h < n_heads);
+  const size_t qh = static_cast<size_t>(m) * n_heads + (active ? h : 0);
+
+  MlaWarpState st;
+  if (active) mla_warp_init(st, q_abs + qh * kKvLat, q_pe + qh * kRopeDim, sinks, h, scale, lane, n_splits == 1);
+
+  const uint64_t anc = tree_anc_mask_d[m];
+  const bool has_topk = (topk_idx != nullptr);
+  const int n_seg0 = has_topk ? index_topk : pos0;
+  const int n_seg1 = has_topk ? ((pos0 > hist_grouped_end) ? (pos0 - hist_grouped_end) : 0) : 0;
+  const int n_seg2 = m + 1;
+  const int total = n_seg0 + n_seg1 + n_seg2;
+  const int per = (total + n_splits - 1) / n_splits;
+  const int beg = sp * per;
+  const int end = (beg + per < total) ? (beg + per) : total;
+  const int32_t* idx_row = has_topk ? (topk_idx + static_cast<size_t>(m) * index_topk) : nullptr;
+
+  __shared__ uint4 s_kc[kMlaTileK][64];
+  __shared__ uint4 s_kp[kMlaTileK][8];
+  __shared__ uint8_t s_ok[kMlaTileK];
+
+  auto resolve = [&](int vidx, bool& is_tree, int& idx_out) -> bool {
+    if (vidx < n_seg0) {
+      is_tree = false;
+      const int s = has_topk ? __ldg(idx_row + vidx) : vidx;
+      idx_out = s;
+      return has_topk ? (s >= 0 && s < hist_grouped_end) : (s >= 0 && s < pos0);
+    }
+    if (vidx < n_seg0 + n_seg1) {
+      is_tree = false;
+      idx_out = hist_grouped_end + (vidx - n_seg0);
+      return true;
+    }
+    is_tree = true;
+    const int j = vidx - (n_seg0 + n_seg1);
+    idx_out = j;
+    return (j >= 0 && j <= m) && (((anc >> j) & 1ULL) != 0);
+  };
+
+  for (int j0 = beg; j0 < end; j0 += kMlaTileK) {
+    const int tk = (j0 + kMlaTileK <= end) ? kMlaTileK : (end - j0);
+    if (tid < kMlaTileK) {
+      bool is_t = false;
+      int idx_o = 0;
+      s_ok[tid] = (tid < tk && resolve(j0 + tid, is_t, idx_o)) ? 1 : 0;
+    }
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      const int idx = pass * 256 + tid;
+      const int k = idx >> 6;
+      const int c = idx & 63;
+      if (k < tk) {
+        bool is_t = false;
+        int idx_o = 0;
+        if (resolve(j0 + k, is_t, idx_o)) {
+          if (is_t) {
+            s_kc[k][c] = __ldg(reinterpret_cast<const uint4*>(tree_kv_c + static_cast<size_t>(idx_o) * kKvLat) + c);
+          } else {
+            s_kc[k][c] = load_kv_c_u4<FMT>(hist_kv_c, static_cast<size_t>(idx_o), c);
+          }
+        }
+      }
+    }
+    if (tid < 64) {
+      const int k = tid >> 3;
+      const int c = tid & 7;
+      if (k < tk) {
+        bool is_t = false;
+        int idx_o = 0;
+        if (resolve(j0 + k, is_t, idx_o)) {
+          const bf16* src = is_t ? (tree_k_pe + static_cast<size_t>(idx_o) * kRopeDim)
+                                 : (hist_k_pe + static_cast<size_t>(idx_o) * kRopeDim);
+          s_kp[k][c] = __ldg(reinterpret_cast<const uint4*>(src) + c);
+        }
+      }
+    }
+    __syncthreads();
+
+    if (active) {
+      for (int k = 0; k < tk; ++k) {
+        if (!s_ok[k]) continue;
+        mla_warp_step_smem(st, s_kc[k], s_kp[k], lane);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (active) mla_warp_finish(st, qh, sp, n_splits, lane, o_lat, part_o, part_ml);
+}
+
+__global__ void __launch_bounds__(128)
+tree_gather_bf16_k(const bf16* __restrict__ src, const int16_t* __restrict__ acc_nodes_d,
+                   int D_u4, bf16* __restrict__ dst) {
+  const int k = static_cast<int>(blockIdx.x);
+  const int ni = static_cast<int>(acc_nodes_d[k]);
+  const uint4* s4 = reinterpret_cast<const uint4*>(src + static_cast<size_t>(ni) * (D_u4 << 3));
+  uint4* d4 = reinterpret_cast<uint4*>(dst + static_cast<size_t>(k) * (D_u4 << 3));
+  for (int c = threadIdx.x; c < D_u4; c += 128) {
+    d4[c] = __ldg(s4 + c);
+  }
+}
+
+}  // namespace
+
+void hy4_mla_swa_tree_attn(const bf16* q_abs, const bf16* q_pe,
+                           const bf16* ring_kv_c, const bf16* ring_k_pe,
+                           const bf16* tree_kv_c, const bf16* tree_k_pe,
+                           const int16_t* tree_depth_d, const uint64_t* tree_anc_mask_d,
+                           const float* sinks, int B, int pos0, int ring_cap, int window,
+                           int n_heads, float scale, bf16* o_lat, cudaStream_t st) {
+  if (B <= 0 || n_heads <= 0) return;
+  const int max_kv = std::min(pos0, window) + B;
+  const int n_splits = choose_splits(B, n_heads, max_kv);
+  const int n_hg = (n_heads + kMlaHeadsPerBlk - 1) / kMlaHeadsPerBlk;
+  float* po = nullptr;
+  float* pml = nullptr;
+  if (n_splits > 1) {
+    auto& sc = splitk_scratch();
+    po = sc.part_o;
+    pml = sc.part_ml;
+  }
+  mla_swa_tree_attn_k<<<dim3(B, n_hg, n_splits), 256, 0, st>>>(
+      q_abs, q_pe, ring_kv_c, ring_k_pe, tree_kv_c, tree_k_pe, tree_depth_d, tree_anc_mask_d,
+      sinks, pos0, ring_cap, window, n_heads, scale, n_splits, o_lat, po, pml);
+  if (n_splits > 1) {
+    mla_splitk_reduce_k<<<dim3(B, n_heads), 128, 0, st>>>(po, pml, sinks, n_heads, n_splits, o_lat);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void hy4_mla_sparse_tree_attn(const bf16* q_abs, const bf16* q_pe,
+                              const void* hist_kv_c, const bf16* hist_k_pe,
+                              const bf16* tree_kv_c, const bf16* tree_k_pe,
+                              const int16_t* /*tree_depth_d*/, const uint64_t* tree_anc_mask_d,
+                              const float* sinks, const int32_t* topk_idx, int index_topk,
+                              int hist_grouped_end, int B, int pos0, int n_heads, float scale,
+                              bf16* o_lat, cudaStream_t st, Hy4KvFmt kv_fmt) {
+  if (B <= 0 || n_heads <= 0) return;
+  const int max_kv = (topk_idx != nullptr ? (index_topk + 4) : pos0) + B;
+  const int n_splits = choose_splits(B, n_heads, max_kv);
+  const int n_hg = (n_heads + kMlaHeadsPerBlk - 1) / kMlaHeadsPerBlk;
+  float* po = nullptr;
+  float* pml = nullptr;
+  if (n_splits > 1) {
+    auto& sc = splitk_scratch();
+    po = sc.part_o;
+    pml = sc.part_ml;
+  }
+  hy4_dispatch_kv_fmt(kv_fmt, [&](auto tag) {
+    constexpr Hy4KvFmt FMT = decltype(tag)::value;
+    mla_sparse_tree_attn_k<FMT><<<dim3(B, n_hg, n_splits), 256, 0, st>>>(
+        q_abs, q_pe, static_cast<const uint8_t*>(hist_kv_c), hist_k_pe, tree_kv_c, tree_k_pe,
+        tree_anc_mask_d, sinks, topk_idx, index_topk, hist_grouped_end, pos0,
+        n_heads, scale, n_splits, o_lat, po, pml);
+  });
+  if (n_splits > 1) {
+    mla_splitk_reduce_k<<<dim3(B, n_heads), 128, 0, st>>>(po, pml, sinks, n_heads, n_splits, o_lat);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+
+void hy4_mla_swa_tree_attn_graphed(const bf16* q_abs, const bf16* q_pe,
+                                   const void* const* ring_kv_c_ptrs_d, const bf16* const* ring_k_pe_ptrs_d,
+                                   const bf16* tree_kv_c, const bf16* tree_k_pe,
+                                   const int32_t* pos0_d,
+                                   const int16_t* tree_depth_d, const uint64_t* tree_anc_mask_d,
+                                   const float* sinks, int B, int ring_cap, int window,
+                                   int n_heads, float scale, bf16* o_lat, cudaStream_t st) {
+  if (B <= 0 || n_heads <= 0) return;
+  const int max_kv = window + B;
+  const int n_splits = choose_splits(B, n_heads, max_kv);
+  const int n_hg = (n_heads + kMlaHeadsPerBlk - 1) / kMlaHeadsPerBlk;
+  float* po = nullptr;
+  float* pml = nullptr;
+  if (n_splits > 1) {
+    auto& sc = splitk_scratch();
+    po = sc.part_o;
+    pml = sc.part_ml;
+  }
+  mla_swa_tree_attn_graphed_k<<<dim3(B, n_hg, n_splits), 256, 0, st>>>(
+      q_abs, q_pe, ring_kv_c_ptrs_d, ring_k_pe_ptrs_d, tree_kv_c, tree_k_pe, pos0_d,
+      tree_depth_d, tree_anc_mask_d, sinks, ring_cap, window, n_heads, scale, n_splits, o_lat, po, pml);
+  if (n_splits > 1) {
+    mla_splitk_reduce_k<<<dim3(B, n_heads), 128, 0, st>>>(po, pml, sinks, n_heads, n_splits, o_lat);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void hy4_tree_gather_bf16(const bf16* src, const int16_t* acc_nodes_d, int K, int D, bf16* dst, cudaStream_t st) {
+  if (K <= 0 || D <= 0) return;
+  HIVE_CHECK(D % 8 == 0, "hy4_tree_gather_bf16: D must be divisible by 8");
+  tree_gather_bf16_k<<<K, 128, 0, st>>>(src, acc_nodes_d, D >> 3, dst);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace hive::hy4

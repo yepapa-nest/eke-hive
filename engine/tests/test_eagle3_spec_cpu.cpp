@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 The Eke Hive Authors
+// CPU unit tests for family-agnostic EAGLE-3 Multi-Layer Feature Fusion, token-conditioned tree builder,
+// and multi-branch Suffix Automaton (`V5Drafter::draft_multi`) fusion.
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+#include "hive/eagle3_spec.h"
+#include "hive/suffix_draft.h"
+
+int main() {
+  // 1. Canonical EAGLE-3 3-layer tap selection & parser
+  {
+    const auto t28 = hive::eagle3::default_tap_layers(28);
+    assert(t28[0] == 1 && t28[1] == 14 && t28[2] == 25);
+    const auto t42 = hive::eagle3::default_tap_layers(42);
+    assert(t42[0] == 2 && t42[1] == 21 && t42[2] == 39);
+
+    std::array<int, 3> parsed{};
+    assert(hive::eagle3::parse_tap_spec("auto", 42, parsed));
+    assert(parsed == t42);
+    assert(hive::eagle3::parse_tap_spec("39,2,21", 42, parsed));
+    assert(parsed[0] == 2 && parsed[1] == 21 && parsed[2] == 39);
+    assert(!hive::eagle3::parse_tap_spec("2,21,42", 42, parsed));
+  }
+
+  // 2. Compact draft-to-target (`d2t`) mapping & dynamic budget controller
+  {
+    const int32_t d2t[5] = {3, 11, 40, 102, 995};
+    assert(hive::eagle3::map_draft_to_target(0, d2t, 5, 2048) == 3);
+    assert(hive::eagle3::map_draft_to_target(2, d2t, 5, 2048) == 42);
+    assert(hive::eagle3::map_draft_to_target(4, d2t, 5, 2048) == 999);
+    assert(hive::eagle3::optimal_tree_budget(0.8f, 16, 8, 24) == 8);
+    assert(hive::eagle3::optimal_tree_budget(3.2f, 16, 8, 24) == 20);
+    assert(hive::eagle3::optimal_tree_budget(6.2f, 16, 8, 24) == 12);
+  }
+
+  // 3. Token-conditioned autoregressive DraftTree builder (greedy & sampled lossless `node_q`)
+  {
+    auto proposer = [](int step, int32_t parent_tok, int32_t* out_ids, float* out_logits, int max_k) -> int {
+      const int k = std::min(max_k, 8);
+      for (int i = 0; i < k; ++i) {
+        out_ids[i] = ((parent_tok * 31 + step * 7 + i + 1) % 250) + 1;
+        // Fork uncertainly at step 0, become confident at deeper steps.
+        out_logits[i] = (step == 0) ? (3.0f - 0.55f * i) : (6.0f - 2.5f * i);
+      }
+      return k;
+    };
+
+    const auto gtree = hive::eagle3::build_conditioned_tree(10, 6, 16, proposer, 0.f, nullptr, 3, 8);
+    assert(gtree.size() >= 8 && gtree.size() <= 16);
+    assert(gtree.max_depth() == 6);  // spine headroom reservation preserved full depth 6!
+    assert(gtree.children[0].size() >= 2);
+
+    std::mt19937_64 rng(42);
+    const auto stree = hive::eagle3::build_conditioned_tree(10, 5, 16, proposer, 0.7f, &rng, 3, 8);
+    assert(stree.size() >= 6 && stree.size() <= 16);
+    assert(stree.node_q[0].valid());
+    double qsum = 0.0;
+    for (const auto& kv : stree.node_q[0].kept) qsum += kv.second;
+    assert(std::fabs(qsum - 1.0) < 1e-5);
+  }
+
+  // 4. Multi-branch Suffix Automaton (`V5Drafter::draft_multi`) + `merge_suffix_branch`
+  {
+    std::vector<int32_t> hist = {
+        1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 99,
+        1, 2, 3, 4, 5, 6, 20, 21, 22, 23, 98,
+        1, 2, 3, 4, 5, 6, 30, 31, 32, 33, 97,
+        7, 1, 2, 3, 4, 5
+    };
+    hive::suffix::V5Drafter v5;
+    std::vector<int32_t> primary;
+    std::vector<float> conf;
+    const auto res = v5.draft(hist, /*anchor=*/6, /*max_drafts=*/4, primary, conf);
+    assert(res.match_len >= 6 && !primary.empty());
+    assert(primary[0] == 30);
+
+    std::vector<std::vector<int32_t>> branches;
+    v5.draft_multi(hist, /*anchor=*/6, /*max_drafts=*/4, /*max_branches=*/2, primary[0], branches);
+    assert(branches.size() == 2);
+    assert(branches[0][0] == 20 && branches[1][0] == 10);
+
+    hive::tree::DraftTree dtree;
+    dtree.reset(6);
+    hive::tree::merge_suffix_branch(dtree, primary, 16);
+    for (const auto& br : branches) hive::tree::merge_suffix_branch(dtree, br, 16);
+    assert(dtree.children[0].size() == 3);
+  }
+
+  std::printf("eagle3_spec & multi-branch suffix: ok\n");
+  return 0;
+}

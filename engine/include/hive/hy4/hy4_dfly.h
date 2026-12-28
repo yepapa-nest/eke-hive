@@ -21,6 +21,7 @@
 #include "hive/hy4/hy4_model.h"
 #include "hive/hy4/hy4_kv_fmt.h"
 #include "hive/spec_sample.h"
+#include "hive/tree_spec.h"
 
 namespace hive::hy4 {
 
@@ -76,6 +77,16 @@ class Hy4Dfly {
                            Blas& blas, DevBuf& dequant_tmp, cudaStream_t st) {
     draft_batch(seqs, anchor_toks, n_drafts, out_tokens, out_conf, blas, dequant_tmp, st, &sd, &out_qd);
   }
+
+  // True token-conditioned autoregressive tree proposal (`RtHasTreeSpec`):
+  //   1. Runs a single 5-layer DFly2.1 block pass + own_lm_head [Q, V] + depth-0 logit_correction top-16 in 1 CUDA Graph.
+  //   2. Expands adaptive branches at depth 0..Q-1 using batched frontier `logit_correction(h_d_[step], embed(prev_tok))`
+  //      (`M <= 3` parent branches per depth, ~0.04 ms/depth), attaching exact `node_q` for lossless SpecInfer/Traversal/ZE.
+  //   3. Merges optional suffix continuation `*sfx` up to `budget`.
+  bool propose_tree(const Hy4Seq& seq, int32_t anchor_tok, const std::vector<int32_t>* sfx,
+                    int budget, int max_depth, float sample_temp, std::mt19937_64* sample_rng,
+                    hive::tree::DraftTree& out_tree, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st,
+                    const hive::tree::TreeBuildOpts* opts = nullptr);
 
  private:
   static constexpr int kMaxBatch = 32;
@@ -141,6 +152,14 @@ class Hy4Dfly {
   DevBuf samp_cands_d_, samp_ws_d_, samp_params_d_, samp_out_d_;
   SampParams* samp_params_h_ = nullptr;
   SampOut* samp_out_h_ = nullptr;
+  static constexpr int kTreeMaxBr = 4;
+  static constexpr int kTreeTopK = 16;
+  static constexpr int kTreeHistSlots = 16;
+  DevBuf tree_blk_val_d_, tree_blk_idx_d_, tree_top_ids_d_, tree_top_vals_d_;
+  DevBuf tree_hist_ids_d_, tree_hist_vals_d_, tree_chosen_d_;
+  int32_t* tree_top_ids_h_ = nullptr;
+  float* tree_top_vals_h_ = nullptr;
+  int32_t* tree_chosen_h_ = nullptr;
   size_t logits_cap_rows_ = 0;
   void ensure_logits(int rows);
   int32_t* ids_h_ = nullptr;

@@ -194,8 +194,20 @@ class V5Drafter {
   struct State {
     int len = 0;
     int link = -1;
-    int64_t last_pos = -1;  // latest end position in the indexed token window (relative to base_off_)
+    int64_t last_pos = -1;   // latest end position in the indexed token window (relative to base_off_)
+    int64_t prev_pos = -1;   // 2nd distinct occurrence end position (separated by >= 4 tokens)
+    int64_t prev2_pos = -1;  // 3rd distinct occurrence end position (separated by >= 4 tokens)
     std::vector<std::pair<int32_t, int>> next;
+
+    void record_pos(int64_t pos) {
+      if (last_pos >= 0 && pos - last_pos >= 4) {
+        if (prev_pos >= 0 && last_pos - prev_pos >= 4 && prev_pos != last_pos) {
+          prev2_pos = prev_pos;
+        }
+        prev_pos = last_pos;
+      }
+      last_pos = pos;
+    }
 
     int find(int32_t tok) const {
       for (const auto& kv : next) {
@@ -217,7 +229,7 @@ class V5Drafter {
   void reset() {
     st_.clear();
     st_.reserve(256);
-    st_.push_back(State{0, -1, -1, {}});
+    st_.push_back(State{0, -1, -1, -1, -1, {}});
     last_ = 0;
     base_off_ = 0;
     indexed_len_ = 0;
@@ -294,17 +306,20 @@ class V5Drafter {
     sync(tokens);
 
     // 1. Fast path: cursor lock-on (zero-scan continuation when validated bonus token stayed on track).
-    if (lock_pos_ >= 0 && lock_pos_ < hlen - 1 && tokens[(size_t)lock_pos_] == cur_tok) {
-      const int avail = (int)std::min<int64_t>(max_k, hlen - (lock_pos_ + 1));
-      if (avail >= std::min(max_k, min_yield)) {
-        out_drafts.resize(avail);
-        out_conf.resize(avail, 4.5f);
-        for (int i = 0; i < avail; ++i) out_drafts[i] = tokens[(size_t)(lock_pos_ + 1 + i)];
-        res.match_len = std::max(kMinBurstMatch, mm + lock_streak_ * 4);
-        res.match_pos = lock_pos_;
-        res.locked = true;
-        res.burst = (avail >= kMinBurstAvail);
-        return res;
+    if (lock_pos_ >= 0) {
+      const bool ctx_ok = (lock_pos_ == 0 || hlen == 0 || tokens[(size_t)(lock_pos_ - 1)] == tokens[(size_t)(hlen - 1)]);
+      if (ctx_ok && lock_pos_ < hlen - 1 && tokens[(size_t)lock_pos_] == cur_tok) {
+        const int avail = (int)std::min<int64_t>(max_k, hlen - (lock_pos_ + 1));
+        if (avail >= std::min(max_k, min_yield)) {
+          out_drafts.resize(avail);
+          out_conf.resize(avail, 4.5f);
+          for (int i = 0; i < avail; ++i) out_drafts[i] = tokens[(size_t)(lock_pos_ + 1 + i)];
+          res.match_len = std::max(kMinBurstMatch, mm + lock_streak_ * 4);
+          res.match_pos = lock_pos_;
+          res.locked = true;
+          res.burst = (avail >= kMinBurstAvail);
+          return res;
+        }
       }
       clear_lock();
     }
@@ -342,10 +357,60 @@ class V5Drafter {
     return res;
   }
 
+  // Multi-branch O(1) SAM query for tree speculative decoding: emits up to `max_branches` secondary
+  // continuations (distinct first token from `primary_first` and from each other) across prior occurrences
+  // and suffix-link states of length >= mm. Zero GPU cost (~2 us on CPU).
+  void draft_multi(const std::vector<int32_t>& tokens, int32_t cur_tok, int max_k, int max_branches,
+                   int32_t primary_first, std::vector<std::vector<int32_t>>& out_branches,
+                   int min_m = -1, int min_yield = 2) {
+    out_branches.clear();
+    if (max_k <= 0 || max_branches <= 0) return;
+    const int64_t hlen = (int64_t)tokens.size();
+    const int mm = (min_m > 0) ? min_m : std::min(min_match(), 6);
+    if (hlen < mm) return;
+
+    sync(tokens);
+
+    int p = last_;
+    while (p != -1 && st_[p].find(cur_tok) < 0) p = st_[p].link;
+    if (p == -1) return;
+    int u = st_[p].find(cur_tok);
+    int cur_mlen = st_[p].len + 1;
+
+    auto try_emit_pos = [&](int64_t rel_end, int mlen) {
+      if ((int)out_branches.size() >= max_branches || rel_end < 0) return;
+      const int64_t prev_end = base_off_ + rel_end;
+      if (prev_end < 0 || prev_end >= hlen - 1) return;
+      if (tokens[(size_t)prev_end] != cur_tok) return;
+      const int avail = (int)std::min<int64_t>(max_k, hlen - (prev_end + 1));
+      if (avail < std::min(max_k, min_yield)) return;
+      const int32_t first_tok = tokens[(size_t)(prev_end + 1)];
+      if (first_tok == primary_first) return;
+      for (const auto& b : out_branches) {
+        if (!b.empty() && b[0] == first_tok) return;
+      }
+      const int chk = std::min<int>({mlen - 1, 8, (int)prev_end, (int)hlen});
+      for (int j = 1; j <= chk; ++j) {
+        if (tokens[(size_t)(prev_end - j)] != tokens[(size_t)(hlen - j)]) return;
+      }
+      std::vector<int32_t> br((size_t)avail);
+      for (int i = 0; i < avail; ++i) br[(size_t)i] = tokens[(size_t)(prev_end + 1 + i)];
+      out_branches.push_back(std::move(br));
+    };
+
+    for (int hop = 0; hop < 4 && u > 0 && cur_mlen >= mm && (int)out_branches.size() < max_branches; ++hop) {
+      try_emit_pos(st_[u].last_pos, cur_mlen);
+      try_emit_pos(st_[u].prev_pos, cur_mlen);
+      try_emit_pos(st_[u].prev2_pos, cur_mlen);
+      u = st_[u].link;
+      if (u > 0) cur_mlen = std::min(cur_mlen, st_[u].len);
+    }
+  }
+
  private:
   void extend(int32_t c, int64_t rel_pos) {
     const int cur = (int)st_.size();
-    st_.push_back(State{st_[last_].len + 1, 0, rel_pos, {}});
+    st_.push_back(State{st_[last_].len + 1, 0, rel_pos, -1, -1, {}});
     int p = last_;
     while (p != -1 && st_[p].find(c) < 0) {
       st_[p].set(c, cur);
@@ -359,7 +424,7 @@ class V5Drafter {
         st_[cur].link = q;
       } else {
         const int clone = (int)st_.size();
-        st_.push_back(State{st_[p].len + 1, st_[q].link, st_[q].last_pos, st_[q].next});
+        st_.push_back(State{st_[p].len + 1, st_[q].link, st_[q].last_pos, st_[q].prev_pos, st_[q].prev2_pos, st_[q].next});
         while (p != -1 && st_[p].find(c) == q) {
           st_[p].set(c, clone);
           p = st_[p].link;
@@ -368,10 +433,10 @@ class V5Drafter {
         st_[cur].link = clone;
       }
     }
-    // Propagate latest occurrence up a bounded number of suffix links so repeated patterns prefer most-recent match.
+    // Propagate occurrence history up suffix links so repeated patterns track recent + distinct prior occurrences.
     int u = st_[cur].link;
     for (int hop = 0; hop < 8 && u > 0; ++hop) {
-      st_[u].last_pos = rel_pos;
+      st_[u].record_pos(rel_pos);
       u = st_[u].link;
     }
     last_ = cur;

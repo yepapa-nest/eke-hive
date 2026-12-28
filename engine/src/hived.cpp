@@ -4540,6 +4540,17 @@ int main(int argc, char** argv) {
                                                  A.temperature > 0.f ? &A.rng : nullptr, dtree, &dst_t);
               }
             }
+            // Engine-wide multi-branch suffix fusion: if tree still has room (and distinct prior occurrences exist),
+            // attach up to 2 secondary suffix continuations from V5 SAM at zero GPU cost.
+            if (drafted_ok && use_v5 && hive::suffix::enabled() && dtree.size() < budget) {
+              std::vector<std::vector<int32_t>> sfx_extra;
+              const int32_t pfirst = sfx_toks.empty() ? -1 : sfx_toks[0];
+              A.sfx_v5.draft_multi(A.S->tokens, tok, std::min(max_d, 6), 2, pfirst, sfx_extra);
+              for (const auto& br : sfx_extra) {
+                if (dtree.size() >= budget) break;
+                hive::tree::merge_suffix_branch(dtree, br, budget);
+              }
+            }
             if (drafted_ok && dtree.size() >= 2) {
               const double tv_t = now_ms();
               sh_draft += tv_t - td_t;

@@ -4010,6 +4010,70 @@ void hy4_extract_q_pe(const bf16* q_b, int M, int n_heads, bf16* q_pe_mh, cudaSt
   CUDA_CHECK(cudaGetLastError());
 }
 
+__device__ __forceinline__ uint64_t hash_mix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  return x;
+}
+
+__global__ void __launch_bounds__(256)
+hash128_dev_k(const uint64_t* __restrict__ words, size_t n_words, const uint8_t* __restrict__ tail,
+              size_t tail_bytes, uint64_t seed, unsigned long long* __restrict__ out2) {
+  __shared__ uint64_t s0[256];
+  __shared__ uint64_t s1[256];
+  const size_t tid = threadIdx.x;
+  const size_t gid = static_cast<size_t>(blockIdx.x) * 256u + tid;
+  const size_t stride = static_cast<size_t>(gridDim.x) * 256u;
+  uint64_t a = 0, b = 0;
+  for (size_t i = gid; i < n_words; i += stride) {
+    const uint64_t v = words[i];
+    a += hash_mix64(v ^ (i * 0x9e3779b97f4a7c15ULL + seed));
+    b ^= hash_mix64((v + 0x517cc1b727220a95ULL) ^ (i * 0xbf58476d1ce4e5b9ULL));
+  }
+  if (gid == 0 && tail_bytes > 0) {
+    uint64_t tv = 0;
+    for (size_t j = 0; j < tail_bytes; ++j) tv |= static_cast<uint64_t>(tail[j]) << (j * 8);
+    a += hash_mix64(tv ^ seed ^ 0xdeadbeefcafe1234ULL);
+    b ^= hash_mix64(tv + 0x123456789abcdef0ULL);
+  }
+  s0[tid] = a;
+  s1[tid] = b;
+  __syncthreads();
+  for (int off = 128; off > 0; off >>= 1) {
+    if (tid < static_cast<size_t>(off)) {
+      s0[tid] += s0[tid + off];
+      s1[tid] ^= s1[tid + off];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    atomicAdd(&out2[0], static_cast<unsigned long long>(s0[0]));
+    atomicXor(&out2[1], static_cast<unsigned long long>(s1[0]));
+  }
+}
+
+void hy4_hash128_dev(const void* data_d, size_t nbytes, uint64_t seed, uint64_t out_h[2], cudaStream_t st) {
+  out_h[0] = seed;
+  out_h[1] = seed ^ 0x9e3779b97f4a7c15ULL;
+  if (!data_d || nbytes == 0) return;
+  static thread_local DevBuf d_acc;
+  if (d_acc.n < 16) d_acc.alloc(16);
+  const unsigned long long init[2] = {static_cast<unsigned long long>(out_h[0]),
+                                      static_cast<unsigned long long>(out_h[1])};
+  CUDA_CHECK(cudaMemcpyAsync(d_acc.p, init, 16, cudaMemcpyHostToDevice, st));
+  const size_t n_words = nbytes >> 3;
+  const size_t tail_bytes = nbytes & 7u;
+  const unsigned blocks = static_cast<unsigned>(std::min<size_t>(256, std::max<size_t>(1, (n_words + 1023) / 1024)));
+  hash128_dev_k<<<blocks, 256, 0, st>>>(static_cast<const uint64_t*>(data_d), n_words,
+                                        static_cast<const uint8_t*>(data_d) + (n_words << 3),
+                                        tail_bytes, seed, d_acc.as<unsigned long long>());
+  CUDA_CHECK(cudaMemcpyAsync(out_h, d_acc.p, 16, cudaMemcpyDeviceToHost, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
+}
+
 void hy4_transpose_hm_to_mh(const bf16* in_hm, bf16* out_mh, int H, int M, int D, cudaStream_t st) {
   if (H <= 0 || M <= 0 || D <= 0) return;
   transpose_hm_to_mh_k<<<dim3(M, H), 256, 0, st>>>(in_hm, out_mh, H, M, D);
