@@ -368,6 +368,20 @@ for body, want in [
     got = hy4.effort_from_request(body)
     ok(got == want, f"effort_from_request({body}) -> {got}" + ("" if got == want else f" (want {want})"))
 
+saved_hy4_def_eff = os.environ.get("HIVE_HY4_DEFAULT_EFFORT")
+try:
+    os.environ["HIVE_HY4_DEFAULT_EFFORT"] = "no_think"
+    ok(hy4.effort_from_request({}) == ("chat", "no_think"), "HIVE_HY4_DEFAULT_EFFORT=no_think maps empty request to no_think")
+    ok(hy4.effort_from_request({"reasoning_effort": "high"}) == ("thinking", "high"),
+       "explicit reasoning_effort overrides HIVE_HY4_DEFAULT_EFFORT")
+    ok(hy4.effort_from_request({"thinking": {"type": "enabled", "budget_tokens": 2048}}) == ("thinking", "high"),
+       "explicit thinking.enabled overrides HIVE_HY4_DEFAULT_EFFORT")
+finally:
+    if saved_hy4_def_eff is None:
+        os.environ.pop("HIVE_HY4_DEFAULT_EFFORT", None)
+    else:
+        os.environ["HIVE_HY4_DEFAULT_EFFORT"] = saved_hy4_def_eff
+
 
 # ---- 3. encode_messages ----
 TOOLS = [{

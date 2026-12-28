@@ -178,6 +178,95 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('event: error',chunks)
         self.assertNotIn('event: message_stop',chunks)
 
+    async def test_anthropic_budget_tokens_headers_and_server_tools(self):
+        # 1) Anthropic server-executed tools (without input_schema) are stripped while client tools remain intact.
+        _, tools = s.anthropic_to_openai({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "web_search_20250305", "name": "web_search"},
+                {"name": "lookup", "description": "client lookup", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}},
+            ],
+        })
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0]["function"]["name"], "lookup")
+        _, empty_tools = s.anthropic_to_openai({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+        })
+        self.assertIsNone(empty_tools)
+
+        # 2) thinking.budget_tokens forwards to think_cap (max_thinking_tokens) on the daemon generate call.
+        class _CapCaptureDaemon(Daemon):
+            def __init__(self):
+                super().__init__()
+                self.last_sampling = {}
+
+            async def generate(self, session, *args, **kw):
+                self.last_sampling = dict(kw)
+                async for m in super().generate(session, *args, **kw):
+                    yield m
+
+        saved_think_fn = s.think_token_ids
+        saved_def_eff = os.environ.pop("HIVE_ANTHROPIC_DEFAULT_EFFORT", None)
+        saved_def_cap = os.environ.pop("HIVE_ANTHROPIC_THINK_CAP", None)
+        try:
+            s.think_token_ids = lambda: (11, 9002)
+            cap_d = _CapCaptureDaemon()
+            s.DAEMON = cap_d
+            out1 = await s.anthropic_messages(Request({
+                "messages": [{"role": "user", "content": "hello"}],
+                "thinking": {"type": "enabled", "budget_tokens": 2048},
+                "max_tokens": 64,
+            }))
+            self.assertEqual(out1["type"], "message")
+            self.assertEqual(cap_d.last_sampling.get("think_cap"), 2048)
+
+            # 3) Adaptive/unset thinking respects HIVE_ANTHROPIC_DEFAULT_EFFORT=none and x-hive-effort header.
+            os.environ["HIVE_ANTHROPIC_DEFAULT_EFFORT"] = "none"
+            os.environ["HIVE_ANTHROPIC_THINK_CAP"] = "4096"
+            cap_d2 = _CapCaptureDaemon()
+            s.DAEMON = cap_d2
+            await s.anthropic_messages(Request({
+                "messages": [{"role": "user", "content": "hello"}],
+                "thinking": {"type": "adaptive"},
+                "max_tokens": 32,
+            }))
+            self.assertNotIn("think_cap", cap_d2.last_sampling)
+            self.assertNotIn("think_count", cap_d2.last_sampling)
+
+            class _HdrReq(Request):
+                def __init__(self, body, headers):
+                    super().__init__(body)
+                    self.headers = headers
+
+            # x-hive-effort: default applies HIVE_ANTHROPIC_DEFAULT_EFFORT even when SDK sends automatic output_config.effort.
+            cap_d_def = _CapCaptureDaemon()
+            s.DAEMON = cap_d_def
+            await s.anthropic_messages(_HdrReq(
+                {"messages": [{"role": "user", "content": "hello"}], "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "max_tokens": 32},
+                {"x-hive-effort": "default"},
+            ))
+            self.assertNotIn("think_cap", cap_d_def.last_sampling)
+            self.assertNotIn("think_count", cap_d_def.last_sampling)
+
+            cap_d3 = _CapCaptureDaemon()
+            s.DAEMON = cap_d3
+            await s.anthropic_messages(_HdrReq(
+                {"messages": [{"role": "user", "content": "hello"}], "thinking": {"type": "adaptive"}, "max_tokens": 32},
+                {"x-hive-effort": "high", "x-hive-think-cap": "3072"},
+            ))
+            self.assertEqual(cap_d3.last_sampling.get("think_cap"), 3072)
+        finally:
+            s.think_token_ids = saved_think_fn
+            if saved_def_eff is not None:
+                os.environ["HIVE_ANTHROPIC_DEFAULT_EFFORT"] = saved_def_eff
+            else:
+                os.environ.pop("HIVE_ANTHROPIC_DEFAULT_EFFORT", None)
+            if saved_def_cap is not None:
+                os.environ["HIVE_ANTHROPIC_THINK_CAP"] = saved_def_cap
+            else:
+                os.environ.pop("HIVE_ANTHROPIC_THINK_CAP", None)
+
     async def test_actual_unix_eof(self):
         async def peer(reader, writer):
             await reader.readline()

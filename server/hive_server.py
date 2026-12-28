@@ -7225,13 +7225,34 @@ def anthropic_to_openai(body: dict) -> tuple[list[dict], list | None]:
         msgs.extend(after)
     tools = None
     if body.get("tools"):
-        tools = [_anthropic_tool(t) for t in body["tools"]]
+        client_tools = [_anthropic_tool(t) for t in body["tools"] if isinstance(t, dict) and not _is_anthropic_server_tool(t)]
+        tools = client_tools or None
     return msgs, tools
+
+
+def _is_anthropic_server_tool(t: dict) -> bool:
+    """Anthropic cloud-executed tools (e.g. web_search_20250305) carry a versioned type and no client input_schema."""
+    tt = t.get("type")
+    return isinstance(tt, str) and tt.strip() not in ("", "custom", "function") and "input_schema" not in t
 
 
 def _anthropic_tool(t: dict) -> dict:
     fn = dict(name=t["name"], description=t.get("description", ""), parameters=t.get("input_schema", {}))
     return {"type": "function", "function": fn}
+
+
+def _header_value(headers, key: str) -> str:
+    if headers is None:
+        return ""
+    if hasattr(headers, "get"):
+        v = headers.get(key)
+        if v is None:
+            for k, hv in (headers.items() if hasattr(headers, "items") else ()):
+                if isinstance(k, str) and k.lower() == key.lower():
+                    v = hv
+                    break
+        return str(v).strip() if v is not None else ""
+    return ""
 
 
 @app.post("/v1/messages")
@@ -7243,20 +7264,48 @@ async def anthropic_messages(request: Request):
     oa = {"messages": messages, "tools": tools, "max_tokens": body.get("max_tokens") or 0,
           "stream": bool(body.get('stream')),
           "stop": body.get('stop_sequences'), "user": (body.get('metadata') or {}).get('user_id')}
-    for _k in ("temperature", "top_p", "top_k", "min_p"):
+    for _k in ("temperature", "top_p", "top_k", "min_p", "max_thinking_tokens", "thinking_token_budget"):
         if body.get(_k) is not None:
             oa[_k] = body[_k]
     if body.get('hive_session_id'): oa['hive_session_id'] = body['hive_session_id']
     if body.get('store') is False: oa['store'] = False
     th = body.get("thinking")
     if isinstance(th, dict):
-        if th.get("type") == "disabled":
+        t_type = str(th.get("type") or "").strip().lower()
+        if t_type == "disabled":
             oa["reasoning_effort"] = "none"
-        elif th.get("budget_tokens"):
+        elif "budget_tokens" in th and th.get("budget_tokens") is not None:
             b = th["budget_tokens"]
-            oa["reasoning_effort"] = "low" if b < 2000 else ("medium" if b < 8000 else "high")
+            if not isinstance(b, bool) and isinstance(b, (int, float)):
+                if b <= 0:
+                    oa["reasoning_effort"] = "none"
+                else:
+                    oa["reasoning_effort"] = "low" if b < 2000 else ("medium" if b < 8000 else "high")
+                    if oa.get("max_thinking_tokens") is None and oa.get("thinking_token_budget") is None:
+                        oa["max_thinking_tokens"] = int(b)
     if isinstance(body.get("output_config"), dict) and body["output_config"].get("effort"):
         oa["reasoning_effort"] = body["output_config"]["effort"]
+    req_headers = getattr(request, "headers", None)
+    hdr_eff = _header_value(req_headers, "x-hive-effort")
+    def_eff = os.environ.get("HIVE_ANTHROPIC_DEFAULT_EFFORT", "").strip()
+    is_explicit_th = isinstance(th, dict) and str(th.get("type") or "").strip().lower() in ("disabled", "enabled")
+    if hdr_eff and not is_explicit_th:
+        if hdr_eff.lower() == "default":
+            if def_eff:
+                oa["reasoning_effort"] = def_eff
+        else:
+            oa["reasoning_effort"] = hdr_eff
+    elif oa.get("reasoning_effort") is None and def_eff:
+        oa["reasoning_effort"] = def_eff
+    if oa.get("max_thinking_tokens") is None and oa.get("thinking_token_budget") is None:
+        hdr_cap = _header_value(req_headers, "x-hive-think-cap") or os.environ.get("HIVE_ANTHROPIC_THINK_CAP", "").strip()
+        if hdr_cap:
+            try:
+                cap_i = int(float(hdr_cap))
+                if cap_i > 0:
+                    oa["max_thinking_tokens"] = cap_i
+            except ValueError:
+                pass
 
     class _R:
         hive_endpoint = "/v1/messages"  # endpoint field of the request-log JSONL

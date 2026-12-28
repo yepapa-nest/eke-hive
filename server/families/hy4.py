@@ -265,6 +265,10 @@ def effort_from_request(body: dict) -> tuple[str, Any]:
     effort_norm = effort.strip().lower() if isinstance(effort, str) else effort
     if thinking is False or effort_norm in ("none", "minimal", "no_think", "off", "disabled"):
         return "chat", "no_think"
+    if thinking is None and effort_norm is None:
+        def_eff = os.environ.get("HIVE_HY4_DEFAULT_EFFORT", "").strip().lower()
+        if def_eff in ("none", "minimal", "no_think", "off", "disabled", "chat"):
+            return "chat", "no_think"
     return "thinking", "high"
 
 
