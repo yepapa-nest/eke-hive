@@ -1342,7 +1342,7 @@ bool test_indexer_tc(cudaStream_t st, bool bench) {
   bool ok = true;
   for (auto fmt : {Hy4KvFmt::BF16, Hy4KvFmt::FP8, Hy4KvFmt::FP4}) {
     double worst_rel = 0;
-    for (int M : {1, 7, 8, 9, 37, 64}) for (int G : {1, 7, 127, 128, 129, 300, 2049}) {
+    for (int M : {1, 2, 4, 7, 8, 9, 37, 64}) for (int G : {1, 7, 127, 128, 129, 300, 2049}) {
       DevBuf q, w, raw, keys((size_t)G * hy4_idx_grp_row_bytes(fmt)), slots((size_t)M * 4), ref((size_t)M * G * 4), out(ref.n);
       random_bf16(q, (size_t)M * 16 * 128, rng); random_bf16(w, (size_t)M * 16, rng); random_bf16(raw, (size_t)G * 128, rng);
       kv_upload(keys.p, kv_oracle_pack(kv_download<bf16>(raw.p, (size_t)G * 128), true, fmt));
@@ -1398,7 +1398,76 @@ bool test_indexer_tc(cudaStream_t st, bool bench) {
     printf("test_indexer_tc %s: worst |diff| / rms = %.3g · selection overlap %.5f%% (%zu / %zu) %s\n", hy4_kv_fmt_name(fmt),
            worst_rel, overlap * 100., same, total, ok ? "PASS" : "FAIL");
   }
+  // Exact radix-select & compaction stress at 180K context (45,003 groups, non-multiple of 4, ~85% ReLU zeros + ties).
+  {
+    constexpr int M_s = 3, G_s = 45003, K_s = 2048, BG_s = K_s / 4;
+    std::vector<float> h_scores((size_t)M_s * G_s, 0.0f);
+    std::vector<int32_t> h_slots = {4 * G_s - 2, 4 * G_s - 7, 8195};
+    std::uniform_real_distribution<float> sdist(0.001f, 8.0f);
+    for (int m = 0; m < M_s; ++m) {
+      for (int g = 0; g < G_s; ++g) {
+        if ((g * 17 + m * 31) % 7 == 0) h_scores[(size_t)m * G_s + g] = (g % 29 == 0) ? 1.25f : sdist(rng);
+        else if ((g * 13 + m) % 97 == 0) h_scores[(size_t)m * G_s + g] = -0.0f;
+      }
+    }
+    DevBuf d_scores(h_scores.size() * 4), d_slots(M_s * 4), d_top((size_t)M_s * K_s * 4), d_cnt(M_s * 4);
+    kv_upload(d_scores.p, h_scores);
+    kv_upload(d_slots.p, h_slots);
+    hy4_indexer_select_only(d_scores.as<float>(), d_slots.as<int32_t>(), M_s, G_s, BG_s, K_s,
+                            d_top.as<int32_t>(), d_cnt.as<int32_t>(), st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    const auto g_top = kv_download<int32_t>(d_top.p, (size_t)M_s * K_s);
+    const auto g_cnt = kv_download<int32_t>(d_cnt.p, M_s);
+    for (int m = 0; m < M_s; ++m) {
+      const int qg = h_slots[m] / 4;
+      const int n_avail = std::min(qg, G_s);
+      const int budget = BG_s - 1;
+      std::vector<int> idx(n_avail);
+      for (int g = 0; g < n_avail; ++g) idx[g] = g;
+      std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) {
+        float va = h_scores[(size_t)m * G_s + a];
+        float vb = h_scores[(size_t)m * G_s + b];
+        if (va == 0.0f) va = 0.0f;
+        if (vb == 0.0f) vb = 0.0f;
+        return va > vb;
+      });
+      idx.resize(std::min(n_avail, budget));
+      std::sort(idx.begin(), idx.end());
+      std::vector<int32_t> exp_toks;
+      for (int g : idx) for (int j = 0; j < 4; ++j) exp_toks.push_back(g * 4 + j);
+      const int n_tail = h_slots[m] - qg * 4 + 1;
+      for (int j = 0; j < n_tail && (int)exp_toks.size() < K_s; ++j) exp_toks.push_back(qg * 4 + j);
+      ok &= (g_cnt[m] == (int)exp_toks.size());
+      for (int k = 0; k < K_s; ++k) {
+        const int32_t want = (k < (int)exp_toks.size()) ? exp_toks[k] : -1;
+        if (g_top[(size_t)m * K_s + k] != want) {
+          printf("test_indexer_tc select_180k mismatch at m=%d k=%d: got %d want %d\n", m, k, g_top[(size_t)m * K_s + k], want);
+          return false;
+        }
+      }
+    }
+    printf("test_indexer_tc select_180k (G=%d, ~85%% zeros + ties): bit-exact PASS\n", G_s);
+  }
   if (bench) {
+    for (auto fmt : {Hy4KvFmt::BF16, Hy4KvFmt::FP4}) for (int M : {1, 7}) for (int G : {8192, 44385}) {
+      DevBuf q, w, raw, keys((size_t)G * hy4_idx_grp_row_bytes(fmt)), slots((size_t)M * 4), sa((size_t)M * G * 4), sb(sa.n);
+      DevBuf top((size_t)M * 2048 * 4), cnt((size_t)M * 4);
+      random_bf16(q, (size_t)M * 16 * 128, rng); random_bf16(w, (size_t)M * 16, rng); random_bf16(raw, (size_t)G * 128, rng);
+      kv_upload(keys.p, kv_oracle_pack(kv_download<bf16>(raw.p, (size_t)G * 128), true, fmt));
+      kv_upload(slots.p, std::vector<int32_t>(M, 4 * G - 1));
+      auto timed = [&](auto&& f) {
+        f(); CUDA_CHECK(cudaStreamSynchronize(st));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 10; ++i) f();
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 10.;
+      };
+      const double t_ref = timed([&] { hy4_indexer_scores(q.as<bf16>(), w.as<bf16>(), keys.p, slots.as<int32_t>(), M, G, sa.as<float>(), false, st, fmt); });
+      const double t_tc = timed([&] { hy4_indexer_scores_tc(q.as<bf16>(), w.as<bf16>(), keys.p, slots.as<int32_t>(), M, G, sb.as<float>(), st, fmt); });
+      const double t_sel = timed([&] { hy4_indexer_select_only(sb.as<float>(), slots.as<int32_t>(), M, G, 512, 2048, top.as<int32_t>(), cnt.as<int32_t>(), st); });
+      printf("bench_indexer_decode %s: M=%d G=%d (context %dK) · ref %.3f ms · tc %.3f ms (x%.1f) · select %.3f ms · 12-layer step %.2f -> %.2f ms\n",
+             hy4_kv_fmt_name(fmt), M, G, G * 4 / 1024, t_ref, t_tc, t_ref / t_tc, t_sel, 12. * (t_ref + t_sel), 12. * (t_tc + t_sel));
+    }
     for (auto fmt : {Hy4KvFmt::BF16, Hy4KvFmt::FP4}) for (int G : {8192, 32768, 131072}) {
       const int M = (int)std::min<size_t>(2048, (64ull << 20) / G);
       DevBuf q, w, raw, keys((size_t)G * hy4_idx_grp_row_bytes(fmt)), slots((size_t)M * 4), sa((size_t)M * G * 4), sb(sa.n);

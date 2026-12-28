@@ -263,21 +263,24 @@ __global__ void __launch_bounds__(256) indexer_score_tiled_k(
 // 2026-12-03, 134K-token prefill, same 32,768-row chunk at increasing depth: 6.09 s (0-32K) / 7.79 s (32-64K) / 9.46 s (64-98K).
 constexpr int kTcQueries = 8, kTcGroups = 128;
 static_assert(kIdxHeads == 16 && kIdxDim == 128, "tensor-core indexer scores: one MMA row per head, eight k16 steps");
-template <Hy4KvFmt FMT>
+template <Hy4KvFmt FMT, int QPT = kTcQueries>
 __global__ void __launch_bounds__(256) indexer_score_tc_k(
     const bf16* __restrict__ q_rot, const bf16* __restrict__ head_w, const uint8_t* __restrict__ keys,
     const int32_t* __restrict__ slots, int M, int num_groups, float* __restrict__ scores) {
+  static_assert(QPT == 1 || QPT == 2 || QPT == 4 || QPT == 8, "QPT must divide 8 warps");
+  constexpr int WPQ = kTcQueries / QPT;
   __shared__ __align__(16) bf16 sk[kTcGroups][kIdxDim];  // 32 KiB
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int m = blockIdx.x * kTcQueries + warp;
+  const int q_loc = warp / WPQ, g_sub = warp % WPQ;
+  const int m = blockIdx.x * QPT + q_loc;
   const int g0 = blockIdx.y * kTcGroups;
-  const int qg = m < M ? slots[m] / kIdxPool : 0;
+  const int qg = (m < M && slots[m] > 0) ? (slots[m] / kIdxPool) : 0;
   // The tile is decoded only if some query of this block sees it (uniform per block: the barrier below is unconditional).
   int qg_max = 0;
 #pragma unroll
-  for (int w = 0; w < kTcQueries; ++w) {
-    const int mw = blockIdx.x * kTcQueries + w;
-    if (mw < M) qg_max = max(qg_max, slots[mw] / kIdxPool);
+  for (int w = 0; w < QPT; ++w) {
+    const int mw = blockIdx.x * QPT + w;
+    if (mw < M && slots[mw] > 0) qg_max = max(qg_max, slots[mw] / kIdxPool);
   }
   const bool tile_visible = g0 < qg_max;
   if (tile_visible) {
@@ -290,7 +293,7 @@ __global__ void __launch_bounds__(256) indexer_score_tc_k(
   if (m >= M) return;  // no block barriers below this point
   float* out_row = scores + (size_t)m * num_groups;
   if (!tile_visible || g0 >= qg) {
-    for (int i = lane; i < kTcGroups; i += 32)
+    for (int i = g_sub * 32 + lane; i < kTcGroups; i += WPQ * 32)
       if (g0 + i < num_groups) out_row[g0 + i] = -INFINITY;
     return;
   }
@@ -307,7 +310,7 @@ __global__ void __launch_bounds__(256) indexer_score_tc_k(
   constexpr float kWeightScale = 0.02209708691207961f;  // 1 / sqrt(16 * 128)
   const float w_lo = bf2f(head_w[(size_t)m * kIdxHeads + r]) * kWeightScale;
   const float w_hi = bf2f(head_w[(size_t)m * kIdxHeads + r + 8]) * kWeightScale;
-  for (int o = 0; o < kTcGroups / 8; ++o) {
+  for (int o = g_sub; o < kTcGroups / 8; o += WPQ) {
     const int gb = g0 + o * 8;
     if (gb >= num_groups) break;
     const bf16* key = sk[o * 8 + r];  // column r of this MMA = group gb + r
@@ -389,7 +392,20 @@ __global__ void __launch_bounds__(kSelThreads) indexer_select_expand_k(const flo
   }
 
   // Radix-select the `budget`-th largest score key among [0, n_avail).
+  // ReLU dot products leave ~70-90% of groups at exact 0.0f (key 0x80000000u); accumulate zero keys in registers
+  // and warp-reduce once per pass to eliminate 32-way shared-memory atomic serialization on hist[128].
+  constexpr uint32_t kZeroKey = 0x80000000u;
   const float* row = scores_scratch_d + m * static_cast<size_t>(num_groups);
+  const uintptr_t row_addr = reinterpret_cast<uintptr_t>(row);
+  const int head = ((row_addr & 15u) == 0u)
+                       ? 0
+                       : ((n_avail < static_cast<int>((16u - (row_addr & 15u)) >> 2))
+                              ? n_avail
+                              : static_cast<int>((16u - (row_addr & 15u)) >> 2));
+  const int body_n4 = (n_avail - head) >> 2;
+  const int tail_start = head + (body_n4 << 2);
+  const float4* row4 = reinterpret_cast<const float4*>(row + head);
+
   uint32_t prefix = 0;
   uint32_t mask = 0;
   uint32_t krem = static_cast<uint32_t>(budget);
@@ -397,9 +413,33 @@ __global__ void __launch_bounds__(kSelThreads) indexer_select_expand_k(const flo
   for (int shift = 24; shift >= 0; shift -= 8) {
     hist[tid] = 0u;
     __syncthreads();
-    for (int e = tid; e < n_avail; e += kSelThreads) {
-      const uint32_t k = float_order_key(row[e]);
-      if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+    const bool zero_matches = ((kZeroKey & mask) == prefix);
+    uint32_t zero_cnt = 0u;
+    auto accum_val = [&](float v) {
+      const uint32_t k = float_order_key(v);
+      if (k == kZeroKey) {
+        ++zero_cnt;
+      } else if ((k & mask) == prefix) {
+        atomicAdd(&hist[(k >> shift) & 255u], 1u);
+      }
+    };
+    if (tid < head) accum_val(row[tid]);
+    for (int i4 = tid; i4 < body_n4; i4 += kSelThreads) {
+      const float4 v4 = row4[i4];
+      accum_val(v4.x);
+      accum_val(v4.y);
+      accum_val(v4.z);
+      accum_val(v4.w);
+    }
+    if (tail_start + tid < n_avail) accum_val(row[tail_start + tid]);
+    if (zero_matches) {
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        zero_cnt += __shfl_down_sync(0xffffffffu, zero_cnt, off);
+      }
+      if ((tid & 31) == 0 && zero_cnt > 0u) {
+        atomicAdd(&hist[(kZeroKey >> shift) & 255u], zero_cnt);
+      }
     }
     __syncthreads();
     if (tid == 0) {
@@ -419,31 +459,68 @@ __global__ void __launch_bounds__(kSelThreads) indexer_select_expand_k(const flo
   }
 
   // Ordered compaction: emit selected groups in ascending group order (ties broken by lowest group id).
+  // Process 4 consecutive groups per thread (1024 groups/tile), fast-skipping empty tiles and tie-free scans.
   if (tid == 0) {
     s_base_sel = 0;
     s_base_eq = 0;
   }
   __syncthreads();
 
-  for (int base = 0; base < n_avail; base += kSelThreads) {
-    const int e = base + tid;
-    const uint32_t k = (e < n_avail) ? float_order_key(row[e]) : 0u;
-    const int gt = (e < n_avail && k > prefix) ? 1 : 0;
-    const int eq = (e < n_avail && k == prefix) ? 1 : 0;
-
-    int eq_ex, eq_tot;
-    Scan(scan_tmp).ExclusiveSum(eq, eq_ex, eq_tot);
-    __syncthreads();
-
-    const int sel = (gt || (eq && static_cast<uint32_t>(s_base_eq + eq_ex) < krem)) ? 1 : 0;
-    int sel_ex, sel_tot;
-    Scan(scan_tmp).ExclusiveSum(sel, sel_ex, sel_tot);
-
-    if (sel) {
-      const int o = (s_base_sel + sel_ex) * kIdxPool;
+  constexpr int kCompStep = kSelThreads * 4;
+  for (int base = 0; base < n_avail; base += kCompStep) {
+    const int e0 = base + tid * 4;
+    int gt[4] = {0, 0, 0, 0};
+    int eq[4] = {0, 0, 0, 0};
+    if (e0 + 3 < n_avail && (((row_addr + static_cast<size_t>(e0) * sizeof(float)) & 15u) == 0u)) {
+      const float4 v4 = *reinterpret_cast<const float4*>(row + e0);
+      const uint32_t k0 = float_order_key(v4.x), k1 = float_order_key(v4.y);
+      const uint32_t k2 = float_order_key(v4.z), k3 = float_order_key(v4.w);
+      gt[0] = (k0 > prefix); eq[0] = (k0 == prefix);
+      gt[1] = (k1 > prefix); eq[1] = (k1 == prefix);
+      gt[2] = (k2 > prefix); eq[2] = (k2 == prefix);
+      gt[3] = (k3 > prefix); eq[3] = (k3 == prefix);
+    } else {
 #pragma unroll
-      for (int j = 0; j < kIdxPool; ++j) {
-        if (o + j < index_topk) out[o + j] = e * kIdxPool + j;
+      for (int i = 0; i < 4; ++i) {
+        if (e0 + i < n_avail) {
+          const uint32_t k = float_order_key(row[e0 + i]);
+          gt[i] = (k > prefix);
+          eq[i] = (k == prefix);
+        }
+      }
+    }
+    const int my_gt = gt[0] + gt[1] + gt[2] + gt[3];
+    const int my_eq = eq[0] + eq[1] + eq[2] + eq[3];
+    if (!__syncthreads_or((my_gt | my_eq) != 0)) continue;
+
+    int eq_ex = 0, eq_tot = 0;
+    if (__syncthreads_or(my_eq != 0)) {
+      Scan(scan_tmp).ExclusiveSum(my_eq, eq_ex, eq_tot);
+      __syncthreads();
+    }
+
+    int sel[4];
+    int eq_run = s_base_eq + eq_ex;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      sel[i] = (gt[i] || (eq[i] && static_cast<uint32_t>(eq_run) < krem)) ? 1 : 0;
+      eq_run += eq[i];
+    }
+    const int my_sel = sel[0] + sel[1] + sel[2] + sel[3];
+    int sel_ex = 0, sel_tot = 0;
+    Scan(scan_tmp).ExclusiveSum(my_sel, sel_ex, sel_tot);
+
+    int out_grp = s_base_sel + sel_ex;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (sel[i]) {
+        const int o = out_grp * kIdxPool;
+        const int tok0 = (e0 + i) * kIdxPool;
+#pragma unroll
+        for (int j = 0; j < kIdxPool; ++j) {
+          if (o + j < index_topk) out[o + j] = tok0 + j;
+        }
+        ++out_grp;
       }
     }
     __syncthreads();
@@ -452,6 +529,7 @@ __global__ void __launch_bounds__(kSelThreads) indexer_select_expand_k(const flo
       s_base_sel += sel_tot;
     }
     __syncthreads();
+    if (s_base_sel >= budget) break;
   }
 
   // Append own group's valid tokens and pad remaining slots with -1.
@@ -1499,10 +1577,20 @@ void hy4_indexer_scores_tc(const bf16* q_rot, const bf16* head_w, const void* gr
                            const int32_t* q_slots_d, int M, int num_groups, float* scores_scratch_d,
                            cudaStream_t st, Hy4KvFmt kv_fmt) {
   if (M <= 0 || num_groups <= 0) return;
+  const int gy = (num_groups + kTcGroups - 1) / kTcGroups;
+  const uint8_t* kp = static_cast<const uint8_t*>(grp_k_cache);
   hy4_dispatch_kv_fmt(kv_fmt, [&](auto tag) {
     constexpr Hy4KvFmt FMT = decltype(tag)::value;
-    indexer_score_tc_k<FMT><<<dim3((M + kTcQueries - 1) / kTcQueries, (num_groups + kTcGroups - 1) / kTcGroups), 256, 0, st>>>(
-        q_rot, head_w, static_cast<const uint8_t*>(grp_k_cache), q_slots_d, M, num_groups, scores_scratch_d);
+    if (M == 1) {
+      indexer_score_tc_k<FMT, 1><<<dim3(1, gy), 256, 0, st>>>(q_rot, head_w, kp, q_slots_d, M, num_groups, scores_scratch_d);
+    } else if (M == 2) {
+      indexer_score_tc_k<FMT, 2><<<dim3(1, gy), 256, 0, st>>>(q_rot, head_w, kp, q_slots_d, M, num_groups, scores_scratch_d);
+    } else if (M <= 4) {
+      indexer_score_tc_k<FMT, 4><<<dim3(1, gy), 256, 0, st>>>(q_rot, head_w, kp, q_slots_d, M, num_groups, scores_scratch_d);
+    } else {
+      indexer_score_tc_k<FMT, 8><<<dim3((M + kTcQueries - 1) / kTcQueries, gy), 256, 0, st>>>(
+          q_rot, head_w, kp, q_slots_d, M, num_groups, scores_scratch_d);
+    }
   });
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1513,7 +1601,7 @@ void hy4_indexer_score_select(const bf16* q_rot, const bf16* head_w, const void*
   if (M <= 0 || index_topk <= 0) return;
   // Opt-in 8-query tiled indexer (default off: slower than indexer_score_k at 16K on SM120).
   static const bool opt = getenv("HIVE_HY4_INDEXER_OPT") && strcmp(getenv("HIVE_HY4_INDEXER_OPT"), "0") != 0;
-  // HIVE_HY4_INDEXER_TC=0 disables tensor-core scores (default ON for M >= 8: 10.4x faster at 32K-128K, 100% overlap).
+  // HIVE_HY4_INDEXER_TC=0 disables tensor-core scores (default ON for num_groups >= 128 across all M >= 1, including decode/verify).
   static const bool tc = !(getenv("HIVE_HY4_INDEXER_TC") && strcmp(getenv("HIVE_HY4_INDEXER_TC"), "0") == 0);
   // While every complete group fits the budget, the selection below takes all of them and reads no score (its fast path:
   // n_avail = min(own group, num_groups) <= group_topk - 1 for every row), so the score launch is skipped. Same output bytes.
@@ -1521,7 +1609,7 @@ void hy4_indexer_score_select(const bf16* q_rot, const bf16* head_w, const void*
   static const bool skip = !(getenv("HIVE_HY4_INDEXER_SKIP") && strcmp(getenv("HIVE_HY4_INDEXER_SKIP"), "0") == 0);
   const bool unread = group_topk <= 1 || num_groups <= group_topk - 1;
   if (skip && unread) {
-  } else if (tc && M >= 8) {
+  } else if (tc && num_groups >= kTcGroups) {
     hy4_indexer_scores_tc(q_rot, head_w, grp_k_cache, q_slots_d, M, num_groups, scores_scratch_d, st, kv_fmt);
   } else {
     hy4_indexer_scores(q_rot, head_w, grp_k_cache, q_slots_d, M, num_groups, scores_scratch_d, opt, st, kv_fmt);

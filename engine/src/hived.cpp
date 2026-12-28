@@ -584,17 +584,30 @@ const std::vector<Request::ImgSig>* request_img_sig(Request& r) {
 //   (measured 2026-10-25, DeepSeek at VRAM 100 %: the per-image copy below failed every turn of a browser conversation, ImageInput). The other
 //   families (GLM, Qwen, Gemma, Q27) keep the device copy, held by the job until it ends. A template, so the branch a family lacks is discarded.
 template <class Img> constexpr bool kHostPatches = requires(Img& x) { x.patches_host; x.patch_bytes; };  // admission allocates no device memory for images
-template <class Img>
-void set_image_patches(Img& x, const uint8_t* bytes, size_t nb, std::vector<DevBuf>& keep) {
+template <class Img, class Reclaim>
+void set_image_patches(Img& x, const uint8_t* bytes, size_t nb, std::vector<DevBuf>& keep, Reclaim&& reclaim) {
   if constexpr (requires { x.patches_host; x.patch_bytes; }) {
     x.patches_host = bytes;
     x.patch_bytes = nb;
   } else {
-    DevBuf d(nb);
+    DevBuf d;
+    for (;;) {
+      try {
+        d.alloc(nb);
+        break;
+      } catch (const DeviceOutOfMemory&) {
+        if (reclaim()) continue;
+        throw;
+      }
+    }
     CUDA_CHECK(cudaMemcpy(d.p, bytes, nb, cudaMemcpyHostToDevice));
     x.patches_dev = d.as<bf16>();
     keep.push_back(std::move(d));
   }
+}
+template <class Img>
+void set_image_patches(Img& x, const uint8_t* bytes, size_t nb, std::vector<DevBuf>& keep) {
+  set_image_patches(x, bytes, nb, keep, [] { return false; });
 }
 
 SocketWriter* output = nullptr;
@@ -2629,27 +2642,28 @@ int main(int argc, char** argv) {
   // KV growth under VRAM pressure (the Qwen family): before the expert cache lends slots to sequence KV, evict the least recently used IDLE
   //   session to a host image and trim its sequence — one per call; false when no idle session holds a sequence. Lending to idle sessions'
   //   KV evicted experts for good (a 600 W FN run, 2026-10-10: 24576 → 13415 resident slots, device routing off from then on).
+  auto reclaim_idle_kv = [&]() -> bool {
+    std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    auto victim = pick_evict_victim(true);
+    if (victim == sessions.end()) return false;
+    Session& V = victim->second;
+    if (!V.tokens.empty() && !V.seq->broken && V.seq->pos == (int64_t)V.tokens.size()) {
+      V.live = std::make_shared<SeqImage>();
+      rt.save_image(*V.seq, *V.live, V.ckpt.get());
+      V.live_sig = V.img_sig;
+    }
+    rt_trim_seq(rt, *V.seq);
+    return_seq(std::move(V.seq), true);
+    const std::string id = victim->first;
+    archived[id] = std::move(V);
+    sessions.erase(victim);
+    archive_trim("");
+    fprintf(stderr, "[hived] KV reclaim: idle session %.16s moved to a host image (sequence trimmed)\n", id.c_str());
+    return true;
+  };
   if constexpr (RtHasKvReclaim<std::remove_reference_t<decltype(rt)>>) {
-    rt_set_kv_reclaim(rt, [&]() -> bool {
-      std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
-      if (!lk.owns_lock()) return false;
-      auto victim = pick_evict_victim(true);
-      if (victim == sessions.end()) return false;
-      Session& V = victim->second;
-      if (!V.tokens.empty() && !V.seq->broken && V.seq->pos == (int64_t)V.tokens.size()) {
-        V.live = std::make_shared<SeqImage>();
-        rt.save_image(*V.seq, *V.live, V.ckpt.get());
-        V.live_sig = V.img_sig;
-      }
-      rt_trim_seq(rt, *V.seq);
-      return_seq(std::move(V.seq), true);
-      const std::string id = victim->first;
-      archived[id] = std::move(V);
-      sessions.erase(victim);
-      archive_trim("");
-      fprintf(stderr, "[hived] KV reclaim: idle session %.16s moved to a host image (sequence trimmed)\n", id.c_str());
-      return true;
-    });
+    rt_set_kv_reclaim(rt, reclaim_idle_kv);
   }
   std::atomic<size_t> cached_own_kv_bytes{0};
   if constexpr (RtHasVramResize<std::remove_reference_t<decltype(rt)>, Seq>) {
@@ -3396,7 +3410,7 @@ int main(int argc, char** argv) {
         }
         if (off + nb > A->r.bin.size()) { fail("image bytes short"); return nullptr; }
         // DeepSeek: the patches stay in the request's payload (A->r.bin lives until the request ends) — set_image_patches
-        set_image_patches(x, A->r.bin.data() + off, nb, patch_bufs);
+        set_image_patches(x, A->r.bin.data() + off, nb, patch_bufs, reclaim_idle_kv);
         off += nb;
         all_images.push_back(std::move(x));
       }

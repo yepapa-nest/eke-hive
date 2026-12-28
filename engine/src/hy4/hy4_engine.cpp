@@ -398,8 +398,36 @@ Hy4Engine::~Hy4Engine() {
   if (st_) cudaStreamDestroy(st_);
 }
 
+bool Hy4Engine::reclaim_vram(size_t need_bytes) {
+  CUDA_CHECK(cudaStreamSynchronize(st_));
+  if (kv_reclaim_ && kv_reclaim_()) return true;
+  if (experts_.shrink_cache(need_bytes + (64ull << 20)) > 0) return true;
+  return false;
+}
+
+void Hy4Engine::alloc_dev(DevBuf& buf, size_t bytes) {
+  for (;;) {
+    try {
+      buf.alloc(bytes);
+      return;
+    } catch (const DeviceOutOfMemory&) {
+      if (reclaim_vram(bytes)) continue;
+      throw;
+    }
+  }
+}
+
 void Hy4Engine::alloc_yield_rows(int cap) {
-  yield_w_.alloc(std::min(std::max(cap, 16), max_chunk_), model_.cfg());
+  const int rows = std::min(std::max(cap, 16), max_chunk_);
+  for (;;) {
+    try {
+      yield_w_.alloc(rows, model_.cfg());
+      return;
+    } catch (const DeviceOutOfMemory&) {
+      if (reclaim_vram((128ull << 20))) continue;
+      throw;
+    }
+  }
 }
 
 void Hy4Engine::yield_enter() {
@@ -414,7 +442,7 @@ void Hy4Engine::yield_leave() {
 
 void Hy4Engine::ensure_logits_buf(int rows) {
   if ((size_t)rows <= logits_cap_rows_) return;
-  logits_d_.alloc((size_t)rows * model_.cfg().vocab * sizeof(float));
+  alloc_dev(logits_d_, (size_t)rows * model_.cfg().vocab * sizeof(float));
   logits_cap_rows_ = (size_t)rows;
 }
 
@@ -423,7 +451,7 @@ int Hy4Engine::ensure_idx_scores(WorkBufs& W, int M, int num_groups) {
   const size_t need = (size_t)slice_m * std::max(1, num_groups) * sizeof(float);
   if (need > W.idx_scores_cap) {
     W.idx_scores_cap = 0;  // DevBuf::alloc releases the old allocation even if growth fails.
-    W.idx_scores_d.alloc(need);
+    alloc_dev(W.idx_scores_d, need);
     W.idx_scores_cap = need;
   }
   return slice_m;
@@ -471,7 +499,7 @@ void Hy4Engine::init_seq(Hy4Seq& seq, int64_t max_ctx) {
   for (int si = 0; si < c.n_sparse; ++si) {
     seq.sp_kv_c[si].reserve((size_t)max_ctx * hy4_kv_c_row_bytes(kv_fmt_));
     seq.sp_k_pe[si].reserve((size_t)max_ctx * c.qk_rope * 2);
-    seq.sp_idx_tok[si].alloc((size_t)Hy4Seq::kIdxTokRing * c.index_dim * sizeof(bf16));
+    alloc_dev(seq.sp_idx_tok[si], (size_t)Hy4Seq::kIdxTokRing * c.index_dim * sizeof(bf16));
     seq.sp_idx_grp[si].reserve((size_t)max_groups * hy4_idx_grp_row_bytes(kv_fmt_));
   }
 
@@ -479,16 +507,16 @@ void Hy4Engine::init_seq(Hy4Seq& seq, int64_t max_ctx) {
   seq.swa_kv_c.resize(c.n_swa);
   seq.swa_k_pe.resize(c.n_swa);
   for (int wi = 0; wi < c.n_swa; ++wi) {
-    seq.swa_kv_c[wi].alloc((size_t)Hy4Seq::kSwaRing * c.kv_lora * 2);
-    seq.swa_k_pe[wi].alloc((size_t)Hy4Seq::kSwaRing * c.qk_rope * 2);
+    alloc_dev(seq.swa_kv_c[wi], (size_t)Hy4Seq::kSwaRing * c.kv_lora * 2);
+    alloc_dev(seq.swa_k_pe[wi], (size_t)Hy4Seq::kSwaRing * c.qk_rope * 2);
   }
 
   // DFly2 per-sequence buffers (tiny: 6 KiB h_last + 40 KiB topk)
   if (model_.has_dfly()) {
-    seq.h_last.alloc((size_t)c.hidden * 2);
+    alloc_dev(seq.h_last, (size_t)c.hidden * 2);
     seq.dfly_last_topk.resize(c.dfly_layers);
     for (int i = 0; i < c.dfly_layers; ++i) {
-      seq.dfly_last_topk[i].alloc((size_t)c.index_topk * sizeof(int32_t));
+      alloc_dev(seq.dfly_last_topk[i], (size_t)c.index_topk * sizeof(int32_t));
     }
   }
 
@@ -1338,7 +1366,18 @@ void Hy4Engine::prefill(Hy4Seq& seq, const int32_t* ids_h, int M, const std::vec
       const Hy4ImageSpan& sp = (*images)[k];
       const int n_tok = Hy4Vision::out_tokens(sp.n_vit_h, sp.n_vit_w);
       const size_t out_bytes = (size_t)n_tok * c.hidden * sizeof(bf16);
-      encoded_imgs[k].alloc(out_bytes);
+      alloc_dev(encoded_imgs[k], out_bytes);
+      auto encode_with_reclaim = [&]() {
+        for (;;) {
+          try {
+            vision->encode(sp.patches_dev, sp.n_vit_h, sp.n_vit_w, encoded_imgs[k].as<bf16>(), *blas_, st_);
+            return;
+          } catch (const DeviceOutOfMemory&) {
+            if (reclaim_vram((size_t)sp.n_vit_h * (size_t)sp.n_vit_w * 32768ull)) continue;
+            throw;
+          }
+        }
+      };
       if (vis_cache_.enabled() && sp.patches_dev != nullptr) {
         const size_t patch_bytes = (size_t)sp.n_vit_h * (size_t)sp.n_vit_w * Hy4Vision::kPatchDim * sizeof(bf16);
         uint64_t dig[2]{};
@@ -1352,13 +1391,13 @@ void Hy4Engine::prefill(Hy4Seq& seq, const int32_t* ids_h, int M, const std::vec
           CUDA_CHECK(cudaStreamSynchronize(st_));
           continue;
         }
-        vision->encode(sp.patches_dev, sp.n_vit_h, sp.n_vit_w, encoded_imgs[k].as<bf16>(), *blas_, st_);
+        encode_with_reclaim();
         cached.resize(out_bytes);
         CUDA_CHECK(cudaMemcpyAsync(cached.data(), encoded_imgs[k].p, out_bytes, cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaStreamSynchronize(st_));
         vis_cache_.insert(vkey, std::move(cached));
       } else {
-        vision->encode(sp.patches_dev, sp.n_vit_h, sp.n_vit_w, encoded_imgs[k].as<bf16>(), *blas_, st_);
+        encode_with_reclaim();
       }
     }
   }
@@ -2313,20 +2352,20 @@ void Hy4Engine::ensure_tree_bufs() {
   tree_swa_kvc_d_.resize(c.n_swa);
   tree_swa_kpe_d_.resize(c.n_swa);
   for (int wi = 0; wi < c.n_swa; ++wi) {
-    tree_swa_kvc_d_[wi].alloc(cap * c.kv_lora * sizeof(bf16));
-    tree_swa_kpe_d_[wi].alloc(cap * c.qk_rope * sizeof(bf16));
+    alloc_dev(tree_swa_kvc_d_[wi], cap * c.kv_lora * sizeof(bf16));
+    alloc_dev(tree_swa_kpe_d_[wi], cap * c.qk_rope * sizeof(bf16));
   }
   tree_sp_kvc_d_.resize(c.n_sparse);
   tree_sp_kpe_d_.resize(c.n_sparse);
   tree_sp_idx_tok_d_.resize(c.n_sparse);
   for (int si = 0; si < c.n_sparse; ++si) {
-    tree_sp_kvc_d_[si].alloc(cap * c.kv_lora * sizeof(bf16));
-    tree_sp_kpe_d_[si].alloc(cap * c.qk_rope * sizeof(bf16));
-    tree_sp_idx_tok_d_[si].alloc(cap * c.index_dim * sizeof(bf16));
+    alloc_dev(tree_sp_kvc_d_[si], cap * c.kv_lora * sizeof(bf16));
+    alloc_dev(tree_sp_kpe_d_[si], cap * c.qk_rope * sizeof(bf16));
+    alloc_dev(tree_sp_idx_tok_d_[si], cap * c.index_dim * sizeof(bf16));
   }
-  tree_depth_d_.alloc(cap * sizeof(int16_t));
-  tree_anc_mask_d_.alloc(cap * sizeof(uint64_t));
-  tree_acc_d_.alloc(cap * sizeof(int16_t));
+  alloc_dev(tree_depth_d_, cap * sizeof(int16_t));
+  alloc_dev(tree_anc_mask_d_, cap * sizeof(uint64_t));
+  alloc_dev(tree_acc_d_, cap * sizeof(int16_t));
   // Pre-allocate Split-K attention scratch outside CUDA Graph capture.
   (void)hy4_dfly_mla_splits(1, 1, 64, 2048);
   tree_bufs_ready_ = true;

@@ -281,11 +281,22 @@ void Runtime::ensure_vision() {
   if (!vision_ && has_vision()) {
     size_t fr = 0, tot = 0;
     CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    while (fr < (1500ull << 20) && eng_->kv_reclaim_ && eng_->kv_reclaim_()) {
+      CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    }
     if (fr < (1500ull << 20)) {
       store_.experts().shrink_cache((1500ull << 20) - fr);
     }
     const double t0 = hive::mono_ms();
-    vision_ = std::make_unique<Hy4Vision>(model_.hy4());
+    for (;;) {
+      try {
+        vision_ = std::make_unique<Hy4Vision>(model_.hy4());
+        break;
+      } catch (const DeviceOutOfMemory&) {
+        if (eng_->reclaim_vram((256ull << 20))) continue;
+        throw;
+      }
+    }
     fprintf(stderr, "[hy4] vision encoder loaded in %.0f ms\n", hive::mono_ms() - t0);
   }
 }
@@ -464,9 +475,9 @@ void Runtime::apply_penalties_dev(int M) {
     const size_t ob = offs.size() * sizeof(int32_t);
     const size_t ib = ids.size() * sizeof(int32_t);
     const size_t db = vals.size() * sizeof(float);
-    if (pen_er_d_.n < ob) pen_er_d_.alloc(ob);
-    if (pen_ids_d_.n < ib) pen_ids_d_.alloc(ib);
-    if (pen_deltas_d_.n < db) pen_deltas_d_.alloc(db);
+    if (pen_er_d_.n < ob) eng_->alloc_dev(pen_er_d_, ob);
+    if (pen_ids_d_.n < ib) eng_->alloc_dev(pen_ids_d_, ib);
+    if (pen_deltas_d_.n < db) eng_->alloc_dev(pen_deltas_d_, db);
     CUDA_CHECK(cudaMemcpyAsync(pen_er_d_.p, offs.data(), ob, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(pen_ids_d_.p, ids.data(), ib, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(pen_deltas_d_.p, vals.data(), db, cudaMemcpyHostToDevice, st));
@@ -532,7 +543,7 @@ void Runtime::apply_mask_dev(int M) {
         }
       }
       const size_t fb = flat.size() * sizeof(float);
-      if (mask_pen_d_.n < fb) mask_pen_d_.alloc(std::max(fb, (size_t)rows_cap_ * kSlots * sizeof(float)));
+      if (mask_pen_d_.n < fb) eng_->alloc_dev(mask_pen_d_, std::max(fb, (size_t)rows_cap_ * kSlots * sizeof(float)));
       cudaStream_t st = eng_->stream();
       CUDA_CHECK(cudaMemcpyAsync(mask_pen_d_.p, flat.data(), fb, cudaMemcpyHostToDevice, st));
       const int V = model_.hy4().cfg().vocab;

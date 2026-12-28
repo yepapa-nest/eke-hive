@@ -168,6 +168,8 @@ class Hy4Engine {
   const float* logits_dev() const { return logits_d_.as<float>(); }
   float* logits_dev_mut() { return logits_d_.as<float>(); }
   size_t logits_cap_rows() const { return logits_cap_rows_; }
+  bool reclaim_vram(size_t need_bytes);
+  void alloc_dev(DevBuf& buf, size_t bytes);
 
   std::function<bool()> kv_reclaim_;
 
