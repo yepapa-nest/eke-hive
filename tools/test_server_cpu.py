@@ -256,6 +256,23 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 {"x-hive-effort": "high", "x-hive-think-cap": "3072"},
             ))
             self.assertEqual(cap_d3.last_sampling.get("think_cap"), 3072)
+
+            # x-hive-aux-ephemeral: 1 marks tool-less 1-shot auxiliary calls ephemeral (eph-* session) while keeping tool calls persistent.
+            cap_aux = _CapCaptureDaemon()
+            s.DAEMON = cap_aux
+            await s.anthropic_messages(_HdrReq(
+                {"messages": [{"role": "user", "content": "summarize snippet"}], "metadata": {"user_id": '{"session_id":"conv-1"}'}, "max_tokens": 16},
+                {"x-hive-aux-ephemeral": "1"},
+            ))
+            self.assertTrue(cap_aux.sessions and cap_aux.sessions[-1].startswith("eph-"))
+
+            # ConvSessions.pop_superseded drops only older forked sids and preserves the current sid.
+            cs = s.ConvSessions()
+            cs.note("conv-k", "1111111111111111")
+            cs.note("conv-k", "2222222222222222")
+            cs.note("conv-k", "3333333333333333")
+            self.assertEqual(cs.pop_superseded("conv-k"), ["1111111111111111", "2222222222222222"])
+            self.assertEqual(cs.get("conv-k"), "3333333333333333")
         finally:
             s.think_token_ids = saved_think_fn
             if saved_def_eff is not None:

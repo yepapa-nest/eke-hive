@@ -4601,8 +4601,8 @@ class ConvSessions:
                     prev = self.superseded.setdefault(hk, [])
                     if old_sid not in prev:
                         prev.append(old_sid)
-                        if len(prev) > 8:
-                            del prev[:-8]
+                        if len(prev) > 64:
+                            del prev[:-64]
             while len(self.entries) > self.cap:
                 old_hk, _ = self.entries.popitem(last=False)
                 self.superseded.pop(old_hk, None)
@@ -4643,6 +4643,15 @@ class ConvSessions:
                 self.timer.start()
         out = ([e[0]] if e else []) + [s for s in sup if not e or s != e[0]]
         return out
+
+    def pop_superseded(self, key: str) -> list[str]:
+        if not key:
+            return []
+        hk = self._h(key)
+        with self.lock:
+            cur = self.entries.get(hk, (None,))[0]
+            sup = self.superseded.pop(hk, [])
+        return [s for s in sup if s and s != cur]
 
     def pop_sid(self, sid: str) -> int:
         if not sid:
@@ -4753,12 +4762,18 @@ def _cleanup_server_session_state(sids: list[str]) -> None:
             MSGTRAIL.by_conv.pop(c, None)
 
 
-async def _drop_sessions(keys: list[str], sessions: list[str], *, disk: bool = True) -> JSONResponse | dict:
+_DEFERRED_SUPERSEDED_SIDS: set[str] = set()
+
+
+async def _drop_sessions(keys: list[str], sessions: list[str], *, disk: bool = True, keep_current: bool = False) -> JSONResponse | dict:
     sids: set[str] = set()
     for k in keys:
         if not isinstance(k, str) or not k.strip():
             continue
         k = k.strip()
+        if keep_current:
+            sids.update(CONV_SESSIONS.pop_superseded(k))
+            continue
         RAG_MEMO.drop_key(k)
         REASONING_MEMO.drop_key(k)
         mapped_all = CONV_SESSIONS.pop_key_all(k)
@@ -4772,6 +4787,8 @@ async def _drop_sessions(keys: list[str], sessions: list[str], *, disk: bool = T
             sid = s.strip()
             sids.add(sid)
             CONV_SESSIONS.pop_sid(sid)
+    for sid in sids:
+        _DEFERRED_SUPERSEDED_SIDS.discard(sid)
     sid_list = sorted(sids)
     _cleanup_server_session_state(sid_list)
     if not sid_list:
@@ -4791,7 +4808,9 @@ async def _drop_superseded_head_sid(old_sid: str) -> None:
     if not old_sid or os.environ.get("HIVE_DROP_SUPERSEDED_HEAD", "1") == "0":
         return
     if INFLIGHT.get(old_sid, 0) > 0 or any(v > 0 and k.startswith(old_sid + "~") for k, v in INFLIGHT.items()):
+        _DEFERRED_SUPERSEDED_SIDS.add(old_sid)
         return
+    _DEFERRED_SUPERSEDED_SIDS.discard(old_sid)
     _cleanup_server_session_state([old_sid])
     try:
         res = await asyncio.wait_for(DAEMON.control("drop", sessions=[old_sid], disk=True), timeout=5.0)
@@ -4817,7 +4836,8 @@ async def cache_drop(request: Request):
     if isinstance(body.get("sessions"), list):
         sessions.extend(s for s in body["sessions"][:4096] if isinstance(s, str))
     disk = body.get("disk") is not False
-    return await _drop_sessions(keys, sessions, disk=disk)
+    keep_current = body.get("keep_current") is True
+    return await _drop_sessions(keys, sessions, disk=disk, keep_current=keep_current)
 
 
 @app.delete("/v1/sessions/{session_id}")
@@ -6385,6 +6405,14 @@ async def chat(request: Request):
             else: INFLIGHT.pop(session, None)
             if ephemeral:
                 _cleanup_server_session_state([session])
+            else:
+                base_sid = session.split("~", 1)[0]
+                if base_sid in _DEFERRED_SUPERSEDED_SIDS and INFLIGHT.get(base_sid, 0) == 0 and not any(v > 0 and k.startswith(base_sid + "~") for k, v in INFLIGHT.items()):
+                    _DEFERRED_SUPERSEDED_SIDS.discard(base_sid)
+                    try:
+                        asyncio.get_running_loop().create_task(_drop_superseded_head_sid(base_sid))
+                    except RuntimeError:
+                        pass
     # D5: on a non-terminal end (disconnect, exception), releasing the reservation before sending cancel opens a gap in
     #   which a new request of the same conversation takes the same session and the late cancel kills it (the daemon
     #   cancel flags the session's latest request — hived.cpp op=="cancel"; reproduced with a fake daemon).
@@ -7305,6 +7333,8 @@ async def anthropic_messages(request: Request):
     if isinstance(body.get("output_config"), dict) and body["output_config"].get("effort"):
         oa["reasoning_effort"] = body["output_config"]["effort"]
     req_headers = getattr(request, "headers", None)
+    if not tools and "store" not in oa and _header_value(req_headers, "x-hive-aux-ephemeral").lower() in ("1", "true", "yes", "on"):
+        oa["store"] = False
     hdr_eff = _header_value(req_headers, "x-hive-effort")
     def_eff = os.environ.get("HIVE_ANTHROPIC_DEFAULT_EFFORT", "").strip()
     is_explicit_th = isinstance(th, dict) and str(th.get("type") or "").strip().lower() in ("disabled", "enabled")
