@@ -21,9 +21,7 @@ namespace hive::hy4 {
 struct Hy4VitBlockWeights {
   DevBuf ln1_w, ln1_b;        // BF16 [1152]
   DevBuf ln2_w, ln2_b;        // BF16 [1152]
-  DevBuf q_w, q_b;            // BF16 [1152, 1152], [1152]
-  DevBuf k_w, k_b;            // BF16 [1152, 1152], [1152]
-  DevBuf v_w, v_b;            // BF16 [1152, 1152], [1152]
+  DevBuf qkv_w, qkv_b;        // Fused BF16 [3*1152, 1152], [3*1152] (Q, K, V stacked)
   DevBuf o_w, o_b;            // BF16 [1152, 1152], [1152]
   DevBuf fc1_w, fc1_b;        // BF16 [4304, 1152], [4304]
   DevBuf fc2_w, fc2_b;        // BF16 [1152, 4304], [1152]
@@ -64,7 +62,7 @@ class Hy4Vision {
 
   // Scratch buffers (resized lazily to max image patch count)
   int scratch_cap_ = 0;
-  DevBuf x_buf_, ln_buf_, q_buf_, k_buf_, v_buf_, attn_buf_, o_buf_, mlp_buf_;
+  DevBuf x_buf_, ln_buf_, qkv_buf_, attn_buf_, o_buf_, mlp_buf_;
   DevBuf merged_in_, merged_mid_, merged_out_;
 };
 

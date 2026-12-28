@@ -14,6 +14,16 @@ namespace hive::hy4 {
 // ---- Linear dispatch (BF16 streaming GEMV/cuBLAS or FP8 block-128 PTX GEMV/TC/dequant+GEMM) ----
 // `dequant_tmp`: device scratch >= max(N*K)*2 bytes when `M > 16` and `W.is_fp8`.
 void hy4_linear(const Hy4Linear& W, const bf16* x, int M, bf16* y, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
+// Single-quantized triple projection sharing input `x` (e.g. attention linear_gate, q_a, kv_a on SM120 FP8 prefill).
+void hy4_linear_triple(const Hy4Linear& W1, const Hy4Linear& W2, const Hy4Linear& W3, const bf16* x, int M,
+                       bf16* y1, bf16* y2, bf16* y3, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
+// Fused `y = (attn_out * sigmoid(gate)) @ W^T` (fuses sigmoid gate directly into SM120 FP8 activation quantizer on prefill).
+void hy4_linear_gated_sigmoid(const Hy4Linear& W, bf16* attn_out, const bf16* gate, int M, bf16* y,
+                              Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
+// Single-quantized MoE `routed_down` + shared expert `gate`/`up` + SiLU-mul sharing input `x` on SM120 FP8 prefill.
+void hy4_fp8_routed_down_and_shared_gu(const Hy4Linear& W_rd, const Hy4Linear& W_sg, const Hy4Linear& W_su,
+                                       const bf16* x, int M, bf16* y_rd, bf16* y_mid, bf16* g_buf, bf16* u_buf,
+                                       Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
 // Accumulating linear dispatch: `y = x @ W^T + y` (supports BF16 or FP8 block-128).
 void hy4_linear_acc(const Hy4Linear& W, const bf16* x, int M, bf16* y, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st);
 // Accumulating linear dispatch reading FP32 `x_f32` directly (rounds to BF16 in-register for small M; supports BF16 or FP8).
@@ -148,6 +158,8 @@ void hy4_router_topk(const float* logits_f32, const float* bias_f32, int M, int 
 // ---- MLA layout & fused split helpers ----
 // Split `q_b [M, n_heads, 256]` into head-major `q_nope_hm [n_heads, M, 192]` and row-major `q_pe_mh [M, n_heads, 64]`.
 void hy4_split_q_b(const bf16* q_b, int M, int n_heads, bf16* q_nope_hm, bf16* q_pe_mh, cudaStream_t st);
+// Extract ONLY `q_pe_mh [M, n_heads, 64]` from `q_b [M, n_heads, 256]` (used with zero-transpose strided GEMM for q_abs).
+void hy4_extract_q_pe(const bf16* q_b, int M, int n_heads, bf16* q_pe_mh, cudaStream_t st);
 // Transpose `[H, M, D]` <-> `[M, H, D]` (used for batched cuBLAS absorbed MLA projections).
 void hy4_transpose_hm_to_mh(const bf16* in_hm, bf16* out_mh, int H, int M, int D, cudaStream_t st);
 void hy4_transpose_mh_to_hm(const bf16* in_mh, bf16* out_hm, int M, int H, int D, cudaStream_t st);

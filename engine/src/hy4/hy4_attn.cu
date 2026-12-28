@@ -1513,7 +1513,8 @@ void hy4_mla_swa_flash(const bf16* q_abs, const bf16* q_pe, const bf16* ring_kv_
   if (M <= 0) return;
   HIVE_CHECK(pos0 >= 0 && window > 0 && ring_cap >= window && n_heads > 0 && n_heads % 32 == 0 &&
                  ((cur_kv_c == nullptr) == (cur_k_pe == nullptr)), "Hy4 SWA flash: invalid shape");
-  if (n_heads % 64 == 0)
+  static const bool force_hg32 = (getenv("HIVE_HY4_SWA_HG32") && strcmp(getenv("HIVE_HY4_SWA_HG32"), "0") != 0);
+  if (!force_hg32 && n_heads % 64 == 0)
     mla_flash::launch<true, 64, Hy4KvFmt::BF16>(q_abs, q_pe, ring_kv_c, ring_k_pe, cur_kv_c, cur_k_pe, sinks, nullptr,
         0, M, pos0, ring_cap, window, n_heads, scale, o_lat, st);
   else

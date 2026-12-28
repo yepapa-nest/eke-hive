@@ -50,6 +50,9 @@ class Blas {
   // C[M,N] = A[M,K] · B[K,N] (for row-major B [K,N]: vision P·V)
   void gemm_bf16_nn_batched(const bf16* A, long strideA, const bf16* B, long strideB, bf16* C, long strideC, int M, int N, int K,
                             int batch);
+  // As above with explicit leading dimensions (zero-transpose [M, H, K] -> [M, H, N] absorbed MLA projections)
+  void gemm_bf16_nn_batched_ld(const bf16* A, int lda, long strideA, const bf16* B, int ldb, long strideB, bf16* C, int ldc,
+                               long strideC, int M, int N, int K, int batch);
   // SM120 native block-scaled MXFP8 (E4M3 + UE8M0 VEC32 swizzled 128x4 scales) via cuBLASLt.
   // Row-major C[M,N] = A[M,K] * B[N,K]^T (M % 16 == 0, N % 16 == 0, K % 128 == 0). Returns false if no algo.
   bool gemm_mxfp8(const uint8_t* A_q, const uint8_t* A_s_swz, const uint8_t* B_q, const uint8_t* B_s_swz,

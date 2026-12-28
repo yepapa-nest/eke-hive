@@ -2685,6 +2685,72 @@ sm120_act_quant_group128_k(const bf16* __restrict__ X, uint8_t* __restrict__ X_q
   if (lane == 0) X_s[warp_global] = scale;
 }
 
+// Fused Sigmoid-Gate + Dynamic Group-128 BF16 -> FP8 E4M3 Activation Quantizer (`(X * sigmoid(G)) -> FP8`).
+// Eliminates separate hy4_sigmoid_gate_mul DRAM write + re-read before o_proj on prefill.
+__global__ void __launch_bounds__(256)
+sm120_gated_act_quant_group128_k(const bf16* __restrict__ X, const bf16* __restrict__ G,
+                                 uint8_t* __restrict__ X_q, float* __restrict__ X_s,
+                                 int M, int K, int sb_k) {
+  const int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
+  const int total_groups = M * sb_k;
+  if (warp_global >= total_groups) return;
+
+  const int lane = threadIdx.x & 31;
+  const int m = warp_global / sb_k;
+  const int kb = warp_global - m * sb_k;
+  const size_t base = static_cast<size_t>(m) * K + (kb << 7) + (lane << 2);
+
+  const uint2 raw_x = __ldg(reinterpret_cast<const uint2*>(X + base));
+  const uint2 raw_g = __ldg(reinterpret_cast<const uint2*>(G + base));
+  const float g0 = __uint_as_float(raw_g.x << 16);
+  const float g1 = __uint_as_float(raw_g.x & 0xFFFF0000u);
+  const float g2 = __uint_as_float(raw_g.y << 16);
+  const float g3 = __uint_as_float(raw_g.y & 0xFFFF0000u);
+  const float x0 = __uint_as_float(raw_x.x << 16) / (1.0f + __expf(-g0));
+  const float x1 = __uint_as_float(raw_x.x & 0xFFFF0000u) / (1.0f + __expf(-g1));
+  const float x2 = __uint_as_float(raw_x.y << 16) / (1.0f + __expf(-g2));
+  const float x3 = __uint_as_float(raw_x.y & 0xFFFF0000u) / (1.0f + __expf(-g3));
+
+  float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  }
+
+  const float scale = (amax > 1e-30f) ? (amax * (1.0f / 448.0f)) : 1.0f;
+  const float inv   = (amax > 1e-30f) ? (448.0f / amax) : 0.0f;
+
+  *reinterpret_cast<uint32_t*>(X_q + base) = f32x4_to_e4m3x4(x0 * inv, x1 * inv, x2 * inv, x3 * inv);
+  if (lane == 0) X_s[warp_global] = scale;
+}
+
+// Direct FP32 -> Dynamic Group-128 FP8 E4M3 Activation Quantizer (eliminates f32->bf16 round-trip before routed_up).
+__global__ void __launch_bounds__(256)
+sm120_act_quant_f32_group128_k(const float* __restrict__ X, uint8_t* __restrict__ X_q, float* __restrict__ X_s,
+                               int M, int K, int sb_k) {
+  const int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
+  const int total_groups = M * sb_k;
+  if (warp_global >= total_groups) return;
+
+  const int lane = threadIdx.x & 31;
+  const int m = warp_global / sb_k;
+  const int kb = warp_global - m * sb_k;
+  const size_t base = static_cast<size_t>(m) * K + (kb << 7) + (lane << 2);
+
+  const float4 v = __ldg(reinterpret_cast<const float4*>(X + base));
+  float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  }
+
+  const float scale = (amax > 1e-30f) ? (amax * (1.0f / 448.0f)) : 1.0f;
+  const float inv   = (amax > 1e-30f) ? (448.0f / amax) : 0.0f;
+
+  *reinterpret_cast<uint32_t*>(X_q + base) = f32x4_to_e4m3x4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+  if (lane == 0) X_s[warp_global] = scale;
+}
+
 // Double-buffered cp.async SM120 Native FP8 Block-128x128 GEMM (zero BF16 weight dequantization!).
 template <int BM, int BN, int THREADS, int WM_TILES, int WN_TILES, int WN_WARPS, bool BETA_ONE, bool OUT_F32>
 __global__ void __launch_bounds__(THREADS, 2)
@@ -2927,6 +2993,52 @@ inline bool prepare_sm120_act_quant(const bf16* x, int M, int K, DevBuf& dequant
   x_s = reinterpret_cast<float*>(x_q + off_s);
   const int total_groups = M * sb_k;
   sm120_act_quant_group128_k<<<(total_groups + 7) / 8, 256, 0, st>>>(x, x_q, x_s, M, K, sb_k);
+  return true;
+}
+
+inline bool prepare_sm120_gated_act_quant(const bf16* x, const bf16* gate, int M, int K, DevBuf& dequant_tmp,
+                                          uint8_t*& x_q, float*& x_s, cudaStream_t st) {
+  if (!sm120_fp8_on() || M <= 0 || K <= 0 || (K & 127) != 0) return false;
+  if (((reinterpret_cast<uintptr_t>(x) & 7u) != 0) || ((reinterpret_cast<uintptr_t>(gate) & 7u) != 0)) return false;
+  const int sb_k = K >> 7;
+  const size_t need_q = static_cast<size_t>(M) * static_cast<size_t>(K);
+  const size_t off_s  = (need_q + 255u) & ~size_t(255u);
+  const size_t need_s = static_cast<size_t>(M) * static_cast<size_t>(sb_k) * sizeof(float);
+  const size_t total  = off_s + need_s;
+  if (total > (256ull << 20)) return false;
+  if (dequant_tmp.n < total) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return false;
+    dequant_tmp.alloc(std::max<size_t>(total, 136ull << 20));
+  }
+  ensure_sm120_fp8_smem_attrs();
+  x_q = dequant_tmp.as<uint8_t>();
+  x_s = reinterpret_cast<float*>(x_q + off_s);
+  const int total_groups = M * sb_k;
+  sm120_gated_act_quant_group128_k<<<(total_groups + 7) / 8, 256, 0, st>>>(x, gate, x_q, x_s, M, K, sb_k);
+  return true;
+}
+
+inline bool prepare_sm120_f32_act_quant(const float* x, int M, int K, DevBuf& dequant_tmp,
+                                        uint8_t*& x_q, float*& x_s, cudaStream_t st) {
+  if (!sm120_fp8_on() || M <= 0 || K <= 0 || (K & 127) != 0) return false;
+  if ((reinterpret_cast<uintptr_t>(x) & 15u) != 0) return false;
+  const int sb_k = K >> 7;
+  const size_t need_q = static_cast<size_t>(M) * static_cast<size_t>(K);
+  const size_t off_s  = (need_q + 255u) & ~size_t(255u);
+  const size_t need_s = static_cast<size_t>(M) * static_cast<size_t>(sb_k) * sizeof(float);
+  const size_t total  = off_s + need_s;
+  if (total > (256ull << 20)) return false;
+  if (dequant_tmp.n < total) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return false;
+    dequant_tmp.alloc(std::max<size_t>(total, 136ull << 20));
+  }
+  ensure_sm120_fp8_smem_attrs();
+  x_q = dequant_tmp.as<uint8_t>();
+  x_s = reinterpret_cast<float*>(x_q + off_s);
+  const int total_groups = M * sb_k;
+  sm120_act_quant_f32_group128_k<<<(total_groups + 7) / 8, 256, 0, st>>>(x, x_q, x_s, M, K, sb_k);
   return true;
 }
 
@@ -3340,6 +3452,77 @@ void hy4_linear(const Hy4Linear& W, const bf16* x, int M, bf16* y, Blas& blas, D
   blas.gemm_bf16(x, dequant_tmp.as<bf16>(), y, M, W.N, W.K);
 }
 
+void hy4_linear_triple(const Hy4Linear& W1, const Hy4Linear& W2, const Hy4Linear& W3, const bf16* x, int M,
+                       bf16* y1, bf16* y2, bf16* y3, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st) {
+  if (M <= 0) return;
+  if (W1.is_fp8 && W2.is_fp8 && W3.is_fp8 && W1.K == W2.K && W1.K == W3.K &&
+      M > fp8_tc_max_m() && M >= 9 &&
+      (reinterpret_cast<uintptr_t>(W1.w_buf.p) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(W2.w_buf.p) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(W3.w_buf.p) & 15u) == 0) {
+    uint8_t* x_q = nullptr;
+    float* x_s = nullptr;
+    if (prepare_sm120_act_quant(x, M, W1.K, dequant_tmp, x_q, x_s, st)) {
+      const auto f1 = W1.fp8_mat();
+      const auto f2 = W2.fp8_mat();
+      const auto f3 = W3.fp8_mat();
+      dispatch_sm120_fp8_gemm<false, false>(x_q, x_s, f1.w, f1.s, y1, M, f1.N, f1.K, st);
+      dispatch_sm120_fp8_gemm<false, false>(x_q, x_s, f2.w, f2.s, y2, M, f2.N, f2.K, st);
+      dispatch_sm120_fp8_gemm<false, false>(x_q, x_s, f3.w, f3.s, y3, M, f3.N, f3.K, st);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
+  }
+  hy4_linear(W1, x, M, y1, blas, dequant_tmp, st);
+  hy4_linear(W2, x, M, y2, blas, dequant_tmp, st);
+  hy4_linear(W3, x, M, y3, blas, dequant_tmp, st);
+}
+
+void hy4_linear_gated_sigmoid(const Hy4Linear& W, bf16* attn_out, const bf16* gate, int M, bf16* y,
+                              Blas& blas, DevBuf& dequant_tmp, cudaStream_t st) {
+  if (M <= 0 || W.N <= 0 || W.K <= 0) return;
+  if (W.is_fp8 && M > fp8_tc_max_m() && M >= 9 &&
+      (reinterpret_cast<uintptr_t>(W.w_buf.p) & 15u) == 0) {
+    uint8_t* x_q = nullptr;
+    float* x_s = nullptr;
+    if (prepare_sm120_gated_act_quant(attn_out, gate, M, W.K, dequant_tmp, x_q, x_s, st)) {
+      const auto fm = W.fp8_mat();
+      dispatch_sm120_fp8_gemm<false, false>(x_q, x_s, fm.w, fm.s, y, M, fm.N, fm.K, st);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
+  }
+  hy4_sigmoid_gate_mul(attn_out, gate, M, W.K, st);
+  hy4_linear(W, attn_out, M, y, blas, dequant_tmp, st);
+}
+
+void hy4_fp8_routed_down_and_shared_gu(const Hy4Linear& W_rd, const Hy4Linear& W_sg, const Hy4Linear& W_su,
+                                       const bf16* x, int M, bf16* y_rd, bf16* y_mid, bf16* g_buf, bf16* u_buf,
+                                       Blas& blas, DevBuf& dequant_tmp, cudaStream_t st) {
+  if (M <= 0) return;
+  if (W_rd.is_fp8 && W_sg.is_fp8 && W_su.is_fp8 && W_rd.K == W_sg.K && W_rd.K == W_su.K &&
+      W_sg.N == W_su.N && M > fp8_tc_max_m() && M >= 9 &&
+      (reinterpret_cast<uintptr_t>(W_rd.w_buf.p) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(W_sg.w_buf.p) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(W_su.w_buf.p) & 15u) == 0) {
+    uint8_t* x_q = nullptr;
+    float* x_s = nullptr;
+    if (prepare_sm120_act_quant(x, M, W_rd.K, dequant_tmp, x_q, x_s, st)) {
+      const auto frd = W_rd.fp8_mat();
+      const auto fsg = W_sg.fp8_mat();
+      const auto fsu = W_su.fp8_mat();
+      dispatch_sm120_fp8_gemm<false, false>(x_q, x_s, frd.w, frd.s, y_rd, M, frd.N, frd.K, st);
+      dispatch_sm120_fp8_gemm<false, false>(x_q, x_s, fsg.w, fsg.s, g_buf, M, fsg.N, fsg.K, st);
+      dispatch_sm120_fp8_gemm<false, false>(x_q, x_s, fsu.w, fsu.s, u_buf, M, fsu.N, fsu.K, st);
+      hy4_silu_mul(g_buf, u_buf, y_mid, M, W_sg.N, st);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
+  }
+  hy4_linear(W_rd, x, M, y_rd, blas, dequant_tmp, st);
+  hy4_fp8_gu_silu_gemv(x, W_sg, W_su, y_mid, g_buf, u_buf, M, blas, dequant_tmp, st);
+}
+
 void hy4_linear_acc(const Hy4Linear& W, const bf16* x, int M, bf16* y, Blas& blas, DevBuf& dequant_tmp, cudaStream_t st) {
   if (M <= 0 || W.N <= 0 || W.K <= 0) return;
   if (!W.is_fp8) {
@@ -3403,6 +3586,15 @@ void hy4_linear_f32in_acc(const Hy4Linear& W, const float* x_f32, int M, bf16* y
     }
     CUDA_CHECK(cudaGetLastError());
     return;
+  }
+  if (M > fp8_tc_max_m() && M >= 9 && (reinterpret_cast<uintptr_t>(W.w_buf.p) & 15u) == 0) {
+    uint8_t* x_q = nullptr;
+    float* x_s = nullptr;
+    if (prepare_sm120_f32_act_quant(x_f32, M, W.K, dequant_tmp, x_q, x_s, st)) {
+      dispatch_sm120_fp8_gemm<true, false>(x_q, x_s, fm.w, fm.s, y, M, fm.N, fm.K, st);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
   }
   hy4_f32_to_bf16(x_f32, tmp_bf16, M * W.K, st);
   hy4_linear_acc(W, tmp_bf16, M, y, blas, dequant_tmp, st);
@@ -3794,6 +3986,27 @@ void hy4_router_topk(const float* logits_f32, const float* bias_f32, int M, int 
 void hy4_split_q_b(const bf16* q_b, int M, int n_heads, bf16* q_nope_hm, bf16* q_pe_mh, cudaStream_t st) {
   if (M <= 0 || n_heads <= 0) return;
   split_q_b_k<<<dim3(M, n_heads), 256, 0, st>>>(q_b, M, n_heads, q_nope_hm, q_pe_mh);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(256)
+extract_q_pe_k(const bf16* __restrict__ q_b, int M, int n_heads, bf16* __restrict__ q_pe_mh) {
+  // Each head has 64 BF16 = 8 uint4 chunks; 256 threads handle 32 (row, head) slices per block.
+  const size_t total_u4 = static_cast<size_t>(M) * static_cast<size_t>(n_heads) * 8u;
+  const size_t gid = static_cast<size_t>(blockIdx.x) * 256u + threadIdx.x;
+  if (gid >= total_u4) return;
+  const size_t mh = gid >> 3;
+  const int c = static_cast<int>(gid & 7u);
+  const bf16* src = q_b + mh * 256u + 192u + (c << 3);
+  bf16* dst = q_pe_mh + mh * 64u + (c << 3);
+  *reinterpret_cast<uint4*>(dst) = __ldg(reinterpret_cast<const uint4*>(src));
+}
+
+void hy4_extract_q_pe(const bf16* q_b, int M, int n_heads, bf16* q_pe_mh, cudaStream_t st) {
+  if (M <= 0 || n_heads <= 0) return;
+  const size_t total_u4 = static_cast<size_t>(M) * static_cast<size_t>(n_heads) * 8u;
+  const unsigned blocks = static_cast<unsigned>((total_u4 + 255u) / 256u);
+  extract_q_pe_k<<<blocks, 256, 0, st>>>(q_b, M, n_heads, q_pe_mh);
   CUDA_CHECK(cudaGetLastError());
 }
 

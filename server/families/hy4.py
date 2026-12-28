@@ -640,6 +640,26 @@ def image_cache_key() -> tuple:
     return ("hy4", _PATCH, _MERGE, _MIN_PIXELS, _MAX_PIXELS, _RESCALE_FACTOR, _IMAGE_MEAN, _IMAGE_STD)
 
 
+_BF16_LUT_CACHE: tuple | None = None
+
+
+def _get_bf16_u8_lut():
+    """Precomputed [3, 256] uint16 BF16 LUT matching float32 (u8 * rescale - mean) / std -> RNE BF16 bit-for-bit."""
+    global _BF16_LUT_CACHE
+    key = (_RESCALE_FACTOR, _IMAGE_MEAN, _IMAGE_STD)
+    if _BF16_LUT_CACHE is not None and _BF16_LUT_CACHE[0] == key:
+        return _BF16_LUT_CACHE[1]
+    import numpy as np
+
+    vals = np.arange(256, dtype=np.float32)[None, :] * np.float32(_RESCALE_FACTOR)
+    mean = np.asarray(_IMAGE_MEAN, dtype=np.float32)[:, None]
+    std = np.asarray(_IMAGE_STD, dtype=np.float32)[:, None]
+    norm = np.ascontiguousarray((vals - mean) / std, dtype=np.float32)
+    lut = np.frombuffer(_bf16_bytes(norm), dtype=np.uint16).reshape(3, 256).copy()
+    _BF16_LUT_CACHE = (key, lut)
+    return lut
+
+
 def image_part_patches(data: bytes) -> tuple[bytes, int, int]:
     """Decode one image -> (bf16 patch bytes, gh, gw). Span length is image_token_count(gh, gw)."""
     import numpy as np
@@ -653,12 +673,13 @@ def image_part_patches(data: bytes) -> tuple[bytes, int, int]:
     th, tw = smart_resize(h, w, factor=_PATCH * _MERGE, min_pixels=_MIN_PIXELS, max_pixels=_MAX_PIXELS)
     if (tw, th) != (w, h):
         img = img.resize((tw, th), Image.BICUBIC)
-    x = np.asarray(img, dtype=np.float32).transpose(2, 0, 1) * np.float32(_RESCALE_FACTOR)
-    mean = np.asarray(_IMAGE_MEAN, dtype=np.float32)[:, None, None]
-    std = np.asarray(_IMAGE_STD, dtype=np.float32)[:, None, None]
-    x = (x - mean) / std
-    patches, gh, gw = patchify(x, _PATCH)
-    return _bf16_bytes(patches), gh, gw
+    gh, gw = th // _PATCH, tw // _PATCH
+    rgb = np.asarray(img, dtype=np.uint8)
+    lut = _get_bf16_u8_lut()
+    out = np.empty((gh, gw, 3, _PATCH, _PATCH), dtype=np.uint16)
+    for c in range(3):
+        out[:, :, c] = lut[c][rgb[:, :, c].reshape(gh, _PATCH, gw, _PATCH).transpose(0, 2, 1, 3)]
+    return out.tobytes(), gh, gw
 
 
 def prepare_inputs(prompt: str, media: list[dict], tok):
@@ -676,21 +697,18 @@ def prepare_inputs(prompt: str, media: list[dict], tok):
     parts = prompt.split(IMAGE_PAD)
     if len(parts) != len(pieces) + 1:
         raise ValueError("image parts and placeholders do not match")
-    expanded = parts[0] + "".join(
-        IMAGE_PAD * image_token_count(gh, gw) + after for (_, gh, gw), after in zip(pieces, parts[1:])
-    )
-    ids = tok.encode(expanded)
     img_id = tok.convert_tokens_to_ids(IMAGE_PAD)
     if img_id is None or img_id == getattr(tok, "unk_token_id", None):
         raise ValueError("image pad token not found in tokenizer")
-    metas, blobs, i = [], [], 0
-    for raw, gh, gw in pieces:
+    # Encode only text segments and splice [img_id] * n directly (avoids scanning thousands of repeated special tokens).
+    ids = list(tok.encode(parts[0]))
+    metas, blobs = [], []
+    for (raw, gh, gw), after in zip(pieces, parts[1:]):
         n = image_token_count(gh, gw)
-        while i < len(ids) and ids[i] != img_id:
-            i += 1
-        if i + n > len(ids) or any(ids[j] != img_id for j in range(i, i + n)):
-            raise ValueError("image token span not found in the encoded prompt")
-        metas.append({"start": i, "n_vit_h": gh, "n_vit_w": gw, "types": [1] * n, "nbytes": len(raw)})
+        start = len(ids)
+        ids.extend([img_id] * n)
+        metas.append({"start": start, "n_vit_h": gh, "n_vit_w": gw, "types": [1] * n, "nbytes": len(raw)})
         blobs.append(raw)
-        i += n
+        if after:
+            ids.extend(tok.encode(after, add_special_tokens=False))
     return ids, metas, b"".join(blobs)

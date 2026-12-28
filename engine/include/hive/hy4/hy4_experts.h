@@ -191,6 +191,26 @@ void hy4_moe_int4_tc_prefill(const Hy4Int4Tile* tiles_d, int n_tiles, const Hy4E
                              const int32_t* pair_row_d, const float* pair_w_d,
                              const bf16* x_d, float swiglu_limit,
                              bf16* mid_buf_d, float* out_f32_d, cudaStream_t st);
+// Zero-sync GPU-direct grouping + 64-row tile builder + indirect TC dispatch for 100%-resident INT4 MoE prefill.
+void hy4_int4_prefill_group(const int32_t* ids_d, const float* w_d,
+                            const uint8_t* layer_slots_base, const Hy4ExpertLayout& L,
+                            int sub_T, int row_base, int K, int E,
+                            Hy4Int4Tile* tiles_out, int32_t* n_tiles_out,
+                            int32_t* pair_row_out, float* pair_w_out, cudaStream_t st);
+void hy4_moe_int4_tc_prefill_indirect(const Hy4Int4Tile* tiles_d, const int32_t* n_tiles_d, int max_tiles,
+                                      const Hy4ExpertLayout& L,
+                                      const int32_t* pair_row_d, const float* pair_w_d,
+                                      const bf16* x_d, float swiglu_limit,
+                                      bf16* mid_buf_d, float* out_f32_d, cudaStream_t st);
+// Pre-quantized FP8 input + fused FP8 (per-64 scale) intermediate MoE prefill (2x smaller mid_buf -> 8K in 1 wave,
+// zero per-block BF16->FP8 re-quantization across 24 GU / 12 Down blocks).
+void hy4_moe_int4_tc_prefill_fp8mid(const Hy4Int4Tile* tiles_d, const int32_t* n_tiles_d, int max_tiles,
+                                    const Hy4ExpertLayout& L, int T,
+                                    const int32_t* pair_row_d, const float* pair_w_d,
+                                    const bf16* x_d, uint8_t* x_q_d, float* x_s_d,
+                                    float swiglu_limit,
+                                    uint8_t* mid_q_d, float* mid_s_d,
+                                    float* out_f32_d, cudaStream_t st);
 
 class Hy4Experts {
  public:
@@ -209,6 +229,9 @@ class Hy4Experts {
   void decode_layer_gpu_direct(int moe_li, int M, const int32_t* ids_d, const float* w_d,
                                const bf16* x_dev, float* out_f32_dev, cudaStream_t st,
                                bool record_stats = true);
+  bool can_direct_gpu_prefill() const;
+  void prefill_layer_gpu_direct(int moe_li, int T, const int32_t* ids_d, const float* w_d,
+                                const bf16* x_dev, float* out_f32_dev, cudaStream_t st);
   void record_direct_hit_stats(int n_moe_layers, int M);
   int alloc_cache(size_t bytes);
   size_t sleep_release();

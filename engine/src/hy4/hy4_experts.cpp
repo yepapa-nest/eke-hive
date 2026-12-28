@@ -228,6 +228,8 @@ struct ExpertsAux {
   DevBuf mx_gate, mx_up, mx_y, mx_eout, mx_yq, mx_ys, mx_gxq, mx_gxs;
   DevBuf mx_dir_desc_d, mx_dir_rows_d, mx_dir_rw_d, mx_dir_cnt_d;
   DevBuf int4_dir_grp_d, int4_dir_rows_d, int4_dir_rw_d, int4_dir_cnt_d;
+  DevBuf int4_pf_tiles_d, int4_pf_rows_d, int4_pf_rw_d, int4_pf_ntiles_d;
+  DevBuf int4_pf_xq_d, int4_pf_xs_d;
   std::vector<cudaStream_t> mx_preloaded;
   k::GroupedBufs mx_bufs() const {
     return {mx_gate.as<bf16>(), mx_up.as<bf16>(), mx_y.as<bf16>(), mx_eout.as<bf16>(),
@@ -430,10 +432,30 @@ Hy4Experts::Hy4Experts(const Hy4Config& c, size_t cache_bytes, int cpu_threads, 
     a->int4_dir_rows_d.alloc(static_cast<size_t>(max_pairs) * sizeof(int32_t));
     a->int4_dir_rw_d.alloc(static_cast<size_t>(max_pairs) * sizeof(float));
     a->int4_dir_cnt_d.alloc(4 * sizeof(int32_t));
+    static const bool tc_prefill = !(getenv("HIVE_HY4_INT4_TC_PREFILL") && strcmp(getenv("HIVE_HY4_INT4_TC_PREFILL"), "0") == 0);
     const size_t weight_count = static_cast<size_t>(batch_experts_) * I_ * H_;
-    pf_gw_d_.alloc(weight_count * sizeof(bf16));
-    pf_uw_d_.alloc(weight_count * sizeof(bf16));
-    pf_dw_d_.alloc(weight_count * sizeof(bf16));
+    if (tc_prefill) {
+      // Consolidate the 3x72 MiB dequant weight budget into one 216 MiB intermediate buffer (0 extra VRAM),
+      // fitting up to 4,608 tokens x 16 experts in a single zero-sync GPU-direct prefill wave!
+      size_t mid_bytes = 3 * weight_count * sizeof(bf16);
+      if (const char* v = getenv("HIVE_HY4_PF_MID_MB"); v && *v) {
+        mid_bytes = std::max<size_t>(mid_bytes, static_cast<size_t>(std::max(72, atoi(v))) << 20);
+      }
+      pf_gw_d_.alloc(mid_bytes);
+      const size_t row_bytes_fp8 = static_cast<size_t>(I_) + static_cast<size_t>(I_ / 64) * sizeof(float);
+      const size_t cap_pairs = std::max<size_t>(1024, (mid_bytes - 256u) / row_bytes_fp8);
+      const size_t cap_tiles = static_cast<size_t>(E_) + cap_pairs / 64 + 4;
+      a->int4_pf_tiles_d.alloc(cap_tiles * sizeof(Hy4Int4Tile));
+      a->int4_pf_rows_d.alloc(cap_pairs * sizeof(int32_t));
+      a->int4_pf_rw_d.alloc(cap_pairs * sizeof(float));
+      a->int4_pf_ntiles_d.alloc(4 * sizeof(int32_t));
+      a->int4_pf_xq_d.alloc(8192ull * static_cast<size_t>(H_));
+      a->int4_pf_xs_d.alloc(8192ull * static_cast<size_t>(L_.sb_h) * sizeof(float));
+    } else {
+      pf_gw_d_.alloc(weight_count * sizeof(bf16));
+      pf_uw_d_.alloc(weight_count * sizeof(bf16));
+      pf_dw_d_.alloc(weight_count * sizeof(bf16));
+    }
     ensure_prefill_scratch(batch_rows_cap_);
   } else if (mxfp4_) {
     auto* a = get_aux(this);
@@ -1763,6 +1785,81 @@ void Hy4Experts::decode_layer_gpu_direct(int moe_li, int M, const int32_t* ids_d
   if (record_stats) record_direct_hit_stats(1, M);
 }
 
+bool Hy4Experts::can_direct_gpu_prefill() const {
+  if (!int4_) return false;
+  static const bool tc_prefill = !(getenv("HIVE_HY4_INT4_TC_PREFILL") && strcmp(getenv("HIVE_HY4_INT4_TC_PREFILL"), "0") == 0);
+  static const bool gpu_direct = !(getenv("HIVE_HY4_MOE_GPU_DIRECT_PREFILL") && strcmp(getenv("HIVE_HY4_MOE_GPU_DIRECT_PREFILL"), "0") == 0);
+  if (!tc_prefill || !gpu_direct || !all_resident_ || asleep_ || !slots_ || lent_slots_ > 0) return false;
+  if (E_ < 1 || E_ > 512 || (L_.H % 128 != 0) || (L_.I % 128 != 0)) return false;
+  return (((uintptr_t)slots_ & 15u) == 0) && ((L_.total & 15u) == 0);
+}
+
+void Hy4Experts::prefill_layer_gpu_direct(int moe_li, int T, const int32_t* ids_d, const float* w_d,
+                                          const bf16* x_dev, float* out_f32_dev, cudaStream_t st) {
+  HIVE_CHECK(moe_li >= 0 && moe_li < n_moe_ && T > 0 && can_direct_gpu_prefill(),
+             "hy4 prefill_layer_gpu_direct: invalid state");
+  compute_st_ = st;
+  auto* a = get_aux(this);
+  const uint8_t* layer_base = slots_ + static_cast<size_t>(moe_li) * static_cast<size_t>(E_) * L_.total;
+  static const bool sm120_moe = !(getenv("HIVE_HY4_SM120_MOE") && strcmp(getenv("HIVE_HY4_SM120_MOE"), "0") == 0);
+  static const bool fp8_mid   = sm120_moe && !(getenv("HIVE_HY4_MOE_FP8_MID") && strcmp(getenv("HIVE_HY4_MOE_FP8_MID"), "0") == 0);
+  const size_t row_bytes = fp8_mid
+      ? (static_cast<size_t>(I_) + static_cast<size_t>(I_ / 64) * sizeof(float))
+      : (static_cast<size_t>(I_) * sizeof(bf16));
+  const size_t max_slice_pairs = std::max<size_t>(1024, (pf_gw_d_.n - 256u) / row_bytes);
+  const int max_wave_T = std::max<int>(1, static_cast<int>(max_slice_pairs / static_cast<size_t>(K_)));
+  if (fp8_mid) {
+    const size_t need_xq = static_cast<size_t>(T) * static_cast<size_t>(H_);
+    const size_t need_xs = static_cast<size_t>(T) * static_cast<size_t>(L_.sb_h) * sizeof(float);
+    if (a->int4_pf_xq_d.n < need_xq) a->int4_pf_xq_d.alloc(need_xq);
+    if (a->int4_pf_xs_d.n < need_xs) a->int4_pf_xs_d.alloc(need_xs);
+  }
+  for (int t0 = 0; t0 < T; t0 += max_wave_T) {
+    const int sub_T = std::min(max_wave_T, T - t0);
+    const int np = sub_T * K_;
+    const int max_tiles = (np <= E_) ? np : (E_ + (np - E_) / 64 + 1);
+    if (a->int4_pf_tiles_d.n < static_cast<size_t>(max_tiles) * sizeof(Hy4Int4Tile)) {
+      a->int4_pf_tiles_d.alloc(static_cast<size_t>(max_tiles) * sizeof(Hy4Int4Tile));
+    }
+    if (a->int4_pf_rows_d.n < static_cast<size_t>(np) * sizeof(int32_t)) {
+      a->int4_pf_rows_d.alloc(static_cast<size_t>(np) * sizeof(int32_t));
+    }
+    if (a->int4_pf_rw_d.n < static_cast<size_t>(np) * sizeof(float)) {
+      a->int4_pf_rw_d.alloc(static_cast<size_t>(np) * sizeof(float));
+    }
+    if (a->int4_pf_ntiles_d.n < 4 * sizeof(int32_t)) {
+      a->int4_pf_ntiles_d.alloc(4 * sizeof(int32_t));
+    }
+    hy4_int4_prefill_group(ids_d + static_cast<size_t>(t0) * K_,
+                           w_d + static_cast<size_t>(t0) * K_,
+                           layer_base, L_, sub_T, t0, K_, E_,
+                           a->int4_pf_tiles_d.as<Hy4Int4Tile>(),
+                           a->int4_pf_ntiles_d.as<int32_t>(),
+                           a->int4_pf_rows_d.as<int32_t>(),
+                           a->int4_pf_rw_d.as<float>(), st);
+    if (fp8_mid) {
+      uint8_t* mid_q_d = pf_gw_d_.as<uint8_t>();
+      const size_t q_bytes = (static_cast<size_t>(np) * static_cast<size_t>(I_) + 255u) & ~size_t(255u);
+      float* mid_s_d = reinterpret_cast<float*>(mid_q_d + q_bytes);
+      hy4_moe_int4_tc_prefill_fp8mid(a->int4_pf_tiles_d.as<Hy4Int4Tile>(),
+                                     a->int4_pf_ntiles_d.as<int32_t>(),
+                                     max_tiles, L_, T,
+                                     a->int4_pf_rows_d.as<int32_t>(),
+                                     a->int4_pf_rw_d.as<float>(),
+                                     x_dev, a->int4_pf_xq_d.as<uint8_t>(), a->int4_pf_xs_d.as<float>(),
+                                     limit_, mid_q_d, mid_s_d, out_f32_dev, st);
+    } else {
+      hy4_moe_int4_tc_prefill_indirect(a->int4_pf_tiles_d.as<Hy4Int4Tile>(),
+                                       a->int4_pf_ntiles_d.as<int32_t>(),
+                                       max_tiles, L_,
+                                       a->int4_pf_rows_d.as<int32_t>(),
+                                       a->int4_pf_rw_d.as<float>(),
+                                       x_dev, limit_, pf_gw_d_.as<bf16>(), out_f32_dev, st);
+    }
+  }
+  record_direct_hit_stats(1, T);
+}
+
 void Hy4Experts::decode_layer(int moe_li, int M, const int32_t* ids_h, const float* w_h, const bf16* x_dev,
                               float* out_f32_dev, cudaStream_t st, const bf16* x_host) {
   HIVE_CHECK(moe_li >= 0 && moe_li < n_moe_ && M >= 1 && M <= 128, "hy4 decode_layer: invalid args");
@@ -2095,6 +2192,9 @@ void Hy4Experts::prefill_layer_batched(int moe_li, int T, const int32_t* ids_h, 
   // Only one batch of metadata lives on device, reused in stream order.
   // Pinned metadata for the whole layer is immutable until pf.done completes.
   if (device_bytes > pf.batch_d.n) pf.batch_d.alloc(device_bytes);
+  const size_t need_w = static_cast<size_t>(batch_experts_) * I_ * H_ * sizeof(bf16);
+  if (pf_uw_d_.n < need_w) pf_uw_d_.alloc(need_w);
+  if (pf_dw_d_.n < need_w) pf_dw_d_.alloc(need_w);
   std::vector<int> dest_index(T, -1);
   for (auto& b : batches) {
     auto* base = static_cast<uint8_t*>(pf.batch_h) + b.host_off;

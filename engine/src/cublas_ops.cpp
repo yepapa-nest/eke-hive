@@ -94,6 +94,13 @@ void Blas::gemm_bf16_nn_batched(const bf16* A, long strideA, const bf16* B, long
   CUBLAS_CHECK(cublasGemmStridedBatchedEx(h_, CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &alpha, B, CUDA_R_16BF, N, strideB, A, CUDA_R_16BF, K,
                                           strideA, &beta, C, CUDA_R_16BF, N, strideC, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
+void Blas::gemm_bf16_nn_batched_ld(const bf16* A, int lda, long strideA, const bf16* B, int ldb, long strideB, bf16* C, int ldc,
+                                   long strideC, int M, int N, int K, int batch) {
+  const float alpha = 1.f, beta = 0.f;
+  CUBLAS_CHECK(cublasGemmStridedBatchedEx(h_, CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &alpha, B, CUDA_R_16BF, ldb, strideB, A, CUDA_R_16BF,
+                                          lda, strideA, &beta, C, CUDA_R_16BF, ldc, strideC, batch, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT));
+}
 
 bool Blas::gemm_mxfp8(const uint8_t* A_q, const uint8_t* A_s_swz, const uint8_t* B_q, const uint8_t* B_s_swz,
                       bf16* C_bf16, float* C_f32, int M, int N, int K) {

@@ -70,22 +70,26 @@ __global__ void __launch_bounds__(HG * 8, HG == 32 ? 2 : 1) kernel(
   qp[2] = tc::pair(pr + 8); qp[3] = tc::pair(pr + 8 * PE + 8);
 
   auto stage = [&](int j, int buf) {
-    // Only the next 256 indices are resident. Per-buffer resolved tokens keep
-    // the current tile valid when lookahead crosses an index-tile boundary.
-    if (irow && (j * KB) % INDEX_TILE == 0) {
-      for (int i = tid; i < INDEX_TILE; i += THREADS)
-        sidx[i] = j * KB + i < total ? irow[j * KB + i] : -1;
+    if constexpr (!SWA) {
+      // Only the next 256 indices are resident. Per-buffer resolved tokens keep
+      // the current tile valid when lookahead crosses an index-tile boundary.
+      if (irow && (j * KB) % INDEX_TILE == 0) {
+        for (int i = tid; i < INDEX_TILE; i += THREADS)
+          sidx[i] = j * KB + i < total ? irow[j * KB + i] : -1;
+        __syncthreads();
+      }
+      if (tid < KB) {
+        const int i = j * KB + tid;
+        int token = -1;
+        if (i < total) token = irow ? sidx[i % INDEX_TILE] : i;
+        tokens[buf * KB + tid] = token >= first && token <= pos ? token : -1;
+      }
       __syncthreads();
     }
-    if (tid < KB) {
-      const int i = j * KB + tid;
-      int token = -1;
-      if (i < total) token = SWA ? first + i : irow ? sidx[i % INDEX_TILE] : i;
-      tokens[buf * KB + tid] = token >= first && token <= pos ? token : -1;
-    }
-    __syncthreads();
+    const int base_i = j * KB;
     for (int i = tid; i < KB * (D / 8); i += THREADS) {
-      const int row = i / (D / 8), c = i % (D / 8), token = tokens[buf * KB + row];
+      const int row = i / (D / 8), c = i % (D / 8);
+      const int token = SWA ? ((base_i + row < total) ? (first + base_i + row) : -1) : tokens[buf * KB + row];
       bf16* dst = kt + (buf * KB + row) * TS + c * 8;
       if (token < 0) *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
       else if constexpr (SWA) {
@@ -99,7 +103,8 @@ __global__ void __launch_bounds__(HG * 8, HG == 32 ? 2 : 1) kernel(
       }
     }
     for (int i = tid; i < KB * (PE / 8); i += THREADS) {
-      const int row = i / (PE / 8), c = i % (PE / 8), token = tokens[buf * KB + row];
+      const int row = i / (PE / 8), c = i % (PE / 8);
+      const int token = SWA ? ((base_i + row < total) ? (first + base_i + row) : -1) : tokens[buf * KB + row];
       bf16* dst = pt + (buf * KB + row) * PS + c * 8;
       if (token < 0) *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
       else if constexpr (SWA) {
@@ -144,16 +149,17 @@ __global__ void __launch_bounds__(HG * 8, HG == 32 ? 2 : 1) kernel(
 #pragma unroll
       for (int d = 1; d < 4; ++d) v += xch[((hq + d * RH) * 8 + i) * 32 + lane];
       const int key = (i / 4) * 8 + 2 * q + i % 2;
-      S[i / 4][i % 4] = tokens[buf * KB + key] >= 0 ? v * scale : -INFINITY;
+      const bool valid = SWA ? (j * KB + key < total) : (tokens[buf * KB + key] >= 0);
+      S[i / 4][i % 4] = valid ? v * scale : -INFINITY;
     }
     float m0 = fmaxf(fmaxf(S[0][0], S[0][1]), fmaxf(S[1][0], S[1][1]));
     float m1 = fmaxf(fmaxf(S[0][2], S[0][3]), fmaxf(S[1][2], S[1][3]));
     m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
     m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
     m0 = fmaxf(m0, mx[0]); m1 = fmaxf(m1, mx[1]);
-    const float a0 = expf(mx[0] - m0), a1 = expf(mx[1] - m1);
-    const float p00 = expf(S[0][0] - m0), p01 = expf(S[0][1] - m0), p02 = expf(S[0][2] - m1), p03 = expf(S[0][3] - m1);
-    const float p10 = expf(S[1][0] - m0), p11 = expf(S[1][1] - m0), p12 = expf(S[1][2] - m1), p13 = expf(S[1][3] - m1);
+    const float a0 = __expf(mx[0] - m0), a1 = __expf(mx[1] - m1);
+    const float p00 = __expf(S[0][0] - m0), p01 = __expf(S[0][1] - m0), p02 = __expf(S[0][2] - m1), p03 = __expf(S[0][3] - m1);
+    const float p10 = __expf(S[1][0] - m0), p11 = __expf(S[1][1] - m0), p12 = __expf(S[1][2] - m1), p13 = __expf(S[1][3] - m1);
     float s0 = p00 + p01 + p10 + p11, s1 = p02 + p03 + p12 + p13;
     s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
     s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);

@@ -609,7 +609,19 @@ void Hy4Engine::compute_q_abs(const bf16* q_b, int M, int n_heads, const bf16* w
     return;
   }
   const Hy4Config& c = model_.cfg();
-  // q_b [M, H, 256] -> q_nope_hm [H, M, 192] + q_pe_mh [M, H, 64]
+  static const bool zero_trans = !(getenv("HIVE_HY4_ZERO_TRANSPOSE") && strcmp(getenv("HIVE_HY4_ZERO_TRANSPOSE"), "0") == 0);
+  if (zero_trans && c.qk_nope == 192 && c.qk_rope == 64) {
+    // Zero-transpose absorbed Q projection: extract only q_pe [M, H, 64] and compute q_abs [M, H, 512]
+    // directly from strided q_b [M, H, 256] (eliminates q_nope copy + q_abs hm->mh transpose!).
+    hy4_extract_q_pe(q_b, M, n_heads, q_pe, st_);
+    const int q_head = c.qk_nope + c.qk_rope;
+    blas_->gemm_bf16_nn_batched_ld(q_b, n_heads * q_head, q_head,
+                                   w_uk, c.kv_lora, (long)c.qk_nope * c.kv_lora,
+                                   q_abs, n_heads * c.kv_lora, c.kv_lora,
+                                   M, c.kv_lora, c.qk_nope, n_heads);
+    return;
+  }
+  // Fallback: q_b [M, H, 256] -> q_nope_hm [H, M, 192] + q_pe_mh [M, H, 64]
   hy4_split_q_b(q_b, M, n_heads, q_nope, q_pe, st_);
   WorkBufs& W = wb();
   blas_->gemm_bf16_nn_batched(q_nope, (long)M * c.qk_nope, w_uk, (long)c.qk_nope * c.kv_lora,
@@ -623,6 +635,16 @@ void Hy4Engine::compute_o_v(const bf16* o_lat, int M, int n_heads, const bf16* w
   if (M == 1) {
     blas_->gemm_bf16_batched(o_lat, c.kv_lora, w_uv, (long)c.v_head * c.kv_lora,
                              attn_out, c.v_head, 1, c.v_head, c.kv_lora, n_heads);
+    return;
+  }
+  static const bool zero_trans = !(getenv("HIVE_HY4_ZERO_TRANSPOSE") && strcmp(getenv("HIVE_HY4_ZERO_TRANSPOSE"), "0") == 0);
+  if (zero_trans) {
+    // Zero-transpose absorbed O projection: strided batched GEMM directly [M, H, 512] -> [M, H, 256]
+    // (eliminates both mh->hm and hm->mh full-tensor transposes!).
+    blas_->gemm_bf16_batched_ld(o_lat, n_heads * c.kv_lora, c.kv_lora,
+                                w_uv, c.kv_lora, (long)c.v_head * c.kv_lora,
+                                attn_out, n_heads * c.v_head, c.v_head,
+                                M, c.v_head, c.kv_lora, n_heads);
     return;
   }
   WorkBufs& W = wb();
@@ -863,14 +885,11 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
 
   {
     ProfTick pt(g_prof().attn_proj, st_);
-    // Output gate from ln_d
-    hy4_linear(lw.attn.linear_gate, W.ln_d.as<bf16>(), M, W.attn_gate_d.as<bf16>(), *blas_, dequant_tmp_, st_);
-    // q_a -> norm -> q_b
-    hy4_linear(lw.attn.q_a, W.ln_d.as<bf16>(), M, W.q_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
+    // Single-quantized output gate, q_a, and kv_a from shared ln_d
+    hy4_linear_triple(lw.attn.linear_gate, lw.attn.q_a, lw.attn.kv_a, W.ln_d.as<bf16>(), M,
+                      W.attn_gate_d.as<bf16>(), W.q_a_d.as<bf16>(), W.kv_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     hy4_rmsnorm(W.q_a_d.as<bf16>(), lw.attn.q_a_norm.as<bf16>(), W.q_a_d.as<bf16>(), M, c.q_lora, c.rms_eps, st_);
     hy4_linear(lw.attn.q_b, W.q_a_d.as<bf16>(), M, W.q_b_d.as<bf16>(), *blas_, dequant_tmp_, st_);
-    // kv_a -> split & norm
-    hy4_linear(lw.attn.kv_a, W.ln_d.as<bf16>(), M, W.kv_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     hy4_split_kv_a_norm(W.kv_a_d.as<bf16>(), lw.attn.kv_a_norm.as<bf16>(), W.kv_c_d.as<bf16>(), W.k_pe_d.as<bf16>(), M, c.rms_eps, st_);
 
     // Split q_b -> q_nope_hm & q_pe_mh, compute q_abs_mh, apply 3D M-RoPE to q_pe & k_pe
@@ -974,11 +993,12 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
     if (M <= 8) {
       hy4_o_v_gated_gemv(W.o_lat_d.as<bf16>(), lw.attn.w_uv.as<bf16>(), W.attn_gate_d.as<bf16>(),
                          M, nh, W.attn_out_d.as<bf16>(), st_);
+      hy4_linear(lw.attn.o_proj, W.attn_out_d.as<bf16>(), M, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     } else {
       compute_o_v(W.o_lat_d.as<bf16>(), M, nh, lw.attn.w_uv.as<bf16>(), W.attn_out_d.as<bf16>());
-      hy4_sigmoid_gate_mul(W.attn_out_d.as<bf16>(), W.attn_gate_d.as<bf16>(), M, nh * c.v_head, st_);
+      hy4_linear_gated_sigmoid(lw.attn.o_proj, W.attn_out_d.as<bf16>(), W.attn_gate_d.as<bf16>(), M,
+                               W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     }
-    hy4_linear(lw.attn.o_proj, W.attn_out_d.as<bf16>(), M, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
   }
   {
     ProfTick pt(g_prof().ihc, st_);
@@ -1007,7 +1027,13 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
     bf16* latent_in = panel ? panel->latent_in : W.moe_lat_in_d.as<bf16>();
     bf16* shared_out = panel ? panel->sub_out : W.sub_out_d.as<bf16>();
     const float cp = (!experts_.all_resident() && M <= 16) ? g_cache_prior() : 0.f;
-    const bool direct_gpu = (!panel && M <= 128 && experts_.can_direct_gpu_decode(M));
+    static const int moe_tc_min_m = [] {
+      if (const char* v = getenv("HIVE_HY4_MOE_TC_MIN_M"); v && *v) return std::max(17, atoi(v));
+      return 129;
+    }();
+    const bool direct_gpu_dec = (!panel && M < moe_tc_min_m && M <= 128 && experts_.can_direct_gpu_decode(M));
+    const bool direct_gpu_pf  = (!panel && !direct_gpu_dec && M >= moe_tc_min_m && experts_.can_direct_gpu_prefill());
+    const bool direct_gpu     = direct_gpu_dec || direct_gpu_pf;
     {
       ProfTick pt(g_prof().router, st_);
       if (M <= 16) {
@@ -1022,25 +1048,33 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
       if (!direct_gpu) {
         CUDA_CHECK(cudaMemcpyAsync(route_ids_h, route_ids_d, (size_t)M * c.n_act * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaMemcpyAsync(route_w_h, route_w_d, (size_t)M * c.n_act * sizeof(float), cudaMemcpyDeviceToHost, st_));
+        // Project into latent expert space [M, 1536] and zero accumulator
+        hy4_linear(lw.routed_down, W.ln_d.as<bf16>(), M, latent_in, *blas_, dequant_tmp_, st_);
+        if (M <= 16 && !panel) {
+          CUDA_CHECK(cudaMemcpyAsync(W.moe_lat_in_h, latent_in, (size_t)M * c.moe_hidden * sizeof(bf16),
+                                     cudaMemcpyDeviceToHost, st_));
+        }
+        if (!panel) CUDA_CHECK(cudaMemsetAsync(W.moe_lat_out_f32_d.p, 0, (size_t)M * c.moe_hidden * sizeof(float), st_));
+        // Signal host immediately when routing + latent x D2H finish, BEFORE GPU runs Shared Expert!
+        CUDA_CHECK(cudaEventRecord(router_ready_ev_, st_));
+      } else {
+        CUDA_CHECK(cudaMemsetAsync(W.moe_lat_out_f32_d.p, 0, (size_t)M * c.moe_hidden * sizeof(float), st_));
       }
-
-      // Project into latent expert space [M, 1536] and zero accumulator
-      hy4_linear(lw.routed_down, W.ln_d.as<bf16>(), M, latent_in, *blas_, dequant_tmp_, st_);
-      if (M <= 16 && !panel && !direct_gpu) {
-        CUDA_CHECK(cudaMemcpyAsync(W.moe_lat_in_h, latent_in, (size_t)M * c.moe_hidden * sizeof(bf16),
-                                   cudaMemcpyDeviceToHost, st_));
-      }
-      if (!panel) CUDA_CHECK(cudaMemsetAsync(W.moe_lat_out_f32_d.p, 0, (size_t)M * c.moe_hidden * sizeof(float), st_));
-      // Signal host immediately when routing + latent x D2H finish, BEFORE GPU runs Shared Expert!
-      if (!direct_gpu) CUDA_CHECK(cudaEventRecord(router_ready_ev_, st_));
     }
 
     {
       ProfTick pt(g_prof().shared, st_);
-      // Shared expert executes on GPU concurrently while CPU wakes on router_ready_ev_ and runs routing + AVX2 misses!
-      hy4_fp8_gu_silu_gemv(W.ln_d.as<bf16>(), lw.sh_gate, lw.sh_up,
-                           W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
-                           M, *blas_, dequant_tmp_, st_);
+      if (direct_gpu) {
+        // Share single SM120 FP8 activation quant of ln_d across routed_down, sh_gate, and sh_up!
+        hy4_fp8_routed_down_and_shared_gu(lw.routed_down, lw.sh_gate, lw.sh_up, W.ln_d.as<bf16>(), M,
+                                          latent_in, W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
+                                          *blas_, dequant_tmp_, st_);
+      } else {
+        // Shared expert executes on GPU concurrently while CPU wakes on router_ready_ev_ and runs routing + AVX2 misses!
+        hy4_fp8_gu_silu_gemv(W.ln_d.as<bf16>(), lw.sh_gate, lw.sh_up,
+                             W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
+                             M, *blas_, dequant_tmp_, st_);
+      }
       hy4_linear(lw.sh_down, W.mlp_mid_d.as<bf16>(), M, shared_out, *blas_, dequant_tmp_, st_);
     }
 
@@ -1054,9 +1088,12 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
 
     {
       ProfTick pt(g_prof().experts, st_);
-      if (direct_gpu) {
+      if (direct_gpu_dec) {
         experts_.decode_layer_gpu_direct(moe_li, M, route_ids_d, route_w_d, latent_in,
                                          W.moe_lat_out_f32_d.as<float>(), st_, true);
+      } else if (direct_gpu_pf) {
+        experts_.prefill_layer_gpu_direct(moe_li, M, route_ids_d, route_w_d, latent_in,
+                                          W.moe_lat_out_f32_d.as<float>(), st_);
       } else if (M <= 16) {
         experts_.decode_layer(moe_li, M, W.topk_ids_h, W.topk_w_h, W.moe_lat_in_d.as<bf16>(),
                               W.moe_lat_out_f32_d.as<float>(), st_, W.moe_lat_in_h);
