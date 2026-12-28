@@ -1771,9 +1771,14 @@ struct GlimmerDFlash2::Impl {
   DevBuf inv_freq_d;
   DevBuf ctx_proj, ctx_norm, ctx_kv;
   DevBuf df_split_buf;
-  DevBuf ids_d, h_blk, h_norm, h_conv, conv_delta, qkv_blk, q_blk, k_blk, v_blk, o_blk, gu_blk, act_blk, y_blk;
-  DevBuf prop_h, logits_d, part_ids_d, part_vals_d, cand_ids_d, unary_d, proj_h_d, anchors_d, scores_d;
-  DevBuf base_pos_d, valid_lo_d, ring_k_ptrs_d, ring_v_ptrs_d;
+  DevBuf prop_in_slab_d;
+  int32_t* ids_d_ptr = nullptr;
+  int64_t* base_pos_d_ptr = nullptr;
+  int64_t* valid_lo_d_ptr = nullptr;
+  int32_t* anchors_d_ptr = nullptr;
+  DevBuf h_blk, h_norm, h_conv, conv_delta, qkv_blk, q_blk, k_blk, v_blk, o_blk, gu_blk, act_blk, y_blk;
+  DevBuf prop_h, logits_d, part_ids_d, part_vals_d, cand_ids_d, unary_d, proj_h_d, scores_d;
+  DevBuf ring_k_ptrs_d, ring_v_ptrs_d;
   DevBuf app_row_seq_d, app_row_pos_d, app_row_slot_d, app_ring_k_ptrs_d, app_ring_v_ptrs_d;
   // HiDraft double-buffered async GPU->Host capture + staging buffers.
   static constexpr int kHiSlots = 2;
@@ -1809,14 +1814,20 @@ struct GlimmerDFlash2::Impl {
   std::vector<int32_t> hi_staged_pages;
   const GlimmerDFlash2State* last_app_state = nullptr;
   const bf16* last_app_k0 = nullptr;
+  const GlimmerDFlash2State* last_prop_state = nullptr;
+  const bf16* last_prop_k0 = nullptr;
   bool next_app_f16_ready = false;
   long n_graph_captures = 0;
 
-  struct HostStage {
-    int32_t ids[kMaxDraftRows];
+  struct PropInPack {
     int64_t pos[kMaxBatch];
     int64_t valid_lo[kMaxBatch];
     int32_t anchors[kMaxBatch];
+    int32_t ids[kMaxDraftRows];
+  };
+
+  struct HostStage {
+    PropInPack in;
     const bf16* ring_k[5 * kMaxBatch];
     const bf16* ring_v[5 * kMaxBatch];
     int32_t cands[kMaxDraftRows * 16];
@@ -1981,7 +1992,14 @@ struct GlimmerDFlash2::Impl {
       fprintf(stderr, "glimmer-dflash2: cached MXFP8 weights for batched drafts (%.1f MiB)\n", cb / 1048576.0);
     }
 
-    ids_d.alloc((size_t)kMaxDraftRows * sizeof(int32_t));
+    prop_in_slab_d.alloc(sizeof(PropInPack));
+    {
+      auto* ps = prop_in_slab_d.as<PropInPack>();
+      base_pos_d_ptr = ps->pos;
+      valid_lo_d_ptr = ps->valid_lo;
+      anchors_d_ptr = ps->anchors;
+      ids_d_ptr = ps->ids;
+    }
     h_blk.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
     h_norm.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
     h_conv.alloc((size_t)kMaxDraftRows * c.hidden * sizeof(bf16));
@@ -2002,10 +2020,7 @@ struct GlimmerDFlash2::Impl {
     cand_ids_d.alloc((size_t)kMaxDraftRows * 16 * sizeof(int32_t));
     unary_d.alloc((size_t)kMaxDraftRows * 16 * sizeof(float));
     proj_h_d.alloc((size_t)kMaxDraftRows * c.selector_rank * sizeof(bf16));
-    anchors_d.alloc((size_t)kMaxBatch * sizeof(int32_t));
     scores_d.alloc((size_t)kMaxDraftRows * 16 * 16 * sizeof(float));
-    base_pos_d.alloc((size_t)kMaxBatch * sizeof(int64_t));
-    valid_lo_d.alloc((size_t)kMaxBatch * sizeof(int64_t));
     ring_k_ptrs_d.alloc((size_t)5 * kMaxBatch * sizeof(bf16*));
     ring_v_ptrs_d.alloc((size_t)5 * kMaxBatch * sizeof(bf16*));
 
@@ -2084,19 +2099,16 @@ struct GlimmerDFlash2::Impl {
         wst.alloc(c.window, c.kv_dim());
         const int wk = std::clamp(15, 1, c.block_size - 1);
         for (int s = 0; s < 8; ++s) {
-          h_stage->pos[s] = 16;
-          h_stage->valid_lo[s] = 0;
-          h_stage->anchors[s] = 1;
+          h_stage->in.pos[s] = 16;
+          h_stage->in.valid_lo[s] = 0;
+          h_stage->in.anchors[s] = 1;
           for (int l = 0; l < 5; ++l) {
             h_stage->ring_k[l * 8 + s] = wst.key[l].as<bf16>();
             h_stage->ring_v[l * 8 + s] = wst.value[l].as<bf16>();
           }
         }
-        for (int i = 0; i < 64; ++i) h_stage->ids[i] = (i == 0) ? 1 : c.mask_token_id;
-        CUDA_CHECK(cudaMemcpyAsync(ids_d.p, h_stage->ids, 64 * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-        CUDA_CHECK(cudaMemcpyAsync(base_pos_d.p, h_stage->pos, 8 * sizeof(int64_t), cudaMemcpyHostToDevice, st));
-        CUDA_CHECK(cudaMemcpyAsync(valid_lo_d.p, h_stage->valid_lo, 8 * sizeof(int64_t), cudaMemcpyHostToDevice, st));
-        CUDA_CHECK(cudaMemcpyAsync(anchors_d.p, h_stage->anchors, 8 * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        for (int i = 0; i < 64; ++i) h_stage->in.ids[i] = (i == 0) ? 1 : c.mask_token_id;
+        CUDA_CHECK(cudaMemcpyAsync(prop_in_slab_d.p, &h_stage->in, offsetof(PropInPack, ids) + 64 * sizeof(int32_t), cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(ring_k_ptrs_d.p, h_stage->ring_k, (size_t)5 * 8 * sizeof(bf16*), cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(ring_v_ptrs_d.p, h_stage->ring_v, (size_t)5 * 8 * sizeof(bf16*), cudaMemcpyHostToDevice, st));
         auto pre_prop = [&](int S_p, int k_p, bool w4) {
@@ -2230,14 +2242,14 @@ struct GlimmerDFlash2::Impl {
     if (use_hidraft && S == 1) {
       df_hidraft_rope_k<<<dim3(HiDraftStore::kMaxFarTok, (5 * c.kv_heads + 3) / 4), 128, 0, st>>>(
           hi_k_raw_d.as<bf16>(), hi_k_rope_d.as<bf16>(),
-          base_pos_d.as<int64_t>(), hi_n_far_d.as<int32_t>(),
+          base_pos_d_ptr, hi_n_far_d.as<int32_t>(),
           HiDraftStore::kMaxFarTok, HiDraftStore::kLocalTok, c.kv_heads, inv_freq_d.as<float>());
     }
     if (tap_q && S == 1) {
       CUDA_CHECK(cudaMemsetAsync(q_tap_d.p, 0, (size_t)HiDraftStore::kKvDim * sizeof(float), st));
     }
 
-    k::embed_nvfp4(target_embed, ids_d.as<int32_t>(), tot_rows, false, tc.eps, h_blk.as<bf16>(), c.hidden, st);
+    k::embed_nvfp4(target_embed, ids_d_ptr, tot_rows, false, tc.eps, h_blk.as<bf16>(), c.hidden, st);
     // Initial layer 0 input_layernorm (subsequent layers fuse conv_finish + add_res + next_rmsnorm!)
     k::rmsnorm(h_blk.as<bf16>(), c.hidden, L[0].in_norm.as<bf16>(), tot_rows, c.hidden, c.eps, h_norm.as<bf16>(), c.hidden, st);
 
@@ -2274,7 +2286,7 @@ struct GlimmerDFlash2::Impl {
       df_qk_norm_rope_split_k<<<dim3(tot_rows, (c.heads + c.kv_heads + 3) / 4), 128, 0, st>>>(
           qkv_blk.as<bf16>(), ld_qkv, q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
           ly.q_norm.as<bf16>(), ly.k_norm.as<bf16>(),
-          base_pos_d.as<int64_t>(), S, blk_rows, c.heads, c.kv_heads, c.eps, inv_freq_d.as<float>(),
+          base_pos_d_ptr, S, blk_rows, c.heads, c.kv_heads, c.eps, inv_freq_d.as<float>(),
           (tap_q && S == 1 && l == 0) ? q_tap_d.as<float>() : nullptr);
 
       // Shared-KV Split-K TensorCore ring + bidirectional block attention (64 CTAs across S=1..8!)
@@ -2285,7 +2297,7 @@ struct GlimmerDFlash2::Impl {
         df_block_attn_tc_k<true><<<dim3(S, c.kv_heads, n_splits), 128, 0, st>>>(
             q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
             ring_k_ptrs_d.as<const bf16*>() + l * S, ring_v_ptrs_d.as<const bf16*>() + l * S,
-            base_pos_d.as<int64_t>(), valid_lo_d.as<int64_t>(), ring_cap, c.window,
+            base_pos_d_ptr, valid_lo_d_ptr, ring_cap, c.window,
             S, blk_rows, c.heads, c.kv_heads, scale_log2e, n_splits, df_split_buf.as<float>(), o_blk.as<bf16>(),
             hi_k_rope_d.as<bf16>() + hi_l_off, hi_v_d.as<bf16>() + hi_l_off,
             hi_n_far_d.as<int32_t>(), HiDraftStore::kLocalTok);
@@ -2293,7 +2305,7 @@ struct GlimmerDFlash2::Impl {
         df_block_attn_tc_k<false><<<dim3(S, c.kv_heads, n_splits), 128, 0, st>>>(
             q_blk.as<bf16>(), k_blk.as<bf16>(), v_blk.as<bf16>(),
             ring_k_ptrs_d.as<const bf16*>() + l * S, ring_v_ptrs_d.as<const bf16*>() + l * S,
-            base_pos_d.as<int64_t>(), valid_lo_d.as<int64_t>(), ring_cap, c.window,
+            base_pos_d_ptr, valid_lo_d_ptr, ring_cap, c.window,
             S, blk_rows, c.heads, c.kv_heads, scale_log2e, n_splits, df_split_buf.as<float>(), o_blk.as<bf16>());
       }
       if (n_splits > 1) {
@@ -2409,7 +2421,7 @@ struct GlimmerDFlash2::Impl {
     blas.gemm_bf16(prop_h.as<bf16>(), sel_proj.as<bf16>(), proj_h_d.as<bf16>(), prop_rows, c.selector_rank, c.hidden);
     df_score_edges_k<<<dim3(prop_rows, 16), c.selector_rank, 0, st>>>(
         pred_cb.as<bf16>(), succ_cb.as<bf16>(), proj_h_d.as<bf16>(),
-        cand_ids_d.as<int32_t>(), unary_d.as<float>(), anchors_d.as<int32_t>(),
+        cand_ids_d.as<int32_t>(), unary_d.as<float>(), anchors_d_ptr,
         S, k, c.selector_rank, scores_d.as<float>());
     CUDA_CHECK(cudaGetLastError());
   }
@@ -2681,21 +2693,22 @@ void GlimmerDFlash2::propose_batch(const GlimmerDFlash2State* const* states, con
   const int ring_cap = states[0]->capacity;
   HIVE_CHECK(S >= 1 && S <= Impl::kMaxBatch && tot_rows <= Impl::kMaxDraftRows, "glimmer-dflash2: batch exceeds scratch");
 
-  for (int i = 0; i < tot_rows; ++i) I.h_stage->ids[i] = I.c.mask_token_id;
+  I.last_prop_state = nullptr;
   for (int s = 0; s < S; ++s) {
-    I.h_stage->ids[s * blk_rows] = anchors[s];
-    I.h_stage->pos[s] = states[s]->length;
-    I.h_stage->valid_lo[s] = states[s]->valid_lo;
-    I.h_stage->anchors[s] = anchors[s];
+    const int base = s * blk_rows;
+    I.h_stage->in.ids[base] = anchors[s];
+    for (int i = 1; i < blk_rows; ++i) I.h_stage->in.ids[base + i] = I.c.mask_token_id;
+    I.h_stage->in.pos[s] = states[s]->length;
+    I.h_stage->in.valid_lo[s] = states[s]->valid_lo;
+    I.h_stage->in.anchors[s] = anchors[s];
     for (int l = 0; l < 5; ++l) {
       I.h_stage->ring_k[l * S + s] = states[s]->key[l].as<bf16>();
       I.h_stage->ring_v[l * S + s] = states[s]->value[l].as<bf16>();
     }
   }
-  CUDA_CHECK(cudaMemcpyAsync(I.ids_d.p, I.h_stage->ids, (size_t)tot_rows * 4, cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.base_pos_d.p, I.h_stage->pos, (size_t)S * 8, cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.valid_lo_d.p, I.h_stage->valid_lo, (size_t)S * 8, cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.anchors_d.p, I.h_stage->anchors, (size_t)S * 4, cudaMemcpyHostToDevice, I.st));
+  CUDA_CHECK(cudaMemcpyAsync(I.prop_in_slab_d.p, &I.h_stage->in,
+                             offsetof(Impl::PropInPack, ids) + (size_t)tot_rows * sizeof(int32_t),
+                             cudaMemcpyHostToDevice, I.st));
   CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
   CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * S * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
@@ -2864,21 +2877,26 @@ bool GlimmerDFlash2::propose_tree(GlimmerDFlash2State& state, int32_t anchor, in
     }
   }
 
-  I.h_stage->ids[0] = anchor;
-  for (int i = 1; i < blk_rows; ++i) I.h_stage->ids[i] = I.c.mask_token_id;
-  I.h_stage->pos[0] = state.length;
-  I.h_stage->valid_lo[0] = state.valid_lo;
-  I.h_stage->anchors[0] = anchor;
-  for (int l = 0; l < 5; ++l) {
-    I.h_stage->ring_k[l] = state.key[l].as<bf16>();
-    I.h_stage->ring_v[l] = state.value[l].as<bf16>();
+  I.h_stage->in.ids[0] = anchor;
+  for (int i = 1; i < blk_rows; ++i) I.h_stage->in.ids[i] = I.c.mask_token_id;
+  I.h_stage->in.pos[0] = state.length;
+  I.h_stage->in.valid_lo[0] = state.valid_lo;
+  I.h_stage->in.anchors[0] = anchor;
+  // Single packed H2D DMA replaces 4 separate per-step cudaMemcpyAsync calls, and ring pointer arrays
+  // are uploaded only when the sequence/allocation changes (saving 5 of 6 H2D driver calls per step!).
+  CUDA_CHECK(cudaMemcpyAsync(I.prop_in_slab_d.p, &I.h_stage->in,
+                             offsetof(Impl::PropInPack, ids) + (size_t)blk_rows * sizeof(int32_t),
+                             cudaMemcpyHostToDevice, I.st));
+  if (I.last_prop_state != &state || I.last_prop_k0 != state.key[0].as<bf16>()) {
+    for (int l = 0; l < 5; ++l) {
+      I.h_stage->ring_k[l] = state.key[l].as<bf16>();
+      I.h_stage->ring_v[l] = state.value[l].as<bf16>();
+    }
+    CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+    CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
+    I.last_prop_state = &state;
+    I.last_prop_k0 = state.key[0].as<bf16>();
   }
-  CUDA_CHECK(cudaMemcpyAsync(I.ids_d.p, I.h_stage->ids, (size_t)blk_rows * 4, cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.base_pos_d.p, I.h_stage->pos, sizeof(int64_t), cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.valid_lo_d.p, I.h_stage->valid_lo, sizeof(int64_t), cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.anchors_d.p, I.h_stage->anchors, sizeof(int32_t), cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.ring_k_ptrs_d.p, I.h_stage->ring_k, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
-  CUDA_CHECK(cudaMemcpyAsync(I.ring_v_ptrs_d.p, I.h_stage->ring_v, (size_t)5 * sizeof(bf16*), cudaMemcpyHostToDevice, I.st));
 
   const bool allow_w4a4 = (temperature > 0.f) || (df2_w4a4_mode() >= 3);
   const int hi_mode = (use_hidraft ? 2 : 0) | (tap_q ? 1 : 0) | (allow_w4a4 ? 4 : 0);

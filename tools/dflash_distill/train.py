@@ -267,8 +267,10 @@ def main():
     ap.add_argument("--pos-decay", type=float, default=0.78)
     ap.add_argument("--loss-type", choices=("spec", "kl"), default="spec", help="spec = 0.6*TV + 0.4*JS (directly maximizes T=1 acceptance); kl = forward KL")
     ap.add_argument("--kl-temp", type=float, default=1.0)
+    ap.add_argument("--branch-temp", type=float, default=1.5, help="Secondary tree-branch calibration temperature matching Glimmer tree_temp")
+    ap.add_argument("--branch-weight", type=float, default=0.0, help="Weight of multi-temperature tree-branch TV+JS loss")
     ap.add_argument("--ce-weight", type=float, default=0.0)
-    ap.add_argument("--sel-weight", type=float, default=0.0)
+    ap.add_argument("--sel-weight", type=float, default=0.0, help="Weight of exact Top-16 lattice candidate_selector edge calibration loss")
     ap.add_argument("--train-dense", action="store_true", help="Also fine-tune all dense conv/norm/selector weights")
     ap.add_argument("--lr-lora", type=float, default=1.0e-4)
     ap.add_argument("--lr-dense", type=float, default=2.0e-5)
@@ -321,9 +323,13 @@ def main():
             p.requires_grad = True
             dense_params.append(p)
             anchor_refs.append((p, p.detach().clone()))
-        elif args.train_dense and ("pred_cb" in name or "succ_cb" in name):
+        elif (args.train_dense or args.sel_weight > 0.0) and ("pred_cb" in name or "succ_cb" in name):
             p.requires_grad = True
             cb_params.append(p)
+        elif (args.train_dense or args.sel_weight > 0.0) and ("sel_proj" in name):
+            p.requires_grad = True
+            dense_params.append(p)
+            anchor_refs.append((p, p.detach().clone()))
         elif args.train_dense:
             p.requires_grad = True
             dense_params.append(p)
@@ -358,7 +364,7 @@ def main():
 
     warmup = max(30, args.steps // 12)
     best_score = _score(base_val)
-    best_state = None
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items() if not k.startswith("target_")}
     best_step = 0
     history = [{"step": 0, "val": base_val}]
 
@@ -386,6 +392,7 @@ def main():
             with torch.no_grad():
                 t_logits = model.project_teacher_logits(tgt_h)  # [B, k, V] fp32
                 t_probs = F.softmax(t_logits / args.kl_temp, dim=-1)
+                t_probs_br = F.softmax(t_logits / args.branch_temp, dim=-1) if args.branch_weight > 0.0 else None
                 t_top1 = t_logits.argmax(dim=-1)  # [B, k]
 
             prop_h = model.forward_block(ctx_taps, ctx_pos, ctx_mask, anchor_ids, k=args.k)  # [B, k, H]
@@ -393,18 +400,21 @@ def main():
 
             # Loss: 'spec' directly maximizes Leviathan et al. acceptance alpha = sum min(p, q) via TV + JS!
             if args.loss_type == "spec":
-                s_probs = F.softmax(s_logits / args.kl_temp, dim=-1)
-                # Total Variation distance = 1 - sum_v min(p, q) in [0, 1]
-                tv_per_pos = 1.0 - torch.minimum(t_probs, s_probs).sum(dim=-1)  # [B, k]
-                # Bounded Jensen-Shannon divergence (smooth gradient where supports barely overlap)
-                m_probs = 0.5 * (t_probs + s_probs).clamp_min(1e-12)
-                log_m = m_probs.log()
-                js_per_pos = 0.5 * (
-                    (t_probs * (t_probs.clamp_min(1e-12).log() - log_m)).sum(dim=-1)
-                    + (s_probs * (s_probs.clamp_min(1e-12).log() - log_m)).sum(dim=-1)
-                )
-                loss_kl = ((0.6 * tv_per_pos + 0.4 * js_per_pos) * pos_w.unsqueeze(0)).mean()
-                loss_ce = (tv_per_pos * pos_w.unsqueeze(0)).mean().detach()
+                def _tv_js(tp: torch.Tensor, temp: float) -> tuple[torch.Tensor, torch.Tensor]:
+                    sp = F.softmax(s_logits / temp, dim=-1)
+                    tv = 1.0 - torch.minimum(tp, sp).sum(dim=-1)
+                    mp = 0.5 * (tp + sp).clamp_min(1e-12)
+                    lmp = mp.log()
+                    js = 0.5 * (
+                        (tp * (tp.clamp_min(1e-12).log() - lmp)).sum(dim=-1)
+                        + (sp * (sp.clamp_min(1e-12).log() - lmp)).sum(dim=-1)
+                    )
+                    return ((0.6 * tv + 0.4 * js) * pos_w.unsqueeze(0)).mean(), (tv * pos_w.unsqueeze(0)).mean().detach()
+
+                loss_kl, loss_ce = _tv_js(t_probs, args.kl_temp)
+                if args.branch_weight > 0.0 and t_probs_br is not None:
+                    loss_br, _ = _tv_js(t_probs_br, args.branch_temp)
+                    loss_kl = (1.0 - args.branch_weight) * loss_kl + args.branch_weight * loss_br
             else:
                 log_s = F.log_softmax(s_logits / args.kl_temp, dim=-1)
                 kl_per_pos = F.kl_div(log_s, t_probs, reduction="none").sum(dim=-1) * (args.kl_temp ** 2)  # [B, k]
@@ -415,6 +425,27 @@ def main():
                 loss_ce = (ce_per_pos * pos_w.unsqueeze(0)).mean()
 
             loss = loss_kl if args.loss_type == "spec" else ((1.0 - args.ce_weight) * loss_kl + args.ce_weight * loss_ce)
+
+            # Exact C++-parity Top-16 lattice candidate_selector calibration (df_score_edges_k: unary + succ @ (pred * proj_h))
+            if args.sel_weight > 0.0:
+                top_v, top_i = torch.topk(s_logits.detach(), 16, dim=-1)  # [B, k, 16]
+                proj_h = F.linear(prop_h, model.sel_proj.to(prop_h.dtype)).float()  # [B, k, R]
+                pred_v = F.embedding(pred_ids, model.pred_cb).float()  # [B, k, R]
+                succ_v = F.embedding(top_i, model.succ_cb).float()     # [B, k, 16, R]
+                edge_delta = torch.einsum("bkcr,bkr->bkc", succ_v, pred_v * proj_h)  # [B, k, 16]
+                sc_16 = top_v + edge_delta  # [B, k, 16]
+                t_top16 = torch.gather(t_logits, -1, top_i)  # [B, k, 16]
+                # Jointly align Top-16 lattice scores at T=1.0 (greedy/spine Top-1) and branch_temp (B=32 tree branches)
+                sel_kl_1 = F.kl_div(
+                    F.log_softmax(sc_16, dim=-1), F.softmax(t_top16, dim=-1), reduction="none"
+                ).sum(dim=-1)
+                t_p16 = F.softmax(t_top16 / args.branch_temp, dim=-1)
+                s_lp16 = F.log_softmax(sc_16 / args.branch_temp, dim=-1)
+                sel_kl_b = F.kl_div(s_lp16, t_p16, reduction="none").sum(dim=-1) * (args.branch_temp ** 2)
+                sel_kl = 0.5 * sel_kl_1 + 0.5 * sel_kl_b  # [B, k]
+                loss_sel = (sel_kl * pos_w.unsqueeze(0)).mean()
+                loss = loss + args.sel_weight * loss_sel
+                loss_ce = loss_sel.detach()
             if args.anchor_l2 > 0.0 and anchor_refs:
                 l2_pen = sum((p - ref).pow(2).mean() for p, ref in anchor_refs) / len(anchor_refs)
                 loss = loss + args.anchor_l2 * l2_pen

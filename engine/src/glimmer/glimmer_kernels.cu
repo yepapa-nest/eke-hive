@@ -3819,4 +3819,53 @@ void mask_logits_f32(float* logits, int rows, int V, const float* pen, const int
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void glimmer_hash128_k(const uint8_t* __restrict__ p, size_t nbytes, uint64_t* __restrict__ out2) {
+  const size_t n8 = nbytes >> 3;
+  const uint64_t* p8 = reinterpret_cast<const uint64_t*>(p);
+  uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)threadIdx.x * 0xbf58476d1ce4e5b9ULL);
+  uint64_t h1 = 0x94d049bb133111ebULL ^ ((uint64_t)threadIdx.x * 0x517cc1b727220a95ULL);
+  for (size_t i = threadIdx.x; i < n8; i += blockDim.x) {
+    uint64_t v = p8[i] ^ (i * 0x9e3779b97f4a7c15ULL);
+    v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
+    h0 ^= v;
+    h1 += (v ^ (v >> 31));
+  }
+  if (threadIdx.x == 0) {
+    for (size_t b = (n8 << 3); b < nbytes; ++b) {
+      h0 = (h0 ^ p[b]) * 0x100000001b3ULL;
+      h1 ^= ((uint64_t)p[b] << ((b & 7) * 8));
+    }
+    h0 ^= (uint64_t)nbytes;
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    h0 ^= __shfl_xor_sync(0xffffffffu, h0, off);
+    h1 += __shfl_xor_sync(0xffffffffu, h1, off);
+  }
+  __shared__ uint64_t s0[8], s1[8];
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  if (lane == 0) {
+    s0[wid] = h0;
+    s1[wid] = h1;
+  }
+  __syncthreads();
+  if (wid == 0) {
+    uint64_t a = (lane < 8) ? s0[lane] : 0ULL;
+    uint64_t b = (lane < 8) ? s1[lane] : 0ULL;
+    for (int off = 4; off > 0; off >>= 1) {
+      a ^= __shfl_xor_sync(0xffffffffu, a, off);
+      b += __shfl_xor_sync(0xffffffffu, b, off);
+    }
+    if (lane == 0) {
+      out2[0] = a;
+      out2[1] = b;
+    }
+  }
+}
+
+void hash128_dev(const void* data, size_t nbytes, uint64_t* d_out2, cudaStream_t st) {
+  glimmer_hash128_k<<<1, 256, 0, st>>>(static_cast<const uint8_t*>(data), nbytes, d_out2);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace hive::glimmer::k

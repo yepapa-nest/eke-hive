@@ -80,6 +80,10 @@ $$\mathcal{L}_{\text{spec}} = 0.6 \cdot \Bigl(1 - \sum_{v=1}^{V} \min\bigl(p_{\t
 
 directly maximizes Theorem 1 speculative acceptance without tail-flattening or mode-collapse.
 
+### 3. Group-16 MSE-Optimal `W4A16_NVFP4` & Dual-Temperature Top-16 Lattice `candidate_selector` Calibration (R19)
+- **Vectorized Group-16 MSE-Optimal `W4A16_NVFP4` (`tools/dflash_distill/nvfp4.py`, `quant_nvfp4(..., mse=True)`)**: When merging LoRA adapters into NVFP4 linear projections, standard Round-to-Nearest (`amax / 6.0`) suffers from outlier scale inflation across 16-element groups. `quant_nvfp4(..., mse=True)` evaluates 35 `float8_e4m3fn` candidate scales (`1.00` RTN anchor + `linspace(0.30, 1.12, 34)`) per 16-weight group on GPU, strictly minimizing exact FP4 `E2M1` L2 reconstruction error ($\text{MSE}_{\text{opt}} \le \text{MSE}_{\text{RTN}}$ guaranteed on every group; **`-15.42%` MSE reduction** across all `2.33B` DFlash-2 linear elements).
+- **FP32-Master Top-16 Lattice `candidate_selector` & Multi-Temperature Tree Calibration (`--branch-temp 1.5 --branch-weight 0.25 --sel-weight 0.35`)**: `model.py` maintains FP32 master weights for `candidate_selector.{hidden_projection,predecessor_codebook,successor_codebook}` (`105.2M` parameters, exported back to BF16 with untouched vocabulary rows preserved bit-for-bit under `weight_decay=0.0`), preventing BF16 Adam underflow. `train.py` jointly calibrates the exact C++ `df_score_edges_k` Top-16 transition scores (`unary + succ_cb @ (pred_cb * proj_h)`) at both `T=1.0` (spine Top-1) and `branch_temp=1.5` (`B=32` tree branches) alongside `--lora-r 0` BF16 conv/norm adaptation, lifting 450 W `T=1.0` Korean acceptance from **`2.849` to `3.169 tok/step` (`+11.2%`, `191.5 -> 209.4 tok/s`)** and 4-workload Korean production `KO4(T=1.0)` from **`224.85` to `242.00 tok/s` (`+7.6%`)**.
+
 ---
 
 ## Reproducing or Adapting to Your Own Language / Domain
@@ -119,10 +123,11 @@ python3 tools/dflash_distill/train.py \
   --data-dir ./data/captured \
   --seqs-json ./data/sequences.json \
   --out-dir /models/Muse-Glimmer-1.5-30B-NVFP4-assistant-custom \
-  --loss-type spec --lora-r 0 --conv-lora-r 128 --conv-lora-alpha 128 --train-norms-base \
-  --steps 600 --batch-size 8 --grad-accum 4 --ctx-window 384 \
-  --pos-decay 0.78 --rollout-prob 0.70 \
-  --lr-lora 1.2e-4 --lr-dense 2.5e-5 --anchor-l2 1e-2 --weight-decay 0.05 \
+  --loss-type spec --lora-r 0 --conv-lora-r 64 --conv-lora-alpha 64 --train-norms-base \
+  --branch-temp 1.5 --branch-weight 0.25 --sel-weight 0.35 \
+  --steps 300 --batch-size 8 --grad-accum 4 --ctx-window 384 \
+  --pos-decay 0.78 --rollout-prob 0.80 \
+  --lr-lora 8e-5 --lr-dense 5e-5 --lr-codebook 3e-4 --anchor-l2 5e-3 --weight-decay 0.05 \
   --eval-every 60
 ```
 

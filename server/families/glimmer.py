@@ -11,6 +11,7 @@ Implements:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import io
 import itertools
@@ -599,24 +600,28 @@ def prepare_inputs(prompt: str, media: list[dict], tok):
     add_spec = tok_adds_bos and not prompt.startswith("<|begin_of_text|>")
     if not media:
         return tok.encode(prompt, add_special_tokens=add_spec), [], b""
-    pieces = [image_part_patches(image_part_bytes(p)) for p in media]
+    if len(media) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(media), 4)) as pool:
+            pieces = list(pool.map(lambda p: image_part_patches(image_part_bytes(p)), media))
+    else:
+        pieces = [image_part_patches(image_part_bytes(p)) for p in media]
     parts = prompt.split(IMAGE_PAD)
     if len(parts) != len(pieces) + 1:
         raise ValueError("image parts and <|patch|> placeholders do not match")
-    expanded = parts[0] + "".join(
-        (IMAGE_PAD * image_token_count(gh, gw)) + after for (_, gh, gw), after in zip(pieces, parts[1:])
-    )
-    ids = tok.encode(expanded, add_special_tokens=add_spec)
-    img_id = int(tok.convert_tokens_to_ids(IMAGE_PAD))
+    img_id = tok.convert_tokens_to_ids(IMAGE_PAD)
+    if img_id is None or img_id == getattr(tok, "unk_token_id", None):
+        raise ValueError("image pad token not found in tokenizer")
+    img_id = int(img_id)
 
-    metas, blobs, i = [], [], 0
-    for raw, gh, gw in pieces:
+    # Encode only text segments and splice [img_id] * n directly (eliminates scanning thousands of repeated <|patch|> strings).
+    ids = list(tok.encode(parts[0], add_special_tokens=add_spec))
+    metas, blobs = [], []
+    for (raw, gh, gw), after in zip(pieces, parts[1:]):
         n = image_token_count(gh, gw)
-        while i < len(ids) and ids[i] != img_id:
-            i += 1
-        if i + n > len(ids) or any(ids[j] != img_id for j in range(i, i + n)):
-            raise ValueError("image token span not found in encoded prompt")
-        metas.append({"start": i, "n_vit_h": gh, "n_vit_w": gw, "types": [1] * n, "nbytes": len(raw)})
+        start = len(ids)
+        ids.extend([img_id] * n)
+        if after:
+            ids.extend(tok.encode(after, add_special_tokens=False))
+        metas.append({"start": start, "n_vit_h": gh, "n_vit_w": gw, "types": [1] * n, "nbytes": len(raw)})
         blobs.append(raw)
-        i += n
     return ids, metas, b"".join(blobs)

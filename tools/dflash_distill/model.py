@@ -312,10 +312,10 @@ class DFlash2DraftModel(nn.Module):
             layers.append(DFlash2Layer(lw, self.cfg, lora_r, lora_alpha, conv_lora_r=conv_lora_r, conv_lora_alpha=conv_lora_alpha))
         self.layers = nn.ModuleList(layers)
 
-        # Candidate selector (BF16 in checkpoint)
+        # Candidate selector (BF16 in checkpoint; keep FP32 master weights so Adam updates never underflow)
         self.sel_proj = nn.Parameter(raw["candidate_selector.hidden_projection.weight"].float().clone())
-        self.pred_cb = nn.Parameter(raw["candidate_selector.predecessor_codebook"].to(torch.bfloat16).clone())
-        self.succ_cb = nn.Parameter(raw["candidate_selector.successor_codebook"].to(torch.bfloat16).clone())
+        self.pred_cb = nn.Parameter(raw["candidate_selector.predecessor_codebook"].float().clone())
+        self.succ_cb = nn.Parameter(raw["candidate_selector.successor_codebook"].float().clone())
         del raw
 
         # Load frozen target embed_tokens & lm_head from 30B base model

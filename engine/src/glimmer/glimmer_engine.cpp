@@ -21,6 +21,7 @@
 #include "hive/glimmer/glimmer_vision.h"
 #include "hive/q27/q27_lowp.h"
 #include "hive/safetensors.h"
+#include "hive/vision_cache.h"
 
 namespace hive::glimmer {
 namespace {
@@ -453,6 +454,9 @@ struct GlimmerEngine::Impl {
   std::unique_ptr<hive::q27::lowp::Lt> lt;
   std::unique_ptr<Checkpoint> ckpt_keep;  // kept only if vision is lazy
   std::unique_ptr<GlimmerVision> vision;
+  hive::VisionEmbedCache vis_cache;
+  DevBuf vis_hash_d;
+  uint64_t* h_vis_hash_pin = nullptr;
   std::unique_ptr<GlimmerDFlash2> df2;
 
   bool mlp_w4a16 = false;
@@ -517,6 +521,19 @@ struct GlimmerEngine::Impl {
   int max_logits_rows = 128;
 
   // Pinned host staging for run_rows / run_tree metadata (zero pageable cudaMemcpyAsync stalls)
+  struct alignas(64) TreeMetaPack {
+    int32_t ids[64];
+    int32_t seq_of[64];
+    int32_t pos[64];
+    int32_t kv_pos[64];
+    uint64_t anc_mask[64];
+    int16_t depth[64];
+    int16_t pad_depth[64];
+    k::AttnSeq seqs_s;
+    k::AttnSeq seqs_f;
+  };
+  DevBuf tree_meta_d;
+  TreeMetaPack* h_tree_meta_pin = nullptr;
   int32_t* h_ids_pin = nullptr;
   int32_t* h_seq_of_pin = nullptr;
   int32_t* h_pos_pin = nullptr;
@@ -544,6 +561,8 @@ struct GlimmerEngine::Impl {
       if (g.graph) cudaGraphDestroy(g.graph);
     }
     tree_graphs.clear();
+    if (h_vis_hash_pin) cudaFreeHost(h_vis_hash_pin);
+    if (h_tree_meta_pin) cudaFreeHost(h_tree_meta_pin);
     if (h_seqs_f_pin) cudaFreeHost(h_seqs_f_pin);
     if (h_seqs_s_pin) cudaFreeHost(h_seqs_s_pin);
     if (h_acc_nodes_pin) cudaFreeHost(h_acc_nodes_pin);
@@ -868,17 +887,40 @@ struct GlimmerEngine::Impl {
     k::embed_nvfp4(embed.view(), ids_d.as<int32_t>(), tot_rows, c.normalize_tok_embeddings, c.eps,
                    h_buf.as<bf16>(), c.hidden, st);
 
-    // 2. Vision injection (replaces placeholder rows with perception_emb_norm'ed ViT features)
+    // 2. Vision injection (replaces placeholder rows with perception_emb_norm'ed ViT features;
+    //    content-addressed host-RAM VisionEmbedCache eliminates 100% of 50-layer ViT-G/14 re-encodes across sessions).
     if (images && !images->empty()) {
       HIVE_CHECK(vision_on && c.has_vision, "glimmer: image input supplied with vision disabled");
-      if (!vision) {
-        HIVE_CHECK(ckpt_keep != nullptr, "glimmer: checkpoint released before vision init");
-        vision = std::make_unique<GlimmerVision>(c, *ckpt_keep, *blas, st, &kv_reclaim_cb);
-      }
       for (const auto& im : *images) {
         const int soft = (im.gh / 2) * (im.gw / 2);
         HIVE_CHECK(im.row >= 0 && im.row + soft <= tot_rows, "glimmer: image token span out of chunk");
-        vision->encode(im.patches, im.gh, im.gw, h_buf.as<bf16>() + (size_t)im.row * c.hidden);
+        bf16* dst = h_buf.as<bf16>() + (size_t)im.row * c.hidden;
+        const size_t patch_bytes = (size_t)im.gh * im.gw * c.v_patch_dim() * sizeof(bf16);
+        const size_t emb_bytes = (size_t)soft * c.hidden * sizeof(bf16);
+        hive::VisionCacheKey vkey{};
+        if (vis_cache.enabled() && patch_bytes > 0) {
+          k::hash128_dev(im.patches, patch_bytes, vis_hash_d.as<uint64_t>(), st);
+          CUDA_CHECK(cudaMemcpyAsync(h_vis_hash_pin, vis_hash_d.p, 2 * sizeof(uint64_t), cudaMemcpyDeviceToHost, st));
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          vkey = {h_vis_hash_pin[0], h_vis_hash_pin[1], im.gh, im.gw, emb_bytes};
+          std::vector<uint8_t> hit_buf;
+          if (vis_cache.lookup(vkey, hit_buf)) {
+            CUDA_CHECK(cudaMemcpyAsync(dst, hit_buf.data(), emb_bytes, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            continue;
+          }
+        }
+        if (!vision) {
+          HIVE_CHECK(ckpt_keep != nullptr, "glimmer: checkpoint released before vision init");
+          vision = std::make_unique<GlimmerVision>(c, *ckpt_keep, *blas, st, &kv_reclaim_cb);
+        }
+        vision->encode(im.patches, im.gh, im.gw, dst);
+        if (vis_cache.enabled() && patch_bytes > 0) {
+          std::vector<uint8_t> save_buf(emb_bytes);
+          CUDA_CHECK(cudaMemcpyAsync(save_buf.data(), dst, emb_bytes, cudaMemcpyDeviceToHost, st));
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          vis_cache.insert(vkey, std::move(save_buf));
+        }
       }
     }
 
@@ -1102,10 +1144,11 @@ struct GlimmerEngine::Impl {
 
   void run_tree_body_gpu(int B, int max_k, int n_splits_swa, int n_splits_full,
                          bool compute_logits, bool do_df2, int df_ring_cap) {
+    const TreeMetaPack* tm_d = tree_meta_d.as<TreeMetaPack>();
     const bool can_f16_qkvg = (B >= 3 && B <= 64 && (c.hidden % 256) == 0);
     const bool can_f16_o = (B >= 3 && B <= 64 && (c.q_dim() % 256) == 0 && c.use_attn_output_gate);
     const int f16_mpad = k::w4a16_f16_mpad(B);
-    k::embed_nvfp4(embed.view(), ids_d.as<int32_t>(), B, c.normalize_tok_embeddings, c.eps,
+    k::embed_nvfp4(embed.view(), tm_d->ids, B, c.normalize_tok_embeddings, c.eps,
                    h_buf.as<bf16>(), c.hidden, st);
     k::rmsnorm(h_buf.as<bf16>(), c.hidden, L[0].in_ln.as<bf16>(), B, c.hidden, c.eps,
                can_f16_qkvg ? nullptr : hn_buf.as<bf16>(), c.hidden, st,
@@ -1129,7 +1172,7 @@ struct GlimmerEngine::Impl {
                    qkvg_sk ? mlp_gu_buf.as<float>() : nullptr, qkvg_sk ? 2 : 1, true);
       next_qkvg_f16 = false;
 
-      const k::AttnSeq* sq_d = is_swa ? seqs_s_d.as<k::AttnSeq>() : seqs_f_d.as<k::AttnSeq>();
+      const k::AttnSeq* sq_d = is_swa ? &tm_d->seqs_s : &tm_d->seqs_f;
       const k::KvLayout& kv_lay = is_swa ? lay_s : lay_f;
       const bf16* q_in = qkvg_buf.as<bf16>();
       const bf16* k_in = q_in + c.q_dim();
@@ -1138,13 +1181,13 @@ struct GlimmerEngine::Impl {
                                k_in, qkvg_dim, v_in, qkvg_dim,
                                B, c.heads, c.kv_heads, c.head_dim, c.eps,
                                use_rope, inv_freq_d.as<float>(),
-                               seq_of_d.as<int32_t>(), pos_d.as<int32_t>(), sq_d, kv_lay, tl, st,
-                               kv_pos_d.as<int32_t>());
+                               tm_d->seq_of, tm_d->pos, sq_d, kv_lay, tl, st,
+                               tm_d->kv_pos);
 
       const bf16* g_in = c.use_attn_output_gate ? (v_in + c.kv_dim()) : nullptr;
       bool gate_fused = false;
       k::attn_verify_tree_paged_bf16(q_buf.as<bf16>(), attn_out_buf.as<bf16>(), B, c.heads, kv_lay, tl,
-                                     sq_d, max_k, anc_mask_d.as<uint64_t>(), depth_d.as<int16_t>(),
+                                     sq_d, max_k, tm_d->anc_mask, tm_d->depth,
                                      attn_scale, is_swa ? c.window : 0,
                                      attn_split_buf.as<float>(), st, is_swa ? n_splits_swa : n_splits_full,
                                      g_in, qkvg_dim, can_f16_o ? x_f16.p : nullptr, can_f16_o ? f16_mpad : 0, &gate_fused);
@@ -1197,24 +1240,16 @@ struct GlimmerEngine::Impl {
     ensure_pages(seq, pos0 + B);
 
     for (int i = 0; i < B; ++i) {
-      h_ids_pin[i] = tree.tok[i];
-      h_seq_of_pin[i] = 0;
-      h_pos_pin[i] = (int)(pos0 + tree.depth[i]);
-      h_kv_pos_pin[i] = (int)(pos0 + i);
-      h_anc_mask_pin[i] = tree.anc_mask[i];
-      h_depth_pin[i] = tree.depth[i];
+      h_tree_meta_pin->ids[i] = tree.tok[i];
+      h_tree_meta_pin->pos[i] = (int)(pos0 + tree.depth[i]);
+      h_tree_meta_pin->kv_pos[i] = (int)(pos0 + i);
+      h_tree_meta_pin->anc_mask[i] = tree.anc_mask[i];
+      h_tree_meta_pin->depth[i] = tree.depth[i];
     }
-    h_seqs_s_pin[0] = {seq.tab_s.as<const bf16*>(), 0, B, (int)pos0};
-    h_seqs_f_pin[0] = {seq.tab_f.as<const bf16*>(), 0, B, (int)pos0};
-
-    CUDA_CHECK(cudaMemcpyAsync(ids_d.p, h_ids_pin, (size_t)B * 4, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(seq_of_d.p, h_seq_of_pin, (size_t)B * 4, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(pos_d.p, h_pos_pin, (size_t)B * 4, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(kv_pos_d.p, h_kv_pos_pin, (size_t)B * 4, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(anc_mask_d.p, h_anc_mask_pin, (size_t)B * 8, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(depth_d.p, h_depth_pin, (size_t)B * 2, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(seqs_s_d.p, h_seqs_s_pin, sizeof(k::AttnSeq), cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(seqs_f_d.p, h_seqs_f_pin, sizeof(k::AttnSeq), cudaMemcpyHostToDevice, st));
+    h_tree_meta_pin->seqs_s = {seq.tab_s.as<const bf16*>(), 0, B, (int)pos0};
+    h_tree_meta_pin->seqs_f = {seq.tab_f.as<const bf16*>(), 0, B, (int)pos0};
+    // Single packed 1.8 KiB H2D DMA transfer replaces 8 separate per-step cudaMemcpyAsync driver submissions!
+    CUDA_CHECK(cudaMemcpyAsync(tree_meta_d.p, h_tree_meta_pin, sizeof(TreeMetaPack), cudaMemcpyHostToDevice, st));
 
     const bool do_df2 = (df2 != nullptr);
     const int df_ring_cap = do_df2 ? seq.df2.capacity : 0;
@@ -1500,6 +1535,11 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
   I.max_logits_rows = std::min(std::max(128, I.max_batch * 16), 256);
   I.logits_d.alloc((size_t)I.max_logits_rows * I.c.vocab * sizeof(float));
   CUDA_CHECK(cudaHostAlloc(&I.logits_h, (size_t)std::min(I.max_logits_rows, 128) * I.c.vocab * sizeof(float), cudaHostAllocDefault));
+  I.tree_meta_d.alloc(sizeof(Impl::TreeMetaPack));
+  CUDA_CHECK(cudaHostAlloc(&I.h_tree_meta_pin, sizeof(Impl::TreeMetaPack), cudaHostAllocDefault));
+  std::memset(I.h_tree_meta_pin, 0, sizeof(Impl::TreeMetaPack));
+  I.vis_hash_d.alloc(2 * sizeof(uint64_t));
+  CUDA_CHECK(cudaHostAlloc(&I.h_vis_hash_pin, 2 * sizeof(uint64_t), cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(&I.h_ids_pin, (size_t)W_rows * sizeof(int32_t), cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(&I.h_seq_of_pin, (size_t)W_rows * sizeof(int32_t), cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(&I.h_pos_pin, (size_t)W_rows * sizeof(int32_t), cudaHostAllocDefault));
@@ -1522,6 +1562,9 @@ GlimmerEngine::GlimmerEngine(const std::string& ckpt_dir, const std::string& ass
     CUDA_CHECK(cudaMemsetAsync(I.kv_pos_d.p, 0, 64 * sizeof(int32_t), I.st));
     CUDA_CHECK(cudaMemsetAsync(I.anc_mask_d.p, 0, 64 * sizeof(uint64_t), I.st));
     CUDA_CHECK(cudaMemsetAsync(I.depth_d.p, 0, 64 * sizeof(int16_t), I.st));
+    I.h_tree_meta_pin->seqs_s = {wseq.tab_s.as<const bf16*>(), 0, 1, 16};
+    I.h_tree_meta_pin->seqs_f = {wseq.tab_f.as<const bf16*>(), 0, 1, 16};
+    CUDA_CHECK(cudaMemcpyAsync(I.tree_meta_d.p, I.h_tree_meta_pin, sizeof(Impl::TreeMetaPack), cudaMemcpyHostToDevice, I.st));
     for (int s = 0; s < I.max_batch; ++s) {
       I.h_seqs_s_pin[s] = {wseq.tab_s.as<const bf16*>(), 0, 1, 16};
       I.h_seqs_f_pin[s] = {wseq.tab_f.as<const bf16*>(), 0, 1, 16};

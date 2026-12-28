@@ -235,4 +235,7 @@ void compact_tree_kv_both(const bf16* const* pages_s_d, const KvLayout& Ls,
                           const bf16* const* pages_f_d, const KvLayout& Lf,
                           int pos0, const int16_t* acc_nodes_d, int n_keep, cudaStream_t st);
 
+// Fast 128-bit parallel device byte digest for content-addressed VisionEmbedCache lookup (STACK:0 LOCAL:0).
+void hash128_dev(const void* data, size_t nbytes, uint64_t* d_out2, cudaStream_t st);
+
 }  // namespace hive::glimmer::k
