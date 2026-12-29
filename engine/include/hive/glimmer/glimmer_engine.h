@@ -98,8 +98,16 @@ class GlimmerEngine {
   std::function<void(int layer)> layer_boundary;
   std::function<bool()> layer_boundary_due;
 
+  // Dedicated inner work-buffer bank for mid-prefill layer yields (Hy4 parity; zero D2D copy, full CUDA Graph replay).
+  void alloc_yield_rows(int cap);
+  int yield_rows_cap() const;
+  void yield_enter();
+  void yield_leave();
+
   void prefill(GlimmerSeq& s, const int32_t* ids, int T, float* logits_host,
-               const std::vector<GlimmerImage>* images = nullptr);
+               const std::vector<GlimmerImage>* images = nullptr,
+               const std::function<void(int)>* on_layer = nullptr,
+               bool compute_logits = true);
   void decode(GlimmerSeq* const* seqs, const int32_t* ids, int M, float* logits_host);
   void verify_batch(GlimmerSeq* const* seqs, const int* M_arr, int S, const int32_t* ids, float* logits_host,
                     bool compute_logits = true);

@@ -32,6 +32,14 @@ __device__ __forceinline__ uint32_t pack(float a, float b) {
   const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
   return *reinterpret_cast<const uint32_t*>(&v);
 }
+__device__ __forceinline__ float exp2_approx(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+__device__ __forceinline__ uint32_t ldg_pair(const bf16* p) {
+  return __ldg(reinterpret_cast<const uint32_t*>(p));
+}
 
 // A block owns one query and HG heads. Each dimension-quarter warp computes
 // 128 latent dimensions plus 16 rotary dimensions (nine k16 QK steps).
@@ -43,6 +51,8 @@ __global__ void __launch_bounds__(HG * 8, HG == 32 ? 2 : 1) kernel(
     int topk, int pos0, int ring_cap, int window, int heads, float scale, bf16* out) {
   static_assert(!SWA || FMT == Hy4KvFmt::BF16, "SWA caches must remain BF16");
   constexpr int THREADS = HG * 8, RH = HG / 16, NW = RH * 4;
+  constexpr float kLog2E = 1.4426950408889634f;
+  constexpr float kLn2 = 0.6931471805599453f;
   extern __shared__ __align__(128) uint8_t mem[];
   bf16* kt = reinterpret_cast<bf16*>(mem);
   bf16* pt = kt + 2 * KB * TS;
@@ -54,48 +64,58 @@ __global__ void __launch_bounds__(HG * 8, HG == 32 ? 2 : 1) kernel(
   const int hq = warp % RH, dq = warp / RH, d0 = dq * 128;
   const int r = lane / 4, q = lane % 4, pos = pos0 + m;
   const int first = SWA ? max(0, pos - window + 1) : 0;
+  const int r0 = SWA ? (first % ring_cap) : 0;
   const int total = SWA ? pos - first + 1 : indices ? topk : pos + 1;
   const int tiles = (total + KB - 1) / KB;
   const int32_t* irow = indices ? indices + (size_t)m * topk : nullptr;
+  const float scale_l2 = scale * kLog2E;
 
   uint32_t qa[8][4], qp[4];
   const bf16* qr = q_abs + ((size_t)m * heads + h0 + r) * D + d0 + 2 * q;
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
-    qa[k][0] = tc::pair(qr + k * 16); qa[k][1] = tc::pair(qr + 8 * D + k * 16);
-    qa[k][2] = tc::pair(qr + k * 16 + 8); qa[k][3] = tc::pair(qr + 8 * D + k * 16 + 8);
+    qa[k][0] = ldg_pair(qr + k * 16); qa[k][1] = ldg_pair(qr + 8 * D + k * 16);
+    qa[k][2] = ldg_pair(qr + k * 16 + 8); qa[k][3] = ldg_pair(qr + 8 * D + k * 16 + 8);
   }
   const bf16* pr = q_pe + ((size_t)m * heads + h0 + r) * PE + dq * 16 + 2 * q;
-  qp[0] = tc::pair(pr); qp[1] = tc::pair(pr + 8 * PE);
-  qp[2] = tc::pair(pr + 8); qp[3] = tc::pair(pr + 8 * PE + 8);
+  qp[0] = ldg_pair(pr); qp[1] = ldg_pair(pr + 8 * PE);
+  qp[2] = ldg_pair(pr + 8); qp[3] = ldg_pair(pr + 8 * PE + 8);
+
+  auto resolve_sparse = [&](int idx_i) -> int {
+    if (idx_i >= total) return -1;
+    const int token = irow ? sidx[idx_i & (INDEX_TILE - 1)] : idx_i;
+    return (token >= first && token <= pos) ? token : -1;
+  };
 
   auto stage = [&](int j, int buf) {
+    const int base_i = j * KB;
     if constexpr (!SWA) {
       // Only the next 256 indices are resident. Per-buffer resolved tokens keep
-      // the current tile valid when lookahead crosses an index-tile boundary.
-      if (irow && (j * KB) % INDEX_TILE == 0) {
+      // the current tile valid when lookahead crosses an index-tile boundary,
+      // while staging reads sidx directly (eliminates 1 __syncthreads() per tile).
+      if (irow && (base_i & (INDEX_TILE - 1)) == 0) {
         for (int i = tid; i < INDEX_TILE; i += THREADS)
-          sidx[i] = j * KB + i < total ? irow[j * KB + i] : -1;
+          sidx[i] = base_i + i < total ? __ldg(irow + base_i + i) : -1;
         __syncthreads();
       }
       if (tid < KB) {
-        const int i = j * KB + tid;
-        int token = -1;
-        if (i < total) token = irow ? sidx[i % INDEX_TILE] : i;
-        tokens[buf * KB + tid] = token >= first && token <= pos ? token : -1;
+        tokens[buf * KB + tid] = resolve_sparse(base_i + tid);
       }
-      __syncthreads();
     }
-    const int base_i = j * KB;
     for (int i = tid; i < KB * (D / 8); i += THREADS) {
       const int row = i / (D / 8), c = i % (D / 8);
-      const int token = SWA ? ((base_i + row < total) ? (first + base_i + row) : -1) : tokens[buf * KB + row];
+      const int off = base_i + row;
+      const int token = SWA ? (off < total ? (first + off) : -1) : resolve_sparse(off);
       bf16* dst = kt + (buf * KB + row) * TS + c * 8;
       if (token < 0) *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
       else if constexpr (SWA) {
-        const bf16* src = cur_c && token >= pos0 ? cur_c + (size_t)(token - pos0) * D
-                                                               : reinterpret_cast<const bf16*>(kv_c) + (size_t)(token % ring_cap) * D;
-        copy16(dst, src + c * 8);
+        if (cur_c && token >= pos0) {
+          copy16(dst, cur_c + (size_t)(token - pos0) * D + c * 8);
+        } else {
+          int rr = r0 + off;
+          if (rr >= ring_cap) rr -= ring_cap;
+          copy16(dst, reinterpret_cast<const bf16*>(kv_c) + (size_t)rr * D + c * 8);
+        }
       } else if constexpr (FMT == Hy4KvFmt::BF16) {
         copy16(dst, kv_c + (size_t)token * hy4_kv_c_row_bytes(FMT) + c * 16);
       } else {
@@ -104,13 +124,18 @@ __global__ void __launch_bounds__(HG * 8, HG == 32 ? 2 : 1) kernel(
     }
     for (int i = tid; i < KB * (PE / 8); i += THREADS) {
       const int row = i / (PE / 8), c = i % (PE / 8);
-      const int token = SWA ? ((base_i + row < total) ? (first + base_i + row) : -1) : tokens[buf * KB + row];
+      const int off = base_i + row;
+      const int token = SWA ? (off < total ? (first + off) : -1) : resolve_sparse(off);
       bf16* dst = pt + (buf * KB + row) * PS + c * 8;
       if (token < 0) *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
       else if constexpr (SWA) {
-        const bf16* src = cur_pe && token >= pos0 ? cur_pe + (size_t)(token - pos0) * PE
-                                                                 : k_pe + (size_t)(token % ring_cap) * PE;
-        copy16(dst, src + c * 8);
+        if (cur_pe && token >= pos0) {
+          copy16(dst, cur_pe + (size_t)(token - pos0) * PE + c * 8);
+        } else {
+          int rr = r0 + off;
+          if (rr >= ring_cap) rr -= ring_cap;
+          copy16(dst, k_pe + (size_t)rr * PE + c * 8);
+        }
       } else copy16(dst, k_pe + (size_t)token * PE + c * 8);
     }
     commit();
@@ -124,7 +149,7 @@ __global__ void __launch_bounds__(HG * 8, HG == 32 ? 2 : 1) kernel(
     const int buf = j & 1;
     if (j + 1 < tiles) { stage(j + 1, buf ^ 1); wait<1>(); }
     else wait<0>();
-    __syncthreads();  // publishes direct unpack stores AND completed cp.async copies
+    __syncthreads();  // publishes direct unpack stores, tokens[], AND completed cp.async copies
     const bf16* tile = kt + buf * KB * TS;
     float S[2][4] = {};
 #pragma unroll
@@ -150,16 +175,16 @@ __global__ void __launch_bounds__(HG * 8, HG == 32 ? 2 : 1) kernel(
       for (int d = 1; d < 4; ++d) v += xch[((hq + d * RH) * 8 + i) * 32 + lane];
       const int key = (i / 4) * 8 + 2 * q + i % 2;
       const bool valid = SWA ? (j * KB + key < total) : (tokens[buf * KB + key] >= 0);
-      S[i / 4][i % 4] = valid ? v * scale : -INFINITY;
+      S[i / 4][i % 4] = valid ? v * scale_l2 : -INFINITY;
     }
     float m0 = fmaxf(fmaxf(S[0][0], S[0][1]), fmaxf(S[1][0], S[1][1]));
     float m1 = fmaxf(fmaxf(S[0][2], S[0][3]), fmaxf(S[1][2], S[1][3]));
     m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
     m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
     m0 = fmaxf(m0, mx[0]); m1 = fmaxf(m1, mx[1]);
-    const float a0 = __expf(mx[0] - m0), a1 = __expf(mx[1] - m1);
-    const float p00 = __expf(S[0][0] - m0), p01 = __expf(S[0][1] - m0), p02 = __expf(S[0][2] - m1), p03 = __expf(S[0][3] - m1);
-    const float p10 = __expf(S[1][0] - m0), p11 = __expf(S[1][1] - m0), p12 = __expf(S[1][2] - m1), p13 = __expf(S[1][3] - m1);
+    const float a0 = exp2_approx(mx[0] - m0), a1 = exp2_approx(mx[1] - m1);
+    const float p00 = exp2_approx(S[0][0] - m0), p01 = exp2_approx(S[0][1] - m0), p02 = exp2_approx(S[0][2] - m1), p03 = exp2_approx(S[0][3] - m1);
+    const float p10 = exp2_approx(S[1][0] - m0), p11 = exp2_approx(S[1][1] - m0), p12 = exp2_approx(S[1][2] - m1), p13 = exp2_approx(S[1][3] - m1);
     float s0 = p00 + p01 + p10 + p11, s1 = p02 + p03 + p12 + p13;
     s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
     s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
@@ -181,8 +206,9 @@ __global__ void __launch_bounds__(HG * 8, HG == 32 ? 2 : 1) kernel(
   float norm[2];
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
-    const float sink = sinks ? sinks[h0 + r + 8 * i] : -INFINITY;
-    const float final_max = fmaxf(mx[i], sink), alpha = expf(mx[i] - final_max);
+    const float mx_nat = mx[i] * kLn2;
+    const float sink = sinks ? __ldg(sinks + h0 + r + 8 * i) : -INFINITY;
+    const float final_max = fmaxf(mx_nat, sink), alpha = expf(mx_nat - final_max);
     const float z = den[i] * alpha + (sinks ? expf(sink - final_max) : 0.f);
     norm[i] = z > 0.f ? alpha / z : 0.f;
   }

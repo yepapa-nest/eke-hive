@@ -779,7 +779,8 @@ hy4_mx_direct_group_k(const int32_t* __restrict__ ids_d, const float* __restrict
                       const uint8_t* __restrict__ layer_slots_base, Hy4ExpertLayout L,
                       int M, int K, int E,
                       k::GroupDesc* __restrict__ desc_out, int32_t* __restrict__ rows_out,
-                      float* __restrict__ rw_out, int32_t* __restrict__ counts_out) {
+                      float* __restrict__ rw_out, int32_t* __restrict__ counts_out,
+                      float* __restrict__ zero_out_d, int zero_elems) {
   constexpr int kMaxPairs = 128;
   constexpr int kMaxE = 1024;
   __shared__ int32_t s_ids[kMaxPairs];
@@ -880,20 +881,36 @@ hy4_mx_direct_group_k(const int32_t* __restrict__ ids_d, const float* __restrict
       }
     }
   }
+  if (zero_out_d != nullptr && zero_elems > 0) {
+    const int n4 = zero_elems >> 2;
+    float4* z4 = reinterpret_cast<float4*>(zero_out_d);
+    const float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int i = tid; i < n4; i += 256) z4[i] = z;
+    for (int i = (n4 << 2) + tid; i < zero_elems; i += 256) zero_out_d[i] = 0.f;
+  }
 }
 
 }  // namespace
+
+void hy4_mx_direct_group_zero(const int32_t* ids_d, const float* w_d,
+                              const uint8_t* layer_slots_base, const Hy4ExpertLayout& L,
+                              int M, int K, int E,
+                              k::GroupDesc* desc_out, int32_t* rows_out, float* rw_out,
+                              int32_t* counts_out, float* zero_out_d, int zero_elems, cudaStream_t st) {
+  HIVE_CHECK(M >= 1 && M <= 8 && K >= 1 && M * K <= 128 && E >= 1 && E <= 1024,
+             "hy4_mx_direct_group: invalid shape");
+  hy4_mx_direct_group_k<<<1, 256, 0, st>>>(ids_d, w_d, layer_slots_base, L, M, K, E,
+                                           desc_out, rows_out, rw_out, counts_out, zero_out_d, zero_elems);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void hy4_mx_direct_group(const int32_t* ids_d, const float* w_d,
                          const uint8_t* layer_slots_base, const Hy4ExpertLayout& L,
                          int M, int K, int E,
                          k::GroupDesc* desc_out, int32_t* rows_out, float* rw_out,
                          int32_t* counts_out, cudaStream_t st) {
-  HIVE_CHECK(M >= 1 && M <= 8 && K >= 1 && M * K <= 128 && E >= 1 && E <= 1024,
-             "hy4_mx_direct_group: invalid shape");
-  hy4_mx_direct_group_k<<<1, 256, 0, st>>>(ids_d, w_d, layer_slots_base, L, M, K, E,
-                                           desc_out, rows_out, rw_out, counts_out);
-  CUDA_CHECK(cudaGetLastError());
+  hy4_mx_direct_group_zero(ids_d, w_d, layer_slots_base, L, M, K, E,
+                           desc_out, rows_out, rw_out, counts_out, nullptr, 0, st);
 }
 
 }  // namespace hive::hy4

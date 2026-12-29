@@ -14,6 +14,11 @@
 #include <cstring>
 #include <utility>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace hive::suffix {
 
@@ -112,18 +117,77 @@ inline int draft(const std::vector<int32_t>& hist, int32_t cur_tok, int max_k,
   int best_len = 0;
   int64_t best_p = -1;
   const int max_cmp = std::min<int>(64, (int)hlen);
+  const int32_t* hd = hist.data();
 
-  for (int64_t p = scan_hi; p >= scan_lo; --p) {
-    if (hist[(size_t)p] != t_last || hist[(size_t)(p - 1)] != t_prev) continue;
+  auto check_cand = [&](int64_t p) -> bool {
     int len = 2;
     const int lim = (int)std::min<int64_t>(max_cmp, p + 1);
-    while (len < lim && hist[(size_t)(p - len)] == hist[(size_t)(hlen - len)]) ++len;
+    while (len < lim && hd[p - len] == hd[hlen - len]) ++len;
     if (len >= mm && len > best_len) {
       best_len = len;
       best_p = p;
-      if (best_len >= 32) break;  // strong match found at the most recent position
+      if (best_len >= 32) return true;
     }
+    return false;
+  };
+
+  int64_t p = scan_hi;
+#if defined(__AVX2__)
+  const __m256i v_last = _mm256_set1_epi32(t_last);
+  const __m256i v_prev = _mm256_set1_epi32(t_prev);
+  while (p - 7 >= scan_lo && p >= 8) {
+    const __m256i m0 = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i*)(hd + p - 7)), v_last);
+    const __m256i m1 = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i*)(hd + p - 8)), v_prev);
+    unsigned mask = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_and_si256(m0, m1)));
+    while (mask) {
+      const int b = 31 - __builtin_clz(mask);
+      mask ^= (1u << b);
+      if (check_cand((p - 7) + b)) goto scan_done;
+    }
+    p -= 8;
   }
+#elif defined(__ARM_NEON)
+  const int32x4_t v_last = vdupq_n_s32(t_last);
+  const int32x4_t v_prev = vdupq_n_s32(t_prev);
+  while (p - 15 >= scan_lo && p >= 16) {
+    const uint32x4_t mA = vandq_u32(vceqq_s32(vld1q_s32(hd + p - 3), v_last), vceqq_s32(vld1q_s32(hd + p - 4), v_prev));
+    const uint32x4_t mB = vandq_u32(vceqq_s32(vld1q_s32(hd + p - 7), v_last), vceqq_s32(vld1q_s32(hd + p - 8), v_prev));
+    const uint32x4_t mC = vandq_u32(vceqq_s32(vld1q_s32(hd + p - 11), v_last), vceqq_s32(vld1q_s32(hd + p - 12), v_prev));
+    const uint32x4_t mD = vandq_u32(vceqq_s32(vld1q_s32(hd + p - 15), v_last), vceqq_s32(vld1q_s32(hd + p - 16), v_prev));
+    if (vmaxvq_u32(vorrq_u32(vorrq_u32(mA, mB), vorrq_u32(mC, mD))) != 0) {
+      if (vmaxvq_u32(mA) != 0) {
+        if (vgetq_lane_u32(mA, 3) && check_cand(p)) goto scan_done;
+        if (vgetq_lane_u32(mA, 2) && check_cand(p - 1)) goto scan_done;
+        if (vgetq_lane_u32(mA, 1) && check_cand(p - 2)) goto scan_done;
+        if (vgetq_lane_u32(mA, 0) && check_cand(p - 3)) goto scan_done;
+      }
+      if (vmaxvq_u32(mB) != 0) {
+        if (vgetq_lane_u32(mB, 3) && check_cand(p - 4)) goto scan_done;
+        if (vgetq_lane_u32(mB, 2) && check_cand(p - 5)) goto scan_done;
+        if (vgetq_lane_u32(mB, 1) && check_cand(p - 6)) goto scan_done;
+        if (vgetq_lane_u32(mB, 0) && check_cand(p - 7)) goto scan_done;
+      }
+      if (vmaxvq_u32(mC) != 0) {
+        if (vgetq_lane_u32(mC, 3) && check_cand(p - 8)) goto scan_done;
+        if (vgetq_lane_u32(mC, 2) && check_cand(p - 9)) goto scan_done;
+        if (vgetq_lane_u32(mC, 1) && check_cand(p - 10)) goto scan_done;
+        if (vgetq_lane_u32(mC, 0) && check_cand(p - 11)) goto scan_done;
+      }
+      if (vmaxvq_u32(mD) != 0) {
+        if (vgetq_lane_u32(mD, 3) && check_cand(p - 12)) goto scan_done;
+        if (vgetq_lane_u32(mD, 2) && check_cand(p - 13)) goto scan_done;
+        if (vgetq_lane_u32(mD, 1) && check_cand(p - 14)) goto scan_done;
+        if (vgetq_lane_u32(mD, 0) && check_cand(p - 15)) goto scan_done;
+      }
+    }
+    p -= 16;
+  }
+#endif
+  for (; p >= scan_lo; --p) {
+    if (hd[p] != t_last || hd[p - 1] != t_prev) continue;
+    if (check_cand(p)) break;
+  }
+scan_done:
 
   if (best_p < 0) return 0;
   const int avail = (int)std::min<int64_t>(max_k, hlen - (best_p + 1));
@@ -218,15 +282,28 @@ class V5Drafter {
   static constexpr int kMinBurstMatch = 12;
   static constexpr int kMinBurstAvail = 8;
 
+  // Compact 40-byte POD SAM state with 2 inline transitions + flat arena overflow + O(1) root hash table:
+  // eliminates ~500K individual std::vector heap allocations on long prompts and makes root queries O(1).
+  struct OvEdge {
+    int32_t tok;
+    int32_t st;
+    int32_t next_ov;
+  };
+  struct RootSlot {
+    int32_t tok = 0;
+    int32_t st = -1;
+  };
   struct State {
-    int len = 0;
-    int link = -1;
-    int64_t last_pos = -1;   // latest end position in the indexed token window (relative to base_off_)
-    int64_t prev_pos = -1;   // 2nd distinct occurrence end position (separated by >= 4 tokens)
-    int64_t prev2_pos = -1;  // 3rd distinct occurrence end position (separated by >= 4 tokens)
-    std::vector<std::pair<int32_t, int>> next;
+    int32_t len = 0;
+    int32_t link = -1;
+    int32_t last_pos = -1;   // latest end position in the indexed token window (relative to base_off_)
+    int32_t prev_pos = -1;   // 2nd distinct occurrence end position (separated by >= 4 tokens)
+    int32_t prev2_pos = -1;  // 3rd distinct occurrence end position (separated by >= 4 tokens)
+    int32_t k0 = 0, v0 = -1;
+    int32_t k1 = 0, v1 = -1;
+    int32_t ov_head = -1;
 
-    void record_pos(int64_t pos) {
+    void record_pos(int32_t pos) {
       if (last_pos >= 0 && pos - last_pos >= 4) {
         if (prev_pos >= 0 && last_pos - prev_pos >= 4 && prev_pos != last_pos) {
           prev2_pos = prev_pos;
@@ -235,28 +312,15 @@ class V5Drafter {
       }
       last_pos = pos;
     }
-
-    int find(int32_t tok) const {
-      for (const auto& kv : next) {
-        if (kv.first == tok) return kv.second;
-      }
-      return -1;
-    }
-    void set(int32_t tok, int st) {
-      for (auto& kv : next) {
-        if (kv.first == tok) {
-          kv.second = st;
-          return;
-        }
-      }
-      next.push_back({tok, st});
-    }
   };
 
   void reset() {
     st_.clear();
+    ov_.clear();
     st_.reserve(256);
-    st_.push_back(State{0, -1, -1, -1, -1, {}});
+    st_.push_back(State{0, -1, -1, -1, -1, 0, -1, 0, -1, -1});
+    root_ht_.assign(512, RootSlot{0, -1});
+    root_n_ = 0;
     last_ = 0;
     base_off_ = 0;
     indexed_len_ = 0;
@@ -278,10 +342,14 @@ class V5Drafter {
       reset();
       base_off_ = std::max<int64_t>(0, n - kMaxWindow);
       indexed_len_ = base_off_;
-      st_.reserve((size_t)(n - base_off_) * 2 + 16);
+    }
+    const int64_t add = n - indexed_len_;
+    if (add > 128) {
+      const size_t need = st_.size() + (size_t)add * 2 + 16;
+      if (st_.capacity() < need) st_.reserve(need);
     }
     for (int64_t i = indexed_len_; i < n; ++i) {
-      extend(tokens[(size_t)i], i - base_off_);
+      extend(tokens[(size_t)i], (int32_t)(i - base_off_));
     }
     indexed_len_ = n;
     tail_tok_ = (n > 0) ? tokens[(size_t)(n - 1)] : -1;
@@ -360,9 +428,13 @@ class V5Drafter {
 
     // 2. Read-only O(1) amortized SAM query for the longest previous occurrence of [...tokens, cur_tok].
     int p = last_;
-    while (p != -1 && st_[p].find(cur_tok) < 0) p = st_[p].link;
+    int nxt = -1;
+    while (p != -1) {
+      nxt = find_edge(p, cur_tok);
+      if (nxt >= 0) break;
+      p = st_[p].link;
+    }
     if (p == -1) return res;
-    const int nxt = st_[p].find(cur_tok);
     const int mlen = st_[p].len + 1;
     if (mlen < mm) return res;
 
@@ -407,9 +479,13 @@ class V5Drafter {
     sync(tokens);
 
     int p = last_;
-    while (p != -1 && st_[p].find(cur_tok) < 0) p = st_[p].link;
+    int u = -1;
+    while (p != -1) {
+      u = find_edge(p, cur_tok);
+      if (u >= 0) break;
+      p = st_[p].link;
+    }
     if (p == -1) return;
-    int u = st_[p].find(cur_tok);
     int cur_mlen = st_[p].len + 1;
 
     auto try_emit_pos = [&](int64_t rel_end, int mlen) {
@@ -443,25 +519,121 @@ class V5Drafter {
   }
 
  private:
-  void extend(int32_t c, int64_t rel_pos) {
+  static uint32_t hash_tok(int32_t tok) {
+    uint32_t x = (uint32_t)tok * 2654435761u;
+    return x ^ (x >> 16);
+  }
+
+  int root_find(int32_t tok) const {
+    const size_t mask = root_ht_.size() - 1;
+    size_t idx = (size_t)hash_tok(tok) & mask;
+    for (;;) {
+      const RootSlot s = root_ht_[idx];
+      if (s.st < 0) return -1;
+      if (s.tok == tok) return s.st;
+      idx = (idx + 1) & mask;
+    }
+  }
+
+  void root_rehash(size_t new_cap) {
+    std::vector<RootSlot> nh(new_cap, RootSlot{0, -1});
+    const size_t mask = new_cap - 1;
+    for (const RootSlot& s : root_ht_) {
+      if (s.st < 0) continue;
+      size_t idx = (size_t)hash_tok(s.tok) & mask;
+      while (nh[idx].st >= 0) idx = (idx + 1) & mask;
+      nh[idx] = s;
+    }
+    root_ht_.swap(nh);
+  }
+
+  void root_set(int32_t tok, int32_t st) {
+    if ((size_t)(root_n_ + 1) * 2 > root_ht_.size()) root_rehash(root_ht_.size() * 2);
+    const size_t mask = root_ht_.size() - 1;
+    size_t idx = (size_t)hash_tok(tok) & mask;
+    for (;;) {
+      RootSlot& s = root_ht_[idx];
+      if (s.st < 0) {
+        s.tok = tok;
+        s.st = st;
+        ++root_n_;
+        return;
+      }
+      if (s.tok == tok) {
+        s.st = st;
+        return;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+
+  int find_edge(int s_idx, int32_t tok) const {
+    if (s_idx == 0) return root_find(tok);
+    const State& s = st_[(size_t)s_idx];
+    if (s.v0 < 0) return -1;
+    if (s.k0 == tok) return s.v0;
+    if (s.v1 < 0) return -1;
+    if (s.k1 == tok) return s.v1;
+    for (int e = s.ov_head; e >= 0; e = ov_[(size_t)e].next_ov) {
+      if (ov_[(size_t)e].tok == tok) return ov_[(size_t)e].st;
+    }
+    return -1;
+  }
+
+  void set_edge(int s_idx, int32_t tok, int32_t target) {
+    if (s_idx == 0) {
+      root_set(tok, target);
+      return;
+    }
+    State& s = st_[(size_t)s_idx];
+    if (s.v0 < 0) { s.k0 = tok; s.v0 = target; return; }
+    if (s.k0 == tok) { s.v0 = target; return; }
+    if (s.v1 < 0) { s.k1 = tok; s.v1 = target; return; }
+    if (s.k1 == tok) { s.v1 = target; return; }
+    for (int e = s.ov_head; e >= 0; e = ov_[(size_t)e].next_ov) {
+      if (ov_[(size_t)e].tok == tok) { ov_[(size_t)e].st = target; return; }
+    }
+    const int new_e = (int)ov_.size();
+    ov_.push_back(OvEdge{tok, target, st_[(size_t)s_idx].ov_head});
+    st_[(size_t)s_idx].ov_head = new_e;
+  }
+
+  int clone_ov(int head) {
+    int new_head = -1;
+    for (int e = head; e >= 0;) {
+      const int32_t tk = ov_[(size_t)e].tok;
+      const int32_t target = ov_[(size_t)e].st;
+      e = ov_[(size_t)e].next_ov;
+      ov_.push_back(OvEdge{tk, target, new_head});
+      new_head = (int)ov_.size() - 1;
+    }
+    return new_head;
+  }
+
+  void extend(int32_t c, int32_t rel_pos) {
     const int cur = (int)st_.size();
-    st_.push_back(State{st_[last_].len + 1, 0, rel_pos, -1, -1, {}});
+    st_.push_back(State{st_[last_].len + 1, 0, rel_pos, -1, -1, 0, -1, 0, -1, -1});
     int p = last_;
-    while (p != -1 && st_[p].find(c) < 0) {
-      st_[p].set(c, cur);
+    int q = -1;
+    while (p != -1) {
+      q = find_edge(p, c);
+      if (q >= 0) break;
+      set_edge(p, c, cur);
       p = st_[p].link;
     }
     if (p == -1) {
       st_[cur].link = 0;
     } else {
-      const int q = st_[p].find(c);
       if (st_[p].len + 1 == st_[q].len) {
         st_[cur].link = q;
       } else {
         const int clone = (int)st_.size();
-        st_.push_back(State{st_[p].len + 1, st_[q].link, st_[q].last_pos, st_[q].prev_pos, st_[q].prev2_pos, st_[q].next});
-        while (p != -1 && st_[p].find(c) == q) {
-          st_[p].set(c, clone);
+        State cloned = st_[(size_t)q];
+        cloned.len = st_[(size_t)p].len + 1;
+        if (cloned.ov_head >= 0) cloned.ov_head = clone_ov(cloned.ov_head);
+        st_.push_back(cloned);
+        while (p != -1 && find_edge(p, c) == q) {
+          set_edge(p, c, clone);
           p = st_[p].link;
         }
         st_[q].link = clone;
@@ -478,6 +650,9 @@ class V5Drafter {
   }
 
   std::vector<State> st_;
+  std::vector<OvEdge> ov_;
+  std::vector<RootSlot> root_ht_;
+  int root_n_ = 0;
   int last_ = 0;
   int64_t base_off_ = 0;
   int64_t indexed_len_ = 0;

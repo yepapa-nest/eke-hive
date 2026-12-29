@@ -72,8 +72,9 @@ def may_be_open_header(buf: str) -> bool:
 
 def strip_stream_tail(buf: str) -> str:
     """Strip any incomplete or trailing Muse Glimmer channel markers before final SSE flush."""
-    out = THINK_END_FULL_RE.sub("", buf)
-    out = OPEN_HEADER_RE.sub("", out)
+    out = THINK_END_FULL_RE.sub("", buf) if "<|eom|>" in buf else buf
+    if "to=" in out or "<|start|>" in out:
+        out = OPEN_HEADER_RE.sub("", out)
     idx = out.rfind("<|eom|>")
     if idx >= 0 and not out[idx + len("<|eom|>"):].strip():
         out = out[:idx]
@@ -114,6 +115,8 @@ _ATEM_PARAM_RE = re.compile(
 
 
 def _xml_unescape(s: str) -> str:
+    if "&" not in s:
+        return s
     return (
         s.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -235,45 +238,65 @@ def effort_from_request(body: dict) -> tuple[str, str]:
     return "thinking", _DEFAULT_EFFORT
 
 
+def _normalize_tool_calls(tcs: list) -> list:
+    if all(
+        isinstance(tc, dict)
+        and isinstance(tc.get("function"), dict)
+        and isinstance(tc["function"].get("arguments"), dict)
+        for tc in tcs
+    ):
+        return tcs
+    fixed_tcs = []
+    for tc in tcs:
+        tcc = dict(tc)
+        fn = dict(tcc.get("function") or {})
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                parsed = json.loads(args) if args.strip() else {}
+                fn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+            except Exception:
+                fn["arguments"] = {"raw": args}
+        elif not isinstance(args, dict):
+            fn["arguments"] = {}
+        tcc["function"] = fn
+        fixed_tcs.append(tcc)
+    return fixed_tcs
+
+
+def _normalize_content_list(content: list, media: list[dict]) -> list:
+    parts = []
+    for p in content:
+        if not isinstance(p, dict):
+            parts.append({"type": "text", "text": str(p)})
+            continue
+        pt = p.get("type", "")
+        if pt in ("image", "input_image", "image_url"):
+            media.append(p)
+            parts.append({"type": "image"})
+        elif pt in ("video", "input_video", "video_url"):
+            media.append(p)
+            parts.append({"type": "video"})
+        else:
+            parts.append(p)
+    return parts
+
+
 def _normalize_messages(messages: list[dict]) -> tuple[list[dict], list[dict]]:
     norm: list[dict] = []
     media: list[dict] = []
     for m in messages:
+        content = m.get("content")
+        tcs = m.get("tool_calls")
+        c_is_list = isinstance(content, list)
+        if not c_is_list and not tcs:
+            norm.append(m)
+            continue
         nm = dict(m)
-        content = nm.get("content")
-        if isinstance(content, list):
-            parts = []
-            for p in content:
-                if not isinstance(p, dict):
-                    parts.append({"type": "text", "text": str(p)})
-                    continue
-                pt = p.get("type", "")
-                if pt in ("image", "input_image", "image_url"):
-                    media.append(p)
-                    parts.append({"type": "image"})
-                elif pt in ("video", "input_video", "video_url"):
-                    media.append(p)
-                    parts.append({"type": "video"})
-                else:
-                    parts.append(p)
-            nm["content"] = parts
-        if nm.get("tool_calls"):
-            fixed_tcs = []
-            for tc in nm["tool_calls"]:
-                tcc = dict(tc)
-                fn = dict(tcc.get("function") or {})
-                args = fn.get("arguments")
-                if isinstance(args, str):
-                    try:
-                        parsed = json.loads(args) if args.strip() else {}
-                        fn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
-                    except Exception:
-                        fn["arguments"] = {"raw": args}
-                elif not isinstance(args, dict):
-                    fn["arguments"] = {}
-                tcc["function"] = fn
-                fixed_tcs.append(tcc)
-            nm["tool_calls"] = fixed_tcs
+        if c_is_list:
+            nm["content"] = _normalize_content_list(content, media)
+        if tcs:
+            nm["tool_calls"] = _normalize_tool_calls(tcs)
         norm.append(nm)
     return norm, media
 
@@ -309,33 +332,45 @@ def encode_messages(
     else:
         effort = reasoning_effort if reasoning_effort in _VALID_EFFORTS else _DEFAULT_EFFORT
     eff_tools = list(tools) if tools else []
-    cleaned_msgs: list[dict] = []
+    norm_msgs: list[dict] = []
+    media: list[dict] = []
     for m in messages:
+        has_m_tools = "tools" in m
+        content = m.get("content")
+        c_is_list = isinstance(content, list)
+        tcs = m.get("tool_calls")
+        if not has_m_tools and not c_is_list and not tcs:
+            norm_msgs.append(m)
+            continue
         nm = dict(m)
-        m_tools = nm.pop("tools", None)
-        if m_tools:
-            eff_tools.extend(m_tools)
-            # Drop synthetic empty system message injected solely to carry tools by hive_server.py
-            if nm.get("role") == "system" and not (nm.get("content") or ""):
-                continue
-        cleaned_msgs.append(nm)
+        if has_m_tools:
+            m_tools = nm.pop("tools", None)
+            if m_tools:
+                eff_tools.extend(m_tools)
+                # Drop synthetic empty system message injected solely to carry tools by hive_server.py
+                if nm.get("role") == "system" and not (content or ""):
+                    continue
+        if c_is_list:
+            nm["content"] = _normalize_content_list(content, media)
+        if tcs:
+            nm["tool_calls"] = _normalize_tool_calls(tcs)
+        norm_msgs.append(nm)
     if custom_strength is not None:
         line = f"Reasoning strength: {custom_strength}."
-        if cleaned_msgs and cleaned_msgs[0].get("role") in ("system", "developer"):
-            c0 = cleaned_msgs[0].get("content")
+        if norm_msgs and norm_msgs[0].get("role") in ("system", "developer"):
+            c0 = norm_msgs[0].get("content")
             if isinstance(c0, str):
                 if "reasoning strength:" not in c0.lower():
-                    cleaned_msgs[0] = dict(cleaned_msgs[0], content=(c0.rstrip() + "\n\n" + line).strip())
+                    norm_msgs[0] = dict(norm_msgs[0], content=(c0.rstrip() + "\n\n" + line).strip())
             elif isinstance(c0, list):
                 joined_c0 = " ".join(str(p.get("text") or "") for p in c0 if isinstance(p, dict))
                 if "reasoning strength:" not in joined_c0.lower():
                     new_parts = list(c0) + [{"type": "text", "text": "\n\n" + line}]
-                    cleaned_msgs[0] = dict(cleaned_msgs[0], content=new_parts)
+                    norm_msgs[0] = dict(norm_msgs[0], content=new_parts)
             else:
-                cleaned_msgs.insert(0, {"role": "system", "content": line})
+                norm_msgs.insert(0, {"role": "system", "content": line})
         else:
-            cleaned_msgs.insert(0, {"role": "system", "content": line})
-    norm_msgs, media = _normalize_messages(cleaned_msgs)
+            norm_msgs.insert(0, {"role": "system", "content": line})
     tpl_kwargs: dict[str, Any] = {
         "tokenize": False,
         "add_generation_prompt": True,
@@ -391,13 +426,35 @@ def _tool_param_schemas(tools: list[dict] | None) -> dict[str, dict[str, dict]]:
     return out
 
 
+def _glimmer_props_for(tools: list[dict] | None, name: str, cache: dict[str, dict[str, dict]]) -> dict[str, dict]:
+    got = cache.get(name)
+    if got is not None:
+        return got
+    found: dict[str, dict] = {}
+    if isinstance(tools, (list, tuple)):
+        for t in reversed(tools):
+            fn = t.get("function") if isinstance(t, dict) and "function" in t else t
+            if isinstance(fn, dict) and str(fn.get("name") or "") == name:
+                props = (fn.get("parameters") or {}).get("properties") or {}
+                if isinstance(props, dict):
+                    found = props
+                break
+    elif tools:
+        cache.update(_tool_param_schemas(tools))
+        return cache.get(name, {})
+    cache[name] = found
+    return found
+
+
 def parse_tool_calls(text: str, tools=None) -> list[dict]:
-    schemas = _tool_param_schemas(tools)
+    if "<atem:invoke" not in text:
+        return []
+    props_cache: dict[str, dict[str, dict]] = {}
     calls: list[dict] = []
     for m in _ATEM_INVOKE_RE.finditer(text):
         name = _xml_unescape(m.group(1)).strip()
         body = m.group(2)
-        props = schemas.get(name, {})
+        props = _glimmer_props_for(tools, name, props_cache) if tools else {}
         args: dict[str, Any] = {}
         for pm in _ATEM_PARAM_RE.finditer(body):
             pname = _xml_unescape(pm.group(1))
@@ -592,11 +649,21 @@ def image_part_patches(data: bytes) -> tuple[bytes, int, int]:
     return memoryview(out).tobytes(), gh, gw
 
 
+_LAST_BOS_PROBE: tuple[Any, bool] = (None, False)
+
+
 def prepare_inputs(prompt: str, media: list[dict], tok):
-    try:
-        tok_adds_bos = len(tok.encode("x")) > len(tok.encode("x", add_special_tokens=False))
-    except Exception:
-        tok_adds_bos = False
+    global _LAST_BOS_PROBE
+    if tok is TOK:
+        tok_adds_bos = _TOK_ADDS_BOS
+    elif _LAST_BOS_PROBE[0] is tok:
+        tok_adds_bos = _LAST_BOS_PROBE[1]
+    else:
+        try:
+            tok_adds_bos = len(tok.encode("x")) > len(tok.encode("x", add_special_tokens=False))
+        except Exception:
+            tok_adds_bos = False
+        _LAST_BOS_PROBE = (tok, tok_adds_bos)
     add_spec = tok_adds_bos and not prompt.startswith("<|begin_of_text|>")
     if not media:
         return tok.encode(prompt, add_special_tokens=add_spec), [], b""

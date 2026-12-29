@@ -210,7 +210,7 @@ class Runtime {
   bool kv_reclaimable(const Seq& s) const { return !s.pages_f.empty() || !s.pages_s.empty() || s.df2.vram_bytes() > 0; }
   void save_image(const Seq& s, SeqImage& img, const SeqImage* base = nullptr) const;
   void load_image(Seq& s, const SeqImage& img) const;
-  void quiesce_after_host_error() {}
+  void quiesce_after_host_error();
 
   int32_t forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images,
                   std::vector<float>* logits_out, ForwardStats* stats, bool upper_needed = true);
@@ -328,6 +328,7 @@ class Runtime {
   bool mtp_batch_enabled() const { return mtp_batch_ && model_.eng().mtp_on(); }
   void set_mtp_batch(bool on) { mtp_batch_ = on && model_.eng().mtp_on(); }
   int mtp_batch_rows() const { return mtp_batch_enabled() ? std::min(1024, opt_.max_batch * 16) : 0; }
+  double single_prior_slope() const { return 0.011; }
   double batch_prior_slope() const { return 0.008; }
   // Calibrated log-odds acceptance prior for DFlash-2 softmax probabilities (buckets: <0, 0..1, 1..2, 2..3, 3..4, 4..5, 5..7, >=7).
   const double* default_mtp_prior() const {
@@ -338,6 +339,8 @@ class Runtime {
   long graph_eager_runs() const { return 0; }
 
  private:
+  void layer_yield_point();
+  std::span<float> forward_verify_parts_view(const VerifyPart* parts, int S, ForwardStats* stats);
   void apply_penalties_dev(int M);
   void apply_penalties_dev_slice(const hive::presence::GpuBatch& pen, int row0, int mc);
   void apply_mask_dev(int M);
@@ -363,17 +366,27 @@ class Runtime {
   ly::State ly_;
   double ly_progress_ = 0;
   ly::Progress prog_;
+  bool ly_small_ = false;
 
   hive::presence::GpuBatch row_pen_, last_row_pen_;
   DevBuf pen_ids_d_, pen_cnts_d_, pen_offs_d_, pen_p_d_, pen_f_d_;
+  uint8_t* pen_stage_pin_ = nullptr;
+  size_t pen_stage_pin_cap_ = 0;
+  DevBuf pen_stage_d_;
 
   std::vector<int32_t> mask_host_, cond_host_[hive::tmask::kCtxLists];
   std::vector<uint8_t> ctx_host_;
   DevBuf mask_ids_d_, cond_ids_d_[hive::tmask::kCtxLists], mask_pen_d_;
+  DevBuf mask_packed_d_;
+  int mask_packed_n_ = 0;
+  float* mask_pen_pin_ = nullptr;
+  std::vector<float> mask_pen_shadow_;
+  int mask_pen_shadow_rows_ = 0;
   std::vector<float> row_mask_, row_ctx_[hive::tmask::kCtxLists];
   std::vector<float> last_row_mask_, last_row_ctx_[hive::tmask::kCtxLists];
   float eng_cap_ = hive::tmask::kCtxMaxShift;
   float para_cap_ = hive::tmask::kCtxParaShift;
+  std::vector<int32_t> flat_ids_scratch_;
 
   float* cand_it_h_ = nullptr;
   float* cand_it_d_ = nullptr;

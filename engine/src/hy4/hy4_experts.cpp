@@ -27,6 +27,7 @@
 
 #include "hive/devmem.h"
 #include "hive/glm/glm_moe.h"
+#include "hive/hy4/hy4_kernels.h"
 #include "hive/hy4/hy4_mxfp4.h"
 #include "hive/kernels.h"
 #include "hive/moe_grouped_plan.h"
@@ -1748,6 +1749,31 @@ void Hy4Experts::record_direct_hit_stats(int n_moe_layers, int M) {
   for (int m = 0; m < M && m < 128; ++m) row_hit_[m] += n_moe_layers * K_;
 }
 
+namespace {
+thread_local bool g_hy4_direct_zero_out = false;
+}  // namespace
+
+void hy4_int4_direct_group_zero(const int32_t* ids_d, const float* w_d,
+                                const uint8_t* layer_slots_base, const Hy4ExpertLayout& L,
+                                int M, int K, int E,
+                                Hy4Int4Group* groups_out, int32_t* pair_row_out, float* pair_w_out,
+                                int32_t* counts_out, float* zero_out_d, int zero_elems, cudaStream_t st);
+void hy4_mx_direct_group_zero(const int32_t* ids_d, const float* w_d,
+                              const uint8_t* layer_slots_base, const Hy4ExpertLayout& L,
+                              int M, int K, int E,
+                              k::GroupDesc* desc_out, int32_t* rows_out, float* rw_out,
+                              int32_t* counts_out, float* zero_out_d, int zero_elems, cudaStream_t st);
+
+Hy4DirectZeroScope::Hy4DirectZeroScope(bool enable) noexcept : prev(g_hy4_direct_zero_out) {
+  g_hy4_direct_zero_out = enable;
+}
+Hy4DirectZeroScope::~Hy4DirectZeroScope() noexcept {
+  g_hy4_direct_zero_out = prev;
+}
+bool hy4_direct_zero_active() noexcept {
+  return g_hy4_direct_zero_out;
+}
+
 void Hy4Experts::decode_layer_gpu_direct(int moe_li, int M, const int32_t* ids_d, const float* w_d,
                                          const bf16* x_dev, float* out_f32_dev, cudaStream_t st,
                                          bool record_stats) {
@@ -1755,13 +1781,15 @@ void Hy4Experts::decode_layer_gpu_direct(int moe_li, int M, const int32_t* ids_d
   compute_st_ = st;
   auto* a = get_aux(this);
   const uint8_t* layer_base = slots_ + static_cast<size_t>(moe_li) * static_cast<size_t>(E_) * L_.total;
+  float* zero_ptr = g_hy4_direct_zero_out ? out_f32_dev : nullptr;
+  const int zero_n = g_hy4_direct_zero_out ? (M * L_.H) : 0;
   if (int4_) {
     const int max_groups = std::min(E_, M * K_);
-    hy4_int4_direct_group(ids_d, w_d, layer_base, L_, M, K_, E_,
-                          a->int4_dir_grp_d.as<Hy4Int4Group>(),
-                          a->int4_dir_rows_d.as<int32_t>(),
-                          a->int4_dir_rw_d.as<float>(),
-                          a->int4_dir_cnt_d.as<int32_t>(), st);
+    hy4_int4_direct_group_zero(ids_d, w_d, layer_base, L_, M, K_, E_,
+                               a->int4_dir_grp_d.as<Hy4Int4Group>(),
+                               a->int4_dir_rows_d.as<int32_t>(),
+                               a->int4_dir_rw_d.as<float>(),
+                               a->int4_dir_cnt_d.as<int32_t>(), zero_ptr, zero_n, st);
     hy4_moe_int4_decode_direct(a->int4_dir_grp_d.as<Hy4Int4Group>(),
                                a->int4_dir_cnt_d.as<int32_t>(),
                                max_groups, M, L_,
@@ -1773,9 +1801,10 @@ void Hy4Experts::decode_layer_gpu_direct(int moe_li, int M, const int32_t* ids_d
   }
   const auto bufs = a->mx_bufs();
   const int max_groups = M * K_;
-  hy4_mx_direct_group(ids_d, w_d, layer_base, L_, M, K_, E_,
-                      a->mx_dir_desc_d.as<k::GroupDesc>(), a->mx_dir_rows_d.as<int32_t>(),
-                      a->mx_dir_rw_d.as<float>(), a->mx_dir_cnt_d.as<int32_t>(), st);
+  hy4_mx_direct_group_zero(ids_d, w_d, layer_base, L_, M, K_, E_,
+                           a->mx_dir_desc_d.as<k::GroupDesc>(), a->mx_dir_rows_d.as<int32_t>(),
+                           a->mx_dir_rw_d.as<float>(), a->mx_dir_cnt_d.as<int32_t>(),
+                           zero_ptr, zero_n, st);
   k::act_quant_fp8(x_dev, M, H_, dec_xq_d_.as<uint8_t>(), dec_xs_d_.as<uint8_t>(), st);
   k::moe_decode_fused_dev(a->mx_dir_desc_d.as<k::GroupDesc>(), max_groups,
                           k::DfDevCount{a->mx_dir_cnt_d.as<int32_t>(), 0, -1, 1},

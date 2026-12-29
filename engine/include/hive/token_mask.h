@@ -238,6 +238,7 @@ struct State {
 // Row shifts of a verify call: row 0 predicts the token after `inputs[0]` (already fed into s), row i the token after inputs[i] —
 //   the state after feeding inputs[1..i]. Appends inputs.size() values (0 = untouched).
 inline void verify_flags(State s, const int32_t* inputs, int n, std::vector<float>& out) {
+  if (n > 0) out.reserve(out.size() + (size_t)n);
   for (int i = 0; i < n; ++i) {
     if (i > 0) s.feed(inputs[i]);
     out.push_back(s.row());
@@ -246,6 +247,9 @@ inline void verify_flags(State s, const int32_t* inputs, int n, std::vector<floa
 
 // Row shifts of the context lists for a verify call (rows as in verify_flags: row i predicts the token after inputs[i]).
 inline void verify_flags_ctx(State s, const int32_t* inputs, int n, std::vector<float> out[kCtxLists]) {
+  if (n > 0) {
+    for (int k = 0; k < kCtxLists; ++k) out[k].reserve(out[k].size() + (size_t)n);
+  }
   for (int i = 0; i < n; ++i) {
     if (i > 0) s.feed(inputs[i]);
     out[0].push_back(s.row_kor());

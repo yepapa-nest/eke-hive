@@ -77,6 +77,8 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
     vram_prefix_budget_bytes_ = (size_t)pfx_mb << 20;
   }
 
+  rows_cap_ = std::max(128, opt_.max_batch * 16);
+
   // Optional answer-span language-mixing token filter (hive/token_mask.h; tools/build_cjk_mask.py --family glimmer).
   const int V = model_.eng().cfg().vocab;
   if (const char* tm = getenv("HIVE_GLIMMER_TOKEN_MASK"); tm && *tm && strcmp(tm, "0") != 0) {
@@ -87,10 +89,6 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
     }
     std::sort(mask_host_.begin(), mask_host_.end());
     mask_host_.erase(std::unique(mask_host_.begin(), mask_host_.end()), mask_host_.end());
-    if (!mask_host_.empty()) {
-      mask_ids_d_.alloc(mask_host_.size() * sizeof(int32_t));
-      CUDA_CHECK(cudaMemcpy(mask_ids_d_.p, mask_host_.data(), mask_host_.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    }
     const char* cx = getenv("HIVE_GLIMMER_TOKEN_CTX");
     if (!mask_host_.empty() && cx && *cx && strcmp(cx, "0") != 0) {
       if (FILE* f = fopen(cx, "rb")) {
@@ -129,20 +127,76 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
           cond_host_[k] = std::move(raw);
         }
       }
-      for (int k = 0; k < hive::tmask::kCtxLists && !ctx_host_.empty(); ++k) {
-        if (!cond_host_[k].empty()) {
-          cond_ids_d_[k].alloc(cond_host_[k].size() * sizeof(int32_t));
-          CUDA_CHECK(cudaMemcpy(cond_ids_d_[k].p, cond_host_[k].data(),
-                                cond_host_[k].size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+    if (!mask_host_.empty()) {
+      constexpr int kSlots = 1 + hive::tmask::kCtxLists;
+      if (V <= 0x01000000) {
+        // Deduplicated sorted packed table: (5-bit slot_mask << 24) | 24-bit token_id -> single fused kernel launch!
+        std::vector<uint8_t> bits((size_t)V, 0u);
+        for (int32_t id : mask_host_) bits[(size_t)id] |= 1u;
+        for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+          for (int32_t id : cond_host_[k]) bits[(size_t)id] |= (uint8_t)(1u << (1 + k));
+        }
+        std::vector<uint32_t> packed;
+        packed.reserve(mask_host_.size() + cond_host_[0].size() + cond_host_[1].size() +
+                       cond_host_[2].size() + cond_host_[3].size());
+        for (int id = 0; id < V; ++id) {
+          if (bits[(size_t)id]) {
+            packed.push_back((static_cast<uint32_t>(bits[(size_t)id]) << 24) | static_cast<uint32_t>(id));
+          }
+        }
+        if (!packed.empty()) {
+          mask_packed_n_ = (int)packed.size();
+          mask_packed_d_.alloc(packed.size() * sizeof(uint32_t));
+          CUDA_CHECK(cudaMemcpy(mask_packed_d_.p, packed.data(), mask_packed_d_.n, cudaMemcpyHostToDevice));
+          const int pen_rows_cap = std::max(rows_cap_, model_.eng().max_logits_rows());
+          const size_t pen_cnt = (size_t)pen_rows_cap * kSlots;
+          CUDA_CHECK(cudaHostAlloc(&mask_pen_pin_, pen_cnt * sizeof(float), cudaHostAllocDefault));
+          std::fill_n(mask_pen_pin_, pen_cnt, 0.f);
+          mask_pen_shadow_.assign(pen_cnt, -1.f);
+          mask_pen_shadow_rows_ = 0;
+          mask_pen_d_.alloc(pen_cnt * sizeof(float));
+        }
+      } else {
+        mask_ids_d_.alloc(mask_host_.size() * sizeof(int32_t));
+        CUDA_CHECK(cudaMemcpy(mask_ids_d_.p, mask_host_.data(), mask_host_.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        for (int k = 0; k < hive::tmask::kCtxLists && !ctx_host_.empty(); ++k) {
+          if (!cond_host_[k].empty()) {
+            cond_ids_d_[k].alloc(cond_host_[k].size() * sizeof(int32_t));
+            CUDA_CHECK(cudaMemcpy(cond_ids_d_[k].p, cond_host_[k].data(),
+                                  cond_host_[k].size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+          }
         }
       }
     }
     fprintf(stderr,
-            "[glimmer] answer-span token filter: %zu unconditional · %zu kor · %zu other · %zu glue · %zu eng\n",
-            mask_host_.size(), cond_host_[0].size(), cond_host_[3].size(), cond_host_[1].size(), cond_host_[2].size());
+            "[glimmer] answer-span token filter: %zu unconditional · %zu kor · %zu other · %zu glue · %zu eng (packed %d)\n",
+            mask_host_.size(), cond_host_[0].size(), cond_host_[3].size(), cond_host_[1].size(), cond_host_[2].size(),
+            mask_packed_n_);
   }
 
-  rows_cap_ = std::max(128, opt_.max_batch * 16);
+  // Reusable pinned host staging buffer for zero-alloc presence/frequency penalty H2D transfers.
+  pen_stage_pin_cap_ = 64u << 10;
+  CUDA_CHECK(cudaHostAlloc(&pen_stage_pin_, pen_stage_pin_cap_, cudaHostAllocDefault));
+  pen_stage_d_.alloc(pen_stage_pin_cap_);
+  flat_ids_scratch_.reserve((size_t)rows_cap_);
+
+  // Hy4-parity mid-prefill layer yield work-buffer bank (HIVE_LAYER_YIELD / _MAX / _SLICE / _SMALL).
+  if (ly::parse_period(getenv("HIVE_LAYER_YIELD")) > 0) {
+    auto env_pos = [](const char* name) -> int {
+      const char* ev = getenv(name);
+      return (ev && *ev) ? std::max(0, atoi(ev)) : 0;
+    };
+    const int max_c = std::max(opt_.max_chunk, 64);
+    const int ycap = std::max({opt_.prefill_threshold, rows_cap_,
+                               std::min(max_c, env_pos("HIVE_LAYER_YIELD_MAX")),
+                               std::min(max_c, env_pos("HIVE_LAYER_YIELD_SLICE"))});
+    model_.eng().alloc_yield_rows(ycap);
+    ly_.cap = model_.eng().yield_rows_cap();
+    const char* v = getenv("HIVE_LAYER_YIELD_SMALL");
+    ly_small_ = v && *v && strcmp(v, "0") != 0;
+  }
+
   const int chunk_cap = std::min(rows_cap_, model_.eng().max_logits_rows());
   const int NC = std::max(1, opt_.sampler_cands);
   const size_t cand_words = 3 * (size_t)rows_cap_ + 2 * (size_t)rows_cap_ * NC + 1;
@@ -247,6 +301,69 @@ Runtime::~Runtime() {
   }
   if (next_h_) cudaFreeHost(next_h_);
   if (cand_it_h_) cudaFreeHost(cand_it_h_);
+  if (mask_pen_pin_) cudaFreeHost(mask_pen_pin_);
+  if (pen_stage_pin_) cudaFreeHost(pen_stage_pin_);
+}
+
+void Runtime::quiesce_after_host_error() {
+  row_pen_.clear();
+  row_mask_.clear();
+  for (auto& v : row_ctx_) v.clear();
+  batch_full_cands_ = false;
+  CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
+}
+
+void Runtime::layer_yield_point() {
+  if (!ly_.on() || ly_.depth >= ly_.h.max_depth) return;
+  ly_.floor = rows_cap_;
+  ly_.cap = model_.eng().yield_rows_cap();
+  if (ly_.cap <= 0) return;
+
+  // Preserve outer prefill pending host state in case inner yielded work sets/clears masks, penalties, or sampling mode.
+  hive::presence::GpuBatch saved_pen, saved_last_pen;
+  std::vector<float> saved_mask, saved_ctx[hive::tmask::kCtxLists];
+  std::vector<float> saved_last_mask, saved_last_ctx[hive::tmask::kCtxLists];
+  bool saved_chunked = false, saved_vlogits = true, saved_vfull = true, saved_bfull = false;
+  float saved_it0 = 1.f;
+
+  ly::yield_point(
+      ly_,
+      [&](int) {
+        CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
+        saved_pen = std::move(row_pen_); row_pen_.clear();
+        saved_last_pen = std::move(last_row_pen_); last_row_pen_.clear();
+        saved_mask = std::move(row_mask_); row_mask_.clear();
+        saved_last_mask = std::move(last_row_mask_); last_row_mask_.clear();
+        for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+          saved_ctx[k] = std::move(row_ctx_[k]); row_ctx_[k].clear();
+          saved_last_ctx[k] = std::move(last_row_ctx_[k]); last_row_ctx_[k].clear();
+        }
+        saved_chunked = last_verify_chunked_;
+        saved_vlogits = verify_logits_;
+        saved_vfull = verify_full_cands_;
+        saved_bfull = batch_full_cands_;
+        saved_it0 = cand_it_h_[0];
+        model_.eng().yield_enter();
+        return true;
+      },
+      [&](int) {
+        cudaStreamSynchronize(model_.eng().stream());
+        model_.eng().yield_leave();
+        row_pen_ = std::move(saved_pen);
+        last_row_pen_ = std::move(saved_last_pen);
+        row_mask_ = std::move(saved_mask);
+        last_row_mask_ = std::move(saved_last_mask);
+        for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+          row_ctx_[k] = std::move(saved_ctx[k]);
+          last_row_ctx_[k] = std::move(saved_last_ctx[k]);
+        }
+        last_verify_chunked_ = saved_chunked;
+        verify_logits_ = saved_vlogits;
+        verify_full_cands_ = saved_vfull;
+        batch_full_cands_ = saved_bfull;
+        cand_it_h_[0] = saved_it0;
+      },
+      [] { return hive::mono_ms(); });
 }
 
 std::unique_ptr<Seq> Runtime::new_seq() const {
@@ -582,53 +699,107 @@ void Runtime::apply_penalties_dev_slice(const hive::presence::GpuBatch& pen, int
   const int V = model_.eng().cfg().vocab;
   const int row_hi = row0 + mc;
   cudaStream_t st = model_.eng().stream();
+
+  // First pass: count active spans and in-slice extras with zero heap allocations.
+  k::SeqPenSpan spans_h[64];
+  std::vector<k::SeqPenSpan> spans_dyn;
+  int n_spans = 0, max_count = 0, max_span_rows = 0;
   if (!pen.base_ids.empty()) {
-    bool any_sq = false;
     for (const auto& sq : pen.seqs) {
-      if (sq.row_end > row0 && sq.row_begin < row_hi) { any_sq = true; break; }
-    }
-    if (any_sq) {
-      const size_t ib = pen.base_ids.size() * sizeof(int32_t);
-      const size_t db = pen.base_deltas.size() * sizeof(float);
-      if (pen_ids_d_.n < ib) pen_ids_d_.alloc(ib);
-      if (pen_p_d_.n < db) pen_p_d_.alloc(db);
-      CUDA_CHECK(cudaMemcpyAsync(pen_ids_d_.p, pen.base_ids.data(), ib, cudaMemcpyHostToDevice, st));
-      CUDA_CHECK(cudaMemcpyAsync(pen_p_d_.p, pen.base_deltas.data(), db, cudaMemcpyHostToDevice, st));
-      for (const auto& sq : pen.seqs) {
-        const int b = std::max(sq.row_begin, row0) - row0;
-        const int e = std::min(sq.row_end, row_hi) - row0;
-        if (b < e) {
-          k::apply_seq_penalties_f32(model_.eng().logits_dev_mut(), V, b, e,
-                                     pen_ids_d_.as<int32_t>() + sq.off, pen_p_d_.as<float>() + sq.off, sq.count, st);
+      const int b = std::max(sq.row_begin, row0) - row0;
+      const int e = std::min(sq.row_end, row_hi) - row0;
+      if (b < e && sq.count > 0) {
+        const k::SeqPenSpan sp{b, e, sq.off, sq.count};
+        if (n_spans < 64) {
+          spans_h[n_spans] = sp;
+        } else {
+          if (spans_dyn.empty()) spans_dyn.assign(spans_h, spans_h + 64);
+          spans_dyn.push_back(sp);
         }
+        ++n_spans;
+        max_count = std::max(max_count, sq.count);
+        max_span_rows = std::max(max_span_rows, e - b);
       }
     }
   }
-  if (!pen.extra_rows.empty()) {
-    std::vector<int32_t> er, et;
-    std::vector<float> ed;
+  int n_extra = 0;
+  for (size_t i = 0; i < pen.extra_rows.size(); ++i) {
+    const int r = pen.extra_rows[i];
+    if (r >= row0 && r < row_hi) ++n_extra;
+  }
+  if (n_spans == 0 && n_extra == 0) return;
+
+  // Pack all base + span + extra staging arrays into ONE pinned slab -> ONE coalesced H2D DMA (zero per-step heap allocs).
+  auto a16 = [](size_t b) { return (b + 15u) & ~size_t(15u); };
+  const size_t base_ids_b = (n_spans > 0) ? (pen.base_ids.size() * sizeof(int32_t)) : 0;
+  const size_t base_del_b = (n_spans > 0) ? (pen.base_deltas.size() * sizeof(float)) : 0;
+  const size_t spans_b = (n_spans > 1) ? ((size_t)n_spans * sizeof(k::SeqPenSpan)) : 0;
+  const size_t ex_r_b = (size_t)n_extra * sizeof(int32_t);
+  const size_t ex_t_b = (size_t)n_extra * sizeof(int32_t);
+  const size_t ex_d_b = (size_t)n_extra * sizeof(float);
+
+  const size_t off_base_ids = 0;
+  const size_t off_base_del = a16(off_base_ids + base_ids_b);
+  const size_t off_spans = a16(off_base_del + base_del_b);
+  const size_t off_ex_r = a16(off_spans + spans_b);
+  const size_t off_ex_t = a16(off_ex_r + ex_r_b);
+  const size_t off_ex_d = a16(off_ex_t + ex_t_b);
+  const size_t total_b = a16(off_ex_d + ex_d_b);
+
+  if (total_b > pen_stage_pin_cap_) {
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    if (pen_stage_pin_) cudaFreeHost(pen_stage_pin_);
+    pen_stage_pin_cap_ = std::max(total_b, pen_stage_pin_cap_ * 2);
+    CUDA_CHECK(cudaHostAlloc(&pen_stage_pin_, pen_stage_pin_cap_, cudaHostAllocDefault));
+  }
+  if (pen_stage_d_.n < total_b) pen_stage_d_.alloc(std::max(total_b, pen_stage_pin_cap_));
+
+  if (n_spans > 0) {
+    memcpy(pen_stage_pin_ + off_base_ids, pen.base_ids.data(), base_ids_b);
+    memcpy(pen_stage_pin_ + off_base_del, pen.base_deltas.data(), base_del_b);
+    if (n_spans > 1) {
+      const k::SeqPenSpan* sp_src = spans_dyn.empty() ? spans_h : spans_dyn.data();
+      memcpy(pen_stage_pin_ + off_spans, sp_src, spans_b);
+    }
+  }
+  if (n_extra > 0) {
+    int32_t* er = reinterpret_cast<int32_t*>(pen_stage_pin_ + off_ex_r);
+    int32_t* et = reinterpret_cast<int32_t*>(pen_stage_pin_ + off_ex_t);
+    float* ed = reinterpret_cast<float*>(pen_stage_pin_ + off_ex_d);
+    int w = 0;
     for (size_t i = 0; i < pen.extra_rows.size(); ++i) {
       const int r = pen.extra_rows[i];
       if (r >= row0 && r < row_hi) {
-        er.push_back(r - row0);
-        et.push_back(pen.extra_toks[i]);
-        ed.push_back(pen.extra_deltas[i]);
+        er[w] = r - row0;
+        et[w] = pen.extra_toks[i];
+        ed[w] = pen.extra_deltas[i];
+        ++w;
       }
     }
-    if (!er.empty()) {
-      const int n = (int)er.size();
-      const size_t ib = (size_t)n * sizeof(int32_t);
-      const size_t db = (size_t)n * sizeof(float);
-      if (pen_offs_d_.n < ib) pen_offs_d_.alloc(ib);
-      if (pen_cnts_d_.n < ib) pen_cnts_d_.alloc(ib);
-      if (pen_f_d_.n < db) pen_f_d_.alloc(db);
-      CUDA_CHECK(cudaMemcpyAsync(pen_offs_d_.p, er.data(), ib, cudaMemcpyHostToDevice, st));
-      CUDA_CHECK(cudaMemcpyAsync(pen_cnts_d_.p, et.data(), ib, cudaMemcpyHostToDevice, st));
-      CUDA_CHECK(cudaMemcpyAsync(pen_f_d_.p, ed.data(), db, cudaMemcpyHostToDevice, st));
-      k::apply_extra_penalties_f32(model_.eng().logits_dev_mut(), V,
-                                   pen_offs_d_.as<int32_t>(), pen_cnts_d_.as<int32_t>(),
-                                   pen_f_d_.as<float>(), n, st);
-    }
+  }
+
+  CUDA_CHECK(cudaMemcpyAsync(pen_stage_d_.p, pen_stage_pin_, total_b, cudaMemcpyHostToDevice, st));
+  uint8_t* dbase = pen_stage_d_.as<uint8_t>();
+  float* lg = model_.eng().logits_dev_mut();
+  if (n_spans == 1) {
+    const k::SeqPenSpan& sp = spans_h[0];
+    k::apply_seq_penalties_f32(lg, V, sp.row_begin, sp.row_end,
+                               reinterpret_cast<const int32_t*>(dbase + off_base_ids) + sp.off,
+                               reinterpret_cast<const float*>(dbase + off_base_del) + sp.off,
+                               sp.count, st);
+  } else if (n_spans > 1) {
+    k::apply_seq_penalties_batch_f32(lg, V,
+                                     reinterpret_cast<const k::SeqPenSpan*>(dbase + off_spans),
+                                     n_spans, max_count, max_span_rows,
+                                     reinterpret_cast<const int32_t*>(dbase + off_base_ids),
+                                     reinterpret_cast<const float*>(dbase + off_base_del), st);
+  }
+  if (n_extra > 0) {
+    k::apply_extra_penalties_f32(lg, V,
+                                 reinterpret_cast<const int32_t*>(dbase + off_ex_r),
+                                 reinterpret_cast<const int32_t*>(dbase + off_ex_t),
+                                 reinterpret_cast<const float*>(dbase + off_ex_d),
+                                 n_extra, st);
   }
 }
 
@@ -639,36 +810,84 @@ void Runtime::apply_penalties_dev(int M) {
 
 void Runtime::apply_mask_dev_slice(const std::vector<float>& rmask, const std::vector<float>* rctx, int row0, int mc) {
   if (mask_host_.empty() || mc <= 0) return;
-  const int n_slots = 1 + hive::tmask::kCtxLists;
-  bool active_slot[1 + hive::tmask::kCtxLists] = {};
-  bool any = false;
-  auto check_vec = [&](const std::vector<float>& v, int n_ids) -> bool {
-    if (n_ids <= 0 || v.empty()) return false;
-    const int hi = std::min(row0 + mc, (int)v.size());
-    for (int r = row0; r < hi; ++r) if (v[r] != 0.f) return true;
-    return false;
+  constexpr int kSlots = 1 + hive::tmask::kCtxLists;
+  uint32_t active_mask = 0u;
+  float uniform_p[kSlots] = {0.f, 0.f, 0.f, 0.f, 0.f};
+  bool all_uniform = true;
+
+  auto scan_slot = [&](int slot, const std::vector<float>& v, size_t n_ids) {
+    if (n_ids == 0 || v.empty()) return;
+    const int n_v = (int)v.size();
+    const float p_first = (row0 < n_v) ? v[row0] : 0.f;
+    bool slot_any = (p_first != 0.f);
+    for (int i = 1; i < mc; ++i) {
+      const float p = (row0 + i < n_v) ? v[row0 + i] : 0.f;
+      if (p != 0.f) slot_any = true;
+      if (p != p_first) all_uniform = false;
+    }
+    if (slot_any) {
+      active_mask |= (1u << slot);
+      uniform_p[slot] = p_first;
+    }
   };
-  if (check_vec(rmask, (int)mask_host_.size())) { active_slot[0] = true; any = true; }
+  scan_slot(0, rmask, mask_host_.size());
   for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
-    if (check_vec(rctx[k], (int)cond_host_[k].size())) { active_slot[1 + k] = true; any = true; }
+    scan_slot(1 + k, rctx[k], cond_host_[k].size());
   }
-  if (!any) return;
-  std::vector<float> flat((size_t)n_slots * mc, 0.f);
+  if (active_mask == 0u) return;
+
+  cudaStream_t st = model_.eng().stream();
+  const int V = model_.eng().cfg().vocab;
+  float* lg = model_.eng().logits_dev_mut();
+
+  if (mask_packed_n_ > 0) {
+    if (all_uniform) {
+      // Zero-H2D, zero-shadow-memcmp fast path: penalties passed by value in constant cache!
+      k::mask_logits_packed_uniform_f32(lg, mc, V,
+                                        uniform_p[0], uniform_p[1], uniform_p[2], uniform_p[3], uniform_p[4],
+                                        mask_packed_d_.as<uint32_t>(), mask_packed_n_, active_mask, st);
+      return;
+    }
+    const size_t cnt = (size_t)kSlots * mc;
+    const size_t fb = cnt * sizeof(float);
+    if (mask_pen_pin_ != nullptr && cnt <= mask_pen_shadow_.size()) {
+      std::fill_n(mask_pen_pin_, cnt, 0.f);
+      for (int i = 0; i < mc && row0 + i < (int)rmask.size(); ++i) mask_pen_pin_[i] = rmask[row0 + i];
+      for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+        float* dst = mask_pen_pin_ + (size_t)(1 + k) * mc;
+        for (int i = 0; i < mc && row0 + i < (int)rctx[k].size(); ++i) dst[i] = rctx[k][row0 + i];
+      }
+      if (mask_pen_d_.n < fb) mask_pen_d_.alloc(std::max(fb, mask_pen_shadow_.size() * sizeof(float)));
+      if (mask_pen_shadow_rows_ != mc || std::memcmp(mask_pen_shadow_.data(), mask_pen_pin_, fb) != 0) {
+        std::memcpy(mask_pen_shadow_.data(), mask_pen_pin_, fb);
+        mask_pen_shadow_rows_ = mc;
+        CUDA_CHECK(cudaMemcpyAsync(mask_pen_d_.p, mask_pen_pin_, fb, cudaMemcpyHostToDevice, st));
+      }
+      k::mask_logits_packed_f32(lg, mc, V, mask_pen_d_.as<float>(), mask_packed_d_.as<uint32_t>(),
+                                mask_packed_n_, active_mask, st);
+      return;
+    }
+  }
+
+  // Fallback path (only if V > 2^24 or mc exceeds pinned shadow capacity)
+  std::vector<float> flat((size_t)kSlots * mc, 0.f);
   for (int i = 0; i < mc && row0 + i < (int)rmask.size(); ++i) flat[i] = rmask[row0 + i];
   for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
     for (int i = 0; i < mc && row0 + i < (int)rctx[k].size(); ++i) flat[(size_t)(1 + k) * mc + i] = rctx[k][row0 + i];
   }
   const size_t fb = flat.size() * sizeof(float);
-  if (mask_pen_d_.n < fb) mask_pen_d_.alloc(std::max(fb, (size_t)model_.eng().max_logits_rows() * n_slots * sizeof(float)));
-  cudaStream_t st = model_.eng().stream();
+  if (mask_pen_d_.n < fb) mask_pen_d_.alloc(std::max(fb, (size_t)model_.eng().max_logits_rows() * kSlots * sizeof(float)));
+  mask_pen_shadow_rows_ = 0;
   CUDA_CHECK(cudaMemcpyAsync(mask_pen_d_.p, flat.data(), fb, cudaMemcpyHostToDevice, st));
-  const int V = model_.eng().cfg().vocab;
-  float* lg = model_.eng().logits_dev_mut();
   const float* pd = mask_pen_d_.as<float>();
-  if (active_slot[0]) k::mask_logits_f32(lg, mc, V, pd, mask_ids_d_.as<int32_t>(), (int)mask_host_.size(), st);
-  for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
-    if (active_slot[1 + k]) {
-      k::mask_logits_f32(lg, mc, V, pd + (size_t)(1 + k) * mc, cond_ids_d_[k].as<int32_t>(), (int)cond_host_[k].size(), st);
+  if (mask_packed_n_ > 0) {
+    k::mask_logits_packed_f32(lg, mc, V, pd, mask_packed_d_.as<uint32_t>(), mask_packed_n_, active_mask, st);
+  } else {
+    if (active_mask & 1u) k::mask_logits_f32(lg, mc, V, pd, mask_ids_d_.as<int32_t>(), (int)mask_host_.size(), st);
+    for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+      if (active_mask & (1u << (1 + k))) {
+        k::mask_logits_f32(lg, mc, V, pd + (size_t)(1 + k) * mc, cond_ids_d_[k].as<int32_t>(), (int)cond_host_[k].size(), st);
+      }
     }
   }
 }
@@ -780,7 +999,7 @@ size_t Runtime::prefill_chunk_cap(size_t pos, size_t cap) const {
 }
 
 int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<ImageInput>* images,
-                         std::vector<float>* logits_out, ForwardStats* stats, bool) {
+                         std::vector<float>* logits_out, ForwardStats* stats, bool upper_needed) {
   const double t0 = hive::mono_ms();
   const int V = model_.eng().cfg().vocab;
   std::vector<GlimmerImage> g_imgs;
@@ -790,25 +1009,50 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
       g_imgs.push_back({im.start, im.n_vit_h, im.n_vit_w, im.patches_dev});
     }
   }
+  const int nl = std::max(1, model_.eng().cfg().n_layers);
+  const bool allow_yield = ly_.on() && ly_.depth == 0 && (M >= opt_.prefill_threshold || (ly_small_ && M > 8));
+  const bool need_cb = allow_yield || (prog_.on() && ly_.depth == 0);
+  std::function<void(int)> on_layer;
+  if (need_cb) {
+    on_layer = [this, nl, allow_yield](int l) {
+      ly_progress_ = (double)(l + 1) / (double)nl;
+      progress_point();
+      if (allow_yield) layer_yield_point();
+    };
+  }
   model_.eng().set_host_logits(false);
-  model_.eng().prefill(seq, ids, M, nullptr, g_imgs.empty() ? nullptr : &g_imgs);
+  model_.eng().prefill(seq, ids, M, nullptr, g_imgs.empty() ? nullptr : &g_imgs,
+                       need_cb ? &on_layer : nullptr, upper_needed);
   seq.tokens.insert(seq.tokens.end(), ids, ids + M);
   seq.mtp_hidden_valid = model_.eng().mtp_on();
-  apply_penalties_dev(1);
-  apply_mask_dev(1);
-  if (logits_out) {
-    logits_out->resize(V);
-    CUDA_CHECK(cudaMemcpyAsync(logits_out->data(), model_.eng().logits_dev(), (size_t)V * sizeof(float),
-                               cudaMemcpyDeviceToHost, model_.eng().stream()));
+  int32_t next_id = 0;
+  if (upper_needed) {
+    apply_penalties_dev(1);
+    apply_mask_dev(1);
+    if (logits_out) {
+      float* pin_row = model_.eng().logits_host_buf();
+      CUDA_CHECK(cudaMemcpyAsync(pin_row, model_.eng().logits_dev(), (size_t)V * sizeof(float),
+                                 cudaMemcpyDeviceToHost, model_.eng().stream()));
+      cands(1, false);
+      logits_out->resize(V);
+      std::memcpy(logits_out->data(), pin_row, (size_t)V * sizeof(float));
+    } else {
+      cands(1, false);
+    }
+    next_id = next_h_[0];
+  } else {
+    row_pen_.clear();
+    row_mask_.clear();
+    for (auto& v : row_ctx_) v.clear();
+    CUDA_CHECK(cudaStreamSynchronize(model_.eng().stream()));
   }
-  cands(1, false);
   if (stats) {
     stats->row_hit.assign(1, 0);
     stats->row_cpu.assign(1, 0);
     stats->row_dma.assign(1, 0);
     stats->ms_total += hive::mono_ms() - t0;
   }
-  return next_h_[0];
+  return next_id;
 }
 
 void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::vector<int32_t>& next,
@@ -818,10 +1062,13 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   const int V = model_.eng().cfg().vocab;
   const bool full_cands = batch_full_cands_;
   batch_full_cands_ = false;
-  std::vector<GlimmerSeq*> raw(M);
-  for (int i = 0; i < M; ++i) raw[i] = seqs[i];
+  GlimmerSeq* raw_stk[64];
+  std::vector<GlimmerSeq*> raw_dyn;
+  GlimmerSeq** raw_p = raw_stk;
+  if (M > 64) { raw_dyn.resize(M); raw_p = raw_dyn.data(); }
+  for (int i = 0; i < M; ++i) raw_p[i] = seqs[i];
   model_.eng().set_host_logits(false);
-  model_.eng().decode(raw.data(), ids, M, nullptr);
+  model_.eng().decode(raw_p, ids, M, nullptr);
   const bool mtp = model_.eng().mtp_on();
   for (int i = 0; i < M; ++i) {
     seqs[i]->tokens.push_back(ids[i]);
@@ -869,10 +1116,13 @@ void Runtime::mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t
                               ForwardStats* stats) {
   const double t0 = hive::mono_ms();
   const int S = (int)seqs.size();
-  std::vector<GlimmerSeq*> raw(S);
-  for (int i = 0; i < S; ++i) raw[i] = seqs[i];
+  GlimmerSeq* raw_stk[64];
+  std::vector<GlimmerSeq*> raw_dyn;
+  GlimmerSeq** raw_p = raw_stk;
+  if (S > 64) { raw_dyn.resize(S); raw_p = raw_dyn.data(); }
+  for (int i = 0; i < S; ++i) raw_p[i] = seqs[i];
   const int kb = batch_draft_k(S, mtp_block(), mtp_batch_k_);
-  model_.eng().mtp_draft_batch(raw.data(), toks.data(), S, kb, drafts, conf, nullptr, nullptr);
+  model_.eng().mtp_draft_batch(raw_p, toks.data(), S, kb, drafts, conf, nullptr, nullptr);
   for (auto& c : conf) probs_to_logodds(c);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
 }
@@ -883,16 +1133,19 @@ void Runtime::mtp_draft_batch_sampled(std::vector<Seq*>& seqs, const std::vector
                                       std::vector<std::vector<hive::spec::Dist>>& qd, ForwardStats* stats) {
   const double t0 = hive::mono_ms();
   const int S = (int)seqs.size();
-  std::vector<GlimmerSeq*> raw(S);
+  GlimmerSeq* raw_stk[64];
+  std::vector<GlimmerSeq*> raw_dyn;
+  GlimmerSeq** raw_p = raw_stk;
+  if (S > 64) { raw_dyn.resize(S); raw_p = raw_dyn.data(); }
   std::vector<Df2SampleSpec> sp(S);
   for (int i = 0; i < S; ++i) {
-    raw[i] = seqs[i];
+    raw_p[i] = seqs[i];
     if (i < (int)sd.size()) {
       sp[i] = {sd[i].temperature, sd[i].top_p, sd[i].top_k, sd[i].min_p, sd[i].rng};
     }
   }
   const int kb = batch_draft_k(S, mtp_block(), mtp_batch_k_);
-  model_.eng().mtp_draft_batch(raw.data(), toks.data(), S, kb, drafts, conf, &sp, &qd);
+  model_.eng().mtp_draft_batch(raw_p, toks.data(), S, kb, drafts, conf, &sp, &qd);
   for (auto& c : conf) probs_to_logodds(c);
   if (stats) stats->ms_total += hive::mono_ms() - t0;
 }
@@ -918,17 +1171,22 @@ float* Runtime::verify_row(int row) {
 }
 
 void Runtime::forward_verify(Seq& seq, const int32_t* ids, int M, std::vector<float>& logits_rows, ForwardStats* stats) {
-  std::vector<VerifyPart> parts{{&seq, ids, M}};
-  forward_verify_batch(parts, logits_rows, stats);
+  const VerifyPart part{&seq, ids, M};
+  auto sp = forward_verify_parts_view(&part, 1, stats);
+  if (!sp.empty()) {
+    logits_rows.assign(sp.begin(), sp.end());
+  } else {
+    logits_rows.clear();
+  }
 }
 
 std::span<float> Runtime::forward_verify_view(Seq& seq, const int32_t* ids, int M, ForwardStats* stats) {
-  std::vector<VerifyPart> parts{{&seq, ids, M}};
-  return forward_verify_batch_view(parts, stats);
+  const VerifyPart part{&seq, ids, M};
+  return forward_verify_parts_view(&part, 1, stats);
 }
 
 void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<float>& logits_rows, ForwardStats* stats) {
-  auto sp = forward_verify_batch_view(parts, stats);
+  auto sp = forward_verify_parts_view(parts.data(), (int)parts.size(), stats);
   if (!sp.empty()) {
     logits_rows.assign(sp.begin(), sp.end());
   } else {
@@ -937,26 +1195,43 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
 }
 
 std::span<float> Runtime::forward_verify_batch_view(std::vector<VerifyPart>& parts, ForwardStats* stats) {
+  return forward_verify_parts_view(parts.data(), (int)parts.size(), stats);
+}
+
+std::span<float> Runtime::forward_verify_parts_view(const VerifyPart* parts, int S, ForwardStats* stats) {
   const double t0 = hive::mono_ms();
-  const int S = (int)parts.size();
   const int V = model_.eng().cfg().vocab;
-  std::vector<GlimmerSeq*> raw(S);
-  std::vector<int> M_arr(S);
+  GlimmerSeq* raw_stk[64];
+  int M_stk[64];
+  std::vector<GlimmerSeq*> raw_dyn;
+  std::vector<int> M_dyn;
+  GlimmerSeq** raw_p = raw_stk;
+  int* M_p = M_stk;
+  if (S > 64) {
+    raw_dyn.resize(S); M_dyn.resize(S);
+    raw_p = raw_dyn.data(); M_p = M_dyn.data();
+  }
   int tot = 0;
   for (int i = 0; i < S; ++i) {
-    raw[i] = parts[i].seq;
-    M_arr[i] = parts[i].M;
+    raw_p[i] = parts[i].seq;
+    M_p[i] = parts[i].M;
     tot += parts[i].M;
   }
-  std::vector<int32_t> flat_ids;
-  flat_ids.reserve(tot);
-  for (int i = 0; i < S; ++i) flat_ids.insert(flat_ids.end(), parts[i].ids, parts[i].ids + parts[i].M);
+  const int32_t* ids_ptr = nullptr;
+  if (S == 1) {
+    ids_ptr = parts[0].ids;
+  } else {
+    flat_ids_scratch_.clear();
+    if ((int)flat_ids_scratch_.capacity() < tot) flat_ids_scratch_.reserve(tot);
+    for (int i = 0; i < S; ++i) flat_ids_scratch_.insert(flat_ids_scratch_.end(), parts[i].ids, parts[i].ids + parts[i].M);
+    ids_ptr = flat_ids_scratch_.data();
+  }
 
   model_.eng().set_host_logits(false);
   const int chunk_lim = model_.eng().max_logits_rows();
   const bool chunked = (tot > chunk_lim);
   last_verify_chunked_ = chunked;
-  model_.eng().verify_batch(raw.data(), M_arr.data(), S, flat_ids.data(), nullptr, /*compute_logits=*/!chunked);
+  model_.eng().verify_batch(raw_p, M_p, S, ids_ptr, nullptr, /*compute_logits=*/!chunked);
   const bool mtp = model_.eng().mtp_on();
   for (int i = 0; i < S; ++i) {
     parts[i].seq->tokens.insert(parts[i].seq->tokens.end(), parts[i].ids, parts[i].ids + parts[i].M);

@@ -21,10 +21,13 @@ Fast & high-precision retrieval across 8M+ docs (~200-350ms total including bge-
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import json
 import math
+import operator
 import os
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -34,6 +37,11 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
 
 TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣_.\-]{2,}")
 HANGUL_RE = re.compile(r"[가-힣]")
@@ -56,6 +64,14 @@ LEGAL_CUE_RE = re.compile(
     r"상속|유류분|이혼|양육비|친권|위반|불법|합법|처벌|고소|고발|신고의무|인허가|면허)"
 )
 ARTICLE_NO_RE = re.compile(r"제\s*(\d+)\s*조")
+_WS_RE = re.compile(r"\s+")
+_QUOTED_RE = re.compile(r"['\"]([^'\"]{3,60})['\"]")
+_RFC_RE = re.compile(r"\brfc[\s\-]?(\d{3,5})\b", re.I)
+_SLASH_SPEC_RE = re.compile(r"\b([A-Za-z]{2,10})/([0-9A-Za-z]{1,8})\b")
+_DIGIT3_RE = re.compile(r"\d{3,}")
+_ALNUM_KO_RE = re.compile(r"[0-9A-Za-z가-힣]+")
+_NORM_TITLE_RE = re.compile(r"[\s_\-–—]+")
+_TECH_QUERY_RE = re.compile(r"\bRFC[\s\-]?\d{3,5}\b|[A-Z]{2,}|\d{3,}")
 MED_CUE_RE = re.compile(
     r"(?:의약품|약물|복약|복용|부작용|효능|금기|병용|성분|용법|용량|처방|식약처|DUR|"
     r"진통제|해열제|소염제|항생제|항히스타민|위장약|혈압약|당뇨약|고지혈증|수면제|항응고제|영양제|"
@@ -145,7 +161,7 @@ def extract_terms(query: str) -> tuple[list[str], list[str]]:
     """Return (prioritized_terms, extracted_phrases)."""
     phrases: list[str] = []
     for m in PHRASE_RE.findall(query):
-        p = re.sub(r"\s+", " ", m.strip()).lower()
+        p = _WS_RE.sub(" ", m.strip()).lower()
         if len(p) >= 4 and p not in phrases:
             phrases.append(p)
         # Also add version without leading "Mount " / "Lake " / "The "
@@ -155,18 +171,18 @@ def extract_terms(query: str) -> tuple[list[str], list[str]]:
                 if sp not in phrases:
                     phrases.append(sp)
 
-    for m in re.findall(r"['\"]([^'\"]{3,60})['\"]", query):
+    for m in _QUOTED_RE.findall(query):
         p = m.strip().lower()
         if p and p not in phrases:
             phrases.append(p)
 
-    for rm in re.findall(r"\brfc[\s\-]?(\d{3,5})\b", query, re.I):
+    for rm in _RFC_RE.findall(query):
         p = f"rfc {rm}"
         if p not in phrases:
             phrases.insert(0, p)
 
     # Preserve slash-delimited technical specs like HTTP/3, HTTP/2, TCP/IP, S/MIME as exact phrases
-    for sm in re.findall(r"\b([A-Za-z]{2,10})/([0-9A-Za-z]{1,8})\b", query):
+    for sm in _SLASH_SPEC_RE.findall(query):
         sp_slash = f"{sm[0].lower()}/{sm[1].lower()}"
         sp_space = f"{sm[0].lower()} {sm[1].lower()}"
         for p in (sp_slash, sp_space):
@@ -187,7 +203,7 @@ def extract_terms(query: str) -> tuple[list[str], list[str]]:
 
         has_digit = any(ch.isdigit() for ch in raw)
         is_hangul = bool(HANGUL_RE.search(raw))
-        is_code_digit = has_digit and (not is_hangul or bool(re.search(r"\d{3,}", raw)))
+        is_code_digit = has_digit and (not is_hangul or bool(_DIGIT3_RE.search(raw)))
         is_all_upper = raw.isupper() and len(raw) >= 2 and bool(LATIN_RE.search(raw))
         is_mid_cap = (m.start() > 0 and raw[0].isupper() and any(c.islower() for c in raw[1:]))
         is_start_cap = (m.start() == 0 and raw[0].isupper() and any(c.islower() for c in raw[1:]))
@@ -265,14 +281,47 @@ def fts_prefix(term: str) -> str:
 
 _BGE_DOWN_UNTIL: float = 0.0
 _BGE_TLS = threading.local()
+_BGE_URL_CACHE: dict[str, tuple[str, str, int, str]] = {}
+
+
+class _NoDelayHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            try:
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+
+class _NoDelayHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            try:
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+
+def _parse_bge_target(bge_url: str) -> tuple[str, str, int, str]:
+    got = _BGE_URL_CACHE.get(bge_url)
+    if got is not None:
+        return got
+    parsed = urllib.parse.urlparse(bge_url)
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path.rstrip("/") + "/v1/embeddings"
+    res = (scheme, host, port, path)
+    if len(_BGE_URL_CACHE) < 64:
+        _BGE_URL_CACHE[bge_url] = res
+    return res
 
 
 def _get_bge_conn(bge_url: str, timeout: float) -> tuple[http.client.HTTPConnection, str]:
-    parsed = urllib.parse.urlparse(bge_url)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    path = parsed.path.rstrip("/") + "/v1/embeddings"
-    key = (parsed.scheme, host, port)
+    scheme, host, port, path = _parse_bge_target(bge_url)
+    key = (scheme, host, port)
     cached = getattr(_BGE_TLS, "conn", None)
     if cached is not None and cached[0] == key:
         conn = cached[1]
@@ -283,10 +332,13 @@ def _get_bge_conn(bge_url: str, timeout: float) -> tuple[http.client.HTTPConnect
             cached[1].close()
         except Exception:
             pass
-    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    cls = _NoDelayHTTPSConnection if scheme == "https" else _NoDelayHTTPConnection
     conn = cls(host, port, timeout=timeout)
     _BGE_TLS.conn = (key, conn)
     return conn, path
+
+
+_BGE_HEADERS = {"Content-Type": "application/json", "Connection": "keep-alive"}
 
 
 def embed_texts(bge_url: str, texts: list[str], timeout: float = 1.2) -> list[list[float]] | None:
@@ -296,19 +348,19 @@ def embed_texts(bge_url: str, texts: list[str], timeout: float = 1.2) -> list[li
     now = time.monotonic()
     if now < _BGE_DOWN_UNTIL:
         return None
-    payload = json.dumps({"model": "bge-m3", "input": texts}).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+    payload = json.dumps({"model": "bge-m3", "input": texts}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     for attempt in range(2):
         try:
             conn, path = _get_bge_conn(bge_url, timeout)
-            conn.request("POST", path, body=payload, headers=headers)
+            conn.request("POST", path, body=payload, headers=_BGE_HEADERS)
             resp = conn.getresponse()
             raw = resp.read()
             if resp.status != 200:
                 raise RuntimeError(f"HTTP {resp.status}")
-            data = json.loads(raw.decode("utf-8"))
+            data = json.loads(raw)
             rows = data.get("data") or []
-            rows.sort(key=lambda r: int(r.get("index", 0)))
+            if len(rows) > 1 and any(r.get("index", i) != i for i, r in enumerate(rows)):
+                rows.sort(key=lambda r: int(r.get("index", 0)))
             vecs = [r.get("embedding") for r in rows]
             return vecs if len(vecs) == len(texts) and all(isinstance(v, list) and v for v in vecs) else None
         except Exception:
@@ -327,9 +379,13 @@ def embed_texts(bge_url: str, texts: list[str], timeout: float = 1.2) -> list[li
 
 
 def cosine(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
+    if _np is not None:
+        va = _np.asarray(a, dtype=_np.float64)
+        vb = _np.asarray(b, dtype=_np.float64)
+        return float(_np.dot(va, vb)) / (float(_np.linalg.norm(va)) * float(_np.linalg.norm(vb)) + 1e-12)
+    dot = sum(map(operator.mul, a, b))
+    na = math.sqrt(sum(map(operator.mul, a, a)))
+    nb = math.sqrt(sum(map(operator.mul, b, b)))
     return dot / (na * nb + 1e-12)
 
 
@@ -340,20 +396,26 @@ class MultiShardRAG:
         self.pool = ThreadPoolExecutor(max_workers=20)
         self._tls = threading.local()
         self._cache_lock = threading.Lock()
-        self._cache: dict[tuple, tuple[float, dict[str, Any]]] = {}
+        self._cache: OrderedDict[tuple, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._shards_lock = threading.Lock()
+        self._shards_cache: tuple[tuple[int, int], list[str], dict[str, str]] | None = None
 
     def _get_conn(self, db_path: str) -> sqlite3.Connection:
-        cache: dict[str, tuple[float, sqlite3.Connection]] = getattr(self._tls, "conns", None)
+        cache: dict[str, tuple[float, float, sqlite3.Connection]] = getattr(self._tls, "conns", None)
         if cache is None:
             cache = {}
             self._tls.conns = cache
-        mtime = os.path.getmtime(db_path)
+        now_m = time.monotonic()
         entry = cache.get(db_path)
+        if entry is not None and (now_m - entry[1]) < 0.5:
+            return entry[2]
+        mtime = os.path.getmtime(db_path)
         if entry is not None and entry[0] == mtime:
-            return entry[1]
+            cache[db_path] = (mtime, now_m, entry[2])
+            return entry[2]
         if entry is not None:
             try:
-                entry[1].close()
+                entry[2].close()
             except Exception:
                 pass
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
@@ -361,17 +423,36 @@ class MultiShardRAG:
         conn.execute("PRAGMA cache_size=-8192")
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA mmap_size=4294967296")
-        cache[db_path] = (mtime, conn)
+        cache[db_path] = (mtime, now_m, conn)
         return conn
 
+    def _list_shards_with_groups(self) -> tuple[list[str], dict[str, str]]:
+        try:
+            st = os.stat(self.db_dir)
+        except OSError:
+            return [], {}
+        import stat as _stat
+        if not _stat.S_ISDIR(st.st_mode):
+            return [], {}
+        sig = (st.st_mtime_ns, st.st_ctime_ns)
+        cached = self._shards_cache
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
+        with self._shards_lock:
+            cached = self._shards_cache
+            if cached is not None and cached[0] == sig:
+                return cached[1], cached[2]
+            paths = sorted(
+                os.path.join(self.db_dir, fn)
+                for fn in os.listdir(self.db_dir)
+                if fn.endswith(".db") and not fn.endswith(".building")
+            )
+            groups = {p: shard_group(p) for p in paths}
+            self._shards_cache = (sig, paths, groups)
+            return paths, groups
+
     def list_shards(self) -> list[str]:
-        if not os.path.isdir(self.db_dir):
-            return []
-        return sorted(
-            os.path.join(self.db_dir, fn)
-            for fn in os.listdir(self.db_dir)
-            if fn.endswith(".db") and not fn.endswith(".building")
-        )
+        return list(self._list_shards_with_groups()[0])
 
     def _add_rows(self, rows: list[sqlite3.Row], seen_ids: set[int], hits: list[dict], boost: float, exact: bool = False) -> None:
         for row in rows:
@@ -415,11 +496,25 @@ class MultiShardRAG:
         except sqlite3.OperationalError:
             return []
 
-    def _search_one(self, db_path: str, query: str, terms: list[str], phrases: list[str], per_shard: int) -> list[dict]:
-        s_terms = terms_for_shard(db_path, terms)
+    def _search_one(
+        self,
+        db_path: str,
+        query: str,
+        terms: list[str],
+        phrases: list[str],
+        per_shard: int,
+        grp: str | None = None,
+        non_ko_terms: list[str] | None = None,
+        phrase_toks_list: list[list[str]] | None = None,
+    ) -> list[dict]:
+        if grp is None:
+            grp = shard_group(db_path)
+        if grp == "enwiki":
+            s_terms = non_ko_terms if non_ko_terms is not None else [t for t in terms if not HANGUL_RE.search(t)]
+        else:
+            s_terms = terms
         if not s_terms:
             return []
-        grp = shard_group(db_path)
         hits: list[dict] = []
         seen_ids: set[int] = set()
         try:
@@ -461,8 +556,11 @@ class MultiShardRAG:
                             self._add_rows(rows, seen_ids, hits, boost=2.2)
 
             # Tier 2: High-precision FTS5 `title:` phrase / multi-term AND
-            for p in phrases[:4]:
-                p_toks = [t for t in re.findall(r"[0-9A-Za-z가-힣]+", p) if (len(t) >= 2 or t.isdigit()) and t not in STOPWORDS]
+            p_tok_groups = phrase_toks_list if phrase_toks_list is not None else [
+                [t for t in _ALNUM_KO_RE.findall(p) if (len(t) >= 2 or t.isdigit()) and t not in STOPWORDS]
+                for p in phrases[:4]
+            ]
+            for p_toks in p_tok_groups:
                 if len(p_toks) >= 2:
                     fq_pt = "title : (" + " AND ".join(fts_escape(t) for t in p_toks[:4]) + ")"
                     rows = self._fts_query(conn, fq_pt, per_shard)
@@ -546,16 +644,19 @@ class MultiShardRAG:
 
     def search(self, query: str, top_k: int = 5, use_rerank: bool = True, min_score: float = 0.0) -> dict[str, Any]:
         t0 = time.perf_counter()
-        ck = (query.strip(), int(top_k), bool(use_rerank), round(float(min_score), 3))
+        q_norm = " ".join(query.split())
+        ck = (q_norm, int(top_k), bool(use_rerank), round(float(min_score), 3))
         now_m = time.monotonic()
         with self._cache_lock:
             ce = self._cache.get(ck)
             if ce is not None and (now_m - ce[0]) < 600.0:
+                self._cache.move_to_end(ck)
                 cached_out = dict(ce[1])
+                cached_out["query"] = query
                 cached_out["ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 cached_out["cached"] = True
                 return cached_out
-        shards = self.list_shards()
+        shards, shard_groups = self._list_shards_with_groups()
         terms, phrases = extract_terms(query)
         if not terms:
             return {
@@ -565,13 +666,14 @@ class MultiShardRAG:
             }
 
         has_ko = bool(HANGUL_RE.search(query))
-        has_latin = any(not HANGUL_RE.search(t) for t in terms)
+        non_ko_terms = [t for t in terms if not HANGUL_RE.search(t)]
+        has_latin = bool(non_ko_terms)
         has_legal = has_ko and bool(LEGAL_CUE_RE.search(query))
         has_med = has_ko and bool(MED_CUE_RE.search(query))
 
         active_shards: list[str] = []
         for p in shards:
-            grp = shard_group(p)
+            grp = shard_groups.get(p) or shard_group(p)
             if grp == "enwiki" and not has_latin:
                 continue
             if grp == "kowiki" and not has_ko:
@@ -585,16 +687,44 @@ class MultiShardRAG:
             active_shards = shards
 
         per_shard = max(4, top_k)
-        futs = [(p, self.pool.submit(self._search_one, p, query, terms, phrases, per_shard)) for p in active_shards]
-
+        phrase_toks_list = [
+            [t for t in _ALNUM_KO_RE.findall(p) if (len(t) >= 2 or t.isdigit()) and t not in STOPWORDS]
+            for p in phrases[:4]
+        ]
         grouped: dict[str, dict[tuple[str, str], dict]] = {"enwiki": {}, "kowiki": {}, "legal": {}, "med": {}, "special": {}}
-        for p, f in futs:
-            grp = shard_group(p)
-            bucket = grouped[grp]
-            for h in f.result():
+        if len(active_shards) == 1:
+            p0 = active_shards[0]
+            g0 = shard_groups.get(p0) or shard_group(p0)
+            bucket = grouped[g0]
+            for h in self._search_one(p0, query, terms, phrases, per_shard, g0, non_ko_terms, phrase_toks_list):
                 k = (h["source"], h["title"])
                 if k not in bucket or h["bm25"] > bucket[k]["bm25"]:
                     bucket[k] = h
+        else:
+            futs = [
+                (
+                    p,
+                    shard_groups.get(p) or shard_group(p),
+                    self.pool.submit(
+                        self._search_one,
+                        p,
+                        query,
+                        terms,
+                        phrases,
+                        per_shard,
+                        shard_groups.get(p) or shard_group(p),
+                        non_ko_terms,
+                        phrase_toks_list,
+                    ),
+                )
+                for p in active_shards
+            ]
+            for _p, grp, f in futs:
+                bucket = grouped[grp]
+                for h in f.result():
+                    k = (h["source"], h["title"])
+                    if k not in bucket or h["bm25"] > bucket[k]["bm25"]:
+                        bucket[k] = h
 
         # Normalize per-group BM25 using NON-exact BM25 max so synthetic exact_title score (90)
         # never suppresses genuinely relevant non-exact articles in the same shard group!
@@ -642,7 +772,7 @@ class MultiShardRAG:
         )
         rerank_cap = 6 if (has_legal or has_med or bool(special_top)) else 5
         for h in ordered_pool[:2] + med_top + legal_top + special_top + ordered_pool[2:]:
-            norm_t = re.sub(r"[\s_\-–—]+", "", str(h.get("title") or "").lower())
+            norm_t = _NORM_TITLE_RE.sub("", str(h.get("title") or "").lower())
             if not norm_t or norm_t in seen_titles:
                 continue
             seen_titles.add(norm_t)
@@ -668,9 +798,21 @@ class MultiShardRAG:
             texts = [query[:140]] + [f"{h['title']}\n{h['text'][:130]}" for h in ranked]
             vecs = embed_texts(self.bge_url, texts, timeout=0.45)
             if vecs:
-                qv = vecs[0]
-                for h, dv in zip(ranked, vecs[1:]):
-                    sem = cosine(qv, dv)
+                if _np is not None:
+                    arr = _np.asarray(vecs, dtype=_np.float64)
+                    qv = arr[0]
+                    dmat = arr[1:]
+                    qn = float(_np.linalg.norm(qv))
+                    dn = _np.linalg.norm(dmat, axis=1)
+                    sems = ((dmat @ qv) / (qn * dn + 1e-12)).tolist()
+                else:
+                    qv0 = vecs[0]
+                    qn0 = math.sqrt(sum(map(operator.mul, qv0, qv0)))
+                    sems = [
+                        sum(map(operator.mul, qv0, dv)) / (qn0 * math.sqrt(sum(map(operator.mul, dv, dv))) + 1e-12)
+                        for dv in vecs[1:]
+                    ]
+                for h, sem in zip(ranked, sems):
                     h["sem"] = round(sem, 4)
                     # Calibrated multilingual-e5-small cosine onto [0, 1]: true matches (0.86..0.93) -> 0.86..1.00; unrelated (<0.79) -> <0.35
                     sem_cal = max(0.0, min(0.92, (sem - 0.81) / 0.05)) + 0.08 * max(0.0, min(1.0, (sem - 0.86) / 0.08))
@@ -682,7 +824,7 @@ class MultiShardRAG:
                 reranked = True
 
         if not reranked:
-            q_has_tech = bool(re.search(r"\bRFC[\s\-]?\d{3,5}\b|[A-Z]{2,}|\d{3,}", query))
+            q_has_tech = bool(_TECH_QUERY_RE.search(query))
             for h in ranked:
                 t_low = str(h.get("title") or "").lower()
                 bm = float(h.get("bm25") or 0.0)
@@ -730,9 +872,10 @@ class MultiShardRAG:
             "hits": ranked[:top_k],
         }
         with self._cache_lock:
-            if len(self._cache) >= 512:
-                self._cache.pop(next(iter(self._cache)), None)
             self._cache[ck] = (time.monotonic(), result)
+            self._cache.move_to_end(ck)
+            while len(self._cache) > 512:
+                self._cache.popitem(last=False)
         return result
 
     def stats(self) -> dict[str, Any]:
@@ -748,6 +891,18 @@ class MultiShardRAG:
         return {"ok": True, "bge_url": bool(self.bge_url), "shards": out}
 
 
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        return conn, addr
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--db-dir", default=os.environ.get("HIVE_RAG_DB_DIR", "./rag-db"))
@@ -759,11 +914,13 @@ def main() -> None:
     rag = MultiShardRAG(args.db_dir, args.bge_url)
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, fmt, *a):
             pass
 
         def _send(self, code: int, obj: dict):
-            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
@@ -778,7 +935,7 @@ def main() -> None:
 
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or "0")
-            body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+            body = json.loads(self.rfile.read(n)) if n > 0 else {}
             if self.path.startswith("/search"):
                 q = str(body.get("query") or "")
                 top_k = max(1, min(20, int(body.get("top_k") or 5)))
@@ -788,7 +945,7 @@ def main() -> None:
             else:
                 self._send(404, {"ok": False})
 
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv = FastThreadingHTTPServer((args.host, args.port), Handler)
     print(f"[local-rag] listening on http://{args.host}:{args.port} db_dir={args.db_dir} bge={args.bge_url or 'off'}", flush=True)
     srv.serve_forever()
 

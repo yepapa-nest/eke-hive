@@ -153,6 +153,18 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   cand_results_.alloc(cand_words * sizeof(int32_t));
   cand_ws_.alloc(std::max(k::sample_cands_ws_bytes(rows_cap_), k::topk_select_ws_bytes(rows_cap_)));
 
+  base_seqs_.reserve((size_t)rows_cap_);
+  const_base_seqs_.reserve((size_t)rows_cap_);
+  verify_eparts_.reserve((size_t)rows_cap_);
+  last_vb_seqs_.reserve((size_t)rows_cap_);
+  pen_offs_h_.reserve((size_t)rows_cap_ + 1);
+  pen_cur_h_.reserve((size_t)rows_cap_);
+  for (int s = 0; s < 2; ++s) {
+    pen_pin_cap_words_[s] = 16384;
+    pen_pin_h_[s] = pinned<uint32_t>(pen_pin_cap_words_[s]);
+    CUDA_CHECK(cudaEventCreateWithFlags(&pen_copied_[s], cudaEventDisableTiming));
+  }
+
   // Optional answer-span language-mixing token filter (hive/token_mask.h; tools/build_cjk_mask.py --family hy4).
   // Supports both unconditional 1-list (HIVE_HY4_TOKEN_MASK) and full 5-list contextual mask (HIVE_HY4_TOKEN_CTX + *_KOR/GLUE/ENG).
   if (const char* path = getenv("HIVE_HY4_TOKEN_MASK"); path && *path && strcmp(path, "0") != 0) {
@@ -273,6 +285,10 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
 
 Runtime::~Runtime() {
   if (eng_) cudaStreamSynchronize(eng_->stream());
+  for (int s = 0; s < 2; ++s) {
+    if (pen_copied_[s]) cudaEventDestroy(pen_copied_[s]);
+    if (pen_pin_h_[s]) cudaFreeHost(pen_pin_h_[s]);
+  }
   for (void* p : {(void*)cand_it_h_, (void*)next_h_, (void*)logits_pin_, (void*)mask_pen_pin_}) {
     if (p) cudaFreeHost(p);
   }
@@ -501,51 +517,113 @@ void Runtime::apply_penalties_dev(int M) {
   const int V = model_.hy4().cfg().vocab;
   cudaStream_t st = eng_->stream();
   float* lg = eng_->logits_dev_mut();
-  auto run_csr = [&](const std::vector<int32_t>& offs, const std::vector<int32_t>& ids, const std::vector<float>& vals) {
-    if (ids.empty()) return;
-    const size_t ob = offs.size() * sizeof(int32_t);
-    const size_t ib = ids.size() * sizeof(int32_t);
-    const size_t db = vals.size() * sizeof(float);
-    if (pen_er_d_.n < ob) eng_->alloc_dev(pen_er_d_, ob);
-    if (pen_ids_d_.n < ib) eng_->alloc_dev(pen_ids_d_, ib);
-    if (pen_deltas_d_.n < db) eng_->alloc_dev(pen_deltas_d_, db);
-    CUDA_CHECK(cudaMemcpyAsync(pen_er_d_.p, offs.data(), ob, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(pen_ids_d_.p, ids.data(), ib, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(pen_deltas_d_.p, vals.data(), db, cudaMemcpyHostToDevice, st));
-    hy4_apply_penalties(lg, M, V, pen_er_d_.as<int32_t>(), pen_ids_d_.as<int32_t>(), pen_deltas_d_.as<float>(), st);
-  };
-  if (!row_pen_.base_ids.empty() && !row_pen_.seqs.empty()) {
-    std::vector<int32_t> offs(M + 1, 0), ids;
-    std::vector<float> vals;
-    std::vector<std::vector<std::pair<int32_t, float>>> per_row(M);
+
+  int32_t base_total = 0;
+  const bool has_base = (!row_pen_.base_ids.empty() && !row_pen_.seqs.empty());
+  if (has_base) {
+    pen_offs_h_.assign((size_t)M + 1, 0);
     for (const auto& sq : row_pen_.seqs) {
       const int b = std::max(0, sq.row_begin);
       const int e = std::min(M, sq.row_end);
-      for (int r = b; r < e; ++r) {
-        for (int k = 0; k < sq.count; ++k) {
-          per_row[r].push_back({row_pen_.base_ids[sq.off + k], row_pen_.base_deltas[sq.off + k]});
-        }
+      if (b < e && sq.count > 0) {
+        for (int r = b; r < e; ++r) pen_offs_h_[(size_t)r + 1] += sq.count;
       }
     }
-    for (int r = 0; r < M; ++r) {
-      for (const auto& kv : per_row[r]) { ids.push_back(kv.first); vals.push_back(kv.second); }
-      offs[r + 1] = (int32_t)ids.size();
-    }
-    run_csr(offs, ids, vals);
+    for (int r = 0; r < M; ++r) pen_offs_h_[(size_t)r + 1] += pen_offs_h_[(size_t)r];
+    base_total = pen_offs_h_[(size_t)M];
   }
+
+  int32_t extra_total = 0;
   if (!row_pen_.extra_rows.empty()) {
-    std::vector<int32_t> offs(M + 1, 0), ids;
-    std::vector<float> vals;
-    std::vector<std::vector<std::pair<int32_t, float>>> per_row(M);
     for (size_t i = 0; i < row_pen_.extra_rows.size(); ++i) {
       const int r = row_pen_.extra_rows[i];
-      if (r >= 0 && r < M) per_row[r].push_back({row_pen_.extra_toks[i], row_pen_.extra_deltas[i]});
+      if (r >= 0 && r < M) ++extra_total;
     }
-    for (int r = 0; r < M; ++r) {
-      for (const auto& kv : per_row[r]) { ids.push_back(kv.first); vals.push_back(kv.second); }
-      offs[r + 1] = (int32_t)ids.size();
+  }
+
+  if (base_total == 0 && extra_total == 0) {
+    row_pen_.clear();
+    return;
+  }
+
+  auto up4 = [](size_t n) { return (n + 3u) & ~size_t(3u); };
+  const size_t off_words = up4((size_t)M + 1);
+  const size_t base_words = base_total > 0 ? (off_words + up4((size_t)base_total) + up4((size_t)base_total)) : 0;
+  const size_t extra_words = extra_total > 0 ? (off_words + up4((size_t)extra_total) + up4((size_t)extra_total)) : 0;
+  const size_t total_words = base_words + extra_words;
+
+  const int slot = pen_slot_;
+  pen_slot_ ^= 1;
+  CUDA_CHECK(cudaEventSynchronize(pen_copied_[slot]));
+  if (total_words > pen_pin_cap_words_[slot]) {
+    if (pen_pin_h_[slot]) cudaFreeHost(pen_pin_h_[slot]);
+    pen_pin_cap_words_[slot] = std::max(total_words, pen_pin_cap_words_[slot] * 2);
+    pen_pin_h_[slot] = pinned<uint32_t>(pen_pin_cap_words_[slot]);
+  }
+  const size_t total_bytes = total_words * sizeof(uint32_t);
+  if (pen_ids_d_.n < total_bytes) eng_->alloc_dev(pen_ids_d_, total_bytes);
+
+  uint32_t* h_slab = pen_pin_h_[slot];
+  if (base_total > 0) {
+    // pen_offs_h_ already holds base prefix sums [0 .. M].
+    std::memcpy(h_slab, pen_offs_h_.data(), ((size_t)M + 1) * sizeof(int32_t));
+    int32_t* h_ids = reinterpret_cast<int32_t*>(h_slab + off_words);
+    float* h_vals = reinterpret_cast<float*>(h_slab + off_words + up4((size_t)base_total));
+    pen_cur_h_.assign(pen_offs_h_.begin(), pen_offs_h_.begin() + M);
+    for (const auto& sq : row_pen_.seqs) {
+      const int b = std::max(0, sq.row_begin);
+      const int e = std::min(M, sq.row_end);
+      if (b >= e || sq.count <= 0) continue;
+      const int32_t* src_ids = row_pen_.base_ids.data() + sq.off;
+      const float* src_vals = row_pen_.base_deltas.data() + sq.off;
+      for (int r = b; r < e; ++r) {
+        const int32_t dst = pen_cur_h_[(size_t)r];
+        std::memcpy(h_ids + dst, src_ids, (size_t)sq.count * sizeof(int32_t));
+        std::memcpy(h_vals + dst, src_vals, (size_t)sq.count * sizeof(float));
+        pen_cur_h_[(size_t)r] = dst + sq.count;
+      }
     }
-    run_csr(offs, ids, vals);
+  }
+
+  if (extra_total > 0) {
+    uint32_t* h_ext = h_slab + base_words;
+    pen_offs_h_.assign((size_t)M + 1, 0);
+    for (size_t i = 0; i < row_pen_.extra_rows.size(); ++i) {
+      const int r = row_pen_.extra_rows[i];
+      if (r >= 0 && r < M) ++pen_offs_h_[(size_t)r + 1];
+    }
+    for (int r = 0; r < M; ++r) pen_offs_h_[(size_t)r + 1] += pen_offs_h_[(size_t)r];
+    std::memcpy(h_ext, pen_offs_h_.data(), ((size_t)M + 1) * sizeof(int32_t));
+    int32_t* h_ids = reinterpret_cast<int32_t*>(h_ext + off_words);
+    float* h_vals = reinterpret_cast<float*>(h_ext + off_words + up4((size_t)extra_total));
+    pen_cur_h_.assign(pen_offs_h_.begin(), pen_offs_h_.begin() + M);
+    for (size_t i = 0; i < row_pen_.extra_rows.size(); ++i) {
+      const int r = row_pen_.extra_rows[i];
+      if (r >= 0 && r < M) {
+        const int32_t dst = pen_cur_h_[(size_t)r]++;
+        h_ids[dst] = row_pen_.extra_toks[i];
+        h_vals[dst] = row_pen_.extra_deltas[i];
+      }
+    }
+  }
+
+  // Upload all CSR arrays (both base and extra when present) in one single async pinned H2D DMA!
+  CUDA_CHECK(cudaMemcpyAsync(pen_ids_d_.p, h_slab, total_bytes, cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaEventRecord(pen_copied_[slot], st));
+
+  uint32_t* d_slab = pen_ids_d_.as<uint32_t>();
+  if (base_total > 0) {
+    const int32_t* d_offs = reinterpret_cast<const int32_t*>(d_slab);
+    const int32_t* d_ids = reinterpret_cast<const int32_t*>(d_slab + off_words);
+    const float* d_vals = reinterpret_cast<const float*>(d_slab + off_words + up4((size_t)base_total));
+    hy4_apply_penalties(lg, M, V, d_offs, d_ids, d_vals, st);
+  }
+  if (extra_total > 0) {
+    uint32_t* d_ext = d_slab + base_words;
+    const int32_t* d_offs = reinterpret_cast<const int32_t*>(d_ext);
+    const int32_t* d_ids = reinterpret_cast<const int32_t*>(d_ext + off_words);
+    const float* d_vals = reinterpret_cast<const float*>(d_ext + off_words + up4((size_t)extra_total));
+    hy4_apply_penalties(lg, M, V, d_offs, d_ids, d_vals, st);
   }
   row_pen_.clear();
 }
@@ -713,12 +791,12 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
   const Hy4CacheStats before = store_.experts().stats();
   store_.experts().reset_row_stats();
 
-  std::vector<Hy4ImageSpan> spans;
+  spans_scratch_.clear();
   if (images && !images->empty()) {
     ensure_vision();
-    spans.reserve(images->size());
+    spans_scratch_.reserve(images->size());
     for (const auto& im : *images) {
-      spans.push_back({im.start, im.n_vit_h, im.n_vit_w, im.patches_dev});
+      spans_scratch_.push_back({im.start, im.n_vit_h, im.n_vit_w, im.patches_dev});
     }
   }
 
@@ -729,7 +807,7 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
     if (allow_yield) layer_yield_point();
   };
 
-  eng_->prefill(seq, ids, M, spans.empty() ? nullptr : &spans, vision_.get(), upper_needed, on_layer);
+  eng_->prefill(seq, ids, M, spans_scratch_.empty() ? nullptr : &spans_scratch_, vision_.get(), upper_needed, on_layer);
   seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
   since_prefill_ = 0;
 
@@ -757,12 +835,12 @@ void Runtime::forward_batch(std::vector<Seq*>& seqs, const int32_t* ids, std::ve
   const Hy4CacheStats before = store_.experts().stats();
   store_.experts().reset_row_stats();
   const int B = (int)seqs.size();
-  std::vector<Hy4Seq*> base(B);
-  for (int i = 0; i < B; ++i) base[i] = seqs[i];
+  base_seqs_.resize((size_t)B);
+  for (int i = 0; i < B; ++i) base_seqs_[(size_t)i] = seqs[(size_t)i];
 
   const bool full_cands = batch_full_cands_;
   batch_full_cands_ = false;
-  eng_->decode_batch(base, ids);
+  eng_->decode_batch(base_seqs_, ids);
   for (Seq* s : seqs) s->mtp_hidden_valid = s->h_last_valid && eng_->mtp_on();
   ++since_prefill_;
 
@@ -815,9 +893,9 @@ int Runtime::mtp_draft_stage(Seq& seq, int32_t tok, int k0, int k1, std::vector<
 void Runtime::mtp_draft_batch(std::vector<Seq*>& seqs, const std::vector<int32_t>& toks,
                               std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf, ForwardStats* stats) {
   const double t0 = hive::mono_ms();
-  std::vector<const Hy4Seq*> base(seqs.size());
-  for (size_t i = 0; i < seqs.size(); ++i) base[i] = seqs[i];
-  eng_->dfly_draft_batch(base, toks, draft_limit_, drafts, conf);
+  const_base_seqs_.resize(seqs.size());
+  for (size_t i = 0; i < seqs.size(); ++i) const_base_seqs_[i] = seqs[i];
+  eng_->dfly_draft_batch(const_base_seqs_, toks, draft_limit_, drafts, conf);
   if (stats) stats->ms_total = hive::mono_ms() - t0;
 }
 
@@ -826,9 +904,9 @@ void Runtime::mtp_draft_batch_sampled(std::vector<Seq*>& seqs, const std::vector
                                       std::vector<std::vector<int32_t>>& drafts, std::vector<std::vector<float>>& conf,
                                       std::vector<std::vector<hive::spec::Dist>>& qd, ForwardStats* stats) {
   const double t0 = hive::mono_ms();
-  std::vector<const Hy4Seq*> base(seqs.size());
-  for (size_t i = 0; i < seqs.size(); ++i) base[i] = seqs[i];
-  eng_->dfly_draft_batch_sampled(base, toks, draft_limit_, sd, drafts, conf, qd);
+  const_base_seqs_.resize(seqs.size());
+  for (size_t i = 0; i < seqs.size(); ++i) const_base_seqs_[i] = seqs[i];
+  eng_->dfly_draft_batch_sampled(const_base_seqs_, toks, draft_limit_, sd, drafts, conf, qd);
   if (stats) stats->ms_total = hive::mono_ms() - t0;
 }
 
@@ -853,8 +931,7 @@ std::span<float> Runtime::forward_verify_batch_view(std::vector<VerifyPart>& par
     ~ViewScope() { flag = false; }
   } scope(verify_view_);
   verify_view_size_ = 0;
-  std::vector<float> unused;
-  forward_verify_batch(parts, unused, stats);
+  forward_verify_batch(parts, verify_unused_logits_, stats);
   return {logits_pin_, verify_view_size_};
 }
 
@@ -865,8 +942,7 @@ std::span<float> Runtime::forward_verify_view(Seq& seq, const int32_t* ids, int 
     ~ViewScope() { flag = false; }
   } scope(verify_view_);
   verify_view_size_ = 0;
-  std::vector<float> unused;
-  forward_verify(seq, ids, M, unused, stats);
+  forward_verify(seq, ids, M, verify_unused_logits_, stats);
   return {logits_pin_, verify_view_size_};
 }
 
@@ -901,17 +977,17 @@ void Runtime::forward_verify_batch(std::vector<VerifyPart>& parts, std::vector<f
   const Hy4CacheStats before = store_.experts().stats();
   store_.experts().reset_row_stats();
 
-  std::vector<Hy4Engine::VerifySeqPart> eparts(parts.size());
+  verify_eparts_.resize(parts.size());
   last_vb_seqs_.resize(parts.size());
   int R = 0;
   for (size_t i = 0; i < parts.size(); ++i) {
-    eparts[i] = {parts[i].seq, parts[i].ids, parts[i].M};
+    verify_eparts_[i] = {parts[i].seq, parts[i].ids, parts[i].M};
     last_vb_seqs_[i] = parts[i].seq;
     R += parts[i].M;
   }
 
   if (since_prefill_ < kWarmSteps) ++warm_samples_;
-  eng_->verify_batch(eparts);
+  eng_->verify_batch(verify_eparts_);
   ++since_prefill_;
 
   cands_dev(R, !verify_full_cands_);

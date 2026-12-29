@@ -3336,7 +3336,8 @@ class HintPoolTests(unittest.TestCase):
         self.assertEqual(bad[:3], [])
         print(f'hint pool: {len(self.cases)} cases × 5 paths == the old function · {sum(1 for c in self.cases if self.old(c))} with hints · '
               f'{s.RENDER_POOL.batches} pooled batches')
-        self.assertGreater(s.RENDER_POOL.batches, self.N // 2)
+        if hasattr(os, 'memfd_create'):
+            self.assertGreater(s.RENDER_POOL.batches, self.N // 2)
         self.assertFalse(s.RENDER_POOL.failed)
         self.assertGreater(sum(1 for c in self.cases if self.old(c)), self.N * 3 // 4)   # most cases do have hints
 
@@ -3360,6 +3361,7 @@ class HintPoolTests(unittest.TestCase):
         finally:
             s.encode_prompt = ORIG_ENCODE_PROMPT
 
+    @unittest.skipUnless(hasattr(os, 'memfd_create'), 'RenderPool uses Linux memfd_create')
     def test_dropped_batch_waits_and_closes(self):
         c = max(self.cases, key=lambda c: len(c[4]))
         self.assertEqual(self.new(c, workers='1'), self.old(c))   # the pool (and its pipes) up before counting
@@ -3374,6 +3376,7 @@ class HintPoolTests(unittest.TestCase):
             os.environ.pop('HIVE_HINT_PARALLEL')
         self.assertEqual(len(os.listdir('/proc/self/fd')), fds)
 
+    @unittest.skipUnless(hasattr(os, 'memfd_create'), 'RenderPool uses Linux memfd_create')
     def test_zy_dead_worker_is_absorbed(self):
         """Last (it turns the pool off for the process): a killed worker → that batch renders on the thread, same hints, one log line."""
         import signal
@@ -4048,6 +4051,472 @@ class LowLatencyChatPipelineTests(unittest.TestCase):
         finally:
             if saved_env is not None:
                 os.environ["HIVE_LOCAL_RAG_MIN_SCORE"] = saved_env
+
+
+class MicroOptParityTests(unittest.TestCase):
+    """Bit-for-bit parity tests for TemplateCache frozen interning, system-less tool caching, >96-turn deep lookback,
+    TokenCache TokenIds + PrefixHashes incremental blake2b seeding, Daemon zero-copy IPC, Detok window caching,
+    _tag_hold / DsmlToolStream 16KB compaction, SSE / Anthropic stream framing, and local RAG HTTP/1.1 keep-alive."""
+
+    def test_template_cache_frozen_interning_systemless_and_deep_lookback(self):
+        import copy
+        saved = (s.TOK, s.ENC, s.IMG, s.FAMILY, s.STOP_IDS, s.EOS_TEXTS, s.DSML_START, s.LOADED_CKPT, s.LOADED_BIND, s.encode_prompt, s.TEMPLATE_CACHE, s.HINT_CACHE, s.TOKCACHE)
+        saved_path, saved_enc_mod = list(sys.path), sys.modules.pop("encoding", None)
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                s.encode_prompt = ORIG_ENCODE_PROMPT
+                s.load_modules(pool_ckpt(td))
+                # Upgrade stub ENC.encode_messages to accept DeepSeek reference `context` & `add_default_bos_token` kwargs
+                class _RefStyleEnc:
+                    @staticmethod
+                    def encode_messages(messages, thinking_mode="chat", context=None, add_default_bos_token=True, return_multi_modal_data=False, reasoning_effort=None):
+                        all_msgs = list(context or []) + [copy.deepcopy(m) for m in messages]
+                        has_tools = any(m.get("tools") for m in all_msgs)
+                        last_u = -1
+                        if thinking_mode == "thinking" and not has_tools:
+                            for idx_m in range(len(all_msgs) - 1, -1, -1):
+                                rr = all_msgs[idx_m].get("role")
+                                if rr in ("user", "tool") or (rr == "system" and idx_m > 0):
+                                    last_u = idx_m
+                                    break
+                        start_idx = len(context or [])
+                        out = []
+                        if add_default_bos_token:
+                            out.append("<|bos|>")
+                            if thinking_mode == "thinking" and reasoning_effort is not None:
+                                out.append("[effort %s]" % (reasoning_effort,))
+                        for idx_m in range(start_idx, len(all_msgs)):
+                            m = all_msgs[idx_m]
+                            r = m.get("role")
+                            if r in ("system", "developer"):
+                                out.append("<|system|>" + str(m.get("content") or ""))
+                                if m.get("tools"):
+                                    out.append("<|tools|>" + json.dumps(m["tools"], sort_keys=True))
+                            elif r == "user":
+                                out.append("<|user|>" + str(m.get("content") or ""))
+                            elif r == "assistant":
+                                out.append("<|assistant|>")
+                                if thinking_mode == "thinking":
+                                    keep_rc = has_tools or idx_m > last_u
+                                    out.append("(think" + m["reasoning_content"] + ")" if keep_rc and m.get("reasoning_content") else ")")
+                                out.append(str(m.get("content") or ""))
+                                for c in m.get("tool_calls") or []:
+                                    a = c["function"]["arguments"]
+                                    out.append("<|call|>" + c["function"]["name"] + ":" + (a if isinstance(a, str) else json.dumps(a)))
+                                out.append("<|eos|>")
+                            elif r == "tool":
+                                out.append("<|tool|>" + str(m.get("content") or ""))
+                        if all_msgs and all_msgs[-1].get("role") in ("user", "tool", "system", "developer"):
+                            out.append("<|assistant|>" + ("(think" if thinking_mode == "thinking" else ""))
+                        txt = "".join(out)
+                        return (txt, {}) if return_multi_modal_data else txt
+
+                s.ENC = _RefStyleEnc
+                s.TEMPLATE_CACHE = s.TemplateCache()
+                s.HINT_CACHE = s.HintProbeCache()
+                s.TOKCACHE = s.TokenCache()
+                tools = [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": f"tool_{i}",
+                            "description": f"Execute action {i} with schema options",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "path": {"type": "string"},
+                                    "limit": {"type": "integer", "default": 1},
+                                    "ratio": {"type": "number", "default": 0.0},
+                                    "strict": {"type": "boolean", "default": True},
+                                },
+                                "required": ["path"],
+                            },
+                        },
+                    }
+                    for i in range(24)
+                ]
+
+                # 1. System-less single-message request with tools + follow-up system-less turn + cut==0 boundary hints
+                sysless_t1 = [{"role": "user", "content": "Check status of alpha"}]
+                with s._PrepFreezeScope():
+                    p1, m1 = s.encode_prompt(sysless_t1, tools, "thinking", 75)
+                ref1, _ = s._encode_prompt_full(sysless_t1, tools, "thinking", 75)
+                self.assertEqual(p1, ref1)
+                self.assertEqual(m1, [])
+
+                hits_before = s.TEMPLATE_CACHE.hits
+                sysless_t2 = [{"role": "user", "content": "Check status of beta instead"}]
+                with s._PrepFreezeScope():
+                    p2, _ = s.encode_prompt(sysless_t2, tools, "thinking", 75)
+                    ids2, ends2 = s.TOKCACHE.tokenize("sysless-sess", p2)
+                    hints2 = s.boundary_hints(sysless_t2, tools, "thinking", 75, p2, ids2, ends2, gen_cut=True)
+                ref2, _ = s._encode_prompt_full(sysless_t2, tools, "thinking", 75)
+                self.assertEqual(p2, ref2)
+                self.assertGreater(s.TEMPLATE_CACHE.hits, hits_before)
+                os.environ["HIVE_TEMPLATE_CACHE"] = "0"
+                os.environ["HIVE_HINT_CACHE"] = "0"
+                try:
+                    hints2_ref = s.boundary_hints(sysless_t2, tools, "thinking", 75, p2, ids2, ends2, gen_cut=True)
+                finally:
+                    os.environ.pop("HIVE_TEMPLATE_CACHE", None)
+                    os.environ.pop("HIVE_HINT_CACHE", None)
+                self.assertEqual(hints2, hints2_ref)
+
+                # 2. Deep lookback (>96 messages jump from P=1 cached system+tools block)
+                s.TEMPLATE_CACHE = s.TemplateCache()
+                base_msgs = [
+                    {"role": "system", "content": "You are a precise engineering assistant."},
+                    {"role": "user", "content": "Initial task"},
+                ]
+                p_init, _ = s.encode_prompt(base_msgs, tools, "thinking", 75)
+                self.assertEqual(p_init, s._encode_prompt_full(base_msgs, tools, "thinking", 75)[0])
+
+                deep_msgs = [base_msgs[0]]
+                for turn_i in range(55):
+                    deep_msgs.append({"role": "user", "content": f"Question {turn_i}: explain item {turn_i}"})
+                    deep_msgs.append({"role": "assistant", "content": f"Answer {turn_i}: item {turn_i} is verified."})
+                deep_msgs.append({"role": "user", "content": "Summarize all 55 items."})
+                self.assertGreater(len(deep_msgs), 110)
+                h0 = s.TEMPLATE_CACHE.hits
+                with s._PrepFreezeScope():
+                    p_deep, _ = s.encode_prompt(deep_msgs, tools, "thinking", 75)
+                ref_deep, _ = s._encode_prompt_full(deep_msgs, tools, "thinking", 75)
+                self.assertEqual(p_deep, ref_deep)
+                self.assertGreater(s.TEMPLATE_CACHE.hits, h0)
+
+                # 3. Type-exactness: 1 vs 1.0 vs True and 0.0 vs -0.0 in tool schema must never collide
+                tools_float = json.loads(json.dumps(tools))
+                tools_float[0]["function"]["parameters"]["properties"]["limit"]["default"] = 1.0
+                p_flt, _ = s.encode_prompt(deep_msgs, tools_float, "thinking", 75)
+                self.assertEqual(p_flt, s._encode_prompt_full(deep_msgs, tools_float, "thinking", 75)[0])
+
+                tools_neg_zero = json.loads(json.dumps(tools))
+                tools_neg_zero[0]["function"]["parameters"]["properties"]["ratio"]["default"] = -0.0
+                p_nz, _ = s.encode_prompt(deep_msgs, tools_neg_zero, "thinking", 75)
+                self.assertEqual(p_nz, s._encode_prompt_full(deep_msgs, tools_neg_zero, "thinking", 75)[0])
+            finally:
+                (s.TOK, s.ENC, s.IMG, s.FAMILY, s.STOP_IDS, s.EOS_TEXTS, s.DSML_START, s.LOADED_CKPT, s.LOADED_BIND, s.encode_prompt, s.TEMPLATE_CACHE, s.HINT_CACHE, s.TOKCACHE) = saved
+                sys.path[:] = saved_path
+                sys.modules.pop("encoding", None)
+                if saved_enc_mod is not None:
+                    sys.modules["encoding"] = saved_enc_mod
+
+    def test_tokcache_token_ids_prefix_hashes_and_daemon_ipc_parity(self):
+        from array import array
+        saved = (s.TOK, s.ENC, s.IMG, s.FAMILY, s.STOP_IDS, s.EOS_TEXTS, s.DSML_START, s.LOADED_CKPT, s.LOADED_BIND, s.TOKCACHE)
+        saved_path, saved_enc_mod = list(sys.path), sys.modules.pop("encoding", None)
+        with tempfile.TemporaryDirectory() as ckpt_td:
+            try:
+                s.load_modules(pool_ckpt(ckpt_td))
+                s.TOKCACHE = s.TokenCache()
+                sys_block = "System instructions: " + ("alpha beta gamma delta epsilon " * 180)
+                msgs = [{"role": "system", "content": sys_block}]
+                prev_hashes = None
+                for step in range(8):
+                    msgs.append({"role": "user", "content": f"Turn {step} query with Unicode 한글 및 코드 `x_{step} = {step * 7}`"})
+                    prompt, _ = s._encode_prompt_full(msgs, None, "thinking", 75)
+                    ids, ends = s.TOKCACHE.tokenize("parity-sess", prompt)
+                    ref_enc = s.TOK(prompt, return_offsets_mapping=True)
+                    ref_ids = list(ref_enc["input_ids"])
+                    ref_ends = [e for _, e in ref_enc["offset_mapping"]]
+                    self.assertIsInstance(ids, list)
+                    self.assertIsInstance(ids, s.TokenIds)
+                    self.assertEqual(ids, ref_ids)
+                    self.assertEqual(list(ends), ref_ends)
+
+                    # Incremental PrefixHashes cross-turn seeding must match one-shot blake2b byte-for-byte
+                    ph = s.PrefixHashes(ids)
+                    raw_bytes = array("i", ref_ids).tobytes()
+                    probe_points = sorted({0, 1, min(16, len(ids)), len(ids) // 3, max(0, len(ids) - 5), len(ids)})
+                    for pt in probe_points:
+                        want_digest = hashlib.blake2b(raw_bytes[: pt * 4], digest_size=16).digest()
+                        self.assertEqual(ph.get(pt), want_digest)
+                    prev_hashes = ph
+                    msgs.append({"role": "assistant", "content": f"Turn {step} completed."})
+                self.assertIsNotNone(prev_hashes)
+
+                # Cross-session >=4096-char prefix reuse parity + caller mutation isolation
+                prompt_cross, _ = s._encode_prompt_full(msgs + [{"role": "user", "content": "Cross-session follow-up"}], None, "thinking", 75)
+                ids_cross, ends_cross = s.TOKCACHE.tokenize("other-sess", prompt_cross)
+                ref_cross = s.TOK(prompt_cross, return_offsets_mapping=True)
+                self.assertEqual(ids_cross, list(ref_cross["input_ids"]))
+                self.assertEqual(list(ends_cross), [e for _, e in ref_cross["offset_mapping"]])
+
+                # Mutating returned TokenIds must invalidate _i32/_reused_from and never corrupt TOKCACHE internal mirrors
+                ids_cross.append(123456)
+                self.assertIsNone(ids_cross._i32)
+                self.assertIsNone(ids_cross._reused_from)
+                ids_repeat, _ = s.TOKCACHE.tokenize("other-sess", prompt_cross)
+                self.assertEqual(ids_repeat, list(ref_cross["input_ids"]))
+
+                # Daemon.generate zero-copy binary ids send + fast integer line parser over a local Unix socket
+                with tempfile.TemporaryDirectory() as td:
+                    sock_path = os.path.join(td, "d.sock")
+                    received = {}
+
+                    async def run_ipc():
+                        async def handle(reader, writer):
+                            hdr_line = await reader.readline()
+                            hdr = json.loads(hdr_line)
+                            n_bin = int(hdr.get("bin") or 0)
+                            payload = await reader.readexactly(n_bin) if n_bin else b""
+                            received["hdr"] = hdr
+                            received["bin"] = payload
+                            writer.write(b'{"id":101}\n')
+                            writer.write(b'{"id": 202}\n')
+                            writer.write(b'{"id":-1}\n')
+                            writer.write(b'{"id":303,"logprob":-0.25}\n')
+                            writer.write(b'{"done":true,"n":4,"finish":"stop"}\n')
+                            await writer.drain()
+                            writer.close()
+                            await writer.wait_closed()
+
+                        srv = await asyncio.start_unix_server(handle, path=sock_path)
+                        try:
+                            d = s.Daemon(sock_path)
+                            events = [ev async for ev in d.generate("ipc-sess", ids_repeat, [], b"", max_tokens=8)]
+                        finally:
+                            srv.close()
+                            await srv.wait_closed()
+                        return events
+
+                    evs = asyncio.run(run_ipc())
+                    self.assertEqual(received["hdr"]["ids_n"], len(ids_repeat))
+                    self.assertEqual(received["bin"], array("i", list(ids_repeat)).tobytes())
+                    self.assertEqual(
+                        evs,
+                        [
+                            {"id": 101},
+                            {"id": 202},
+                            {"id": -1},
+                            {"id": 303, "logprob": -0.25},
+                            {"done": True, "n": 4, "finish": "stop"},
+                        ],
+                    )
+            finally:
+                (s.TOK, s.ENC, s.IMG, s.FAMILY, s.STOP_IDS, s.EOS_TEXTS, s.DSML_START, s.LOADED_CKPT, s.LOADED_BIND, s.TOKCACHE) = saved
+                sys.path[:] = saved_path
+                sys.modules.pop("encoding", None)
+                if saved_enc_mod is not None:
+                    sys.modules["encoding"] = saved_enc_mod
+
+    def test_detok_tag_hold_dsml_stream_and_anthropic_stream_parity(self):
+        saved_tok = s.TOK
+        try:
+            # Byte-level fake tokenizer splitting multi-byte UTF-8 characters (Hangul + emoji) across individual byte tokens
+            vocab = [bytes([b]) for b in range(256)]
+            s.TOK = type(
+                "_ByteTok",
+                (),
+                {"decode": staticmethod(lambda seq, skip_special_tokens=False: b"".join(vocab[i] for i in seq).decode("utf-8", errors="replace"))},
+            )()
+            sample = ("안녕하세요! 🚀 Streaming token-by-token parity test across WINDOW=6..MAX_WINDOW=24 boundaries. " * 3).encode("utf-8")
+            detok_opt = s.Detok()
+            ref_ids, p_off, r_off, ref_chunks, opt_chunks = [], 0, 0, [], []
+            for b in sample:
+                opt_chunks.append(detok_opt.push(b))
+                ref_ids.append(b)
+                p_txt = s.TOK.decode(ref_ids[p_off:r_off], skip_special_tokens=False)
+                n_txt = s.TOK.decode(ref_ids[p_off:], skip_special_tokens=False)
+                if n_txt.endswith("\ufffd"):
+                    ref_chunks.append("")
+                else:
+                    ref_chunks.append(n_txt[len(p_txt):])
+                    r_off = len(ref_ids)
+                    p_off = max(0, r_off - 6)
+            self.assertEqual(opt_chunks, ref_chunks)
+            self.assertEqual("".join(opt_chunks), sample.decode("utf-8"))
+        finally:
+            s.TOK = saved_tok
+
+        # Exhaustive _tag_hold parity against reference generator formula
+        tags = ["</think>", "<｜DSML｜", "<|eom|><|start|>assistant", "<<nested<<tag>", "x", ""]
+        prefixes = ["", "plain text", "ends with <", "overlap <|<|eom|>", "한국어 텍스트 </th"]
+        for tag in tags:
+            for base in prefixes:
+                for k in range(len(tag) + 1):
+                    buf = base + tag[:k]
+                    want = max((m for m in range(1, len(tag)) if buf.endswith(tag[:m])), default=0)
+                    self.assertEqual(s._tag_hold(buf, tag), want, (buf, tag))
+
+        # DsmlToolStream parity with >20 KB parameter value (exercises 16 KB buffer compaction)
+        big_val = "line-content-한글-" * 1400  # > 22 KB
+        dsml_block = (
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="write_doc">\n'
+            '<｜DSML｜ parameter name="body" string="true">' + big_val + "</｜DSML｜ parameter>\n"
+            '<｜DSML｜ parameter name="count" string="false">42</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>"
+        )
+        for step in (1, 7, 64, len(dsml_block)):
+            ts = s.DsmlToolStream(object())
+            for i in range(0, len(dsml_block), step):
+                ts.feed(dsml_block[i:i + step])
+            self.assertFalse(ts.broken)
+            self.assertTrue(ts.complete())
+            self.assertEqual(ts.result(), [("write_doc", json.dumps({"body": big_val, "count": 42}, ensure_ascii=False))])
+
+        # anthropic_stream parity on thinking + text + tool_use SSE chunks
+        class _FakeResp:
+            prompt_tokens = 12
+            on_close = None
+
+            def __init__(self, chunks):
+                async def _gen():
+                    for c in chunks:
+                        yield c
+                self.body_iterator = _gen()
+
+        sse_in = [
+            'data: {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "hive", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}\n\n',
+            'data: {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "hive", "choices": [{"index": 0, "delta": {"reasoning_content": "생각 중"}, "finish_reason": null}]}\n\n',
+            'data: {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "hive", "choices": [{"index": 0, "delta": {"content": "답변"}, "finish_reason": null}]}\n\n',
+            'data: {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "hive", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "ping", "arguments": "{\\"x\\": 1}"}}]}, "finish_reason": null}]}\n\n',
+            'data: {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "hive", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17, "prompt_tokens_details": {"cached_tokens": 4}}}\n\n',
+            "data: [DONE]\n\n",
+        ]
+
+        async def _collect_anth():
+            return [ev async for ev in s.anthropic_stream(_FakeResp(sse_in))]
+
+        anth_events = asyncio.run(_collect_anth())
+        parsed_types = [json.loads(e.splitlines()[1][6:])["type"] for e in anth_events]
+        self.assertEqual(
+            parsed_types,
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ],
+        )
+
+    def test_local_rag_keepalive_and_hybrid_cosine_parity(self):
+        from http.server import BaseHTTPRequestHandler
+        import importlib.util
+        import sqlite3
+        import threading as _threading
+        rag_mod_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "rag", "rag_server.py")
+        spec = importlib.util.spec_from_file_location("_rag_server_test", rag_mod_path)
+        rag_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rag_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "rfc_special.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, title_lc TEXT, source TEXT, lang TEXT, lead TEXT, body TEXT)")
+            conn.execute("CREATE VIRTUAL TABLE docs_fts USING fts5(title, lead, body, content='docs', content_rowid='id')")
+            docs = [
+                (1, "RFC 9114 HTTP/3", "rfc 9114 http/3", "rfc", "en", "HTTP/3 uses QUIC transport multiplexing.", "HTTP/3 eliminates TCP head-of-line blocking across streams."),
+                (2, "RFC 9000 QUIC", "rfc 9000 quic", "rfc", "en", "QUIC streams provide independent delivery.", "QUIC integrates TLS 1.3 handshake with stream multiplexing."),
+                (3, "SQLite FTS5", "sqlite fts5", "guide", "en", "FTS5 provides BM25 full-text ranking.", "Tokenized inverted index for lexical search."),
+            ]
+            for cid, title, tlc, src, lang, lead, body in docs:
+                conn.execute("INSERT INTO docs (id, title, title_lc, source, lang, lead, body) VALUES (?, ?, ?, ?, ?, ?, ?)", (cid, title, tlc, src, lang, lead, body))
+                conn.execute("INSERT INTO docs_fts(rowid, title, lead, body) VALUES (?, ?, ?, ?)", (cid, title, lead, body))
+            conn.commit()
+            conn.close()
+
+            class _FakeEmbedHandler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                def log_message(self, fmt, *a):
+                    pass
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length") or "0")
+                    req = json.loads(self.rfile.read(n))
+                    items = req.get("input") or []
+                    data = []
+                    for idx, txt in enumerate(items):
+                        tl = txt.lower()
+                        vec = [0.92, 0.25, 0.12, 0.05] if "9114" in tl or "http/3" in tl else ([0.84, 0.35, 0.18, 0.08] if "quic" in tl else [0.20, 0.10, 0.90, 0.30])
+                        data.append({"index": idx, "embedding": vec})
+                    raw = json.dumps({"data": data}, separators=(",", ":")).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            emb_httpd = rag_mod.FastThreadingHTTPServer(("127.0.0.1", 0), _FakeEmbedHandler)
+            emb_port = emb_httpd.server_address[1]
+            _threading.Thread(target=emb_httpd.serve_forever, daemon=True).start()
+
+            try:
+                rag_mod._BGE_DOWN_UNTIL = 0.0
+                engine = rag_mod.MultiShardRAG(td, f"http://127.0.0.1:{emb_port}")
+
+                # Verify vectorized NumPy cosine similarity matches pure-Python reference identically
+                res_np = engine.search("RFC 9114 HTTP/3 QUIC multiplexing", top_k=2, use_rerank=True)
+                self.assertTrue(res_np["reranked"])
+                saved_np = rag_mod._np
+                rag_mod._np = None
+                try:
+                    engine._cache.clear()
+                    res_py = engine.search("RFC 9114 HTTP/3 QUIC multiplexing", top_k=2, use_rerank=True)
+                finally:
+                    rag_mod._np = saved_np
+                self.assertTrue(res_py["reranked"])
+                self.assertEqual([h["title"] for h in res_np["hits"]], [h["title"] for h in res_py["hits"]])
+                for a, b in zip(res_np["hits"], res_py["hits"]):
+                    self.assertAlmostEqual(a["score"], b["score"], places=10)
+                    self.assertAlmostEqual(a["sem"], b["sem"], places=10)
+
+                class _TestRagHandler(BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+                    def log_message(self, fmt, *a):
+                        pass
+                    def do_POST(self):
+                        n = int(self.headers.get("Content-Length") or "0")
+                        body = json.loads(self.rfile.read(n)) if n > 0 else {}
+                        res = engine.search(
+                            str(body.get("query") or ""),
+                            top_k=int(body.get("top_k") or 4),
+                            use_rerank=True,
+                            min_score=float(body.get("min_score") or 0.0),
+                        )
+                        raw = json.dumps(res, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                httpd = rag_mod.FastThreadingHTTPServer(("127.0.0.1", 0), _TestRagHandler)
+                ephemeral_port = httpd.server_address[1]
+                _threading.Thread(target=httpd.serve_forever, daemon=True).start()
+                s._RAG_DOWN_UNTIL = 0.0
+                try:
+                    url = f"http://127.0.0.1:{ephemeral_port}"
+                    hits1, _ = s._local_rag_search_sync(url, "RFC 9114 HTTP/3 QUIC multiplexing", top_k=2)
+                    self.assertTrue(hits1)
+                    pool = getattr(s._RAG_HTTP_TLS, "pool", {})
+                    kc = pool.get(("http", "127.0.0.1", ephemeral_port))
+                    self.assertIsNotNone(kc)
+                    sock1 = kc.conn.sock
+                    self.assertIsNotNone(sock1)
+                    # Whitespace-normalized cache hit over the exact same persistent HTTP/1.1 TCP socket
+                    hits2, _ = s._local_rag_search_sync(url, "  RFC 9114   HTTP/3   QUIC multiplexing  ", top_k=2)
+                    self.assertIs(kc.conn.sock, sock1)
+                    self.assertEqual([h["title"] for h in hits1], [h["title"] for h in hits2])
+                finally:
+                    for kc in list((getattr(s._RAG_HTTP_TLS, "pool", None) or {}).values()):
+                        kc.close()
+                    if hasattr(s._RAG_HTTP_TLS, "pool"):
+                        s._RAG_HTTP_TLS.pool.clear()
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                emb_httpd.shutdown()
+                emb_httpd.server_close()
 
 
 if __name__=='__main__': unittest.main()

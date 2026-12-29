@@ -198,10 +198,13 @@ class Hy4Engine {
     bf16* streams_view = nullptr;  // non-owning panel slice; yield_w_ has its own view
     bf16* streams() const { return streams_view ? streams_view : streams_d.as<bf16>(); }
     DevBuf rope_swa_d, rope_sparse_d, rope_groups_d;
-    std::vector<int> rope_group0, rope_group_off;
-    BatchMeta* batch_meta_h = nullptr;
+    int rope_group0[kBatchMetaStride]{};
+    int rope_group_off[kBatchMetaStride]{};
+    BatchMeta* batch_meta_h[2]{nullptr, nullptr};
+    BatchMeta* batch_meta_cur_h = nullptr;
     DevBuf batch_meta_d;
-    cudaEvent_t batch_meta_copied = nullptr;
+    cudaEvent_t batch_meta_copied[2]{nullptr, nullptr};
+    int batch_meta_slot = 0;
     DevBuf hc_flat_d, hc_mix_d, hc_post_d;
     DevBuf sub_in_d, ln_d, sub_out_d;
     DevBuf idx_qslots_d;
@@ -234,11 +237,14 @@ class Hy4Engine {
     bf16* eng_all_gathered_h = nullptr;
     uint8_t* eng_all_mask_h = nullptr;
     cudaEvent_t eng_all_copied = nullptr;
-    // GPU-direct UVA Engram inputs (3 * R int32s, zero CPU gather when host tables are pinned mapped)
-    DevBuf eng_t0_d, eng_t1_d, eng_t2_d;
-    int32_t* eng_t0_h = nullptr;
-    int32_t* eng_t1_h = nullptr;
-    int32_t* eng_t2_h = nullptr;
+    // GPU-direct UVA Engram inputs (single contiguous 3 * kBatchMetaStride int32 slab, double-buffered pinned host)
+    DevBuf eng_t_slab_d;
+    int32_t* eng_t_slab_h[2]{nullptr, nullptr};
+    cudaEvent_t eng_t_copied[2]{nullptr, nullptr};
+    int eng_t_slot = 0;
+    int32_t* eng_t0_d() const { return eng_t_slab_d.as<int32_t>(); }
+    int32_t* eng_t1_d() const { return eng_t_slab_d.as<int32_t>() + kBatchMetaStride; }
+    int32_t* eng_t2_d() const { return eng_t_slab_d.as<int32_t>() + 2 * kBatchMetaStride; }
     bool eng_uva_active = false;
     std::future<void> eng_future;
     bool eng_prefetch_active = false;
@@ -255,9 +261,9 @@ class Hy4Engine {
     ~WorkBufs() { free_host(); }
   };
 
-  void prepare_rope(WorkBufs& W, int rows, const std::vector<Hy4Seq*>& seqs,
+  void prepare_rope(WorkBufs& W, int rows, Hy4Seq* const* seqs, int n_seqs,
                     const int* pos0, const int* counts);
-  void prepare_batch_meta(WorkBufs& W, const std::vector<Hy4Seq*>& rows, const int32_t* pos);
+  void prepare_batch_meta(WorkBufs& W, Hy4Seq* const* rows, int n_rows, const int32_t* pos);
   void start_engram(WorkBufs& W, int rows, const std::vector<int32_t>& t0,
                     const std::vector<int32_t>& t1, const std::vector<int32_t>& t2);
   void gather_engram(WorkBufs& W, int ei, int rows, const int32_t* t0, const int32_t* t1, const int32_t* t2, int slot);
@@ -267,15 +273,16 @@ class Hy4Engine {
   void run_engram_layer_preloaded(int ei, int R, WorkBufs& W);
   void run_batch_layer_pre_attn(int l, int R, WorkBufs& W);
   void run_batch_layer_sparse_mid(int l, int R, const int32_t* row_pos,
-                                  const std::vector<Hy4Seq*>& uniq_seqs, const int* seq_row0, const int* seq_ms,
+                                  Hy4Seq* const* uniq_seqs, int n_seqs, const int* seq_row0, const int* seq_ms,
                                   bool record_verify_topk, WorkBufs& W);
   void run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct_gpu_moe, bool record_moe_stats);
   bool can_decode_graph(int R) const;
   void invalidate_dec_graphs();
   void check_dec_graph_ptrs();
-  void run_dec_graph_seg(int seg, int R, bool copy_verify_h, int n_moe_layers, const std::function<void()>& body);
+  template <class Fn>
+  void run_dec_graph_seg(int seg, int R, bool copy_verify_h, int n_moe_layers, Fn&& body);
   void run_forward_batch_graphed(const int32_t* row_pos,
-                                 const std::vector<Hy4Seq*>& uniq_seqs, const int* seq_row0, const int* seq_ms,
+                                 Hy4Seq* const* uniq_seqs, int n_seqs, const int* seq_row0, const int* seq_ms,
                                  int R, bool record_verify_topk, bool copy_verify_h, WorkBufs& W);
   struct PrefillBlock {
     bf16* latent_in;
@@ -294,7 +301,7 @@ class Hy4Engine {
                             const std::vector<Hy4ImageSpan>* images, const std::vector<DevBuf>& encoded_imgs,
                             bool want_logits, const std::function<void(int, int)>& on_layer);
   void run_layer_batch(const int32_t* row_pos,
-                       const std::vector<Hy4Seq*>& uniq_seqs, const int* seq_row0, const int* seq_ms,
+                       Hy4Seq* const* uniq_seqs, int n_seqs, const int* seq_row0, const int* seq_ms,
                        int l, int R, bool record_verify_topk, WorkBufs& W);
   void compute_q_abs(const bf16* q_b, int M, int n_heads, const bf16* w_uk, bf16* q_nope, bf16* q_pe, bf16* q_abs);
   void compute_o_v(const bf16* o_lat, int M, int n_heads, const bf16* w_uv, bf16* attn_out);
@@ -355,7 +362,9 @@ class Hy4Engine {
     int n_moe_layers = 0;
   };
   std::vector<int> sparse_layers_;
-  std::unordered_map<uint64_t, DecGraphEntry> dec_graphs_;
+  int dec_graph_seg_stride_ = 1;
+  std::vector<DecGraphEntry> dec_graphs_;
+  std::vector<uint32_t> active_dec_graphs_;
   const void* graph_slots_ptr_ = nullptr;
   const void* graph_dequant_ptr_ = nullptr;
   const void* graph_logits_ptr_ = nullptr;

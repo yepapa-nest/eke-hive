@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import threading
 import time
@@ -21,7 +22,7 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import torch
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from pydantic import BaseModel
 from transformers import AutoModel, AutoTokenizer
 
@@ -66,14 +67,16 @@ def create_app(model_id: str, cache_dir: str | None, threads: int, max_length: i
 
     app = FastAPI()
     lock = threading.Lock()
-    lru: OrderedDict[str, list[float]] = OrderedDict()
+    lru: OrderedDict[str | bytes, bytes] = OrderedDict()
+    _idx_heads = [f'{{"object":"embedding","index":{i},"embedding":'.encode("ascii") for i in range(128)]
+    _default_model_json = json.dumps(model_id).encode("utf-8")
 
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {"ok": True, "model": model_id, "device": "cpu", "threads": threads, "cache_size": len(lru)}
 
     @app.post("/v1/embeddings")
-    def embeddings(req: EmbedReq) -> dict[str, Any]:
+    def embeddings(req: EmbedReq) -> Response:
         raw_items = [req.input] if isinstance(req.input, str) else list(req.input)
         # For E5 models, rag_server sends [query, cand_1, ..., cand_k]
         if is_e5:
@@ -83,34 +86,43 @@ def create_app(model_id: str, cache_dir: str | None, threads: int, max_length: i
             ]
         else:
             items = raw_items
-        keys = [hashlib.sha1(t.encode("utf-8", errors="ignore")).hexdigest()[:20] for t in items]
-        result: list[list[float] | None] = [None] * len(items)
+        keys: list[str | bytes] = [
+            (t if len(t) <= 512 else hashlib.sha1(t.encode("utf-8", errors="ignore")).digest())
+            for t in items
+        ]
+        result_bytes: list[bytes | None] = [None] * len(items)
         miss_idx: list[int] = []
         miss_txt: list[str] = []
         with lock:
             for i, k in enumerate(keys):
-                v = lru.get(k)
-                if v is not None:
+                vb = lru.get(k)
+                if vb is not None:
                     lru.move_to_end(k)
-                    result[i] = v
+                    result_bytes[i] = vb
                 else:
                     miss_idx.append(i)
                     miss_txt.append(items[i])
         if miss_txt:
             vecs = _encode_uncached(miss_txt)
+            encoded_vecs = [json.dumps(v, separators=(",", ":")).encode("ascii") for v in vecs]
             with lock:
-                for i, v in zip(miss_idx, vecs):
-                    result[i] = v
+                for i, vb in zip(miss_idx, encoded_vecs):
+                    result_bytes[i] = vb
                     k = keys[i]
-                    lru[k] = v
+                    lru[k] = vb
                     lru.move_to_end(k)
                 while len(lru) > lru_cap:
                     lru.popitem(last=False)
-        return {
-            "object": "list",
-            "model": req.model or model_id,
-            "data": [{"object": "embedding", "index": i, "embedding": vec} for i, vec in enumerate(result)],
-        }
+        m_name = req.model or model_id
+        m_json = _default_model_json if m_name == model_id else json.dumps(m_name, ensure_ascii=False).encode("utf-8")
+        rows = [
+            (_idx_heads[i] if i < 128 else f'{{"object":"embedding","index":{i},"embedding":'.encode("ascii"))
+            + (vb if vb is not None else b"[]")
+            + b"}"
+            for i, vb in enumerate(result_bytes)
+        ]
+        payload = b'{"object":"list","model":' + m_json + b',"data":[' + b",".join(rows) + b"]}"
+        return Response(content=payload, media_type="application/json")
 
     return app
 

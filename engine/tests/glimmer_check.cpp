@@ -382,6 +382,237 @@ static int run_kernel_unit() {
         });
       }
     }
+    // Verify W4A4 nostall16 (4-shuffle butterfly transpose) vs q27::lowp::nvfp4_gemm_rows exact parity
+    {
+      hive::DevBuf dxq_u((size_t)M * (K / 2)), dxs_u((size_t)M * (K / 16));
+      hive::DevBuf y_q27((size_t)M * N * 2), y_ns16((size_t)M * N * 2);
+      hive::q27::lowp::quant_nvfp4_rm(dx.as<__nv_bfloat16>(), K, M, K, 10.f, dxq_u.as<uint8_t>(), dxs_u.as<uint8_t>(), st);
+      hive::q27::lowp::nvfp4_gemm_rows(dxq_u.as<uint8_t>(), dxs_u.as<uint8_t>(), M, dw.as<uint8_t>(), ds.as<uint8_t>(), N, K, 0.01f, y_q27.as<__nv_bfloat16>(), nullptr, N, st);
+      nvfp4_w4a4_nostall(dxq_u.as<uint8_t>(), dxs_u.as<uint8_t>(), M, dw.as<uint8_t>(), ds.as<uint8_t>(), N, K, 0.01f, y_ns16.as<__nv_bfloat16>(), N, st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      std::vector<__nv_bfloat16> hq27((size_t)M * N), hns16((size_t)M * N);
+      CUDA_CHECK(cudaMemcpy(hq27.data(), y_q27.p, hq27.size() * 2, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(hns16.data(), y_ns16.p, hns16.size() * 2, cudaMemcpyDeviceToHost));
+      float dns = 0.f;
+      for (size_t i = 0; i < hq27.size(); ++i) dns = std::max(dns, fabsf(__bfloat162float(hq27[i]) - __bfloat162float(hns16[i])));
+      printf("UNIT w4a4 butterfly nostall16 parity: max_diff(q27, nostall16)=%.6f\n", dns);
+      if (dns > 2e-2f) return 1;
+    }
+
+    // Verify packed 5-list logit masking (multi-row & uniform zero-H2D) vs 5x mask_logits_f32
+    {
+      const int VM = 202048, RM = 16;
+      std::vector<float> h_base((size_t)RM * VM);
+      for (size_t i = 0; i < h_base.size(); ++i) h_base[i] = ((int)(i % 31) - 15) * 0.25f;
+      std::vector<int32_t> lists[5];
+      for (int id = 0; id < 4096; id += 3) lists[0].push_back(id * 37 % VM);
+      for (int id = 0; id < 2048; id += 2) lists[1].push_back((id * 37 + 1) % VM);
+      for (int id = 0; id < 1500; ++id) lists[2].push_back((id * 37) % VM);  // overlaps with slot 0!
+      for (int id = 0; id < 512; ++id) lists[3].push_back((id * 111 + 7) % VM);
+      for (int id = 0; id < 256; ++id) lists[4].push_back((id * 37) % VM);  // overlaps with slots 0 & 2!
+      // Deduplicate each individual list and build packed deduplicated (5-bit mask << 24 | id)
+      std::vector<std::pair<int32_t, uint32_t>> raw;
+      for (int s = 0; s < 5; ++s) {
+        std::sort(lists[s].begin(), lists[s].end());
+        lists[s].erase(std::unique(lists[s].begin(), lists[s].end()), lists[s].end());
+        for (int32_t id : lists[s]) raw.push_back({id, 1u << s});
+      }
+      std::sort(raw.begin(), raw.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+      std::vector<uint32_t> packed;
+      for (const auto& [id, bit] : raw) {
+        if (!packed.empty() && (int32_t)(packed.back() & 0x00FFFFFFu) == id) packed.back() |= (bit << 24);
+        else packed.push_back((bit << 24) | (uint32_t)id);
+      }
+      hive::DevBuf lg_ref(h_base.size() * 4), lg_pk(h_base.size() * 4), lg_uni(h_base.size() * 4);
+      hive::DevBuf pk_d(packed.size() * 4), pen_d((size_t)RM * 5 * 4);
+      CUDA_CHECK(cudaMemcpy(pk_d.p, packed.data(), packed.size() * 4, cudaMemcpyHostToDevice));
+      hive::DevBuf list_d[5];
+      for (int s = 0; s < 5; ++s) {
+        list_d[s].alloc(lists[s].size() * 4);
+        CUDA_CHECK(cudaMemcpy(list_d[s].p, lists[s].data(), lists[s].size() * 4, cudaMemcpyHostToDevice));
+      }
+      // Case A: non-uniform rows (penalties layout [5, RM], including all-zero rows for CTA early-exit)
+      std::vector<float> pens((size_t)5 * RM, 0.f);
+      for (int r = 0; r < RM; ++r) {
+        if (r == 3 || r == 11) continue;  // all-zero early-exit rows
+        for (int s = 0; s < 5; ++s) pens[(size_t)s * RM + r] = ((r + s) % 3 == 0) ? 0.f : (-0.5f * (float)(s + 1) - 0.1f * (float)r);
+      }
+      CUDA_CHECK(cudaMemcpy(lg_ref.p, h_base.data(), h_base.size() * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(lg_pk.p, h_base.data(), h_base.size() * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(pen_d.p, pens.data(), pens.size() * 4, cudaMemcpyHostToDevice));
+      for (int s = 0; s < 5; ++s) {
+        mask_logits_f32(lg_ref.as<float>(), RM, VM, pen_d.as<float>() + (size_t)s * RM,
+                        list_d[s].as<int32_t>(), (int)lists[s].size(), st);
+      }
+      mask_logits_packed_f32(lg_pk.as<float>(), RM, VM, pen_d.as<float>(), pk_d.as<uint32_t>(), (int)packed.size(), 0x1Fu, st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      std::vector<float> o_ref(h_base.size()), o_pk(h_base.size()), o_uni(h_base.size());
+      CUDA_CHECK(cudaMemcpy(o_ref.data(), lg_ref.p, h_base.size() * 4, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(o_pk.data(), lg_pk.p, h_base.size() * 4, cudaMemcpyDeviceToHost));
+      float d_pk = 0.f;
+      for (size_t i = 0; i < o_ref.size(); ++i) d_pk = std::max(d_pk, fabsf(o_ref[i] - o_pk[i]));
+      printf("UNIT mask_logits_packed_f32(RM=%d, packed=%zu): max_diff=%.7f\n", RM, packed.size(), d_pk);
+      if (d_pk > 1e-5f) return 1;
+
+      // Case B: uniform rows (zero-H2D mask_logits_packed_uniform_f32 must be 0-ULP bit-identical to packed)
+      const float up[5] = {-1.25f, 0.f, -2.5f, -0.75f, -3.0f};
+      for (int s = 0; s < 5; ++s) for (int r = 0; r < RM; ++r) pens[(size_t)s * RM + r] = up[s];
+      CUDA_CHECK(cudaMemcpy(lg_pk.p, h_base.data(), h_base.size() * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(lg_uni.p, h_base.data(), h_base.size() * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(pen_d.p, pens.data(), pens.size() * 4, cudaMemcpyHostToDevice));
+      const uint32_t uni_mask = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4);
+      mask_logits_packed_f32(lg_pk.as<float>(), RM, VM, pen_d.as<float>(), pk_d.as<uint32_t>(), (int)packed.size(), uni_mask, st);
+      mask_logits_packed_uniform_f32(lg_uni.as<float>(), RM, VM, up[0], up[1], up[2], up[3], up[4],
+                                     pk_d.as<uint32_t>(), (int)packed.size(), uni_mask, st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      CUDA_CHECK(cudaMemcpy(o_pk.data(), lg_pk.p, h_base.size() * 4, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(o_uni.data(), lg_uni.p, h_base.size() * 4, cudaMemcpyDeviceToHost));
+      if (o_pk != o_uni) { printf("FAIL mask_logits_packed_uniform_f32 mismatch!\n"); return 1; }
+      printf("UNIT mask_logits_packed_uniform_f32: 100%% BIT-IDENTICAL\n");
+
+      // Batched sequence penalties parity (0-ULP bit-identical vs per-span apply_seq_penalties_f32)
+      const int RB = 8;
+      std::vector<int32_t> h_tids = {5, 19, 1024, 50000, 17, 77, 128, 88888, 199999, 42};
+      std::vector<float> h_deltas = {-0.75f, -1.0f, -1.5f, -0.5f, -0.6f, -0.4f, -0.8f, -1.2f, -0.3f, -0.9f};
+      std::vector<SeqPenSpan> h_sp = {
+          {0, 3, 0, 4},
+          {3, 5, 4, 0},
+          {5, 8, 4, 6},
+      };
+      hive::DevBuf b_ref((size_t)RB * VM * 4), b_bat((size_t)RB * VM * 4);
+      hive::DevBuf d_tids(h_tids.size() * 4), d_deltas(h_deltas.size() * 4), d_sp(h_sp.size() * sizeof(SeqPenSpan));
+      CUDA_CHECK(cudaMemcpy(b_ref.p, h_base.data(), (size_t)RB * VM * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(b_bat.p, h_base.data(), (size_t)RB * VM * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(d_tids.p, h_tids.data(), h_tids.size() * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(d_deltas.p, h_deltas.data(), h_deltas.size() * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(d_sp.p, h_sp.data(), h_sp.size() * sizeof(SeqPenSpan), cudaMemcpyHostToDevice));
+      for (const auto& sp : h_sp) {
+        if (sp.count > 0) {
+          apply_seq_penalties_f32(b_ref.as<float>(), VM, sp.row_begin, sp.row_end,
+                                  d_tids.as<int32_t>() + sp.off, d_deltas.as<float>() + sp.off, sp.count, st);
+        }
+      }
+      apply_seq_penalties_batch_f32(b_bat.as<float>(), VM, d_sp.as<SeqPenSpan>(), (int)h_sp.size(),
+                                    6, 3, d_tids.as<int32_t>(), d_deltas.as<float>(), st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      std::vector<float> hr((size_t)RB * VM), hb((size_t)RB * VM);
+      CUDA_CHECK(cudaMemcpy(hr.data(), b_ref.p, hr.size() * 4, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(hb.data(), b_bat.p, hb.size() * 4, cudaMemcpyDeviceToHost));
+      if (hr != hb) { printf("FAIL apply_seq_penalties_batch_f32 mismatch!\n"); return 1; }
+      printf("UNIT apply_seq_penalties_batch_f32: 100%% BIT-IDENTICAL\n");
+    }
+
+    // Verify single-pass rmsnorm_reg16 & embed_nvfp4_reg16 (normalized & unnormalized) vs CPU reference
+    {
+      std::vector<bf16> h_out_rn((size_t)M * K);
+      hive::DevBuf d_rn((size_t)M * K * 2);
+      rmsnorm(dx.as<bf16>(), K, dpw.as<bf16>(), M, K, 1e-6f, d_rn.as<bf16>(), K, st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      CUDA_CHECK(cudaMemcpy(h_out_rn.data(), d_rn.p, h_out_rn.size() * 2, cudaMemcpyDeviceToHost));
+      float max_rn = 0.f;
+      for (int m = 0; m < M; ++m) {
+        double sq = 0.0;
+        for (int c = 0; c < K; ++c) {
+          const float v = __bfloat162float(hx[(size_t)m * K + c]);
+          sq += (double)v * v;
+        }
+        const float rs = 1.f / sqrtf((float)(sq / (double)K) + 1e-6f);
+        for (int c = 0; c < K; ++c) {
+          const float ref = __bfloat162float(__float2bfloat16_rn(__bfloat162float(hx[(size_t)m * K + c]) * rs * __bfloat162float(hpw[c])));
+          max_rn = std::max(max_rn, fabsf(ref - __bfloat162float(h_out_rn[(size_t)m * K + c])));
+        }
+      }
+      printf("UNIT rmsnorm_reg16(M=%d, K=%d): max_diff=%.5f\n", M, K, max_rn);
+      if (max_rn > 2e-2f) return 1;
+
+      // embed_nvfp4_reg16 vs dequant + CPU rmsnorm
+      std::vector<int32_t> eids(M);
+      for (int m = 0; m < M; ++m) eids[m] = (m * 73 + 5) % N;
+      hive::DevBuf d_eids(M * 4), d_emb((size_t)M * K * 2);
+      CUDA_CHECK(cudaMemcpy(d_eids.p, eids.data(), M * 4, cudaMemcpyHostToDevice));
+      std::vector<bf16> h_deq((size_t)N * K), h_emb((size_t)M * K);
+      CUDA_CHECK(cudaMemcpy(h_deq.data(), ddeq.p, h_deq.size() * 2, cudaMemcpyDeviceToHost));
+      for (bool norm_e : {false, true}) {
+        embed_nvfp4(mat, d_eids.as<int32_t>(), M, norm_e, 1e-6f, d_emb.as<bf16>(), K, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        CUDA_CHECK(cudaMemcpy(h_emb.data(), d_emb.p, h_emb.size() * 2, cudaMemcpyDeviceToHost));
+        float max_e = 0.f;
+        for (int m = 0; m < M; ++m) {
+          const int id = eids[m];
+          float rs = 1.f;
+          if (norm_e) {
+            double sq = 0.0;
+            for (int c = 0; c < K; ++c) {
+              const float v = __bfloat162float(h_deq[(size_t)id * K + c]);
+              sq += (double)v * v;
+            }
+            rs = 1.f / sqrtf((float)(sq / (double)K) + 1e-6f);
+          }
+          for (int c = 0; c < K; ++c) {
+            const float ref = __bfloat162float(__float2bfloat16_rn(__bfloat162float(h_deq[(size_t)id * K + c]) * rs));
+            max_e = std::max(max_e, fabsf(ref - __bfloat162float(h_emb[(size_t)m * K + c])));
+          }
+        }
+        printf("UNIT embed_nvfp4_reg16(norm=%d): max_diff=%.5f\n", (int)norm_e, max_e);
+        if (max_e > 2e-2f) return 1;
+      }
+    }
+
+    // Verify M=1 GQA-16 double-buffered decode + fused n_splits==1 gate + smem-weight Split-K reduce
+    {
+      const KvLayout lay{1, 2, 128};
+      const int n_tok = 513;  // tests full K_TILE=16 loops + partial tail
+      const int n_pg = (n_tok + kPage - 1) / kPage;
+      std::vector<hive::DevBuf> pgs(n_pg);
+      std::vector<const bf16*> h_ptrs(n_pg);
+      std::vector<bf16> kv_h(lay.page_bytes() / 2);
+      for (int p = 0; p < n_pg; ++p) {
+        for (size_t i = 0; i < kv_h.size(); ++i) kv_h[i] = __float2bfloat16_rn(((int)((p * 97 + i * 13) % 21) - 10) * 0.07f);
+        pgs[p].alloc(lay.page_bytes());
+        CUDA_CHECK(cudaMemcpy(pgs[p].p, kv_h.data(), lay.page_bytes(), cudaMemcpyHostToDevice));
+        h_ptrs[p] = pgs[p].as<bf16>();
+      }
+      hive::DevBuf tab_d(n_pg * sizeof(bf16*));
+      CUDA_CHECK(cudaMemcpy(tab_d.p, h_ptrs.data(), n_pg * sizeof(bf16*), cudaMemcpyHostToDevice));
+      std::vector<bf16> q1_h(32 * 128), g1_h(32 * 128);
+      for (size_t i = 0; i < q1_h.size(); ++i) {
+        q1_h[i] = __float2bfloat16_rn(((int)((i * 19 + 3) % 17) - 8) * 0.09f);
+        g1_h[i] = __float2bfloat16_rn(((int)((i * 23 + 5) % 19) - 9) * 0.12f);
+      }
+      hive::DevBuf q1_d(q1_h.size() * 2), g1_d(g1_h.size() * 2), o_ref(q1_h.size() * 2), o_f1(q1_h.size() * 2), o_sp(q1_h.size() * 2);
+      hive::DevBuf sp_d(attn_split_bytes(1, 32, 128, 32));
+      CUDA_CHECK(cudaMemcpy(q1_d.p, q1_h.data(), q1_h.size() * 2, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(g1_d.p, g1_h.data(), g1_h.size() * 2, cudaMemcpyHostToDevice));
+      AttnSeq sq1{tab_d.as<const bf16*>(), 0, 1, n_tok - 1};
+      hive::DevBuf sq_d(sizeof(AttnSeq));
+      CUDA_CHECK(cudaMemcpy(sq_d.p, &sq1, sizeof(AttnSeq), cudaMemcpyHostToDevice));
+      const float sc = 3.87f / sqrtf(128.f);
+
+      // Reference: n_splits=1 unfused + mul_sigmoid_gate_strided
+      attn_paged_bf16(q1_d.as<bf16>(), o_ref.as<bf16>(), 1, 32, lay, 0, sq_d.as<AttnSeq>(), 1, 1, n_tok, sc, 0, sp_d.as<float>(), st, 1);
+      mul_sigmoid_gate_strided(o_ref.as<bf16>(), g1_d.as<bf16>(), 1, 4096, 4096, st);
+
+      // Fused n_splits=1 gate
+      bool gf1 = false;
+      attn_paged_bf16(q1_d.as<bf16>(), o_f1.as<bf16>(), 1, 32, lay, 0, sq_d.as<AttnSeq>(), 1, 1, n_tok, sc, 0, sp_d.as<float>(), st, 1,
+                      0, g1_d.as<bf16>(), 4096, nullptr, 0, &gf1);
+      // Fused n_splits=23 smem reduce + gate
+      bool gf23 = false;
+      attn_paged_bf16(q1_d.as<bf16>(), o_sp.as<bf16>(), 1, 32, lay, 0, sq_d.as<AttnSeq>(), 1, 1, n_tok, sc, 0, sp_d.as<float>(), st, 23,
+                      0, g1_d.as<bf16>(), 4096, nullptr, 0, &gf23);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      std::vector<bf16> hr(q1_h.size()), h1(q1_h.size()), h23(q1_h.size());
+      CUDA_CHECK(cudaMemcpy(hr.data(), o_ref.p, hr.size() * 2, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(h1.data(), o_f1.p, h1.size() * 2, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(h23.data(), o_sp.p, h23.size() * 2, cudaMemcpyDeviceToHost));
+      float d1 = 0.f, d23 = 0.f;
+      for (size_t i = 0; i < hr.size(); ++i) {
+        d1 = std::max(d1, fabsf(__bfloat162float(hr[i]) - __bfloat162float(h1[i])));
+        d23 = std::max(d23, fabsf(__bfloat162float(hr[i]) - __bfloat162float(h23[i])));
+      }
+      printf("UNIT gqa16_decode(513, gate): fused_sp1(%d)=%.5f fused_sp23(%d)=%.5f\n", (int)gf1, d1, (int)gf23, d23);
+      if (!gf1 || !gf23 || d1 > 1e-2f || d23 > 2e-2f) return 1;
+    }
   }
   cudaStreamDestroy(st);
   return 0;

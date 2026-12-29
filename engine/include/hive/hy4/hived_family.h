@@ -383,6 +383,17 @@ class Runtime {
 
   hive::presence::GpuBatch row_pen_;
   DevBuf pen_ids_d_, pen_deltas_d_, pen_er_d_, pen_et_d_, pen_ed_d_;
+  std::vector<int32_t> pen_offs_h_, pen_cur_h_;
+  uint32_t* pen_pin_h_[2]{nullptr, nullptr};
+  size_t pen_pin_cap_words_[2]{0, 0};
+  cudaEvent_t pen_copied_[2]{nullptr, nullptr};
+  int pen_slot_ = 0;
+
+  std::vector<Hy4ImageSpan> spans_scratch_;
+  std::vector<Hy4Seq*> base_seqs_;
+  std::vector<const Hy4Seq*> const_base_seqs_;
+  std::vector<Hy4Engine::VerifySeqPart> verify_eparts_;
+  std::vector<float> verify_unused_logits_;
 
   std::vector<int32_t> mask_ids_h_, cond_host_[hive::tmask::kCtxLists];
   std::vector<uint8_t> ctx_host_;

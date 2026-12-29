@@ -119,35 +119,75 @@ inline int cut(const std::vector<std::pair<float, int>>& p, int keep, float top_
 
 // The distribution sampling::sample(logits, T, top_p, top_k, min_p) draws from (T > 0). Dense rows reference `logits` (not copied).
 inline Dist dist_full(const float* logits, int V, float temperature, float top_p, int top_k, float min_p) {
+  using hive::sampling::TopItem;
+  using hive::sampling::top_better;
+  using hive::sampling::top_scan_array;
   Dist d;
   d.V = V; d.min_p = min_p;
   if (!(temperature > 0.f) || V <= 0 || !logits) return d;
   d.it = 1.f / temperature;
   float mx = -INFINITY;
-  for (int i = 0; i < V; ++i) mx = std::max(mx, logits[i]);
+  int32_t arg = -1;
+  for (int i = 0; i < V; ++i) if (logits[i] > mx) { mx = logits[i]; arg = i; }
   d.mx = mx;
   if (top_k <= 0 && !(top_p > 0.f && top_p < 1.f)) {   // order-free rule: every token with e ≥ min_p
     d.dense = true; d.row = logits;
-    double sum = 0; float best = -INFINITY; int32_t arg = -1;
+    double sum = 0;
     for (int i = 0; i < V; ++i) {
       const float x = expf((logits[i] - mx) * d.it);
       if (!(min_p > 0.f && x < min_p)) sum += x;
-      if (logits[i] > best) { best = logits[i]; arg = i; }
     }
     d.total = sum; d.argmax = arg;
     return d;
   }
-  std::vector<std::pair<float, int>> p(V);
-  double sum = 0;
-  for (int i = 0; i < V; ++i) { const float e = expf((logits[i] - mx) * d.it); p[i] = {e, i}; sum += e; }
-  for (auto& x : p) x.first = (float)(x.first / sum);
-  int cand = top_k > 0 ? std::min(V, top_k) : std::min(V, 1024);
-  std::partial_sort(p.begin(), p.begin() + cand, p.end(), ByProbDesc{});
-  double mass = 0;
-  for (int i = 0; i < cand; ++i) mass += p[i].first;
-  const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;
-  if (top_k <= 0 && mass < need && cand < V) std::sort(p.begin(), p.end(), ByProbDesc{});
-  else p.resize(cand);
+  static thread_local std::vector<std::pair<float, int>> p;
+  if (std::isfinite(mx) && top_k > 0 && !(top_p > 0.f && top_p < 1.f) && top_k <= 1024 && V > top_k * 2) {
+    const int cand = std::min(V, top_k);
+    TopItem h[1024];
+    top_scan_array(logits, V, h, cand);
+    std::sort(h, h + cand, top_better);
+    p.resize(cand);
+    for (int i = 0; i < cand; ++i) p[i] = {expf((h[i].v - mx) * d.it), h[i].id};
+  } else {
+    const int cand = top_k > 0 ? std::min(V, top_k) : std::min(V, 1024);
+    if (std::isfinite(mx) && cand > 0 && cand <= 1024 && V > cand * 2) {
+      static thread_local std::vector<float> e_buf;
+      e_buf.resize(V);
+      double esum = 0;
+      for (int i = 0; i < V; ++i) {
+        const float ev = expf((logits[i] - mx) * d.it);
+        e_buf[i] = ev;
+        esum += ev;
+      }
+      TopItem h[1024];
+      top_scan_array(e_buf.data(), V, h, cand);
+      std::sort(h, h + cand, top_better);
+      p.resize(cand);
+      double mass = 0;
+      for (int i = 0; i < cand; ++i) {
+        const float pr = (float)(h[i].v / esum);
+        p[i] = {pr, h[i].id};
+        mass += pr;
+      }
+      const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;
+      if (top_k <= 0 && cand < V && mass < need) {
+        p.resize(V);
+        for (int i = 0; i < V; ++i) p[i] = {(float)(e_buf[i] / esum), i};
+        std::sort(p.begin(), p.end(), ByProbDesc{});
+      }
+    } else {
+      p.resize(V);
+      double sum = 0;
+      for (int i = 0; i < V; ++i) { const float e = expf((logits[i] - mx) * d.it); p[i] = {e, i}; sum += e; }
+      for (auto& x : p) x.first = (float)(x.first / sum);
+      std::partial_sort(p.begin(), p.begin() + cand, p.end(), ByProbDesc{});
+      double mass = 0;
+      for (int i = 0; i < cand; ++i) mass += p[i].first;
+      const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;
+      if (top_k <= 0 && mass < need && cand < V) std::sort(p.begin(), p.end(), ByProbDesc{});
+      else p.resize(cand);
+    }
+  }
   int keep = (int)p.size();
   if (top_k > 0) keep = std::min(keep, top_k);
   keep = detail::cut(p, keep, top_p, min_p);
@@ -163,6 +203,8 @@ inline Dist dist_cands(const Cands& c, const float* logits, int V, float tempera
   if (top_k > NC) return dist_full(logits, V, temperature, top_p, top_k, min_p);
   const float it = 1.f / temperature;
   if (top_k <= 0 && !(top_p > 0.f && top_p < 1.f)) {
+    float ce[1024];
+    const bool use_ce = (NC <= 1024);
     double ec = 0, emin = INFINITY;
     int nvalid = 0;
     bool asc = true;
@@ -171,7 +213,9 @@ inline Dist dist_cands(const Cands& c, const float* logits, int V, float tempera
     for (int i = 0; i < NC; ++i) {
       const int32_t id = c.idx[i];
       if (id >= 0) {
-        const double e = expf((c.val[i] - c.mx) * it);
+        const float ev = expf((c.val[i] - c.mx) * it);
+        if (use_ce) ce[i] = ev;
+        const double e = ev;
         ec += e;
         emin = std::min(emin, e);
         if (saw_neg || id <= prev) asc = false;
@@ -184,13 +228,17 @@ inline Dist dist_cands(const Cands& c, const float* logits, int V, float tempera
     const bool all_in = nvalid >= V;
     if (min_p > 0.f) {
       if (!(all_in || emin < (double)min_p)) return dist_full(logits, V, temperature, top_p, top_k, min_p);
-      std::vector<std::pair<float, int>> p;
-      p.reserve(NC);
-      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { const double e = expf((c.val[i] - c.mx) * it); if (e >= (double)min_p) p.push_back({(float)e, c.idx[i]}); }
-      std::sort(p.begin(), p.end(), ByProbDesc{});
+      static thread_local std::vector<std::pair<float, int>> p_mp;
+      p_mp.clear();
+      p_mp.reserve(nvalid);
+      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) {
+        const float ev = use_ce ? ce[i] : expf((c.val[i] - c.mx) * it);
+        if ((double)ev >= (double)min_p) p_mp.push_back({ev, c.idx[i]});
+      }
+      std::sort(p_mp.begin(), p_mp.end(), ByProbDesc{});
       Dist d; d.V = V; d.it = it; d.mx = c.mx; d.min_p = min_p;
-      if (p.empty()) return dist_full(logits, V, temperature, top_p, top_k, min_p);
-      detail::finish_sparse(d, p, (int)p.size());
+      if (p_mp.empty()) return dist_full(logits, V, temperature, top_p, top_k, min_p);
+      detail::finish_sparse(d, p_mp, (int)p_mp.size());
       return d;
     }
     if (!(ec > 0) || !std::isfinite(c.sum) || nvalid == 0) return dist_full(logits, V, temperature, top_p, top_k, min_p);
@@ -200,11 +248,12 @@ inline Dist dist_cands(const Cands& c, const float* logits, int V, float tempera
     d.cands = c; d.cands_mass = ec; d.cands_nvalid = nvalid; d.cands_asc = asc; d.argmax = c.argmax;
     return d;
   }
-  std::vector<std::pair<float, int>> p;
+  static thread_local std::vector<std::pair<float, int>> p;
+  p.clear();
   p.reserve(NC);
   for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) p.push_back({(float)(expf((c.val[i] - c.mx) * it) / (double)c.sum), c.idx[i]});
   int cand = top_k > 0 ? std::min((int)p.size(), top_k) : (int)p.size();
-  hive::sampling::sort_candidate_prefix(p, cand);
+  cand = (top_k <= 0) ? hive::sampling::sort_nucleus_prefix(p, cand, top_p) : (hive::sampling::sort_candidate_prefix(p, cand), cand);
   double mass = 0;
   for (int i = 0; i < cand; ++i) mass += p[i].first;
   const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;
@@ -233,9 +282,13 @@ inline int32_t draw(const Dist& d, std::mt19937_64& rng) {
   if (d.cands.valid && d.min_p <= 0.f) {
     const Cands& c = d.cands;
     const int NC = (int)c.idx.size();
-    double ec = 0;
-    int nvalid = 0;
-    for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { ec += expf((c.val[i] - d.mx) * d.it); ++nvalid; }
+    double ec = d.cands_mass;
+    int nvalid = d.cands_nvalid;
+    if (!(ec > 0.0 && nvalid > 0)) {
+      ec = 0;
+      nvalid = 0;
+      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { ec += expf((c.val[i] - d.mx) * d.it); ++nvalid; }
+    }
     std::uniform_real_distribution<double> U(0.0, d.total);
     const double u = U(rng);
     if (u < ec || nvalid >= V) {
@@ -299,9 +352,10 @@ inline int32_t residual_draw(const Dist& p, const Dist& q, std::mt19937_64& rng)
   r.resize(V);
   double sum = 0;
   size_t j = 0;
+  const float* ql = q.dense ? q.logits() : nullptr;
   for (int t = 0; t < V; ++t) {
     double qt;
-    if (q.dense) qt = q.prob(t);
+    if (q.dense) qt = ql ? (q.e_dense(t) / q.total) : q.prob(t);
     else { while (j < q.kept.size() && q.kept[j].first < t) ++j; qt = (j < q.kept.size() && q.kept[j].first == t) ? q.kept[j].second / q.total : 0.0; }
     const double pt = p.e_dense(t) / p.total;
     r[t] = (float)std::max(0.0, pt - qt);
@@ -524,9 +578,10 @@ inline int32_t block_residual_draw_lazy(Dist& p, const Dist& q, double w, std::m
   r.resize(V);
   double sum = 0;
   size_t j = 0;
+  const float* ql = q.dense ? q.logits() : nullptr;
   for (int t = 0; t < V; ++t) {
     double qt;
-    if (q.dense) qt = q.prob(t);
+    if (q.dense) qt = ql ? (q.e_dense(t) / q.total) : q.prob(t);
     else { while (j < q.kept.size() && q.kept[j].first < t) ++j; qt = (j < q.kept.size() && q.kept[j].first == t) ? q.kept[j].second / q.total : 0.0; }
     const double pt = p.e_dense(t) / p.total;
     r[t] = (float)std::max(0.0, w * pt - qt);

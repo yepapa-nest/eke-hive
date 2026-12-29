@@ -81,24 +81,31 @@ inline void append_seq_rows(GpuBatch& b, const State& P, int V, int row_begin, i
     if (cnt > 0) b.seqs.push_back({row_begin, row_begin + row_count, off, cnt});
   }
   if (drafts && n_drafts > 0 && row_count > 1) {
-    // Small per-prefix dedup (n_drafts is typically <= 8) so each (row, tok) receives one race-free subtraction.
-    std::vector<int32_t> utoks;
-    std::vector<uint32_t> ucnts;
-    utoks.reserve((size_t)n_drafts);
-    ucnts.reserve((size_t)n_drafts);
+    // Small per-prefix dedup (n_drafts is typically <= 8..31) on the stack so each (row, tok) receives one race-free subtraction with zero heap allocs.
     const int lim = std::min(row_count - 1, n_drafts);
+    int32_t utoks_stk[32];
+    uint32_t ucnts_stk[32];
+    static thread_local std::vector<int32_t> utoks_big;
+    static thread_local std::vector<uint32_t> ucnts_big;
+    int32_t* utoks = utoks_stk;
+    uint32_t* ucnts = ucnts_stk;
+    if (lim > 32) {
+      utoks_big.resize((size_t)lim);
+      ucnts_big.resize((size_t)lim);
+      utoks = utoks_big.data();
+      ucnts = ucnts_big.data();
+    }
     for (int i = 1; i <= lim; ++i) {
-      utoks.clear();
-      ucnts.clear();
+      int nu = 0;
       for (int j = 0; j < i; ++j) {
         const int32_t t = drafts[j];
         if (t < 0 || t >= V) continue;
-        size_t pos = 0;
-        for (; pos < utoks.size(); ++pos) if (utoks[pos] == t) break;
-        if (pos == utoks.size()) { utoks.push_back(t); ucnts.push_back(1); }
+        int pos = 0;
+        for (; pos < nu; ++pos) if (utoks[pos] == t) break;
+        if (pos == nu) { utoks[nu] = t; ucnts[nu] = 1; ++nu; }
         else ++ucnts[pos];
       }
-      for (size_t u = 0; u < utoks.size(); ++u) {
+      for (int u = 0; u < nu; ++u) {
         const int32_t t = utoks[u];
         const uint32_t base_c = (size_t)t < P.counts.size() ? P.counts[t] : 0u;
         const float d = (base_c == 0u ? P.pp : 0.f) + P.fp * (float)ucnts[u];
@@ -118,7 +125,8 @@ inline int32_t sample(const sampling::Cands& c, float* full, int V, const State&
                       std::mt19937_64& rng) {
   if (!full) V = 0;
   // shift the full row (restored below, bit for bit)
-  std::vector<float> keep;
+  static thread_local std::vector<float> keep;
+  keep.clear();
   if (V > 0) {
     keep.reserve(P.seen.size());
     for (int32_t t : P.seen) {
@@ -133,7 +141,13 @@ inline int32_t sample(const sampling::Cands& c, float* full, int V, const State&
     restore();
     return out;
   }
-  sampling::Cands a = c;
+  static thread_local sampling::Cands a;
+  a.idx = c.idx;
+  a.val = c.val;
+  a.mx = c.mx;
+  a.sum = c.sum;
+  a.argmax = c.argmax;
+  a.valid = c.valid;
   const int NC = (int)a.idx.size();
   float vmin = INFINITY;
   for (int i = 0; i < NC; ++i) if (a.idx[i] >= 0) vmin = std::min(vmin, c.val[i]);
@@ -149,7 +163,9 @@ inline int32_t sample(const sampling::Cands& c, float* full, int V, const State&
   }
   // seen tokens outside the candidates: their Σexp share (full row) and, for a negative penalty, whether one now beats the smallest candidate
   if (V > 0) {
-    std::vector<int32_t> ci;
+    static thread_local std::vector<int32_t> ci;
+    ci.clear();
+    ci.reserve((size_t)NC);
     for (int i = 0; i < NC; ++i) if (a.idx[i] >= 0) ci.push_back(a.idx[i]);
     std::sort(ci.begin(), ci.end());
     for (size_t k = 0; k < P.seen.size(); ++k) {

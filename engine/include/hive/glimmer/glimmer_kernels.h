@@ -2,8 +2,13 @@
 // Copyright (c) 2026 The Eke Hive Authors
 // CUDA kernels for the Muse Glimmer 1.5 dense multimodal family (SM120 NVFP4 W4A4/W4A16, paged BF16 KV attention).
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -12,6 +17,61 @@
 namespace hive::glimmer::k {
 
 using bf16 = __nv_bfloat16;
+
+// ---- CUDA 13 Programmatic Dependent Launch (PDL) helpers (SM90+/SM120, HIVE_GLIMMER_NO_PDL=1 A/B switch) ---------------
+bool gl_pdl_off();
+
+#if defined(__CUDACC__)
+__device__ __forceinline__ void gl_pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void gl_pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void gl_prefetch_l2(const void* p, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p), "r"(bytes) : "memory");
+#else
+  (void)p; (void)bytes;
+#endif
+}
+
+inline std::atomic<int>& gl_pdl_broken_flag() {
+  static std::atomic<int> broken{0};
+  return broken;
+}
+
+template <class... KArgs, class... Args>
+inline void gl_launch_pdl(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t st, const Args&... args) {
+  static_assert(sizeof...(KArgs) == sizeof...(Args), "gl_launch_pdl: argument count mismatch");
+  const bool use_pdl = !gl_pdl_off() && !gl_pdl_broken_flag().load(std::memory_order_relaxed);
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = st;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = use_pdl ? at : nullptr;
+  cfg.numAttrs = use_pdl ? 1 : 0;
+  cudaError_t e = cudaLaunchKernelEx(&cfg, kern, static_cast<KArgs>(args)...);
+  if (e != cudaSuccess && use_pdl) {
+    (void)cudaGetLastError();
+    if (!gl_pdl_broken_flag().exchange(1)) {
+      fprintf(stderr, "[glimmer] PDL launch refused (%s) — falling back to plain launches\n", cudaGetErrorString(e));
+    }
+    cfg.attrs = nullptr;
+    cfg.numAttrs = 0;
+    e = cudaLaunchKernelEx(&cfg, kern, static_cast<KArgs>(args)...);
+  }
+  CUDA_CHECK(e);
+}
+#endif
 
 // ModelOpt NVFP4 matrix: W_real[n, k] = e2m1(packed[n, k/2]) * e4m3(scales[n, k/16]) * scale2.
 // scales_swz is optional (only allocated for W4A4 cuBLASLt prefill layers).
@@ -152,8 +212,17 @@ void argmax_sumexp(const float* logits, int M, int V, float* part, int32_t* arg,
                    cudaStream_t st, const float* inv_temp = nullptr);
 
 // Apply GPU-side presence/frequency penalties (hive::presence::GpuBatch) in place on fp32 logits [M, V].
+struct SeqPenSpan {
+  int32_t row_begin;
+  int32_t row_end;
+  int32_t off;
+  int32_t count;
+};
 void apply_seq_penalties_f32(float* logits, int V, int row_begin, int row_end,
                              const int32_t* ids, const float* deltas, int count, cudaStream_t st);
+void apply_seq_penalties_batch_f32(float* logits, int V, const SeqPenSpan* spans, int n_spans,
+                                   int max_count, int max_span_rows,
+                                   const int32_t* ids, const float* deltas, cudaStream_t st);
 void apply_extra_penalties_f32(float* logits, int V, const int32_t* rows, const int32_t* toks,
                                const float* deltas, int count, cudaStream_t st);
 
@@ -188,10 +257,15 @@ struct AttnSeq {
   int q_pos0 = 0;
 };
 
-void apply_extra_penalties_f32(float* logits, int V, const int32_t* rows, const int32_t* toks,
-                               const float* deltas, int count, cudaStream_t st);
-
 void mask_logits_f32(float* logits, int rows, int V, const float* pen, const int32_t* ids, int n, cudaStream_t st);
+// Fused 5-list deduplicated logit mask: packed_ids[i] = (5-bit slot_mask << 24) | (token_id & 0x00FFFFFFu).
+// penalties layout: [5, rows] f32. Preserves exact sequential 5-slot application semantics.
+void mask_logits_packed_f32(float* logits, int rows, int V, const float* penalties,
+                            const uint32_t* packed_ids, int n, uint32_t active_mask, cudaStream_t st);
+// Zero-H2D uniform-row specialization (M=1 decode/prefill or steady multi-row verify with identical per-row penalties).
+void mask_logits_packed_uniform_f32(float* logits, int rows, int V,
+                                    float p0, float p1, float p2, float p3, float p4,
+                                    const uint32_t* packed_ids, int n, uint32_t active_mask, cudaStream_t st);
 
 // Fused Q/K weightless RMSNorm + optional NeoX split-half RoPE + BF16 paged KV write.
 // Reads Q/K/V with row strides (ldq_in, ldk_in, ldv_in), writes contiguous normed+rotated Q to q_out [rows, H*D]

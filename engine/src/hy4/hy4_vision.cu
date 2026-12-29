@@ -22,10 +22,7 @@ namespace hive::hy4 {
 
 namespace {
 
-inline int grid_1d(size_t n, int threads = 256, int max_blocks = 65535) {
-  if (n == 0) return 0;
-  return static_cast<int>(std::min<size_t>((n + threads - 1) / threads, static_cast<size_t>(max_blocks)));
-}
+constexpr float kVitLog2E = 1.4426950408889634f;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -33,29 +30,71 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
-__device__ __forceinline__ float block_sum(float v, float* smem_red) {
-  v = warp_sum(v);
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  const int nwarps = blockDim.x >> 5;
-  if (lane == 0) smem_red[warp] = v;
-  __syncthreads();
-  if (warp == 0) {
-    float s = (lane < nwarps) ? smem_red[lane] : 0.0f;
-    s = warp_sum(s);
-    if (lane == 0) smem_red[0] = s;
-  }
-  __syncthreads();
-  const float out = smem_red[0];
-  __syncthreads();
-  return out;
+__device__ __forceinline__ unsigned vit_shared_addr(const void* p) {
+  return static_cast<unsigned>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void vit_cp16(void* dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(vit_shared_addr(dst)), "l"(src));
+}
+
+__device__ __forceinline__ void vit_cp_commit() {
+  asm volatile("cp.async.commit_group;" ::);
+}
+
+__device__ __forceinline__ void vit_cp_wait0() {
+  asm volatile("cp.async.wait_group 0;" ::);
+}
+
+__device__ __forceinline__ float vit_exp2f(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
+__device__ __forceinline__ void vit_load4(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(vit_shared_addr(p)));
+}
+
+__device__ __forceinline__ void vit_load4_trans(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(vit_shared_addr(p)));
+}
+
+__device__ __forceinline__ void vit_load2_trans(uint32_t (&r)[2], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+               : "=r"(r[0]), "=r"(r[1])
+               : "r"(vit_shared_addr(p)));
+}
+
+__device__ __forceinline__ void vit_unpack_u4(uint4 v, float (&f)[8]) {
+  const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+  const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+  const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+  const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+  f[0] = f0.x; f[1] = f0.y; f[2] = f1.x; f[3] = f1.y;
+  f[4] = f2.x; f[5] = f2.y; f[6] = f3.x; f[7] = f3.y;
+}
+
+__device__ __forceinline__ uint4 vit_pack_u4(const float (&f)[8]) {
+  const __nv_bfloat162 b0 = __floats2bfloat162_rn(f[0], f[1]);
+  const __nv_bfloat162 b1 = __floats2bfloat162_rn(f[2], f[3]);
+  const __nv_bfloat162 b2 = __floats2bfloat162_rn(f[4], f[5]);
+  const __nv_bfloat162 b3 = __floats2bfloat162_rn(f[6], f[7]);
+  return make_uint4(*reinterpret_cast<const uint32_t*>(&b0),
+                    *reinterpret_cast<const uint32_t*>(&b1),
+                    *reinterpret_cast<const uint32_t*>(&b2),
+                    *reinterpret_cast<const uint32_t*>(&b3));
 }
 
 // Add patch_b [H] and bilinear-interpolated pos_emb [pos_edge, pos_edge, H] (F32) to x [gh*gw, H] (BF16).
-// Matches F.interpolate(..., scale_factor=((gh+0.1)/pos_edge, (gw+0.1)/pos_edge), mode='bilinear', align_corners=False).
-__global__ void vit_add_patch_bias_and_pos_k(bf16* __restrict__ x, const bf16* __restrict__ patch_b,
-                                             const float* __restrict__ pos_emb,
-                                             int gh, int gw, int pos_edge, int H) {
+// Vectorized 128-bit uint4/float4 loads while preserving exact intermediate BF16 rounding boundaries.
+__global__ void __launch_bounds__(256) vit_add_patch_bias_and_pos_k(bf16* __restrict__ x, const bf16* __restrict__ patch_b,
+                                                                    const float* __restrict__ pos_emb,
+                                                                    int gh, int gw, int pos_edge, int H) {
   const int p = static_cast<int>(blockIdx.x);
   const int r = p / gw;
   const int c = p % gw;
@@ -87,75 +126,215 @@ __global__ void vit_add_patch_bias_and_pos_k(bf16* __restrict__ x, const bf16* _
   const float* p11 = pos_emb + (static_cast<size_t>(y1) * pos_edge + x1) * H;
   bf16* row = x + static_cast<size_t>(p) * H;
 
-  for (int d = threadIdx.x; d < H; d += blockDim.x) {
-    const float patch_val = bf2f(f2bf(bf2f(row[d]) + bf2f(patch_b[d])));
-    const float pos_val = bf2f(f2bf(w00 * p00[d] + w01 * p01[d] + w10 * p10[d] + w11 * p11[d]));
-    row[d] = f2bf(patch_val + pos_val);
+  const int h8 = H >> 3;
+  uint4* row8 = reinterpret_cast<uint4*>(row);
+  const uint4* pb8 = reinterpret_cast<const uint4*>(patch_b);
+  const float4* p00_4 = reinterpret_cast<const float4*>(p00);
+  const float4* p01_4 = reinterpret_cast<const float4*>(p01);
+  const float4* p10_4 = reinterpret_cast<const float4*>(p10);
+  const float4* p11_4 = reinterpret_cast<const float4*>(p11);
+
+  for (int i = threadIdx.x; i < h8; i += blockDim.x) {
+    float xf[8], bf[8], out[8];
+    vit_unpack_u4(row8[i], xf);
+    vit_unpack_u4(__ldg(pb8 + i), bf);
+    const float4 a0 = __ldg(p00_4 + 2 * i + 0), a1 = __ldg(p00_4 + 2 * i + 1);
+    const float4 b0 = __ldg(p01_4 + 2 * i + 0), b1 = __ldg(p01_4 + 2 * i + 1);
+    const float4 c0 = __ldg(p10_4 + 2 * i + 0), c1 = __ldg(p10_4 + 2 * i + 1);
+    const float4 d0 = __ldg(p11_4 + 2 * i + 0), d1 = __ldg(p11_4 + 2 * i + 1);
+    const float pa[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+    const float pb[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+    const float pc[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+    const float pd[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const float patch_val = bf2f(f2bf(xf[u] + bf[u]));
+      const float pos_val = bf2f(f2bf(w00 * pa[u] + w01 * pb[u] + w10 * pc[u] + w11 * pd[u]));
+      out[u] = patch_val + pos_val;
+    }
+    row8[i] = vit_pack_u4(out);
   }
 }
 
-// Two-pass FP32 LayerNorm (numerically stable variance) for ViT hidden size H (1152, divisible by 8).
-__global__ void vit_layernorm_k(const bf16* __restrict__ x, const bf16* __restrict__ w,
-                                const bf16* __restrict__ b, bf16* __restrict__ y, int H, float eps) {
+// Register-resident 1-read FP32 LayerNorm for H <= 2048 (160 threads = 5 warps for H = 1152 = 144 * 8):
+//   1 global read of x (down from 3), 2 __syncthreads() total (down from 6).
+__global__ void __launch_bounds__(256) vit_layernorm_k(const bf16* __restrict__ x, const bf16* __restrict__ w,
+                                                       const bf16* __restrict__ b, bf16* __restrict__ y,
+                                                       int H, float eps) {
   const size_t row = static_cast<size_t>(blockIdx.x);
-  const bf16* xr = x + row * H;
-  bf16* yr = y + row * H;
-  __shared__ float red[32];
-
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int nwarps = blockDim.x >> 5;
   const int h8 = H >> 3;
-  const uint4* xr8 = reinterpret_cast<const uint4*>(xr);
-  const uint4* w8 = reinterpret_cast<const uint4*>(w);
-  const uint4* b8 = reinterpret_cast<const uint4*>(b);
-  uint4* yr8 = reinterpret_cast<uint4*>(yr);
+  __shared__ float s_red[2][8];
 
+  float xf[8] = {};
   float sum = 0.0f;
-  for (int i = threadIdx.x; i < h8; i += blockDim.x) {
-    const uint4 v = xr8[i];
-    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-    sum += (f0.x + f0.y) + (f1.x + f1.y) + (f2.x + f2.y) + (f3.x + f3.y);
+  if (tid < h8) {
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(x + row * H) + tid), xf);
+    sum = (xf[0] + xf[1]) + (xf[2] + xf[3]) + (xf[4] + xf[5]) + (xf[6] + xf[7]);
   }
-  const float mean = block_sum(sum, red) / static_cast<float>(H);
+  sum = warp_sum(sum);
+  if (lane == 0) s_red[0][warp] = sum;
+  __syncthreads();
+
+  float total_sum = 0.0f;
+#pragma unroll
+  for (int wi = 0; wi < 8; ++wi) {
+    if (wi < nwarps) total_sum += s_red[0][wi];
+  }
+  const float mean = total_sum / static_cast<float>(H);
 
   float var_sum = 0.0f;
-  for (int i = threadIdx.x; i < h8; i += blockDim.x) {
-    const uint4 v = xr8[i];
-    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-    const float d0 = f0.x - mean, d1 = f0.y - mean, d2 = f1.x - mean, d3 = f1.y - mean;
-    const float d4 = f2.x - mean, d5 = f2.y - mean, d6 = f3.x - mean, d7 = f3.y - mean;
+  if (tid < h8) {
+    const float d0 = xf[0] - mean, d1 = xf[1] - mean, d2 = xf[2] - mean, d3 = xf[3] - mean;
+    const float d4 = xf[4] - mean, d5 = xf[5] - mean, d6 = xf[6] - mean, d7 = xf[7] - mean;
     var_sum = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, fmaf(d3, d3,
-              fmaf(d4, d4, fmaf(d5, d5, fmaf(d6, d6, fmaf(d7, d7, var_sum))))))));
+              fmaf(d4, d4, fmaf(d5, d5, fmaf(d6, d6, d7 * d7)))))));
   }
-  const float inv = rsqrtf(block_sum(var_sum, red) / static_cast<float>(H) + eps);
+  var_sum = warp_sum(var_sum);
+  if (lane == 0) s_red[1][warp] = var_sum;
+  __syncthreads();
 
-  for (int i = threadIdx.x; i < h8; i += blockDim.x) {
-    const uint4 v = xr8[i];
-    const uint4 ww = __ldg(w8 + i);
-    const uint4 bb = __ldg(b8 + i);
-    auto norm2 = [&](uint32_t xv, uint32_t wv, uint32_t bv) -> uint32_t {
-      const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv));
-      const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv));
-      const float2 bf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bv));
-      const __nv_bfloat162 out = __floats2bfloat162_rn(
-          fmaf((xf.x - mean) * inv, wf.x, bf.x),
-          fmaf((xf.y - mean) * inv, wf.y, bf.y));
-      return *reinterpret_cast<const uint32_t*>(&out);
-    };
-    yr8[i] = make_uint4(norm2(v.x, ww.x, bb.x), norm2(v.y, ww.y, bb.y),
-                        norm2(v.z, ww.z, bb.z), norm2(v.w, ww.w, bb.w));
+  float total_var = 0.0f;
+#pragma unroll
+  for (int wi = 0; wi < 8; ++wi) {
+    if (wi < nwarps) total_var += s_red[1][wi];
+  }
+  const float inv = rsqrtf(total_var / static_cast<float>(H) + eps);
+
+  if (tid < h8) {
+    float wf[8], bf[8], out[8];
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(w) + tid), wf);
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(b) + tid), bf);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) out[u] = fmaf((xf[u] - mean) * inv, wf[u], bf[u]);
+    reinterpret_cast<uint4*>(y + row * H)[tid] = vit_pack_u4(out);
+  }
+}
+
+// Fused `x += bf16(proj_out + proj_bias)` + register-resident FP32 LayerNorm -> `y` (bit-identical rounding!).
+// Eliminates 53 kernel launches & 53 full [N, H] DRAM round-trips across 27 ViT layers.
+__global__ void __launch_bounds__(256) vit_add_bias_residual_layernorm_k(
+    bf16* __restrict__ x, const bf16* __restrict__ proj_out, const bf16* __restrict__ proj_bias,
+    const bf16* __restrict__ ln_w, const bf16* __restrict__ ln_b, bf16* __restrict__ y, int H, float eps) {
+  const size_t row = static_cast<size_t>(blockIdx.x);
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int nwarps = blockDim.x >> 5;
+  const int h8 = H >> 3;
+  __shared__ float s_red[2][8];
+
+  float xf[8] = {};
+  float sum = 0.0f;
+  if (tid < h8) {
+    uint4* xr8 = reinterpret_cast<uint4*>(x + row * H);
+    float x_old[8], pf[8], pb[8];
+    vit_unpack_u4(xr8[tid], x_old);
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(proj_out + row * H) + tid), pf);
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(proj_bias) + tid), pb);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const float pv = bf2f(f2bf(pf[u] + pb[u]));
+      xf[u] = bf2f(f2bf(x_old[u] + pv));
+    }
+    xr8[tid] = vit_pack_u4(xf);
+    sum = (xf[0] + xf[1]) + (xf[2] + xf[3]) + (xf[4] + xf[5]) + (xf[6] + xf[7]);
+  }
+  sum = warp_sum(sum);
+  if (lane == 0) s_red[0][warp] = sum;
+  __syncthreads();
+
+  float total_sum = 0.0f;
+#pragma unroll
+  for (int wi = 0; wi < 8; ++wi) {
+    if (wi < nwarps) total_sum += s_red[0][wi];
+  }
+  const float mean = total_sum / static_cast<float>(H);
+
+  float var_sum = 0.0f;
+  if (tid < h8) {
+    const float d0 = xf[0] - mean, d1 = xf[1] - mean, d2 = xf[2] - mean, d3 = xf[3] - mean;
+    const float d4 = xf[4] - mean, d5 = xf[5] - mean, d6 = xf[6] - mean, d7 = xf[7] - mean;
+    var_sum = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, fmaf(d3, d3,
+              fmaf(d4, d4, fmaf(d5, d5, fmaf(d6, d6, d7 * d7)))))));
+  }
+  var_sum = warp_sum(var_sum);
+  if (lane == 0) s_red[1][warp] = var_sum;
+  __syncthreads();
+
+  float total_var = 0.0f;
+#pragma unroll
+  for (int wi = 0; wi < 8; ++wi) {
+    if (wi < nwarps) total_var += s_red[1][wi];
+  }
+  const float inv = rsqrtf(total_var / static_cast<float>(H) + eps);
+
+  if (tid < h8) {
+    float wf[8], bf[8], out[8];
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(ln_w) + tid), wf);
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(ln_b) + tid), bf);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) out[u] = fmaf((xf[u] - mean) * inv, wf[u], bf[u]);
+    reinterpret_cast<uint4*>(y + row * H)[tid] = vit_pack_u4(out);
+  }
+}
+
+// Fused final layer `x_new = bf16(x + bf16(proj_out + proj_bias))` + `vit.perceive.norm` RMSNorm -> `y`.
+// Eliminates both the final residual launch AND the dead write-back to `x_buf_`.
+__global__ void __launch_bounds__(256) vit_add_bias_residual_rmsnorm_k(
+    const bf16* __restrict__ x, const bf16* __restrict__ proj_out, const bf16* __restrict__ proj_bias,
+    const bf16* __restrict__ rms_w, bf16* __restrict__ y, int H, float eps) {
+  const size_t row = static_cast<size_t>(blockIdx.x);
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int nwarps = blockDim.x >> 5;
+  const int h8 = H >> 3;
+  __shared__ float s_red[8];
+
+  float xf[8] = {};
+  float sq_sum = 0.0f;
+  if (tid < h8) {
+    float x_old[8], pf[8], pb[8];
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(x + row * H) + tid), x_old);
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(proj_out + row * H) + tid), pf);
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(proj_bias) + tid), pb);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const float pv = bf2f(f2bf(pf[u] + pb[u]));
+      xf[u] = bf2f(f2bf(x_old[u] + pv));
+    }
+    sq_sum = fmaf(xf[0], xf[0], fmaf(xf[1], xf[1], fmaf(xf[2], xf[2], fmaf(xf[3], xf[3],
+             fmaf(xf[4], xf[4], fmaf(xf[5], xf[5], fmaf(xf[6], xf[6], xf[7] * xf[7])))))));
+  }
+  sq_sum = warp_sum(sq_sum);
+  if (lane == 0) s_red[warp] = sq_sum;
+  __syncthreads();
+
+  float total_sq = 0.0f;
+#pragma unroll
+  for (int wi = 0; wi < 8; ++wi) {
+    if (wi < nwarps) total_sq += s_red[wi];
+  }
+  const float inv = rsqrtf(total_sq / static_cast<float>(H) + eps);
+
+  if (tid < h8) {
+    float wf[8], out[8];
+    vit_unpack_u4(__ldg(reinterpret_cast<const uint4*>(rms_w) + tid), wf);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) out[u] = xf[u] * inv * wf[u];
+    reinterpret_cast<uint4*>(y + row * H)[tid] = vit_pack_u4(out);
   }
 }
 
 // Optional full 2D RoPE on Q and K stored in fused QKV [N, 3*H] (stride 3*H, Q at +0, K at +H).
-__global__ void vit_rope_2d_qkv_k(bf16* __restrict__ qkv,
-                                  int gw, int heads, int hd, int H, float theta) {
+// 1 block per patch computes FP64 pow+sincos ONCE and rotates all heads (16x fewer FP64 trig ops, bit-identical).
+__global__ void __launch_bounds__(64) vit_rope_2d_qkv_k(bf16* __restrict__ qkv,
+                                                        int gw, int heads, int hd, int H, float theta) {
   const int p = static_cast<int>(blockIdx.x);
-  const int h = static_cast<int>(blockIdx.y);
   const int j = threadIdx.x;
   const int half = hd >> 1;
   if (j >= half) return;
@@ -173,18 +352,20 @@ __global__ void vit_rope_2d_qkv_k(bf16* __restrict__ qkv,
   const float cs = static_cast<float>(dc);
   const float sn = static_cast<float>(ds);
 
-  const size_t base = static_cast<size_t>(p) * (3 * H) + static_cast<size_t>(h) * hd;
-  bf16* qr = qkv + base;
-  const float q0 = bf2f(qr[j]);
-  const float q1 = bf2f(qr[j + half]);
-  qr[j]        = f2bf(q0 * cs - q1 * sn);
-  qr[j + half] = f2bf(q1 * cs + q0 * sn);
+  bf16* row_base = qkv + static_cast<size_t>(p) * (3 * H);
+  for (int h = 0; h < heads; ++h) {
+    bf16* qr = row_base + static_cast<size_t>(h) * hd;
+    const float q0 = bf2f(qr[j]);
+    const float q1 = bf2f(qr[j + half]);
+    qr[j]        = f2bf(q0 * cs - q1 * sn);
+    qr[j + half] = f2bf(q1 * cs + q0 * sn);
 
-  bf16* kr = qkv + base + H;
-  const float k0 = bf2f(kr[j]);
-  const float k1 = bf2f(kr[j + half]);
-  kr[j]        = f2bf(k0 * cs - k1 * sn);
-  kr[j + half] = f2bf(k1 * cs + k0 * sn);
+    bf16* kr = qr + H;
+    const float k0 = bf2f(kr[j]);
+    const float k1 = bf2f(kr[j + half]);
+    kr[j]        = f2bf(k0 * cs - k1 * sn);
+    kr[j + half] = f2bf(k1 * cs + k0 * sn);
+  }
 }
 
 // Tiled bidirectional self-attention for head_dim = 72 reading Q, K, V from fused QKV [N, 3*H].
@@ -205,19 +386,14 @@ __device__ __forceinline__ uint32_t vit_pack_bf16x2(float a, float b) {
   return *reinterpret_cast<const uint32_t*>(&v);
 }
 
-__device__ __forceinline__ uint32_t vit_pack_bf16_pair(bf16 a, bf16 b) {
-  uint16_t lo, hi;
-  std::memcpy(&lo, &a, 2);
-  std::memcpy(&hi, &b, 2);
-  return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
-}
-
 // Tensor Core BF16 FlashAttention for ViT (head_dim = 72, padded to 80 = 5*16 in SMEM).
-// 4 warps (128 threads) per block handle BQ = 64 queries (16 queries/warp), BK = 32 keys/values.
-// Uses register-resident Q and register-packed P -> zero SMEM round-trip for attention probabilities.
+//   - 4 warps (128 threads), BQ = 64 queries (16/warp), BK = 32 keys/values
+//   - 2-buffer 1-sync cp.async.cg.shared.global pipeline (22 KiB SMEM -> 4 CTAs/SM on SM120!)
+//   - ldmatrix.m8n8.x4 for Q@K^T & ldmatrix.m8n8.x{4,2}.trans for P@V (10 vs 108 instructions/tile!)
+//   - Log2-space ex2.approx.ftz.f32 online softmax with conditional O rescale-skip.
 constexpr int kVitTcBQ = 64;
 constexpr int kVitTcBK = 32;
-constexpr int kVitTcStride = 88;  // bank-conflict-free padding
+constexpr int kVitTcStride = 88;  // bank-conflict-free padding (176 B stride = 16 B aligned)
 
 __global__ void __launch_bounds__(128, 4) vit_flash_attn_tc_k(const bf16* __restrict__ qkv,
                                                               bf16* __restrict__ out,
@@ -233,11 +409,20 @@ __global__ void __launch_bounds__(128, 4) vit_flash_attn_tc_k(const bf16* __rest
   const int m1 = m0 + 8;
   const int h_off = h * kVitHD;
   const size_t qkv_stride = static_cast<size_t>(H) * 3;
+  const float scale_l2 = scale * kVitLog2E;
 
-  __shared__ alignas(16) bf16 s_K[kVitTcBK][kVitTcStride];
-  __shared__ alignas(16) bf16 s_V[kVitTcBK][kVitTcStride];
+  __shared__ alignas(16) bf16 s_K[2][kVitTcBK][kVitTcStride];  // 11,264 B
+  __shared__ alignas(16) bf16 s_V[2][kVitTcBK][kVitTcStride];  // 11,264 B
 
-  // Load Q[16, 80] directly into m16n8k16 A-fragments (zero-padded for d >= 72).
+  // Pre-zero padding columns 72..79 of both buffers ONCE (eliminates 32 redundant zero stores per tile).
+  if (tid < 2 * kVitTcBK) {
+    const int b = tid >> 5;
+    const int row = tid & 31;
+    *reinterpret_cast<uint4*>(&s_K[b][row][kVitHD]) = make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(&s_V[b][row][kVitHD]) = make_uint4(0u, 0u, 0u, 0u);
+  }
+
+  // Load Q[16, 80] directly into m16n8k16 A-fragments (zero-padded for d >= 72) via __ldg.
   uint32_t qa[5][4];
   const bf16* qr0 = (m0 < N) ? (qkv + static_cast<size_t>(m0) * qkv_stride + h_off) : nullptr;
   const bf16* qr1 = (m1 < N) ? (qkv + static_cast<size_t>(m1) * qkv_stride + h_off) : nullptr;
@@ -245,60 +430,84 @@ __global__ void __launch_bounds__(128, 4) vit_flash_attn_tc_k(const bf16* __rest
   for (int k = 0; k < 5; ++k) {
     const int c0 = k * 16 + 2 * q;
     const int c1 = c0 + 8;
-    qa[k][0] = (qr0 && c0 < kVitHD) ? *reinterpret_cast<const uint32_t*>(qr0 + c0) : 0u;
-    qa[k][1] = (qr1 && c0 < kVitHD) ? *reinterpret_cast<const uint32_t*>(qr1 + c0) : 0u;
-    qa[k][2] = (qr0 && c1 < kVitHD) ? *reinterpret_cast<const uint32_t*>(qr0 + c1) : 0u;
-    qa[k][3] = (qr1 && c1 < kVitHD) ? *reinterpret_cast<const uint32_t*>(qr1 + c1) : 0u;
+    qa[k][0] = (qr0 && c0 < kVitHD) ? __ldg(reinterpret_cast<const uint32_t*>(qr0 + c0)) : 0u;
+    qa[k][1] = (qr1 && c0 < kVitHD) ? __ldg(reinterpret_cast<const uint32_t*>(qr1 + c0)) : 0u;
+    qa[k][2] = (qr0 && c1 < kVitHD) ? __ldg(reinterpret_cast<const uint32_t*>(qr0 + c1)) : 0u;
+    qa[k][3] = (qr1 && c1 < kVitHD) ? __ldg(reinterpret_cast<const uint32_t*>(qr1 + c1)) : 0u;
   }
 
   float O[9][4] = {};  // 9 * 8 = 72 output dims!
   float mx0 = -1e30f, mx1 = -1e30f;
   float den0 = 0.0f, den1 = 0.0f;
 
-  // 32 rows * 9 uint4 chunks (72 BF16 = 144 B = 9 * 16 B) = 288 chunks per tile.
-  for (int k0 = 0; k0 < N; k0 += kVitTcBK) {
+  // Stage 32 rows x 9 uint4 chunks (72 BF16 = 144 B = 9 * 16 B) = 288 chunks via cp.async.
+  auto stage = [&](int tile_idx, int buf) {
+    const int k0 = tile_idx * kVitTcBK;
     const int bk = (N - k0 < kVitTcBK) ? (N - k0) : kVitTcBK;
-    for (int idx = tid; idx < kVitTcBK * 10; idx += 128) {
-      const int j = idx / 10;
-      const int c8 = idx - j * 10;
-      uint4 kv_val = make_uint4(0, 0, 0, 0);
-      uint4 vv_val = make_uint4(0, 0, 0, 0);
-      if (j < bk && c8 < 9) {
+    for (int idx = tid; idx < kVitTcBK * 9; idx += 128) {
+      const int j = idx / 9;
+      const int c8 = idx - j * 9;
+      bf16* kd = &s_K[buf][j][c8 * 8];
+      bf16* vd = &s_V[buf][j][c8 * 8];
+      if (j < bk) {
         const size_t base = static_cast<size_t>(k0 + j) * qkv_stride + h_off + c8 * 8;
-        kv_val = __ldg(reinterpret_cast<const uint4*>(qkv + base + H));
-        vv_val = __ldg(reinterpret_cast<const uint4*>(qkv + base + 2 * H));
+        vit_cp16(kd, qkv + base + H);
+        vit_cp16(vd, qkv + base + 2 * H);
+      } else {
+        *reinterpret_cast<uint4*>(kd) = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(vd) = make_uint4(0u, 0u, 0u, 0u);
       }
-      *reinterpret_cast<uint4*>(&s_K[j][c8 * 8]) = kv_val;
-      *reinterpret_cast<uint4*>(&s_V[j][c8 * 8]) = vv_val;
     }
-    __syncthreads();
+  };
 
-    // 1) QK^T: [16, 80] @ [32, 80]^T -> S[4][4] (4 x n=8 = 32 keys)
+  const int n_tiles = (N + kVitTcBK - 1) / kVitTcBK;
+  const int ld_k_row = (lane & 7) + 8 * (lane >> 4);
+  const int ld_k_col = 8 * ((lane >> 3) & 1);
+  const int ld_v_row = lane & 15;
+  const int ld_v_col = 8 * (lane >> 4);
+
+  if (n_tiles > 0) {
+    stage(0, 0);
+    vit_cp_commit();
+  }
+  for (int t = 0; t < n_tiles; ++t) {
+    const int buf = t & 1;
+    const int k0 = t * kVitTcBK;
+    const int bk = (N - k0 < kVitTcBK) ? (N - k0) : kVitTcBK;
+
+    vit_cp_wait0();
+    __syncthreads();  // (1) buf ready (and pre-zero complete at t==0); (2) prior compute(buf^1) done
+    if (t + 1 < n_tiles) {
+      stage(t + 1, buf ^ 1);
+      vit_cp_commit();
+    }
+
+    // 1) QK^T: [16, 80] @ [32, 80]^T -> S[4][4] via ldmatrix.m8n8.x4 (16 keys per step)
     float S[4][4] = {};
 #pragma unroll
-    for (int ns = 0; ns < 4; ++ns) {
-      const int kr = ns * 8 + r;
+    for (int np = 0; np < 2; ++np) {
+      const int kr = np * 16 + ld_k_row;
 #pragma unroll
       for (int k = 0; k < 5; ++k) {
-        const int c0 = k * 16 + 2 * q;
-        const uint32_t b[2] = {
-            *reinterpret_cast<const uint32_t*>(&s_K[kr][c0]),
-            *reinterpret_cast<const uint32_t*>(&s_K[kr][c0 + 8]),
-        };
-        vit_mma_bf16_m16n8k16(S[ns], qa[k], b);
+        uint32_t b[4];
+        vit_load4(b, &s_K[buf][kr][k * 16 + ld_k_col]);
+        const uint32_t b0[2] = {b[0], b[1]};
+        const uint32_t b1[2] = {b[2], b[3]};
+        vit_mma_bf16_m16n8k16(S[np * 2 + 0], qa[k], b0);
+        vit_mma_bf16_m16n8k16(S[np * 2 + 1], qa[k], b1);
       }
     }
 
-    // 2) Mask OOB keys, scale, and compute online softmax in registers
+    // 2) Mask OOB keys, scale to log2-space, and compute online softmax in registers
     float t_mx0 = -1e30f, t_mx1 = -1e30f;
 #pragma unroll
     for (int ns = 0; ns < 4; ++ns) {
       const int j0 = ns * 8 + 2 * q;
       const int j1 = j0 + 1;
-      S[ns][0] = (j0 < bk) ? (S[ns][0] * scale) : -INFINITY;
-      S[ns][1] = (j1 < bk) ? (S[ns][1] * scale) : -INFINITY;
-      S[ns][2] = (j0 < bk) ? (S[ns][2] * scale) : -INFINITY;
-      S[ns][3] = (j1 < bk) ? (S[ns][3] * scale) : -INFINITY;
+      S[ns][0] = (j0 < bk) ? (S[ns][0] * scale_l2) : -INFINITY;
+      S[ns][1] = (j1 < bk) ? (S[ns][1] * scale_l2) : -INFINITY;
+      S[ns][2] = (j0 < bk) ? (S[ns][2] * scale_l2) : -INFINITY;
+      S[ns][3] = (j1 < bk) ? (S[ns][3] * scale_l2) : -INFINITY;
       t_mx0 = fmaxf(t_mx0, fmaxf(S[ns][0], S[ns][1]));
       t_mx1 = fmaxf(t_mx1, fmaxf(S[ns][2], S[ns][3]));
     }
@@ -309,17 +518,17 @@ __global__ void __launch_bounds__(128, 4) vit_flash_attn_tc_k(const bf16* __rest
 
     const float m_new0 = fmaxf(mx0, t_mx0);
     const float m_new1 = fmaxf(mx1, t_mx1);
-    const float a0 = expf(mx0 - m_new0);
-    const float a1 = expf(mx1 - m_new1);
+    const float a0 = (m_new0 > mx0) ? vit_exp2f(mx0 - m_new0) : 1.0f;
+    const float a1 = (m_new1 > mx1) ? vit_exp2f(mx1 - m_new1) : 1.0f;
 
     float p[4][4];
     float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
     for (int ns = 0; ns < 4; ++ns) {
-      p[ns][0] = expf(S[ns][0] - m_new0);
-      p[ns][1] = expf(S[ns][1] - m_new0);
-      p[ns][2] = expf(S[ns][2] - m_new1);
-      p[ns][3] = expf(S[ns][3] - m_new1);
+      p[ns][0] = vit_exp2f(S[ns][0] - m_new0);
+      p[ns][1] = vit_exp2f(S[ns][1] - m_new0);
+      p[ns][2] = vit_exp2f(S[ns][2] - m_new1);
+      p[ns][3] = vit_exp2f(S[ns][3] - m_new1);
       s0 += p[ns][0] + p[ns][1];
       s1 += p[ns][2] + p[ns][3];
     }
@@ -332,15 +541,22 @@ __global__ void __launch_bounds__(128, 4) vit_flash_attn_tc_k(const bf16* __rest
     mx0 = m_new0;
     mx1 = m_new1;
 
+    if (a0 != 1.0f) {
 #pragma unroll
-    for (int nd = 0; nd < 9; ++nd) {
-      O[nd][0] *= a0;
-      O[nd][1] *= a0;
-      O[nd][2] *= a1;
-      O[nd][3] *= a1;
+      for (int nd = 0; nd < 9; ++nd) {
+        O[nd][0] *= a0;
+        O[nd][1] *= a0;
+      }
+    }
+    if (a1 != 1.0f) {
+#pragma unroll
+      for (int nd = 0; nd < 9; ++nd) {
+        O[nd][2] *= a1;
+        O[nd][3] *= a1;
+      }
     }
 
-    // 3) PV: [16, 32] @ [32, 72] -> O[9][4] (register-packed P0 [0..15], P1 [16..31])
+    // 3) PV: [16, 32] @ [32, 72] -> O[9][4] via ldmatrix.m8n8.x{4,2}.trans (hardware SMEM transpose!)
     const uint32_t P0[4] = {
         vit_pack_bf16x2(p[0][0], p[0][1]), vit_pack_bf16x2(p[0][2], p[0][3]),
         vit_pack_bf16x2(p[1][0], p[1][1]), vit_pack_bf16x2(p[1][2], p[1][3]),
@@ -350,20 +566,27 @@ __global__ void __launch_bounds__(128, 4) vit_flash_attn_tc_k(const bf16* __rest
         vit_pack_bf16x2(p[3][0], p[3][1]), vit_pack_bf16x2(p[3][2], p[3][3]),
     };
 #pragma unroll
-    for (int nd = 0; nd < 9; ++nd) {
-      const int dc = nd * 8 + r;
-      const uint32_t b0[2] = {
-          vit_pack_bf16_pair(s_V[2 * q][dc], s_V[2 * q + 1][dc]),
-          vit_pack_bf16_pair(s_V[2 * q + 8][dc], s_V[2 * q + 9][dc]),
-      };
-      vit_mma_bf16_m16n8k16(O[nd], P0, b0);
-      const uint32_t b1[2] = {
-          vit_pack_bf16_pair(s_V[16 + 2 * q][dc], s_V[16 + 2 * q + 1][dc]),
-          vit_pack_bf16_pair(s_V[16 + 2 * q + 8][dc], s_V[16 + 2 * q + 9][dc]),
-      };
-      vit_mma_bf16_m16n8k16(O[nd], P1, b1);
+    for (int i = 0; i < 4; ++i) {
+      uint32_t b[4];
+      vit_load4_trans(b, &s_V[buf][ld_v_row][i * 16 + ld_v_col]);
+      const uint32_t b00[2] = {b[0], b[1]};
+      const uint32_t b01[2] = {b[2], b[3]};
+      vit_mma_bf16_m16n8k16(O[2 * i + 0], P0, b00);
+      vit_mma_bf16_m16n8k16(O[2 * i + 1], P0, b01);
+
+      vit_load4_trans(b, &s_V[buf][16 + ld_v_row][i * 16 + ld_v_col]);
+      const uint32_t b10[2] = {b[0], b[1]};
+      const uint32_t b11[2] = {b[2], b[3]};
+      vit_mma_bf16_m16n8k16(O[2 * i + 0], P1, b10);
+      vit_mma_bf16_m16n8k16(O[2 * i + 1], P1, b11);
     }
-    __syncthreads();
+    {
+      uint32_t b0[2], b1[2];
+      vit_load2_trans(b0, &s_V[buf][ld_v_row][64]);
+      vit_mma_bf16_m16n8k16(O[8], P0, b0);
+      vit_load2_trans(b1, &s_V[buf][16 + ld_v_row][64]);
+      vit_mma_bf16_m16n8k16(O[8], P1, b1);
+    }
   }
 
   const float inv0 = (den0 > 0.0f) ? (1.0f / den0) : 0.0f;
@@ -470,65 +693,75 @@ __global__ void __launch_bounds__(256) vit_flash_attn_k(const bf16* __restrict__
   }
 }
 
-// Fused x += bf16(proj_out + bias)
-__global__ void vit_add_bias_residual_k(bf16* __restrict__ x, const bf16* __restrict__ proj_out,
-                                        const bf16* __restrict__ bias, size_t total, int H) {
-  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
-       i += static_cast<size_t>(gridDim.x) * blockDim.x) {
-    const float v = bf2f(f2bf(bf2f(proj_out[i]) + bf2f(bias[i % static_cast<size_t>(H)])));
-    x[i] = f2bf(bf2f(x[i]) + v);
-  }
-}
-
-// Fused bias + exact (erf) GELU in-place
-__global__ void vit_bias_gelu_inplace_k(bf16* __restrict__ x, const bf16* __restrict__ bias, size_t total, int N) {
+// Vectorized 128-bit fused bias + exact (erf) GELU in-place (1 block per row, zero 64-bit modulo).
+__global__ void __launch_bounds__(256) vit_bias_gelu_inplace_u4_k(bf16* __restrict__ x, const bf16* __restrict__ bias, int D8) {
   constexpr float kInvSqrt2 = 0.7071067811865475244f;
-  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
-       i += static_cast<size_t>(gridDim.x) * blockDim.x) {
-    const float v = bf2f(f2bf(bf2f(x[i]) + bf2f(bias[i % static_cast<size_t>(N)])));
-    x[i] = f2bf(0.5f * v * (1.0f + erff(v * kInvSqrt2)));
+  const size_t row = static_cast<size_t>(blockIdx.x);
+  uint4* xr8 = reinterpret_cast<uint4*>(x) + row * D8;
+  const uint4* b8 = reinterpret_cast<const uint4*>(bias);
+  for (int i = threadIdx.x; i < D8; i += 256) {
+    float xf[8], bf[8], out[8];
+    vit_unpack_u4(xr8[i], xf);
+    vit_unpack_u4(__ldg(b8 + i), bf);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const float v = bf2f(f2bf(xf[u] + bf[u]));
+      out[u] = 0.5f * v * (1.0f + erff(v * kInvSqrt2));
+    }
+    xr8[i] = vit_pack_u4(out);
   }
 }
 
-// Gather 2x2 spatial patches from [gh, gw, H] into [mh * mw, 4 * H] in row-major (dr, dc) order.
-__global__ void vit_gather_2x2_k(const bf16* __restrict__ src, bf16* __restrict__ dst,
-                                 int gw, int mw, int H) {
+// Vectorized 128-bit gather of 2x2 spatial patches from [gh, gw, H] into [mh * mw, 4 * H] in row-major (dr, dc) order.
+__global__ void __launch_bounds__(256) vit_gather_2x2_k(const bf16* __restrict__ src, bf16* __restrict__ dst,
+                                                        int gw, int mw, int H) {
   const int cell = static_cast<int>(blockIdx.x);
   const int mr = cell / mw;
   const int mc = cell % mw;
-  bf16* out_row = dst + static_cast<size_t>(cell) * (4 * H);
+  const int h8 = H >> 3;
+  uint4* out_row = reinterpret_cast<uint4*>(dst + static_cast<size_t>(cell) * (4 * H));
 
 #pragma unroll
   for (int dr = 0; dr < 2; ++dr) {
 #pragma unroll
     for (int dc = 0; dc < 2; ++dc) {
-      const bf16* in_row = src + (static_cast<size_t>(2 * mr + dr) * gw + (2 * mc + dc)) * H;
-      bf16* dst_slot = out_row + static_cast<size_t>(dr * 2 + dc) * H;
-      for (int d = threadIdx.x; d < H; d += blockDim.x) dst_slot[d] = in_row[d];
+      const uint4* in_row = reinterpret_cast<const uint4*>(
+          src + (static_cast<size_t>(2 * mr + dr) * gw + (2 * mc + dc)) * H);
+      uint4* dst_slot = out_row + static_cast<size_t>(dr * 2 + dc) * h8;
+      for (int d = threadIdx.x; d < h8; d += blockDim.x) dst_slot[d] = __ldg(in_row + d);
     }
   }
 }
 
-// Add proj.2 bias and interleave image_newline at column `mw` of each merged row -> [mh * (mw + 1), out_H].
-__global__ void vit_interleave_newline_k(const bf16* __restrict__ merged_out,
-                                         const bf16* __restrict__ c2_bias,
-                                         const bf16* __restrict__ img_newline,
-                                         bf16* __restrict__ out_dev,
-                                         int mw, int out_H) {
+// Vectorized 128-bit proj.2 bias add and image_newline interleaving at column `mw` -> [mh * (mw + 1), out_H].
+__global__ void __launch_bounds__(256) vit_interleave_newline_k(const bf16* __restrict__ merged_out,
+                                                                const bf16* __restrict__ c2_bias,
+                                                                const bf16* __restrict__ img_newline,
+                                                                bf16* __restrict__ out_dev,
+                                                                int mw, int out_H) {
   const int out_row = static_cast<int>(blockIdx.x);
   const int row_stride = mw + 1;
   const int mr = out_row / row_stride;
   const int col = out_row % row_stride;
-  bf16* dst = out_dev + static_cast<size_t>(out_row) * out_H;
+  const int d8 = out_H >> 3;
+  uint4* dst8 = reinterpret_cast<uint4*>(out_dev + static_cast<size_t>(out_row) * out_H);
 
   if (col < mw) {
-    const bf16* src = merged_out + (static_cast<size_t>(mr) * mw + col) * out_H;
-    for (int d = threadIdx.x; d < out_H; d += blockDim.x) {
-      dst[d] = f2bf(bf2f(src[d]) + bf2f(c2_bias[d]));
+    const uint4* src8 = reinterpret_cast<const uint4*>(
+        merged_out + (static_cast<size_t>(mr) * mw + col) * out_H);
+    const uint4* b8 = reinterpret_cast<const uint4*>(c2_bias);
+    for (int d = threadIdx.x; d < d8; d += 256) {
+      float sf[8], bf[8], out[8];
+      vit_unpack_u4(__ldg(src8 + d), sf);
+      vit_unpack_u4(__ldg(b8 + d), bf);
+#pragma unroll
+      for (int u = 0; u < 8; ++u) out[u] = sf[u] + bf[u];
+      dst8[d] = vit_pack_u4(out);
     }
   } else {
-    for (int d = threadIdx.x; d < out_H; d += blockDim.x) {
-      dst[d] = img_newline[d];
+    const uint4* nl8 = reinterpret_cast<const uint4*>(img_newline);
+    for (int d = threadIdx.x; d < d8; d += 256) {
+      dst8[d] = __ldg(nl8 + d);
     }
   }
 }
@@ -577,7 +810,8 @@ Hy4Vision::Hy4Vision(Hy4Model& model) {
   // Published Hy4 Flash checkpoints omit `use_2d_rope` (defaults to false in both HF and vLLM).
   rope_theta_ = config_enables_vit_2d_rope(model.ckpt().dir()) ? c.vit_rope_theta : 0.0f;
 
-  HIVE_CHECK(hd_ == kVitHD && c.vit_patch == 16 && c.vit_merge == 2,
+  HIVE_CHECK(hd_ == kVitHD && c.vit_patch == 16 && c.vit_merge == 2 && (H_ % 8 == 0) && H_ <= 2048 &&
+                 (inter_ % 8 == 0) && (out_H_ % 8 == 0),
              "Hy4Vision: unsupported ViT head_dim/patch/merge geometry");
 
   auto& ckpt = model.ckpt();
@@ -719,35 +953,41 @@ void Hy4Vision::encode(const bf16* patches_dev, int gh, int gw, bf16* out_dev, B
   bf16* O = o_buf_.as<bf16>();
   bf16* MLP = mlp_buf_.as<bf16>();
 
+  const int ln_threads = (((H_ >> 3) + 31) / 32) * 32;  // 160 threads (5 warps) for H = 1152
+
   // 1. Patch linear projection + bias + bilinear interpolated position embeddings
   blas.gemm_bf16(patches_dev, patch_w_.as<bf16>(), X, N, H_, kPatchDim);
-  vit_add_patch_bias_and_pos_k<<<N, 256, 0, st>>>(X, patch_b_.as<bf16>(), pos_emb_.as<float>(), gh, gw, pos_edge_, H_);
+  vit_add_patch_bias_and_pos_k<<<N, ln_threads, 0, st>>>(X, patch_b_.as<bf16>(), pos_emb_.as<float>(), gh, gw, pos_edge_, H_);
   CUDA_CHECK(cudaGetLastError());
 
-  // 2. 27 ViT layers
+  // 2. 27 ViT layers with fused residual + LayerNorm across every sub-block and final RMSNorm boundary
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd_));
   static const bool vit_tc = !(getenv("HIVE_HY4_VIT_TC") && strcmp(getenv("HIVE_HY4_VIT_TC"), "0") == 0);
   const int attn_gx_tc = (N + kVitTcBQ - 1) / kVitTcBQ;
   const int attn_gx_ref = (N + kVitBQ - 1) / kVitBQ;
-  const size_t nh = static_cast<size_t>(N) * H_;
-  const size_t ni = static_cast<size_t>(N) * inter_;
+  const int n_layers = static_cast<int>(layers_.size());
 
-  for (const Hy4VitBlockWeights& L : layers_) {
-    // Pre-attention LayerNorm
-    vit_layernorm_k<<<N, 128, 0, st>>>(X, L.ln1_w.as<bf16>(), L.ln1_b.as<bf16>(), LN, H_, eps_);
+  if (n_layers > 0) {
+    vit_layernorm_k<<<N, ln_threads, 0, st>>>(X, layers_[0].ln1_w.as<bf16>(), layers_[0].ln1_b.as<bf16>(), LN, H_, eps_);
     CUDA_CHECK(cudaGetLastError());
+  } else {
+    hy4_rmsnorm(X, perc_norm_.as<bf16>(), LN, N, H_, eps_, st);
+  }
 
-    // Fused QKV projection + bias (1 GEMM + 1 bias launch instead of 3 + 3)
+  for (int li = 0; li < n_layers; ++li) {
+    const Hy4VitBlockWeights& L = layers_[li];
+
+    // Fused QKV projection + bias
     blas.gemm_bf16(LN, L.qkv_w.as<bf16>(), QKV, N, 3 * H_, H_);
     hy4_add_bias_inplace(QKV, L.qkv_b.as<bf16>(), N, 3 * H_, st);
 
-    // Optional 2D RoPE (enabled only when vision_config.use_2d_rope == true)
+    // Optional 2D RoPE (1 block/patch, 16x fewer FP64 trig ops)
     if (rope_theta_ > 0.0f) {
-      vit_rope_2d_qkv_k<<<dim3(N, heads_), 64, 0, st>>>(QKV, gw, heads_, hd_, H_, rope_theta_);
+      vit_rope_2d_qkv_k<<<N, 64, 0, st>>>(QKV, gw, heads_, hd_, H_, rope_theta_);
       CUDA_CHECK(cudaGetLastError());
     }
 
-    // Bidirectional multi-head self-attention (Tensor Core BF16 MMA default; HIVE_HY4_VIT_TC=0 for scalar ref)
+    // Bidirectional multi-head self-attention (2-buffer cp.async + ldmatrix TC default; HIVE_HY4_VIT_TC=0 for scalar ref)
     if (vit_tc) {
       vit_flash_attn_tc_k<<<dim3(attn_gx_tc, heads_), 128, 0, st>>>(QKV, ATT, N, H_, attn_scale);
     } else {
@@ -755,35 +995,38 @@ void Hy4Vision::encode(const bf16* patches_dev, int gh, int gw, bf16* out_dev, B
     }
     CUDA_CHECK(cudaGetLastError());
 
-    // Output projection + bias + residual
+    // Output projection + fused (bias + residual + post-attention LayerNorm)
     blas.gemm_bf16(ATT, L.o_w.as<bf16>(), O, N, H_, H_);
-    vit_add_bias_residual_k<<<grid_1d(nh), 256, 0, st>>>(X, O, L.o_b.as<bf16>(), nh, H_);
+    vit_add_bias_residual_layernorm_k<<<N, ln_threads, 0, st>>>(
+        X, O, L.o_b.as<bf16>(), L.ln2_w.as<bf16>(), L.ln2_b.as<bf16>(), LN, H_, eps_);
     CUDA_CHECK(cudaGetLastError());
 
-    // Post-attention LayerNorm + MLP (exact GELU) + residual
-    vit_layernorm_k<<<N, 128, 0, st>>>(X, L.ln2_w.as<bf16>(), L.ln2_b.as<bf16>(), LN, H_, eps_);
-    CUDA_CHECK(cudaGetLastError());
+    // MLP (exact GELU) + fused (bias + residual + next layer input LayerNorm OR final perceive RMSNorm)
     blas.gemm_bf16(LN, L.fc1_w.as<bf16>(), MLP, N, inter_, H_);
-    vit_bias_gelu_inplace_k<<<grid_1d(ni), 256, 0, st>>>(MLP, L.fc1_b.as<bf16>(), ni, inter_);
+    vit_bias_gelu_inplace_u4_k<<<N, 256, 0, st>>>(MLP, L.fc1_b.as<bf16>(), inter_ >> 3);
     CUDA_CHECK(cudaGetLastError());
     blas.gemm_bf16(MLP, L.fc2_w.as<bf16>(), O, N, H_, inter_);
-    vit_add_bias_residual_k<<<grid_1d(nh), 256, 0, st>>>(X, O, L.fc2_b.as<bf16>(), nh, H_);
+    if (li + 1 < n_layers) {
+      vit_add_bias_residual_layernorm_k<<<N, ln_threads, 0, st>>>(
+          X, O, L.fc2_b.as<bf16>(), layers_[li + 1].ln1_w.as<bf16>(), layers_[li + 1].ln1_b.as<bf16>(), LN, H_, eps_);
+    } else {
+      vit_add_bias_residual_rmsnorm_k<<<N, ln_threads, 0, st>>>(
+          X, O, L.fc2_b.as<bf16>(), perc_norm_.as<bf16>(), LN, H_, eps_);
+    }
     CUDA_CHECK(cudaGetLastError());
   }
 
-  // 3. vit.perceive: RMSNorm -> 2x2 spatial gather -> Conv2d(k=2,s=2) -> GELU -> Conv2d(k=1) -> append image_newline per row
+  // 3. vit.perceive: 2x2 spatial gather (LN already RMSNorm'd) -> Conv2d(k=2,s=2) -> GELU -> Conv2d(k=1) -> image_newline
   const int mh = gh / 2;
   const int mw = gw / 2;
   const int M_merged = mh * mw;
   const int C0 = 4 * H_;
 
-  hy4_rmsnorm(X, perc_norm_.as<bf16>(), LN, N, H_, eps_, st);
-  vit_gather_2x2_k<<<M_merged, 256, 0, st>>>(LN, merged_in_.as<bf16>(), gw, mw, H_);
+  vit_gather_2x2_k<<<M_merged, ln_threads, 0, st>>>(LN, merged_in_.as<bf16>(), gw, mw, H_);
   CUDA_CHECK(cudaGetLastError());
 
   blas.gemm_bf16(merged_in_.as<bf16>(), perc_c0_w_.as<bf16>(), merged_mid_.as<bf16>(), M_merged, C0, C0);
-  const size_t mid_n = static_cast<size_t>(M_merged) * C0;
-  vit_bias_gelu_inplace_k<<<grid_1d(mid_n), 256, 0, st>>>(merged_mid_.as<bf16>(), perc_c0_b_.as<bf16>(), mid_n, C0);
+  vit_bias_gelu_inplace_u4_k<<<M_merged, 256, 0, st>>>(merged_mid_.as<bf16>(), perc_c0_b_.as<bf16>(), C0 >> 3);
   CUDA_CHECK(cudaGetLastError());
 
   blas.gemm_bf16(merged_mid_.as<bf16>(), perc_c2_w_.as<bf16>(), merged_out_.as<bf16>(), M_merged, out_H_, C0);

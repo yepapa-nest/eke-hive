@@ -40,6 +40,11 @@ using namespace hive;
 using namespace hive::hy4;
 
 namespace hive::hy4 {
+void hy4_int4_direct_group_zero(const int32_t* ids_d, const float* w_d,
+                                const uint8_t* layer_slots_base, const Hy4ExpertLayout& L,
+                                int M, int K, int E,
+                                Hy4Int4Group* groups_out, int32_t* pair_row_out, float* pair_w_out,
+                                int32_t* counts_out, float* zero_out_d, int zero_elems, cudaStream_t st);
 // A synthetic expert store exercises the real cache/executor without loading
 // a checkpoint. Production construction delegates to the same config ctor.
 struct Hy4ExpertsTestAccess {
@@ -2053,21 +2058,25 @@ bool test_hy4_mxfp4_direct_graph(cudaStream_t st) {
         return false;
       }
 
-      // Capture decode_layer_gpu_direct into a CUDA Graph and replay twice with fresh inputs.
+      // Capture decode_layer_gpu_direct with Hy4DirectZeroScope (no cudaMemsetAsync!) into a CUDA Graph and replay twice.
       cudaGraph_t g = nullptr;
       cudaGraphExec_t exec = nullptr;
       CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-      CUDA_CHECK(cudaMemsetAsync(out_dir_d.p, 0, (size_t)M * H * sizeof(float), st));
-      ex->decode_layer_gpu_direct(0, M, ids_d.as<int32_t>(), w_d.as<float>(), x_d.as<bf16>(), out_dir_d.as<float>(), st, false);
+      {
+        Hy4DirectZeroScope zero_scope;
+        ex->decode_layer_gpu_direct(0, M, ids_d.as<int32_t>(), w_d.as<float>(), x_d.as<bf16>(), out_dir_d.as<float>(), st, false);
+      }
       CUDA_CHECK(cudaStreamEndCapture(st, &g));
       CUDA_CHECK(cudaGraphInstantiate(&exec, g, 0));
       CUDA_CHECK(cudaGraphDestroy(g));
 
       for (int rep = 0; rep < 2; ++rep) {
         fill_inputs(M, 9100u + (uint32_t)M * 17u + (uint32_t)rep * 101u, x_h, ids_h, w_h);
+        std::vector<float> dirty((size_t)M * H, 777.25f);
         CUDA_CHECK(cudaMemcpyAsync(x_d.p, x_h.data(), x_h.size() * sizeof(bf16), cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(ids_d.p, ids_h.data(), ids_h.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(w_d.p, w_h.data(), w_h.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(out_dir_d.p, dirty.data(), dirty.size() * sizeof(float), cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemsetAsync(out_ref_d.p, 0, (size_t)M * H * sizeof(float), st));
         ex->decode_layer(0, M, ids_h.data(), w_h.data(), x_d.as<bf16>(), out_ref_d.as<float>(), st);
         CUDA_CHECK(cudaGraphLaunch(exec, st));
@@ -2141,14 +2150,15 @@ bool test_hy4_int4_kernels(cudaStream_t st) {
     }
   };
 
-  for (int M : {1, 8, 16}) {
+  for (int M : {1, 2, 4, 6, 8, 16, 24}) {
     std::vector<bf16> x_h((size_t)M * H);
     for (auto& v : x_h) v = f2bf(xdist(rng));
     std::vector<int32_t> ids_h((size_t)M * K);
     std::vector<float> rw_h((size_t)M * K);
     for (int m = 0; m < M; ++m) {
       for (int k = 0; k < K; ++k) {
-        ids_h[(size_t)m * K + k] = (m * 3 + k * 5) % E;
+        // Exercise cnt==1, cnt==2, and cnt>2 expert sharing patterns across M.
+        ids_h[(size_t)m * K + k] = (k == 0 && M >= 2 && m < 2) ? 0 : ((m * 3 + k * 5) % E);
         rw_h[(size_t)m * K + k] = wdist(rng);
       }
     }
@@ -2174,21 +2184,74 @@ bool test_hy4_int4_kernels(cudaStream_t st) {
 
     DevBuf x_d(x_h.size() * 2), ids_d(ids_h.size() * 4), rw_d(rw_h.size() * 4);
     DevBuf grp_d((size_t)E * sizeof(Hy4Int4Group)), pr_d((size_t)M * K * 4), pw_d((size_t)M * K * 4), cnt_d(8);
-    DevBuf mid_d((size_t)M * K * I * 2), out_d((size_t)M * H * 4);
+    DevBuf mid_d((size_t)M * K * I * 2), out_d((size_t)M * H * 4), out_z_d((size_t)M * H * 4);
+    std::vector<float> dirty((size_t)M * H, -999.5f);
     CUDA_CHECK(cudaMemcpy(x_d.p, x_h.data(), x_d.n, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(ids_d.p, ids_h.data(), ids_d.n, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(rw_d.p, rw_h.data(), rw_d.n, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(out_z_d.p, dirty.data(), out_z_d.n, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemsetAsync(out_d.p, 0, out_d.n, st));
     hy4_int4_direct_group(ids_d.as<int32_t>(), rw_d.as<float>(), slots_d.as<uint8_t>(), L, M, K, E,
                           grp_d.as<Hy4Int4Group>(), pr_d.as<int32_t>(), pw_d.as<float>(), cnt_d.as<int32_t>(), st);
     hy4_moe_int4_decode_direct(grp_d.as<Hy4Int4Group>(), cnt_d.as<int32_t>(), std::min(E, M * K), M, L,
                                pr_d.as<int32_t>(), pw_d.as<float>(), x_d.as<bf16>(), kLimit,
                                mid_d.as<bf16>(), out_d.as<float>(), st);
+    // Fused zeroing via hy4_int4_direct_group_zero (no cudaMemsetAsync!) must be bit-identical.
+    hy4_int4_direct_group_zero(ids_d.as<int32_t>(), rw_d.as<float>(), slots_d.as<uint8_t>(), L, M, K, E,
+                               grp_d.as<Hy4Int4Group>(), pr_d.as<int32_t>(), pw_d.as<float>(), cnt_d.as<int32_t>(),
+                               out_z_d.as<float>(), M * H, st);
+    hy4_moe_int4_decode_direct(grp_d.as<Hy4Int4Group>(), cnt_d.as<int32_t>(), std::min(E, M * K), M, L,
+                               pr_d.as<int32_t>(), pw_d.as<float>(), x_d.as<bf16>(), kLimit,
+                               mid_d.as<bf16>(), out_z_d.as<float>(), st);
     CUDA_CHECK(cudaStreamSynchronize(st));
-    std::vector<float> got((size_t)M * H);
+    std::vector<float> got((size_t)M * H), got_z((size_t)M * H);
+    CUDA_CHECK(cudaMemcpy(got.data(), out_d.p, out_d.n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_z.data(), out_z_d.p, out_z_d.n, cudaMemcpyDeviceToHost));
+    const bool zero_eq = (std::memcmp(got.data(), got_z.data(), out_d.n) == 0);
+    const float mad = max_abs_diff(got, ref_out);
+    printf("test_hy4_int4_moe_direct M=%d: max_abs=%.6f fused_zero_bitwise=%d\n", M, mad, (int)zero_eq);
+    if (!zero_eq || mad > 0.05f) return false;
+  }
+
+  // 1b. Test hy4_moe_int4_single_small across M={1, 2, 4, 8} (including new <2> specialization)
+  for (int R : {1, 2, 4, 8}) {
+    constexpr int T = 10;
+    std::vector<bf16> x_h((size_t)T * H);
+    for (auto& v : x_h) v = f2bf(xdist(rng));
+    std::vector<int32_t> rows_h(R);
+    std::vector<float> rw_h(R), ref_out((size_t)T * H, 0.125f);
+    for (int r = 0; r < R; ++r) {
+      rows_h[r] = (r * 3 + 1) % T;
+      rw_h[r] = wdist(rng);
+    }
+    std::vector<float> gv(I), uv(I), dv(H);
+    std::vector<bf16> mid(I);
+    const uint8_t* rec0 = recs.data();
+    for (int r = 0; r < R; ++r) {
+      const int row = rows_h[r];
+      ref_matvec_int4(rec0, L.off_gw, L.off_gs, I, H, x_h.data() + (size_t)row * H, gv.data());
+      ref_matvec_int4(rec0, L.off_uw, L.off_us, I, H, x_h.data() + (size_t)row * H, uv.data());
+      for (int i = 0; i < I; ++i) {
+        const float g = std::min(gv[i], kLimit);
+        const float u = std::clamp(uv[i], -kLimit, kLimit);
+        mid[i] = f2bf((g / (1.0f + std::exp(-g))) * u);
+      }
+      ref_matvec_int4(rec0, L.off_dw, L.off_ds, H, I, mid.data(), dv.data());
+      for (int h = 0; h < H; ++h) ref_out[(size_t)row * H + h] += rw_h[r] * dv[h];
+    }
+    DevBuf x_d(x_h.size() * 2), rows_d(R * 4), rw_d(R * 4), mid_d((size_t)R * I * 2), out_d(ref_out.size() * 4);
+    CUDA_CHECK(cudaMemcpy(x_d.p, x_h.data(), x_d.n, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(rows_d.p, rows_h.data(), rows_d.n, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(rw_d.p, rw_h.data(), rw_d.n, cudaMemcpyHostToDevice));
+    std::vector<float> init_out((size_t)T * H, 0.125f);
+    CUDA_CHECK(cudaMemcpy(out_d.p, init_out.data(), out_d.n, cudaMemcpyHostToDevice));
+    hy4_moe_int4_single_small(slots_d.as<uint8_t>(), L, rows_d.as<int32_t>(), rw_d.as<float>(), R,
+                              x_d.as<bf16>(), kLimit, mid_d.as<bf16>(), out_d.as<float>(), st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    std::vector<float> got(ref_out.size());
     CUDA_CHECK(cudaMemcpy(got.data(), out_d.p, out_d.n, cudaMemcpyDeviceToHost));
     const float mad = max_abs_diff(got, ref_out);
-    printf("test_hy4_int4_moe_direct M=%d: max_abs=%.6f\n", M, mad);
+    printf("test_hy4_int4_single_small R=%d: max_abs=%.6f\n", R, mad);
     if (mad > 0.05f) return false;
   }
 
@@ -2603,6 +2666,381 @@ bool test_hy4_int4_kernels(cudaStream_t st) {
   return true;
 }
 
+bool test_router_w32_and_gemv(cudaStream_t st) {
+  std::mt19937 rng(202612);
+  std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+  constexpr int E = 512, K = 16, H = 3072;
+  constexpr float scaling = 3.998f;
+
+  // 1. Exact parity of router_topk_w32_k (with ties, bias, and cache_prior) vs host FP32 reference.
+  for (int M : {1, 8, 24}) {
+    for (int use_prior : {0, 1}) {
+      std::vector<float> logits((size_t)M * E), bias(E, 0.f);
+      std::vector<uint8_t> rmask(E, 0);
+      for (int e = 0; e < E; ++e) {
+        bias[e] = 0.15f * dist(rng);
+        rmask[e] = static_cast<uint8_t>((e % 3) != 0);
+      }
+      for (int m = 0; m < M; ++m) {
+        for (int e = 0; e < E; ++e) logits[(size_t)m * E + e] = dist(rng);
+        // Inject exact cross-lane ties so lowest expert index tie-break is exercised.
+        const int a = 7, b = 32 + 7, c = 256 + 19;
+        logits[(size_t)m * E + a] = 3.25f;
+        logits[(size_t)m * E + b] = 3.25f + bias[a] - bias[b];
+        logits[(size_t)m * E + c] = 3.25f + bias[a] - bias[c];
+        // Undo float drift so v + bias is bit-exact across a, b when bias=0 on tied slots:
+        bias[a] = bias[b] = bias[c] = 0.125f;
+        logits[(size_t)m * E + a] = logits[(size_t)m * E + b] = logits[(size_t)m * E + c] = 3.25f;
+      }
+      const float cp = use_prior ? 0.08f : 0.f;
+
+      std::vector<int32_t> ref_ids((size_t)M * K);
+      std::vector<float> ref_w((size_t)M * K);
+      for (int m = 0; m < M; ++m) {
+        std::vector<float> sv(E), cv(E);
+        float rmx = -INFINITY, rmn = INFINITY;
+        for (int e = 0; e < E; ++e) {
+          const float v = 1.0f / (1.0f + std::exp(-logits[(size_t)m * E + e]));
+          const float c = v + bias[e];
+          sv[e] = v;
+          cv[e] = c;
+          rmx = std::max(rmx, c);
+          rmn = std::min(rmn, c);
+        }
+        const float bonus = use_prior ? (cp * std::max(0.0f, rmx - rmn)) : 0.0f;
+        float sum = 0.0f;
+        for (int j = 0; j < K; ++j) {
+          if (use_prior && j == 2) {
+            for (int e = 0; e < E; ++e) {
+              if (rmask[e] != 0 && cv[e] > -INFINITY) cv[e] += bonus;
+            }
+          }
+          float bv = -INFINITY;
+          int bi = 0x7fffffff;
+          for (int e = 0; e < E; ++e) {
+            if (cv[e] > bv || (cv[e] == bv && e < bi)) {
+              bv = cv[e];
+              bi = e;
+            }
+          }
+          ref_ids[(size_t)m * K + j] = bi;
+          ref_w[(size_t)m * K + j] = sv[bi];
+          sum += sv[bi];
+          cv[bi] = -INFINITY;
+        }
+        const float inv = 1.0f / (sum + 1e-20f);
+        for (int j = 0; j < K; ++j) ref_w[(size_t)m * K + j] = ref_w[(size_t)m * K + j] * inv * scaling;
+      }
+
+      DevBuf l_d(logits.size() * 4), b_d(bias.size() * 4), rm_d(E), id_d(ref_ids.size() * 4), w_d(ref_w.size() * 4);
+      CUDA_CHECK(cudaMemcpy(l_d.p, logits.data(), l_d.n, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(b_d.p, bias.data(), b_d.n, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(rm_d.p, rmask.data(), rm_d.n, cudaMemcpyHostToDevice));
+      hy4_router_topk(l_d.as<float>(), b_d.as<float>(), M, E, K, scaling,
+                      id_d.as<int32_t>(), w_d.as<float>(), st, use_prior ? rm_d.as<uint8_t>() : nullptr, cp);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+
+      std::vector<int32_t> got_ids(ref_ids.size());
+      std::vector<float> got_w(ref_w.size());
+      CUDA_CHECK(cudaMemcpy(got_ids.data(), id_d.p, id_d.n, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(got_w.data(), w_d.p, w_d.n, cudaMemcpyDeviceToHost));
+      if (got_ids != ref_ids || max_abs_diff(got_w, ref_w) > 1e-6f) {
+        fprintf(stderr, "test_router_w32 FAIL M=%d prior=%d mad=%g\n", M, use_prior, max_abs_diff(got_w, ref_w));
+        return false;
+      }
+    }
+  }
+
+  // 2. hy4_router_gemv (2 warps/CTA, single launch up to M <= 32) vs hy4_bf16_to_f32 + cuBLAS gemm_f32.
+  Blas blas(st);
+  std::vector<float> rw((size_t)E * H);
+  for (auto& v : rw) v = 0.05f * dist(rng);
+  DevBuf rw_d(rw.size() * 4);
+  CUDA_CHECK(cudaMemcpy(rw_d.p, rw.data(), rw_d.n, cudaMemcpyHostToDevice));
+  for (int M : {1, 2, 6, 8, 16, 24, 32}) {
+    DevBuf x_bf16, x_f32((size_t)M * H * 4), out_gemv((size_t)M * E * 4), out_ref((size_t)M * E * 4);
+    random_bf16(x_bf16, (size_t)M * H, rng);
+    hy4_router_gemv(x_bf16.as<bf16>(), rw_d.as<float>(), out_gemv.as<float>(), M, E, H, st);
+    hy4_bf16_to_f32(x_bf16.as<bf16>(), x_f32.as<float>(), M * H, st);
+    blas.gemm_f32(x_f32.as<float>(), rw_d.as<float>(), out_ref.as<float>(), M, E, H);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    std::vector<float> g((size_t)M * E), r((size_t)M * E);
+    CUDA_CHECK(cudaMemcpy(g.data(), out_gemv.p, out_gemv.n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(r.data(), out_ref.p, out_ref.n, cudaMemcpyDeviceToHost));
+    const float mad = max_abs_diff(g, r);
+    if (mad > 2e-4f) {
+      fprintf(stderr, "test_router_gemv FAIL M=%d mad=%g\n", M, mad);
+      return false;
+    }
+  }
+  printf("test_router_w32_and_gemv: exact tie/prior topk + M=1..32 single-launch router GEMV PASS\n");
+  return true;
+}
+
+bool test_fused_projections_and_engram(cudaStream_t st) {
+  Blas blas(st);
+  std::mt19937 rng(9917);
+  std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+
+  auto make_fp8_lin = [&](int N, int K) {
+    Hy4Linear W;
+    W.is_fp8 = true;
+    W.N = N;
+    W.K = K;
+    std::vector<uint8_t> hw((size_t)N * K);
+    std::vector<float> hs((size_t)((N + 127) / 128) * ((K + 127) / 128));
+    for (auto& b : hw) {
+      int code = static_cast<int>(rng() % 254);
+      if ((code & 0x7F) == 0x7F) code = 0;
+      b = static_cast<uint8_t>(code);
+    }
+    for (auto& s : hs) s = 0.01f + 0.02f * std::fabs(ud(rng));
+    W.w_buf.alloc(hw.size());
+    W.s_buf.alloc(hs.size() * sizeof(float));
+    CUDA_CHECK(cudaMemcpy(W.w_buf.p, hw.data(), W.w_buf.n, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(W.s_buf.p, hs.data(), W.s_buf.n, cudaMemcpyHostToDevice));
+    return W;
+  };
+
+  auto check_bf16_diff = [&](const DevBuf& a, const DevBuf& b, bool require_bitwise, float tol, const char* tag, int M) {
+    std::vector<bf16> va(a.n / 2), vb(b.n / 2);
+    CUDA_CHECK(cudaMemcpy(va.data(), a.p, a.n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(vb.data(), b.p, b.n, cudaMemcpyDeviceToHost));
+    if (require_bitwise && std::memcmp(va.data(), vb.data(), a.n) != 0) {
+      fprintf(stderr, "%s M=%d bitwise mismatch\n", tag, M);
+      return false;
+    }
+    float mx = 0.f;
+    for (size_t i = 0; i < va.size(); ++i) {
+      const float fa = bf2f(va[i]), fb = bf2f(vb[i]);
+      const float d = std::fabs(fa - fb);
+      const float lim = tol + 0.008f * std::fabs(fb);  // 1 BF16 ULP = 2^-7 = 0.0078125
+      if (d > lim) mx = std::max(mx, d);
+    }
+    if (mx > 0.f) {
+      fprintf(stderr, "%s M=%d max_abs_over_ulp=%g > %g\n", tag, M, mx, tol);
+      return false;
+    }
+    return true;
+  };
+
+  DevBuf deq_tmp(32ull << 20);
+
+  // 1. hy4_linear_triple: M=1,2,6,8 (hy4_fp8_triple_gemv_k -> bitwise!) and M=16,24 (hy4_fp8_tc_triple_gemm_m16_k).
+  {
+    const int K = 1024, N1 = 8192, N2 = 1536, N3 = 576;  // (128+24+9)*2 = 322 >= 188 CTAs at M=17..24
+    Hy4Linear W1 = make_fp8_lin(N1, K), W2 = make_fp8_lin(N2, K), W3 = make_fp8_lin(N3, K);
+    for (int M : {1, 2, 6, 8, 16, 24}) {
+      DevBuf x;
+      random_bf16(x, (size_t)M * K, rng);
+      DevBuf y1((size_t)M * N1 * 2), y2((size_t)M * N2 * 2), y3((size_t)M * N3 * 2);
+      DevBuf r1(y1.n), r2(y2.n), r3(y3.n);
+      hy4_linear_triple(W1, W2, W3, x.as<bf16>(), M, y1.as<bf16>(), y2.as<bf16>(), y3.as<bf16>(), blas, deq_tmp, st);
+      hy4_linear(W1, x.as<bf16>(), M, r1.as<bf16>(), blas, deq_tmp, st);
+      hy4_linear(W2, x.as<bf16>(), M, r2.as<bf16>(), blas, deq_tmp, st);
+      hy4_linear(W3, x.as<bf16>(), M, r3.as<bf16>(), blas, deq_tmp, st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      const bool bw = (M <= 8);
+      if (!check_bf16_diff(y1, r1, bw, 0.03f, "hy4_linear_triple[y1]", M) ||
+          !check_bf16_diff(y2, r2, bw, 0.03f, "hy4_linear_triple[y2]", M) ||
+          !check_bf16_diff(y3, r3, bw, 0.03f, "hy4_linear_triple[y3]", M)) {
+        return false;
+      }
+    }
+  }
+
+  // 2. hy4_fp8_routed_down_and_shared_gu: M=1,2,6,8 (bitwise!) and M=16,24 (hy4_fp8_tc_rd_sh_gu_m16_k).
+  {
+    const int K = 1024, N_rd = 1536, N_sh = 1536;  // (48+48)*1 = 96 CTAs at M=16, 192 CTAs at M=24
+    Hy4Linear W_rd = make_fp8_lin(N_rd, K), W_sg = make_fp8_lin(N_sh, K), W_su = make_fp8_lin(N_sh, K);
+    for (int M : {1, 2, 6, 8, 16, 24}) {
+      DevBuf x;
+      random_bf16(x, (size_t)M * K, rng);
+      DevBuf y_rd((size_t)M * N_rd * 2), y_mid((size_t)M * N_sh * 2);
+      DevBuf r_rd(y_rd.n), r_mid(y_mid.n), tg(y_mid.n), tu(y_mid.n);
+      hy4_fp8_routed_down_and_shared_gu(W_rd, W_sg, W_su, x.as<bf16>(), M,
+                                        y_rd.as<bf16>(), y_mid.as<bf16>(), tg.as<bf16>(), tu.as<bf16>(), blas, deq_tmp, st);
+      hy4_linear(W_rd, x.as<bf16>(), M, r_rd.as<bf16>(), blas, deq_tmp, st);
+      hy4_fp8_gu_silu_gemv(x.as<bf16>(), W_sg, W_su, r_mid.as<bf16>(), tg.as<bf16>(), tu.as<bf16>(), M, blas, deq_tmp, st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      const bool bw = (M <= 8);
+      if (!check_bf16_diff(y_rd, r_rd, bw, 0.03f, "hy4_fp8_rd_sh_gu[rd]", M) ||
+          !check_bf16_diff(y_mid, r_mid, bw, 0.05f, "hy4_fp8_rd_sh_gu[mid]", M)) {
+        return false;
+      }
+    }
+  }
+
+  // 3. hy4_linear_f32in_acc (M=1,4,6,8,16,24) vs hy4_f32_to_bf16 + hy4_linear_acc (both FP8 and BF16 weights).
+  {
+    const int N = 1536, K = 1536;
+    Hy4Linear W_fp8 = make_fp8_lin(N, K);
+    Hy4Linear W_bf;
+    W_bf.is_fp8 = false;
+    W_bf.N = N;
+    W_bf.K = K;
+    random_bf16(W_bf.w_buf, (size_t)N * K, rng);
+    for (int M : {1, 4, 6, 8, 16, 24}) {
+      std::vector<float> xf_h((size_t)M * K);
+      for (auto& v : xf_h) v = ud(rng);
+      DevBuf xf_d(xf_h.size() * 4), xbf_d(xf_h.size() * 2), base_y;
+      CUDA_CHECK(cudaMemcpy(xf_d.p, xf_h.data(), xf_d.n, cudaMemcpyHostToDevice));
+      random_bf16(base_y, (size_t)M * N, rng);
+      for (int is_fp8 : {1, 0}) {
+        const Hy4Linear& W = is_fp8 ? W_fp8 : W_bf;
+        DevBuf y_got(base_y.n), y_ref(base_y.n), tmp_bf(xbf_d.n);
+        CUDA_CHECK(cudaMemcpyAsync(y_got.p, base_y.p, base_y.n, cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(y_ref.p, base_y.p, base_y.n, cudaMemcpyDeviceToDevice, st));
+        hy4_linear_f32in_acc(W, xf_d.as<float>(), M, y_got.as<bf16>(), tmp_bf.as<bf16>(), blas, deq_tmp, st);
+        hy4_f32_to_bf16(xf_d.as<float>(), xbf_d.as<bf16>(), M * K, st);
+        hy4_linear_acc(W, xbf_d.as<bf16>(), M, y_ref.as<bf16>(), blas, deq_tmp, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        const bool bw = (!is_fp8 && M <= 8) || (is_fp8 && M <= 4);
+        if (!check_bf16_diff(y_got, y_ref, bw, 0.03f, is_fp8 ? "hy4_linear_f32in_acc[fp8]" : "hy4_linear_f32in_acc[bf16]", M)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // 4. hy4_engram_kv_proj (5-way BF16 GEMV fusion, M=1,4,8 -> bitwise!) + register-cached hy4_engram_gate_add (H=3072).
+  {
+    constexpr int H = 3072, E_dim = 1536;
+    Hy4EngramLayerWeights ew;
+    random_bf16(ew.value_proj_w, (size_t)H * E_dim, rng);
+    random_bf16(ew.value_proj_b, H, rng);
+    random_bf16(ew.key_proj_w, (size_t)4 * H * E_dim, rng);
+    random_bf16(ew.key_proj_b, 4 * H, rng);
+    random_bf16(ew.norm_key, 4 * H, rng);
+    random_bf16(ew.norm_query, 4 * H, rng);
+    random_bf16(ew.pre_gamma, H, rng);
+    random_bf16(ew.hc_scales, 4 * H, rng);
+
+    for (int M : {1, 4, 8}) {
+      DevBuf normed, val_f((size_t)M * H * 2), keys_f((size_t)4 * M * H * 2);
+      DevBuf val_r(val_f.n), keys_r(keys_f.n);
+      random_bf16(normed, (size_t)M * E_dim, rng);
+      hy4_engram_kv_proj(normed.as<bf16>(), ew, val_f.as<bf16>(), keys_f.as<bf16>(), M, H, E_dim, blas, st);
+      hy4_bf16_gemv(normed.as<bf16>(), ew.value_proj_w.as<bf16>(), val_r.as<bf16>(), M, H, E_dim, blas, st, ew.value_proj_b.as<bf16>());
+      for (int s = 0; s < 4; ++s) {
+        hy4_bf16_gemv(normed.as<bf16>(), ew.key_proj_w.as<bf16>() + (size_t)s * H * E_dim,
+                      keys_r.as<bf16>() + (size_t)s * M * H, M, H, E_dim, blas, st,
+                      ew.key_proj_b.as<bf16>() + (size_t)s * H);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      if (!check_bf16_diff(val_f, val_r, true, 0.f, "hy4_engram_kv_proj[val]", M) ||
+          !check_bf16_diff(keys_f, keys_r, true, 0.f, "hy4_engram_kv_proj[keys]", M)) {
+        return false;
+      }
+
+      // Verify engram_gate_add masked row preservation & finite output against CPU FP32 reference.
+      DevBuf streams;
+      random_bf16(streams, (size_t)M * 4 * H, rng);
+      std::vector<bf16> st_h((size_t)M * 4 * H), k_h((size_t)4 * M * H), v_h((size_t)M * H);
+      std::vector<bf16> nk_h(4 * H), nq_h(4 * H), pg_h(H), sc_h(4 * H);
+      CUDA_CHECK(cudaMemcpy(st_h.data(), streams.p, streams.n, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(k_h.data(), keys_f.p, keys_f.n, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(v_h.data(), val_f.p, val_f.n, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(nk_h.data(), ew.norm_key.p, ew.norm_key.n, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(nq_h.data(), ew.norm_query.p, ew.norm_query.n, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(pg_h.data(), ew.pre_gamma.p, ew.pre_gamma.n, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(sc_h.data(), ew.hc_scales.p, ew.hc_scales.n, cudaMemcpyDeviceToHost));
+      std::vector<uint8_t> mask_h(M);
+      for (int m = 0; m < M; ++m) mask_h[m] = static_cast<uint8_t>(m != 1);
+      DevBuf mask_d(M);
+      CUDA_CHECK(cudaMemcpy(mask_d.p, mask_h.data(), M, cudaMemcpyHostToDevice));
+      hy4_engram_gate_add(streams.as<bf16>(), keys_f.as<bf16>(), val_f.as<bf16>(), ew, mask_d.as<uint8_t>(), M, H, st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+
+      std::vector<bf16> got_st((size_t)M * 4 * H);
+      CUDA_CHECK(cudaMemcpy(got_st.data(), streams.p, streams.n, cudaMemcpyDeviceToHost));
+      for (int m = 0; m < M; ++m) {
+        for (int c = 0; c < 4; ++c) {
+          const bf16* q0 = st_h.data() + ((size_t)m * 4 + c) * H;
+          const bf16* qg = got_st.data() + ((size_t)m * 4 + c) * H;
+          if (!mask_h[m]) {
+            if (std::memcmp(q0, qg, H * sizeof(bf16)) != 0) return false;
+            continue;
+          }
+          const bf16* kr = k_h.data() + ((size_t)c * M + m) * H;
+          const bf16* vr = v_h.data() + (size_t)m * H;
+          double ksq = 0, qsq = 0, vsq = 0;
+          for (int d = 0; d < H; ++d) {
+            const double kv = bf2f(kr[d]), qv = bf2f(q0[d]), vv = bf2f(vr[d]);
+            ksq += kv * kv; qsq += qv * qv; vsq += vv * vv;
+          }
+          const float k_inv = 1.0f / std::sqrt((float)(ksq / H) + FLT_EPSILON);
+          const float q_inv = 1.0f / std::sqrt((float)(qsq / H) + FLT_EPSILON);
+          const float v_inv = 1.0f / std::sqrt((float)(vsq / H) + FLT_EPSILON);
+          double dot = 0;
+          for (int d = 0; d < H; ++d) {
+            dot += (double)(bf2f(kr[d]) * k_inv * bf2f(nk_h[c * H + d])) *
+                   (double)(bf2f(q0[d]) * q_inv * bf2f(nq_h[c * H + d]));
+          }
+          const float scaled = (float)dot / std::sqrt((float)H);
+          const float sgn = scaled > 0.f ? 1.f : (scaled < 0.f ? -1.f : 0.f);
+          const float gate = 1.f / (1.f + std::exp(-sgn * std::sqrt(std::max(std::fabs(scaled), 1e-6f))));
+          for (int d = 0; d < H; ++d) {
+            const float upd = (gate + bf2f(sc_h[c * H + d])) * (bf2f(pg_h[d]) * (bf2f(vr[d]) * v_inv));
+            const float ref_v = bf2f(f2bf(bf2f(q0[d]) + upd));
+            if (std::fabs(bf2f(qg[d]) - ref_v) > 0.02f) return false;
+          }
+        }
+      }
+    }
+  }
+
+  // 5. Multi-CTA hy4_mask_logits_packed (n_packed=1100 > 4*256, inactive zero row + INFINITY skip) bitwise vs hy4_mask_logits.
+  {
+    constexpr int R = 5, V = 4096;
+    std::vector<float> init((size_t)R * V);
+    for (size_t i = 0; i < init.size(); ++i) init[i] = 0.01f * (float)((int)(i % 199) - 99);
+    std::vector<int32_t> lists[5];
+    for (int id = 3; id < 3400; id += 3) {
+      const int mask = 1 + (id % 31);
+      for (int s = 0; s < 5; ++s) if (mask & (1 << s)) lists[s].push_back(id);
+    }
+    std::vector<uint8_t> bits(V, 0);
+    for (int s = 0; s < 5; ++s) for (int32_t id : lists[s]) bits[id] |= static_cast<uint8_t>(1u << s);
+    std::vector<uint32_t> packed;
+    for (int id = 0; id < V; ++id) if (bits[id]) packed.push_back((static_cast<uint32_t>(bits[id]) << 24) | static_cast<uint32_t>(id));
+
+    // Row 0 has all 0.f penalties across all 5 slots -> exercises CTA s_nz_mask == 0 early exit!
+    const float pen[5 * R] = {
+        0.f, 1.5f, 0.f, INFINITY, 0.75f,
+        0.f, 0.f, 2.25f, 1.0f, 0.f,
+        0.f, 0.f, 0.f, 0.f, 0.f,
+        0.f, 0.5f, INFINITY, 0.f, 3.0f,
+        0.f, 0.f, 1.25f, 0.25f, INFINITY,
+    };
+    const uint32_t active_mask = (1u << 0) | (1u << 1) | (1u << 3) | (1u << 4);
+    DevBuf lg_ref(init.size() * 4), lg_got(init.size() * 4), pen_d(sizeof(pen)), pk_d(packed.size() * 4);
+    CUDA_CHECK(cudaMemcpy(lg_ref.p, init.data(), lg_ref.n, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(lg_got.p, init.data(), lg_got.n, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(pen_d.p, pen, pen_d.n, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(pk_d.p, packed.data(), pk_d.n, cudaMemcpyHostToDevice));
+    for (int s = 0; s < 5; ++s) {
+      if (!(active_mask & (1u << s))) continue;
+      DevBuf ids_d(lists[s].size() * 4);
+      CUDA_CHECK(cudaMemcpy(ids_d.p, lists[s].data(), ids_d.n, cudaMemcpyHostToDevice));
+      hy4_mask_logits(lg_ref.as<float>(), R, V, pen_d.as<float>() + s * R, ids_d.as<int32_t>(), (int)lists[s].size(), st);
+    }
+    hy4_mask_logits_packed(lg_got.as<float>(), R, V, pen_d.as<float>(), pk_d.as<uint32_t>(), (int)packed.size(), active_mask, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    std::vector<float> ref(init.size()), got(init.size());
+    CUDA_CHECK(cudaMemcpy(ref.data(), lg_ref.p, lg_ref.n, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got.data(), lg_got.p, lg_got.n, cudaMemcpyDeviceToHost));
+    if (std::memcmp(ref.data(), got.data(), ref.size() * 4) != 0 ||
+        std::memcmp(got.data(), init.data(), V * 4) != 0) {
+      fprintf(stderr, "test_fused_projections_and_engram: multi-CTA packed mask FAIL\n");
+      return false;
+    }
+  }
+
+  printf("test_fused_projections_and_engram: triple/rd_sh_gu/f32in_acc/engram_kv/packed_mask PASS\n");
+  return true;
+}
+
 }  // namespace
 
 #ifdef HIVE_HY4_MXFP4_HOST_TEST
@@ -2668,6 +3106,8 @@ int main(int argc, char** argv) {
   ok &= test_indexer_tc(st, false);
   ok &= test_ihc_pre_pipelined(st, false);
   ok &= test_answer_mask(st);
+  ok &= test_router_w32_and_gemv(st);
+  ok &= test_fused_projections_and_engram(st);
   }
   if (!kv_only) {
   ok &= test_hy4_mxfp4_quant(st);

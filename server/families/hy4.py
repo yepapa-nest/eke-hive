@@ -68,6 +68,23 @@ _MERGE: int = 2
 _RESCALE_FACTOR: float = 1.0 / 255.0
 
 _STRUCTURAL_TOKEN_RE = re.compile(r"<(?:think|tool_calls|tool_call|arg_key|arg_value)(:[^\s>]+)?>")
+_CACHED_TOOL_RE_KEY: tuple[str, ...] | None = None
+_TOOL_CALL_RE: re.Pattern[str] | None = None
+_ARG_PAIR_RE: re.Pattern[str] | None = None
+
+
+def _get_tool_regexes() -> tuple[re.Pattern[str], re.Pattern[str]]:
+    global _CACHED_TOOL_RE_KEY, _TOOL_CALL_RE, _ARG_PAIR_RE
+    key = (TOOL_CALL_START, TOOL_CALL_END, ARG_KEY_START, ARG_KEY_END, ARG_VAL_START, ARG_VAL_END)
+    if _CACHED_TOOL_RE_KEY != key or _TOOL_CALL_RE is None or _ARG_PAIR_RE is None:
+        _TOOL_CALL_RE = re.compile(re.escape(TOOL_CALL_START) + r"(.*?)" + re.escape(TOOL_CALL_END), re.S)
+        _ARG_PAIR_RE = re.compile(
+            re.escape(ARG_KEY_START) + r"(.*?)" + re.escape(ARG_KEY_END) + r"\s*" +
+            re.escape(ARG_VAL_START) + r"(.*?)" + re.escape(ARG_VAL_END),
+            re.S,
+        )
+        _CACHED_TOOL_RE_KEY = key
+    return _TOOL_CALL_RE, _ARG_PAIR_RE
 
 
 def _detect_token_suffix(tok) -> str:
@@ -108,6 +125,7 @@ def _set_structural_tokens(sfx: str) -> None:
     ARG_KEY_END = f"</arg_key{sfx}>"
     ARG_VAL_START = f"<arg_value{sfx}>"
     ARG_VAL_END = f"</arg_value{sfx}>"
+    _get_tool_regexes()
 
 
 def _token_from_cfg(tok, cfg: dict, key: str, default_id: int, fallback: str) -> str:
@@ -291,15 +309,24 @@ def encode_messages(
     tools = None
     media: list[dict] = []
     for m in messages:
+        has_m_tools = "tools" in m
+        c = m.get("content")
+        c_is_list = isinstance(c, list)
+        tcs = m.get("tool_calls")
+        if not has_m_tools and not c_is_list and not tcs:
+            if m.get("role") == "system" and not _content_text(c) and tools is not None and len(msgs) == 0:
+                continue
+            msgs.append(m)
+            continue
         m = dict(m)
-        if "tools" in m:
+        if has_m_tools:
             tools = m.pop("tools")
-        if m.get("role") == "system" and not _content_text(m.get("content")) and tools is not None and len(msgs) == 0:
+        if m.get("role") == "system" and not _content_text(c) and tools is not None and len(msgs) == 0:
             continue  # the server's tool carrier (empty system message) — the template takes tools as an argument
-        if isinstance(m.get("content"), list):
-            if any(isinstance(p, dict) and p.get("type") in MEDIA_TYPES for p in m["content"]):
+        if c_is_list:
+            if any(isinstance(p, dict) and p.get("type") in MEDIA_TYPES for p in c):
                 parts = []
-                for p in m["content"]:
+                for p in c:
                     if isinstance(p, dict) and p.get("type") in MEDIA_TYPES:
                         media.append(p)
                         parts.append({"type": "video" if p.get("type") in ("video", "video_url") else "image"})
@@ -309,30 +336,45 @@ def encode_messages(
                         parts.append({"type": "text", "text": p})
                 m["content"] = parts
             else:
-                m["content"] = _content_text(m["content"])
-        if m.get("tool_calls"):
-            calls = []
-            for tc in m["tool_calls"]:
-                if isinstance(tc, dict):
-                    f = tc.get("function")
-                    if isinstance(f, dict):
-                        a = f.get("arguments")
-                        if isinstance(a, str):
-                            try:
-                                a = json.loads(a)
-                            except ValueError:
-                                a = {}
-                        tc = {**tc, "function": {**f, "arguments": a if isinstance(a, dict) else {}}}
-                    elif "arguments" in tc:
-                        a = tc.get("arguments")
-                        if isinstance(a, str):
-                            try:
-                                a = json.loads(a)
-                            except ValueError:
-                                a = {}
-                        tc = {**tc, "arguments": a if isinstance(a, dict) else {}}
-                calls.append(tc)
-            m["tool_calls"] = calls
+                m["content"] = _content_text(c)
+        if tcs:
+            need_norm = False
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                f = tc.get("function")
+                if isinstance(f, dict):
+                    if not isinstance(f.get("arguments"), dict):
+                        need_norm = True
+                        break
+                elif "arguments" in tc and not isinstance(tc.get("arguments"), dict):
+                    need_norm = True
+                    break
+            if need_norm:
+                calls = []
+                for tc in tcs:
+                    if isinstance(tc, dict):
+                        f = tc.get("function")
+                        if isinstance(f, dict):
+                            a = f.get("arguments")
+                            if not isinstance(a, dict):
+                                if isinstance(a, str):
+                                    try:
+                                        a = json.loads(a)
+                                    except ValueError:
+                                        a = {}
+                                tc = {**tc, "function": {**f, "arguments": a if isinstance(a, dict) else {}}}
+                        elif "arguments" in tc:
+                            a = tc.get("arguments")
+                            if not isinstance(a, dict):
+                                if isinstance(a, str):
+                                    try:
+                                        a = json.loads(a)
+                                    except ValueError:
+                                        a = {}
+                                tc = {**tc, "arguments": a if isinstance(a, dict) else {}}
+                    calls.append(tc)
+                m["tool_calls"] = calls
         msgs.append(m)
 
     eff = "no_think" if thinking_mode == "chat" or reasoning_effort == "no_think" else "high"
@@ -477,29 +519,51 @@ def _arg_value(v: str, schema=None):
     return x if _finite(x) else v
 
 
+def _tool_props_for(tools, name: str, cache: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    got = cache.get(name)
+    if got is not None:
+        return got
+    found: dict[str, Any] = {}
+    if isinstance(tools, (list, tuple)):
+        for t in reversed(tools):
+            if not isinstance(t, dict):
+                continue
+            fn = t.get("function") if isinstance(t.get("function"), dict) else t
+            if isinstance(fn, dict) and fn.get("name") == name:
+                props = (fn.get("parameters") or fn.get("input_schema") or {}).get("properties")
+                if isinstance(props, dict):
+                    found = props
+                break
+    elif tools:
+        all_s = tool_param_schemas(tools)
+        cache.update(all_s)
+        return cache.get(name) or {}
+    cache[name] = found
+    return found
+
+
 def parse_tool_calls(text: str, tools=None) -> list[dict]:
-    schemas = tool_param_schemas(tools)
-    tool_re = re.compile(re.escape(TOOL_CALL_START) + r"(.*?)" + re.escape(TOOL_CALL_END), re.S)
-    arg_re = re.compile(
-        re.escape(ARG_KEY_START) + r"(.*?)" + re.escape(ARG_KEY_END) + r"\s*" +
-        re.escape(ARG_VAL_START) + r"(.*?)" + re.escape(ARG_VAL_END),
-        re.S,
-    )
+    if TOOL_CALL_START not in text:
+        return []
+    tool_re, arg_re = _get_tool_regexes()
+    props_cache: dict[str, dict[str, Any]] = {}
     calls = []
-    for body in tool_re.findall(text):
-        name, sep, rest = body.partition(ARG_KEY_START)
-        name = name.strip()
-        props = schemas.get(name) or {}
+    for tm in tool_re.finditer(text):
+        body = tm.group(1)
+        idx = body.find(ARG_KEY_START)
+        name = (body if idx < 0 else body[:idx]).strip()
+        if not name:
+            continue
+        props = _tool_props_for(tools, name, props_cache) if tools else {}
         args = {}
-        if sep:
-            for k, v in arg_re.findall(ARG_KEY_START + rest):
-                k = k.strip()
-                args[k] = _arg_value(v, props.get(k))
-        if name:
-            calls.append({
-                "type": "function",
-                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)},
-            })
+        if idx >= 0:
+            for am in arg_re.finditer(body, idx):
+                k = am.group(1).strip()
+                args[k] = _arg_value(am.group(2), props.get(k))
+        calls.append({
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)},
+        })
     return calls
 
 
@@ -681,9 +745,13 @@ def image_part_patches(data: bytes) -> tuple[bytes, int, int]:
     rgb = np.asarray(img, dtype=np.uint8)
     lut = _get_bf16_u8_lut()
     out = np.empty((gh, gw, 3, _PATCH, _PATCH), dtype=np.uint16)
-    for c in range(3):
-        out[:, :, c] = lut[c][rgb[:, :, c].reshape(gh, _PATCH, gw, _PATCH).transpose(0, 2, 1, 3)]
-    return out.tobytes(), gh, gw
+    if _IMAGE_MEAN[0] == _IMAGE_MEAN[1] == _IMAGE_MEAN[2] and _IMAGE_STD[0] == _IMAGE_STD[1] == _IMAGE_STD[2]:
+        bf = lut[0][rgb]
+        np.copyto(out, bf.reshape(gh, _PATCH, gw, _PATCH, 3).transpose(0, 2, 4, 1, 3))
+    else:
+        for c in range(3):
+            out[:, :, c] = lut[c][rgb[:, :, c].reshape(gh, _PATCH, gw, _PATCH).transpose(0, 2, 1, 3)]
+    return memoryview(out).tobytes(), gh, gw
 
 
 def prepare_inputs(prompt: str, media: list[dict], tok):

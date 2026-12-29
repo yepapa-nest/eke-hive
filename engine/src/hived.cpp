@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <concepts>
@@ -649,6 +650,14 @@ void snapshot_cands(Runtime& rt, int row, Cands& c) {
   c.val.assign(rt.cand_val(row), rt.cand_val(row) + NC);
   c.mx = rt.row_max(row); c.sum = rt.row_sumexp(row); c.argmax = rt.row_argmax(row);
   c.valid = true;
+}
+void snapshot_cands_greedy(Runtime& rt, int row, Cands& c) {
+  if (rt_argmax_only(rt) || rt.n_cands() > 0) {
+    c.idx.clear(); c.val.clear(); c.mx = 0.f; c.sum = 1.f;
+    c.argmax = rt.row_argmax(row); c.valid = true;
+    return;
+  }
+  c.valid = false;
 }
 
 // Host memory of this process (/proc/self/status — VmRSS, VmHWM, VmLck, VmPin, MiB). Empty object if it cannot be read (absorbed).
@@ -4312,8 +4321,12 @@ int main(int argc, char** argv) {
 
   const int max_batch = rt.max_batch();
   std::vector<Seq*> step_seqs;
+  std::vector<Active*> stepping;
   std::vector<int32_t> step_ids, step_next;
   std::vector<std::vector<float>> step_logits;
+  step_seqs.reserve((size_t)std::max(1, max_batch));
+  stepping.reserve((size_t)std::max(1, max_batch));
+  step_ids.reserve((size_t)std::max(1, max_batch));
   // One decode step: sample per row -> send -> stop check -> forward_batch -> clean up finished requests. Also called between prefill chunks so
     // other users do not stall.
     // Emit one token (send, stop and limit checks). Returns whether decoding can continue.
@@ -4333,8 +4346,19 @@ int main(int argc, char** argv) {
       conf_stopped = A.conf.should_stop();
     }
     const bool stop = std::find(A.stop_ids.begin(), A.stop_ids.end(), tok) != A.stop_ids.end();
-    json ev = {{"id", tok}};
-    if (A.conf.on && A.conf.emit_lp && ts && ts->valid) {
+    bool sent_ok = false;
+    if (!(A.conf.on && A.conf.emit_lp && ts && ts->valid)) {
+      char ev_buf[32] = {'{', '"', 'i', 'd', '"', ':'};
+      auto [ptr, ec] = std::to_chars(ev_buf + 6, ev_buf + 28, tok);
+      if (ec == std::errc{}) {
+        *ptr++ = '}';
+        *ptr++ = '\n';
+        sent_ok = output->send_buf(A.r.fd, ev_buf, (size_t)(ptr - ev_buf));
+      } else {
+        sent_ok = send_json(A.r.fd, {{"id", tok}});
+      }
+    } else {
+      json ev = {{"id", tok}};
       ev["lp"] = ts->lp;
       ev["c"] = ts->conf;
       if (!ts->top.empty()) {
@@ -4342,8 +4366,9 @@ int main(int argc, char** argv) {
         for (const auto& p : ts->top) arr.push_back({p.id, p.lp});
         ev["tlp"] = std::move(arr);
       }
+      sent_ok = send_json(A.r.fd, ev);
     }
-    if (!send_json(A.r.fd, ev)) { A.client_ok = false; return false; }
+    if (!sent_ok) { A.client_ok = false; return false; }
     if (stop) { A.finish = "stop"; return false; }
     if (conf_stopped) { A.finish = "conf_stop"; return false; }
     if (loop_guard_on()) {
@@ -4377,7 +4402,7 @@ int main(int argc, char** argv) {
         // (placed at the end, it was never saved with a single stream)
     if (now_ms() - last_state_save > 60000.0) { save_cache_state(); last_state_save = now_ms(); }
     step_seqs.clear(); step_ids.clear();
-    std::vector<Active*> stepping;
+    stepping.clear();
     // Priority: only the best priority among the requests that can step runs this step; the others keep their pending token and logits
     //   and resume when it finishes. Measured 2026-10-08 (DeepSeek): one stream 103 tok/s, two overlapping 45.6 tok/s each (a batch of two
     //   runs without speculation) — a background request halved a conversation. Requests without the field are all 0: unchanged.
@@ -4402,7 +4427,8 @@ int main(int argc, char** argv) {
         //   need Korean text before them, so the first row of an answer has none)
         const float hp = A->mstate.row();
         if (A->pres.active() && !A->dev_penalized) {   // both: the masked copy, then the presence/frequency penalty on the full row
-          std::vector<float> l = A->logits;
+          static thread_local std::vector<float> l;
+          l = A->logits;
           for (int32_t t : *rt_token_mask(rt)) if (t >= 0 && t < (int32_t)l.size()) l[t] = std::isinf(hp) ? -INFINITY : l[t] - hp;
           tok = hive::presence::sample(Cands{}, l, A->pres, A->temperature, A->top_p, A->top_k, A->min_p, A->rng);
         } else {
@@ -4519,8 +4545,10 @@ int main(int argc, char** argv) {
             }
             const bool use_v5 = hive::suffix::v5_enabled();
             const bool sfx_adapt_t = suffix_adaptive_on();
-            std::vector<int32_t> sfx_toks;
-            std::vector<float> sfx_conf;
+            static thread_local std::vector<int32_t> sfx_toks;
+            static thread_local std::vector<float> sfx_conf;
+            sfx_toks.clear();
+            sfx_conf.clear();
             hive::suffix::V5Result sfx_res{};
             const bool allow_long_sfx = A.S->tokens.size() < 32768 || !sfx_adapt_t || !use_v5 || A.sfx_v5.is_locked() || A.sfx_adapt.should_try();
             if (hive::suffix::enabled() && allow_long_sfx) {
@@ -4531,7 +4559,7 @@ int main(int argc, char** argv) {
                 hive::suffix::draft(A.S->tokens, tok, max_d, sfx_toks, sfx_conf);
               }
             }
-            hive::tree::DraftTree dtree;
+            static thread_local hive::tree::DraftTree dtree;
             ForwardStats dst_t{};
             bool did_sfx_burst = false;
             bool drafted_ok = false;
@@ -4569,7 +4597,8 @@ int main(int argc, char** argv) {
             // Engine-wide multi-branch suffix fusion: if tree still has room (and distinct prior occurrences exist),
             // attach up to 2 secondary suffix continuations from V5 SAM at zero GPU cost.
             if (drafted_ok && use_v5 && hive::suffix::enabled() && dtree.size() < budget) {
-              std::vector<std::vector<int32_t>> sfx_extra;
+              static thread_local std::vector<std::vector<int32_t>> sfx_extra;
+              sfx_extra.clear();
               const int32_t pfirst = sfx_toks.empty() ? -1 : sfx_toks[0];
               A.sfx_v5.draft_multi(A.S->tokens, tok, std::min(max_d, 6), 2, pfirst, sfx_extra);
               for (const auto& br : sfx_extra) {
@@ -4586,7 +4615,8 @@ int main(int argc, char** argv) {
               const int B = dtree.size();
               static thread_local std::vector<float> trows;
               ForwardStats ds_t{};
-              for (int i = 0; i < B; ++i) rt_t.row_inv_temp()[i] = A.temperature > 0.f ? 1.f / A.temperature : 1.f;
+              const float inv_temp_t = A.temperature > 0.f ? 1.f / A.temperature : 1.f;
+              for (int i = 0; i < B; ++i) rt_t.row_inv_temp()[i] = inv_temp_t;
               bool lazy_tree = false;
               const bool tree_full_cands = A.temperature > 0.f || A.conf.on;
               if constexpr (RtHasLazyRows<std::remove_reference_t<decltype(rt_t)>>) {
@@ -4597,22 +4627,23 @@ int main(int argc, char** argv) {
               if (!lazy_tree) rt_set_verify_logits(rt_t, tree_full_cands || A.tool.on);
               if constexpr (tree_can_mask) {
                 if (A.mstate.on) {
-                  std::vector<hive::tmask::State> mst((size_t)B);
-                  std::vector<float> mf((size_t)B, 0.f), mc[hive::tmask::kCtxLists];
-                  if (A.mstate.cls) for (auto& v : mc) v.resize((size_t)B, 0.f);
+                  hive::tmask::State mst[hive::tree::kMaxTreeNodes];
+                  static thread_local std::vector<float> mf, mc[hive::tmask::kCtxLists];
+                  mf.assign((size_t)B, 0.f);
+                  if (A.mstate.cls) for (auto& v : mc) v.assign((size_t)B, 0.f);
                   for (int i = 0; i < B; ++i) {
                     if (i == 0) mst[0] = A.mstate;
                     else {
                       const int p = dtree.parent[(size_t)i];
-                      mst[(size_t)i] = mst[(size_t)(p >= 0 && p < i ? p : 0)];
-                      mst[(size_t)i].feed(dtree.tok[(size_t)i]);
+                      mst[i] = mst[p >= 0 && p < i ? p : 0];
+                      mst[i].feed(dtree.tok[(size_t)i]);
                     }
-                    mf[(size_t)i] = mst[(size_t)i].row();
+                    mf[(size_t)i] = mst[i].row();
                     if (A.mstate.cls) {
-                      mc[0][(size_t)i] = mst[(size_t)i].row_kor();
-                      mc[1][(size_t)i] = mst[(size_t)i].row_glue();
-                      mc[2][(size_t)i] = mst[(size_t)i].row_eng();
-                      mc[3][(size_t)i] = mst[(size_t)i].row_other();
+                      mc[0][(size_t)i] = mst[i].row_kor();
+                      mc[1][(size_t)i] = mst[i].row_glue();
+                      mc[2][(size_t)i] = mst[i].row_eng();
+                      mc[3][(size_t)i] = mst[i].row_other();
                     }
                   }
                   rt_set_row_mask(rt_t, mf);
@@ -4625,8 +4656,8 @@ int main(int argc, char** argv) {
               sh_f1 = now_ms(); sh_kind = 0;
 
               const int V = c.vocab;
-              Cands rc_t;
-              std::vector<float*> tlazy_ptr((size_t)B, nullptr);
+              static thread_local Cands rc_t;
+              float* tlazy_ptr[hive::tree::kMaxTreeNodes] = {};
               auto ensure_trow = [&](int ni) -> const float* {
                 if (!trows.empty()) return trows.data() + (size_t)ni * V;
                 if (!lazy_tree || ni < 0 || ni >= B) return nullptr;
@@ -4636,7 +4667,7 @@ int main(int argc, char** argv) {
               hive::tree::VerifyResult vr;
               if (A.temperature <= 0.f) {
                 vr = hive::tree::verify_tree_greedy(dtree, [&](int ni) -> int32_t {
-                  snapshot_cands(rt_t, ni, rc_t);
+                  snapshot_cands_greedy(rt_t, ni, rc_t);
                   if (rc_t.valid) return rc_t.argmax;
                   const float* rp = ensure_trow(ni);
                   return sample_cands(rc_t, rp, rp ? V : 0, 0.f, 1.f, 0, 0.f, A.rng);
@@ -4761,11 +4792,15 @@ int main(int argc, char** argv) {
       if (tree_handled) return;
       const double td = now_ms();
       const long cap_d = rt.graph_captures(), eag_d = rt.graph_eager_runs();  // HIVE_MTP_GATE3: filter cold drafter eager/graph captures from draft EMA
-      std::vector<int32_t> drafts; std::vector<float> conf;
+      static thread_local std::vector<int32_t> drafts;
+      static thread_local std::vector<float> conf;
+      drafts.clear();
+      conf.clear();
       ForwardStats dst{};
       const bool dev_pen = rt_has_row_penalty(rt);
       const bool want_sd = sample_drafts_on() && A.temperature > 0.f && (dev_pen || !A.pres.active()) && !A.tool.in_span() && !A.jmask.active();   // (grammar-constrained spans keep the constrained rule; outside tool-name spans, lossless sampled drafts stay active)
-      std::vector<hive::spec::Dist> qd;   // the distribution each draft was drawn from (empty = greedy drafts)
+      static thread_local std::vector<hive::spec::Dist> qd;   // the distribution each draft was drawn from (empty = greedy drafts)
+      qd.clear();
       // Hybrid exact suffix drafter (hive/suffix_draft.h, greedy only): on code edits / structured repetition, propose continuations in ~10 us on CPU and skip the GPU MTP forward.
       //   HIVE_SUFFIX_DRAFT_SAMPLED (default off): also on a sampled request — each copied token is a point-mass draft (hive/spec_sample.h
       //   dist_point), verified by the sampled rule below, so the output distribution is unchanged.
@@ -4875,11 +4910,13 @@ int main(int argc, char** argv) {
                                             conf.empty() ? 0.f : conf[0], gate2.cost(1), gate2.vcost(2), gate2.vcost(6), A.g2.skip);  // the verify cost (vcost) the decision uses
         else if (trace_mtp) fprintf(stderr, "[mtp] pos %lld draft %.1f ms · no draft (conf0 %.2f, single %.0f ms)\n", (long long)seq.pos, tv - td, conf.empty() ? 0.f : conf[0], ema_single_ms);
       } else {
-        std::vector<int32_t> ids(1, tok);
+        static thread_local std::vector<int32_t> ids;
+        ids.assign(1, tok);
         ids.insert(ids.end(), drafts.begin(), drafts.begin() + k);
         static thread_local std::vector<float> rows;  // reused: a fresh vector per verify step page-faulted while the runtime copied rows × vocab logits into it
         ForwardStats ds{};
-        for (int i = 0; i <= k; ++i) rt.row_inv_temp()[i] = A.temperature > 0.f ? 1.f / A.temperature : 1.f;
+        const float inv_temp_s = A.temperature > 0.f ? 1.f / A.temperature : 1.f;
+        for (int i = 0; i <= k; ++i) rt.row_inv_temp()[i] = inv_temp_s;
         const long cap_v = rt.graph_captures(), eag_v = rt.graph_eager_runs(), warm_v = rt_warmup_samples(rt);  // HIVE_MTP_GATE3
         sh_f0 = now_ms();
         // greedy request: the device candidates carry the argmax — the runtime skips the rows × vocab logit copy (Qwen: ~0.5 ms per step with
@@ -4902,19 +4939,28 @@ int main(int argc, char** argv) {
           rt_set_row_penalties(rt, std::move(pb));
         }
         if (A.mstate.on) {
-          std::vector<float> mf; hive::tmask::verify_flags(A.mstate, ids.data(), (int)ids.size(), mf); rt_set_row_mask(rt, mf);
-          if (A.mstate.cls) { std::vector<float> mc[hive::tmask::kCtxLists]; hive::tmask::verify_flags_ctx(A.mstate, ids.data(), (int)ids.size(), mc); rt_set_row_mask_ctx(rt, mc); }
+          static thread_local std::vector<float> mf_s;
+          mf_s.clear();
+          hive::tmask::verify_flags(A.mstate, ids.data(), (int)ids.size(), mf_s);
+          rt_set_row_mask(rt, mf_s);
+          if (A.mstate.cls) {
+            static thread_local std::vector<float> mc_s[hive::tmask::kCtxLists];
+            for (auto& v : mc_s) v.clear();
+            hive::tmask::verify_flags_ctx(A.mstate, ids.data(), (int)ids.size(), mc_s);
+            rt_set_row_mask_ctx(rt, mc_s);
+          }
         }
         const std::span<float> vrows = rt_forward_verify_rows(rt, seq, ids.data(), (int)ids.size(), rows, &ds);
         rt_set_verify_logits(rt, true);
         sh_f1 = now_ms(); sh_kind = 0;
-        ema(ema_verify_ms[std::min(8, k + 1)], now_ms() - tv);
+        ema(ema_verify_ms[std::min(8, k + 1)], sh_f1 - tv);
         const int V = c.vocab;
         int n_keep = 1, n_cmp = 0;  // n_cmp: drafts compared (for gate 2 acceptance learning)
         int32_t nxt = -1;
         bool cont = true;
-        Cands rc;
-        std::vector<float*> lazy_ptr((size_t)k + 1, nullptr);
+        static thread_local Cands rc;
+        static thread_local std::vector<float*> lazy_ptr;
+        lazy_ptr.assign((size_t)k + 1, nullptr);
         auto ensure_row = [&](int i) -> float* {
           if (!vrows.empty()) return vrows.data() + (size_t)i * V;
           if (!lazy_rows || i < 0 || i > k) return nullptr;
@@ -4933,7 +4979,8 @@ int main(int argc, char** argv) {
             if (!rp && lazy_rows) rp = rt_verify_row(rt, i);
             if (rp) return A.jmask.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           }
-          snapshot_cands(rt, i, rc);
+          if (A.temperature <= 0.f && (dev_pen || !A.pres.active())) snapshot_cands_greedy(rt, i, rc);
+          else snapshot_cands(rt, i, rc);
           if (!dev_pen && A.pres.active()) {   // host fallback when device penalties are unavailable
             return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
           }
@@ -5090,18 +5137,21 @@ int main(int argc, char** argv) {
          mtpg::batch_probe_due(gate_b, (int)stepping.size(), rt.mtp_batch_rows())) &&  // pre-draft prospect / re-measurement window
         back_b.want()) {
       const int S = (int)stepping.size();
-      std::vector<std::vector<int32_t>> bdr(S);
-      std::vector<std::vector<float>> bcf(S);
-      std::vector<std::vector<hive::spec::Dist>> bqd(S);   // HIVE_MTP_SAMPLE_DRAFTS: the distribution each draft of sequence s was drawn from
-      std::vector<char> bsfx(S, 0);                         // this part's drafts are a copied continuation (hive/suffix_draft.h)
+      static thread_local std::vector<std::vector<int32_t>> bdr;
+      static thread_local std::vector<std::vector<float>> bcf;
+      static thread_local std::vector<std::vector<hive::spec::Dist>> bqd;   // HIVE_MTP_SAMPLE_DRAFTS: the distribution each draft of sequence s was drawn from
+      static thread_local std::vector<char> bsfx;                           // this part's drafts are a copied continuation (hive/suffix_draft.h)
+      bdr.resize(S); bcf.resize(S); bqd.resize(S); bsfx.assign(S, 0);
+      for (int s = 0; s < S; ++s) { bdr[s].clear(); bcf[s].clear(); bqd[s].clear(); }
       const double td = now_ms();
       int n_drafts_made = 0;
       const bool any_sampled = b_any_sampled;
       if constexpr (RtHasDraftBatch<std::remove_reference_t<decltype(rt)>, Seq, ForwardStats>) {
         // one MTP chain of S rows (the Qwen family): the per-sequence chains were S × the draft cost at c4 / c8
-        std::vector<Seq*> qv;
-        std::vector<int32_t> tv2;
-        std::vector<int> at;
+        static thread_local std::vector<Seq*> qv;
+        static thread_local std::vector<int32_t> tv2;
+        static thread_local std::vector<int> at;
+        qv.clear(); tv2.clear(); at.clear();
         for (int s = 0; s < S; ++s) {
           Active& As = *stepping[s];
           Seq& q = *As.S->seq;
@@ -5198,16 +5248,18 @@ int main(int argc, char** argv) {
         back_b.on_decline(tv - td, !mtpg::can_profit_batch(gate_b, S, any_sampled, mtp_max, rt.mtp_batch_rows()));
         if (trace_mtp) fprintf(stderr, "[mtp] batch S %d draft %.1f ms · no draft (T(S) %.1f · T(S+1) %.1f ms · skip %d)\n", S, tv - td, gate_b.cost(S), gate_b.cost(S + 1), back_b.skip);
       } else {
-        std::vector<std::vector<int32_t>> bids(S);
-        std::vector<Runtime::VerifyPart> parts(S);
-        std::vector<int> brow0(S), bkeep(S, 1);
+        static thread_local std::vector<std::vector<int32_t>> bids;
+        static thread_local std::vector<Runtime::VerifyPart> parts;
+        static thread_local std::vector<int> brow0, bkeep;
+        bids.resize(S); parts.resize(S); brow0.resize(S); bkeep.assign(S, 1);
         int row = 0;
         for (int s = 0; s < S; ++s) {
           bids[s].assign(1, step_ids[s]);
           bids[s].insert(bids[s].end(), bdr[s].begin(), bdr[s].begin() + ch.k[s]);
           parts[s] = Runtime::VerifyPart{stepping[s]->S->seq.get(), bids[s].data(), (int)bids[s].size()};
           brow0[s] = row;
-          for (int i = 0; i <= ch.k[s]; ++i) rt.row_inv_temp()[row++] = stepping[s]->temperature > 0.f ? 1.f / stepping[s]->temperature : 1.f;
+          const float inv_temp_b = stepping[s]->temperature > 0.f ? 1.f / stepping[s]->temperature : 1.f;
+          for (int i = 0; i <= ch.k[s]; ++i) rt.row_inv_temp()[row++] = inv_temp_b;
         }
         static thread_local std::vector<float> brows_storage;  // retain full-logit storage across verification cycles
         ForwardStats ds{};
@@ -5236,32 +5288,35 @@ int main(int argc, char** argv) {
           if (!pb.empty()) rt_set_row_penalties(rt, std::move(pb));
         }
         if (rt_token_mask(rt)) {   // answer-span token filter: each part's rows from its request's state (the parts' rows are concatenated)
-          std::vector<float> mf;
-          for (int s2 = 0; s2 < S; ++s2) hive::tmask::verify_flags(stepping[s2]->mstate, bids[s2].data(), (int)bids[s2].size(), mf);
-          rt_set_row_mask(rt, mf);
+          static thread_local std::vector<float> mf_b;
+          mf_b.clear();
+          for (int s2 = 0; s2 < S; ++s2) hive::tmask::verify_flags(stepping[s2]->mstate, bids[s2].data(), (int)bids[s2].size(), mf_b);
+          rt_set_row_mask(rt, mf_b);
           if (rt_token_ctx(rt)) {   // context lists: the same rows (a request without the table gives zeros)
-            std::vector<float> mc[hive::tmask::kCtxLists];
-            for (int s2 = 0; s2 < S; ++s2) hive::tmask::verify_flags_ctx(stepping[s2]->mstate, bids[s2].data(), (int)bids[s2].size(), mc);
-            rt_set_row_mask_ctx(rt, mc);
+            static thread_local std::vector<float> mc_b[hive::tmask::kCtxLists];
+            for (auto& v : mc_b) v.clear();
+            for (int s2 = 0; s2 < S; ++s2) hive::tmask::verify_flags_ctx(stepping[s2]->mstate, bids[s2].data(), (int)bids[s2].size(), mc_b);
+            rt_set_row_mask_ctx(rt, mc_b);
           }
         }
         const auto brows = rt_verify_batch_rows(rt, parts, brows_storage, &ds);
         rt_set_verify_logits(rt, true);
         sh_f1 = now_ms(); sh_kind = 1;
         const int V = c.vocab;
-        std::vector<int32_t> bnxt(S, -1);
-        std::vector<char> bcont(S, 1);
-        std::vector<int> bcmp(S, 0);
-        std::vector<float*> blazy_ptr((size_t)row, nullptr);
+        static thread_local std::vector<int32_t> bnxt;
+        static thread_local std::vector<char> bcont;
+        static thread_local std::vector<int> bcmp;
+        static thread_local std::vector<float*> blazy_ptr;
+        bnxt.assign(S, -1); bcont.assign(S, 1); bcmp.assign(S, 0); blazy_ptr.assign((size_t)row, nullptr);
         auto ensure_brow = [&](int r) -> float* {
           if (!brows.empty()) return brows.data() + (size_t)r * V;
           if (!candidates_only || r < 0 || r >= row) return nullptr;
           if (!blazy_ptr[r]) blazy_ptr[r] = rt_verify_row(rt, r);
           return blazy_ptr[r];
         };
+        static thread_local Cands rc;
         for (int s = 0; s < S; ++s) {
           Active& A = *stepping[s];
-          Cands rc;
           auto sample_at = [&](int r) {
             float* rp = brows.empty() ? blazy_ptr[r] : brows.data() + (size_t)r * V;
             const int rv = rp ? V : 0;
@@ -5273,7 +5328,8 @@ int main(int argc, char** argv) {
               if (!rp && candidates_only) rp = ensure_brow(r);
               if (rp) return A.jmask.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             }
-            snapshot_cands(rt, r, rc);
+            if (A.temperature <= 0.f && (dev_pen_vb || !A.pres.active())) snapshot_cands_greedy(rt, r, rc);
+            else snapshot_cands(rt, r, rc);
             if (!dev_pen_vb && A.pres.active()) {
               return hive::presence::sample(rc, rp, rv, A.pres, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);
             }
@@ -5358,10 +5414,11 @@ int main(int argc, char** argv) {
           fprintf(stderr, "[mtp] batch S %d rows %d · accepted [%s] · expect %.2f tok / %.1f ms (T(S) %.1f) · got %d tok / %.1f ms · draft %.1f ms · net %.1f ms\n", S, row, ks.c_str(),
                   ch.e, ch.ms, gate_b.cost(S), got, tvr, tv - td, back_b.net);
         }
+        const double t_b_done = now_ms();
         for (int s = 0; s < S; ++s) {
           Active& A = *stepping[s];
           for (int i = 0; i < bkeep[s]; ++i) A.S->tokens.push_back(bids[s][i]);
-          A.S->last_used = now_ms();
+          A.S->last_used = t_b_done;
           A.pending_tok = bcont[s] ? bnxt[s] : -1;
           A.logits.clear();
           if (ch.k[s] > 0) {
@@ -5420,26 +5477,31 @@ int main(int argc, char** argv) {
       }
       const bool masking = rt_token_mask(rt) != nullptr;
       if (masking) {   // answer-span token filter: the rows of filtered requests in their answer span (state after this step's token)
-        std::vector<float> mf(stepping.size());
-        for (size_t i = 0; i < stepping.size(); ++i) mf[i] = stepping[i]->mstate.row();
-        rt_set_row_mask(rt, mf);
+        static thread_local std::vector<float> mf_d;
+        mf_d.resize(stepping.size());
+        for (size_t i = 0; i < stepping.size(); ++i) mf_d[i] = stepping[i]->mstate.row();
+        rt_set_row_mask(rt, mf_d);
         if (rt_token_ctx(rt)) {   // context lists: Korean context after this step's token · rows whose input token ends in Hangul
-          std::vector<float> mc[hive::tmask::kCtxLists];
-          for (auto& v : mc) v.resize(stepping.size());
-          for (size_t i = 0; i < stepping.size(); ++i) { const auto& m = stepping[i]->mstate; mc[0][i] = m.row_kor(); mc[1][i] = m.row_glue(); mc[2][i] = m.row_eng(); mc[3][i] = m.row_other(); }
-          rt_set_row_mask_ctx(rt, mc);
+          static thread_local std::vector<float> mc_d[hive::tmask::kCtxLists];
+          for (auto& v : mc_d) v.resize(stepping.size());
+          for (size_t i = 0; i < stepping.size(); ++i) { const auto& m = stepping[i]->mstate; mc_d[0][i] = m.row_kor(); mc_d[1][i] = m.row_glue(); mc_d[2][i] = m.row_eng(); mc_d[3][i] = m.row_other(); }
+          rt_set_row_mask_ctx(rt, mc_d);
         }
       }
       rt.forward_batch(step_seqs, step_ids.data(), step_next, skip_logits ? nullptr : &step_logits, &ds);
       sh_f1 = now_ms(); sh_kind = 2;
+      const double step_dt = sh_f1 - tb;
       const bool cap_clean = rt.graph_captures() == cap_b;
       const bool eag_clean = rt.graph_eager_runs() == eag_b;
-      if (stepping.size() == 1) { ema(ema_single_ms, now_ms() - tb); if (stepping[0]->mtp_skip > 0) --stepping[0]->mtp_skip; if (mtp_gate2 && (!mtp_gate3 || (cap_clean && eag_clean))) gate2.observe_step(1, now_ms() - tb); }
-      else if (mtp_batch && cap_clean && eag_clean) gate_b.observe_step((int)stepping.size(), now_ms() - tb);  // batch gate T(S) (samples that included a capture or first use are dropped)
+      if (stepping.size() == 1) { ema(ema_single_ms, step_dt); if (stepping[0]->mtp_skip > 0) --stepping[0]->mtp_skip; if (mtp_gate2 && (!mtp_gate3 || (cap_clean && eag_clean))) gate2.observe_step(1, step_dt); }
+      else if (mtp_batch && cap_clean && eag_clean) gate_b.observe_step((int)stepping.size(), step_dt);  // batch gate T(S) (samples that included a capture or first use are dropped)
       for (size_t i = 0; i < stepping.size(); ++i) {
         Active& A = *stepping[i];
         if (i < step_logits.size()) A.logits = std::move(step_logits[i]); else A.logits.clear();
-        if (!fake_head) snapshot_cands(rt, (int)i, A.cands);
+        if (!fake_head) {
+          if (A.temperature <= 0.f && !A.conf.on && (dev_pen_d || !A.pres.active())) snapshot_cands_greedy(rt, (int)i, A.cands);
+          else snapshot_cands(rt, (int)i, A.cands);
+        }
         A.dev_masked = masking;
         A.dev_penalized = dev_pen_d && A.pres.active();
         if (lazy_batch) {
@@ -5462,8 +5524,10 @@ int main(int argc, char** argv) {
         }
         fake_logits(A.logits, (uint64_t)A.S->tokens.size() * 7919 + (uint64_t)step_ids[i]);
         A.S->tokens.push_back(step_ids[i]);
-        A.S->last_used = now_ms();
-        A.ds.n_hit += ds.row_hit.at(i); A.ds.n_cpu += ds.row_cpu.at(i); A.ds.n_dma_rows += ds.row_dma.at(i);
+        A.S->last_used = sh_f1;
+        A.ds.n_hit += i < ds.row_hit.size() ? ds.row_hit[i] : 0;
+        A.ds.n_cpu += i < ds.row_cpu.size() ? ds.row_cpu[i] : 0;
+        A.ds.n_dma_rows += i < ds.row_dma.size() ? ds.row_dma[i] : 0;
         A.ds.ms_cpu_wait += ds.ms_cpu_wait; A.ds.ms_cpu_span += ds.ms_cpu_span; A.ds.ms_total += ds.ms_total;
       }
       tot_routed += ds.n_routed; tot_hit += ds.n_hit; tot_cpu += ds.n_cpu; tot_streamed += ds.n_streamed;

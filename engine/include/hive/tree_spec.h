@@ -122,6 +122,38 @@ inline int adapt_prose_budget() {
 
 constexpr int kMaxTreeNodes = 64;
 
+// Zero-heap-alloc inline child list for DraftTree nodes (eliminates 24..64 separate heap allocations per tree step).
+struct SmallChildren {
+  using value_type = int16_t;
+  using iterator = int16_t*;
+  using const_iterator = const int16_t*;
+  int16_t d_[kMaxTreeNodes];
+  uint8_t n_ = 0;
+
+  size_t size() const noexcept { return n_; }
+  bool empty() const noexcept { return n_ == 0; }
+  void clear() noexcept { n_ = 0; }
+  void push_back(int16_t v) noexcept { if (n_ < kMaxTreeNodes) d_[n_++] = v; }
+  int16_t* begin() noexcept { return d_; }
+  int16_t* end() noexcept { return d_ + n_; }
+  const int16_t* begin() const noexcept { return d_; }
+  const int16_t* end() const noexcept { return d_ + n_; }
+  int16_t* data() noexcept { return d_; }
+  const int16_t* data() const noexcept { return d_; }
+  int16_t& operator[](size_t i) noexcept { return d_[i]; }
+  const int16_t& operator[](size_t i) const noexcept { return d_[i]; }
+  int16_t front() const noexcept { return d_[0]; }
+  int16_t back() const noexcept { return d_[n_ - 1]; }
+  int16_t* erase(int16_t* first, int16_t* last) noexcept {
+    if (first < last) {
+      int16_t* e = d_ + n_;
+      while (last < e) *first++ = *last++;
+      n_ = (uint8_t)(first - d_);
+    }
+    return first;
+  }
+};
+
 // Rooted draft tree in topological order (node 0 = anchor token at depth 0, parent -1).
 // For every node i: parent[i] < i, depth[i] = depth[parent[i]] + 1,
 // anc_mask[i] has bit j set iff node j is an ancestor of node i (including i itself).
@@ -130,7 +162,7 @@ struct DraftTree {
   std::vector<int16_t> parent;
   std::vector<int16_t> depth;
   std::vector<uint64_t> anc_mask;
-  std::vector<std::vector<int16_t>> children;
+  std::vector<SmallChildren> children;
   // Optional proposal distribution q0 for children[i][0] when sampled (temperature > 0):
   // enables exact hybrid SpecInfer (min(1, p/q0) on ch[0]) + Residual Sequoia on ch[1..m-1].
   std::vector<hive::spec::Dist> node_q;
@@ -158,6 +190,14 @@ struct DraftTree {
     anc_mask.clear();
     children.clear();
     node_q.clear();
+    if (tok.capacity() < kMaxTreeNodes) {
+      tok.reserve(kMaxTreeNodes);
+      parent.reserve(kMaxTreeNodes);
+      depth.reserve(kMaxTreeNodes);
+      anc_mask.reserve(kMaxTreeNodes);
+      children.reserve(kMaxTreeNodes);
+      node_q.reserve(kMaxTreeNodes);
+    }
     tok.push_back(anchor);
     parent.push_back(-1);
     depth.push_back(0);
@@ -277,13 +317,15 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
   const float inv_true = (sample_temp > 0.f) ? std::min(1.25f, 1.f / sample_temp) : 1.0f;
   const hive::pmi::PmiTable* pmi = (ext && ext->pmi && ext->pmi->valid()) ? ext->pmi : nullptr;
 
-  // Per-node trigram context (prev2, prev1) for DForkTree PMI rescoring.
-  std::vector<int32_t> n_prev2(cap, -1);
-  std::vector<int32_t> n_prev1(cap, -1);
+  // Per-node trigram context (prev2, prev1) for DForkTree PMI rescoring (stack-allocated, zero heap traffic).
+  int32_t n_prev2[kMaxTreeNodes];
+  int32_t n_prev1[kMaxTreeNodes];
+  for (int i = 0; i < cap; ++i) { n_prev2[i] = -1; n_prev1[i] = -1; }
   n_prev2[0] = (ext != nullptr) ? ext->prev1 : -1;
   n_prev1[0] = anchor;
 
   // Compute softmax transition distribution for (step, prev_c) at given inverse temperature, with optional PMI rescore.
+  // `order` may be nullptr when descending index order is not needed by the caller.
   auto row_probs_t = [&](int step, int prev_c, float it, int par_node, bool on_spine, float* out_p, int* order) {
     const int32_t* row_ids = cands + (size_t)step * K;
     const float* sc = scores + ((size_t)step * K + prev_c) * K;
@@ -293,14 +335,14 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
     for (int c = 0; c < K; ++c) {
       out_p[c] = std::exp((sc[c] - mx) * it);
       sum += out_p[c];
-      order[c] = c;
+      if (order) order[c] = c;
     }
     const float inv_s = (sum > 0.f) ? (1.f / sum) : 0.f;
     for (int c = 0; c < K; ++c) out_p[c] *= inv_s;
     if (pmi && par_node >= 0 && par_node < cap) {
       pmi->rescore_row(row_ids, out_p, K, n_prev2[par_node], n_prev1[par_node], on_spine);
     }
-    std::sort(order, order + K, [&](int a, int b) { return out_p[a] > out_p[b]; });
+    if (order) std::sort(order, order + K, [&](int a, int b) { return out_p[a] > out_p[b]; });
   };
   auto row_probs = [&](int step, int prev_c, int par_node, bool on_spine, float* out_p, int* order) {
     row_probs_t(step, prev_c, inv_t, par_node, on_spine, out_p, order);
@@ -322,33 +364,48 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
   const float eff_spine_minp = (opt_mode && sample_temp > 0.f) ? std::max(spine_min_prob, 0.05f) : spine_min_prob;
   const int eff_min_spine = (opt_mode && sample_temp > 0.f) ? std::min(min_spine_depth, 2) : min_spine_depth;
 
-  std::priority_queue<Frontier> pq;
-  auto push_children = [&](int par_node, float par_prob, float par_true_prob, int step, int prev_c, int skip_cand, bool on_spine) {
+  static thread_local std::vector<Frontier> pq_buf;
+  pq_buf.clear();
+  auto pq_push = [&](const Frontier& f) {
+    pq_buf.push_back(f);
+    std::push_heap(pq_buf.begin(), pq_buf.end());
+  };
+  auto push_children = [&](int par_node, float par_prob, float par_true_prob, int step, int prev_c, int skip_cand, bool on_spine,
+                           const float* pre_probs = nullptr, const int* pre_order = nullptr, const float* pre_tprobs = nullptr) {
     if (step >= k) return;
-    float probs[32];
-    int order[32];
-    float tprobs[32];
-    int torder[32];
+    float probs_buf[32];
+    int order_buf[32];
+    float tprobs_buf[32];
+    const float* probs = pre_probs;
+    const int* order = pre_order;
+    const float* tprobs = pre_tprobs;
     const int k_clamped = std::min(K, 32);
-    if (use_ze) {
-      // ZE mode: weight children by LSE-normalized exponential-race weights exp(ze_lw) at (ze_seed, ze_abs_pos + step).
-      row_probs_t(step, prev_c, inv_st, par_node, on_spine, probs, order);
-      float ze_lw[32];
-      hive::ze::row_log_weights(cands + (size_t)step * K, probs, k_clamped,
-                                ext->ze_seed, ext->ze_abs_pos + (int64_t)step, ext->ze_beta, ze_lw);
-      for (int c = 0; c < k_clamped; ++c) {
-        probs[c] = std::isfinite(ze_lw[c]) ? std::exp(ze_lw[c]) : 0.f;
-        tprobs[c] = probs[c];
-        order[c] = c;
+    if (!probs || !order || !tprobs) {
+      probs = probs_buf;
+      order = order_buf;
+      tprobs = tprobs_buf;
+      if (use_ze) {
+        // ZE mode: weight children by LSE-normalized exponential-race weights exp(ze_lw) at (ze_seed, ze_abs_pos + step).
+        row_probs_t(step, prev_c, inv_st, par_node, on_spine, probs_buf, nullptr);
+        float ze_lw[32];
+        hive::ze::row_log_weights(cands + (size_t)step * K, probs_buf, k_clamped,
+                                  ext->ze_seed, ext->ze_abs_pos + (int64_t)step, ext->ze_beta, ze_lw);
+        for (int c = 0; c < k_clamped; ++c) {
+          probs_buf[c] = std::isfinite(ze_lw[c]) ? std::exp(ze_lw[c]) : 0.f;
+          tprobs_buf[c] = probs_buf[c];
+          order_buf[c] = c;
+        }
+        std::sort(order_buf, order_buf + k_clamped, [&](int a, int b) { return probs_buf[a] > probs_buf[b]; });
+      } else if (opt_mode && do_sample) {
+        // OPT-Tree sampled mode: use exact target-temperature probabilities so side forks maximize true expected acceptance.
+        row_probs_t(step, prev_c, inv_st, par_node, on_spine, probs_buf, order_buf);
+        if (std::fabs(inv_st - inv_true) <= 1e-6f) std::copy_n(probs_buf, k_clamped, tprobs_buf);
+        else row_probs_t(step, prev_c, inv_true, par_node, on_spine, tprobs_buf, nullptr);
+      } else {
+        row_probs(step, prev_c, par_node, on_spine, probs_buf, order_buf);
+        if (std::fabs(inv_t - inv_true) <= 1e-6f) std::copy_n(probs_buf, k_clamped, tprobs_buf);
+        else row_probs_t(step, prev_c, inv_true, par_node, on_spine, tprobs_buf, nullptr);
       }
-      std::sort(order, order + k_clamped, [&](int a, int b) { return probs[a] > probs[b]; });
-    } else if (opt_mode && do_sample) {
-      // OPT-Tree sampled mode: use exact target-temperature probabilities so side forks maximize true expected acceptance.
-      row_probs_t(step, prev_c, inv_st, par_node, on_spine, probs, order);
-      row_probs_t(step, prev_c, inv_true, par_node, on_spine, tprobs, torder);
-    } else {
-      row_probs(step, prev_c, par_node, on_spine, probs, order);
-      row_probs_t(step, prev_c, inv_true, par_node, on_spine, tprobs, torder);
     }
     const int root_lim = opt_mode ? k_clamped : ((eff_spine_minp > 0.f) ? std::max(eff_max_branch, 6) : std::max(eff_max_branch, 4));
     const int lim = std::min(k_clamped, (step == 0) ? root_lim : eff_max_branch);
@@ -360,7 +417,7 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       const float cp = par_prob * probs[c];
       if (min_expand_prob > 0.f && cp < min_expand_prob) break;
       if (pushed > 0 && cp < tile_min_p) break;
-      pq.push({cp, par_true_prob * tprobs[c], par_node, step, c, cands[(size_t)step * K + c]});
+      pq_push({cp, par_true_prob * tprobs[c], par_node, step, c, cands[(size_t)step * K + c]});
       ++pushed;
     }
   };
@@ -377,25 +434,27 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       int32_t token;
       bool operator<(const ZeFrontier& o) const { return log_reach < o.log_reach; }
     };
-    std::priority_queue<ZeFrontier> zpq;
+    static thread_local std::vector<ZeFrontier> zpq_buf;
+    zpq_buf.clear();
     auto push_ze = [&](int par_node, float par_lr, int step, int prev_c, bool on_spine) {
       if (step >= k) return;
       float probs[32];
-      int order[32];
       const int k_clamped = std::min(K, 32);
-      row_probs_t(step, prev_c, inv_st, par_node, on_spine, probs, order);
+      row_probs_t(step, prev_c, inv_st, par_node, on_spine, probs, nullptr);
       float ze_lw[32];
       hive::ze::row_log_weights(cands + (size_t)step * K, probs, k_clamped,
                                 ext->ze_seed, ext->ze_abs_pos + (int64_t)step, ext->ze_beta, ze_lw);
       for (int c = 0; c < k_clamped; ++c) {
         if (!std::isfinite(ze_lw[c])) continue;
-        zpq.push({par_lr + ze_lw[c], par_node, step, c, cands[(size_t)step * K + c]});
+        zpq_buf.push_back({par_lr + ze_lw[c], par_node, step, c, cands[(size_t)step * K + c]});
+        std::push_heap(zpq_buf.begin(), zpq_buf.end());
       }
     };
     push_ze(0, 0.0f, 0, 0, true);
-    while (!zpq.empty() && tree.size() < cap) {
-      const ZeFrontier f = zpq.top();
-      zpq.pop();
+    while (!zpq_buf.empty() && tree.size() < cap) {
+      std::pop_heap(zpq_buf.begin(), zpq_buf.end());
+      const ZeFrontier f = zpq_buf.back();
+      zpq_buf.pop_back();
       if (tree.find_child(f.par_node, f.token) >= 0) continue;
       const int nid = tree.add_child(f.par_node, f.token, cap);
       if (nid < 0) break;
@@ -429,8 +488,11 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
         return !is_primary && o.is_primary;
       }
     };
-    std::priority_queue<AnFrontier> apq;
-    std::vector<hive::spec::Dist> pend_q((size_t)cap);
+    static thread_local std::vector<AnFrontier> apq_buf;
+    apq_buf.clear();
+    static thread_local std::vector<hive::spec::Dist> pend_q;
+    if ((int)pend_q.size() < cap) pend_q.resize((size_t)cap);
+    for (int i = 0; i < cap; ++i) { pend_q[(size_t)i].kept.clear(); pend_q[(size_t)i].total = 0.0; pend_q[(size_t)i].dense = false; }
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     const int k_clamped = std::min(K, 32);
 
@@ -458,7 +520,8 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       const float alpha_spec = std::clamp(0.45f + 0.50f * p_max, 0.52f, 0.96f);
       const float rem_res = 1.0f - alpha_spec;
       const float inv_non_c0 = 1.0f / std::max(0.05f, 1.0f - probs[chosen_c]);
-      apq.push({reach_u * alpha_spec, u, step, chosen_c, cands[(size_t)step * K + chosen_c], true});
+      apq_buf.push_back({reach_u * alpha_spec, u, step, chosen_c, cands[(size_t)step * K + chosen_c], true});
+      std::push_heap(apq_buf.begin(), apq_buf.end());
 
       const int sib_lim = (step == 0) ? std::max(max_branch, 6) : max_branch;
       int pushed = 0;
@@ -467,15 +530,17 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
         if (c == chosen_c) continue;
         const float sg = reach_u * rem_res * std::min(1.0f, probs[c] * inv_non_c0);
         if (pushed > 0 && sg < 0.005f) break;
-        apq.push({sg, u, step, c, cands[(size_t)step * K + c], false});
+        apq_buf.push_back({sg, u, step, c, cands[(size_t)step * K + c], false});
+        std::push_heap(apq_buf.begin(), apq_buf.end());
         ++pushed;
       }
     };
 
     expand_node(0, 1.0f, 0, 0);
-    while (!apq.empty() && tree.size() < cap) {
-      const AnFrontier f = apq.top();
-      apq.pop();
+    while (!apq_buf.empty() && tree.size() < cap) {
+      std::pop_heap(apq_buf.begin(), apq_buf.end());
+      const AnFrontier f = apq_buf.back();
+      apq_buf.pop_back();
       if (!f.is_primary && !tree.node_q[(size_t)f.par_node].valid()) continue;
       if (tree.find_child(f.par_node, f.token) >= 0) continue;
       const int nid = tree.add_child(f.par_node, f.token, cap);
@@ -516,7 +581,8 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       }
       float probs[32];
       int order[32];
-      row_probs_t(step, prev_c, (do_sample || use_ze) ? inv_st : inv_t, cur_node, true, probs, order);
+      const float spine_it = (do_sample || use_ze) ? inv_st : inv_t;
+      row_probs_t(step, prev_c, spine_it, cur_node, true, probs, order);
       int chosen_c = order[0];
       float chosen_p = probs[chosen_c];
       if (use_ze) {
@@ -555,12 +621,24 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
       float fprobs[32];
       int forder[32];
       float tprobs[32];
-      int torder[32];
-      if (do_sample && std::fabs(inv_st - inv_t) > 1e-5f) row_probs(step, prev_c, cur_node, true, fprobs, forder);
-      row_probs_t(step, prev_c, inv_true, cur_node, true, tprobs, torder);
-      const float step_fork_p = use_ze ? chosen_p : ((do_sample && !opt_mode && std::fabs(inv_st - inv_t) > 1e-5f) ? fprobs[chosen_c] : probs[chosen_c]);
+      const bool diff_fork_t = (do_sample && std::fabs(inv_st - inv_t) > 1e-5f);
+      if (diff_fork_t) row_probs(step, prev_c, cur_node, true, fprobs, (!opt_mode && !pmi) ? forder : nullptr);
+      if (std::fabs(spine_it - inv_true) <= 1e-6f) std::copy_n(probs, std::min(K, 32), tprobs);
+      else if (diff_fork_t && std::fabs(inv_t - inv_true) <= 1e-6f) std::copy_n(fprobs, std::min(K, 32), tprobs);
+      else row_probs_t(step, prev_c, inv_true, cur_node, true, tprobs, nullptr);
+      const float step_fork_p = use_ze ? chosen_p : ((diff_fork_t && !opt_mode) ? fprobs[chosen_c] : probs[chosen_c]);
       const float step_true_p = use_ze ? chosen_p : tprobs[chosen_c];
-      push_children(cur_node, fork_prob, true_spine_prob, step, prev_c, chosen_c, false);
+      if (!pmi && !use_ze) {
+        if (opt_mode && do_sample) {
+          push_children(cur_node, fork_prob, true_spine_prob, step, prev_c, chosen_c, false, probs, order, tprobs);
+        } else if (!diff_fork_t) {
+          push_children(cur_node, fork_prob, true_spine_prob, step, prev_c, chosen_c, false, probs, order, tprobs);
+        } else {
+          push_children(cur_node, fork_prob, true_spine_prob, step, prev_c, chosen_c, false, fprobs, forder, tprobs);
+        }
+      } else {
+        push_children(cur_node, fork_prob, true_spine_prob, step, prev_c, chosen_c, false);
+      }
       const int nxt = tree.add_child(cur_node, chosen_tok, cap);
       if (nxt < 0) break;
       n_prev2[nxt] = n_prev1[cur_node];
@@ -576,9 +654,10 @@ inline DraftTree build_dflash2_tree(int32_t anchor, const int32_t* cands, const 
   }
 
   // Phase 2: Spend remaining budget on highest-probability side forks & their continuations.
-  while (!pq.empty() && tree.size() < cap) {
-    const Frontier f = pq.top();
-    pq.pop();
+  while (!pq_buf.empty() && tree.size() < cap) {
+    std::pop_heap(pq_buf.begin(), pq_buf.end());
+    const Frontier f = pq_buf.back();
+    pq_buf.pop_back();
     if (tree.size() >= 16 && f.path_prob < eff_min_prob) continue;
     if (tree.find_child(f.par_node, f.token) >= 0) continue;
     const int nid = tree.add_child(f.par_node, f.token, cap);
@@ -633,10 +712,13 @@ struct VerifyResult {
 // At each visited node `cur` at absolute position `base_pos + tree.depth[cur]`, draws the exact deterministic
 // winner of P_cur under (seed, abs_pos). Output tokens are 100% identical to plain exp_race decoding regardless
 // of draft tree topology, PMI rescoring, or suffix branches.
+template <class DistRowFn, class LazyLogitsFn>
 inline VerifyResult verify_tree_ze(const DraftTree& tree, uint64_t seed, int64_t base_pos,
-                                   const std::function<hive::spec::Dist(int)>& dist_row,
-                                   const std::function<const float*(int)>& lazy_logits) {
+                                   DistRowFn&& dist_row,
+                                   LazyLogitsFn&& lazy_logits) {
   VerifyResult res;
+  res.accepted_nodes.reserve(16);
+  res.emitted_tokens.reserve(16);
   res.accepted_nodes.push_back(0);
   int cur = 0;
   while (true) {
@@ -661,8 +743,11 @@ inline VerifyResult verify_tree_ze(const DraftTree& tree, uint64_t seed, int64_t
 
 // 100% bit-exact greedy tree verification.
 // `argmax_row(node_idx)` returns argmax token of target distribution at `node_idx`.
-inline VerifyResult verify_tree_greedy(const DraftTree& tree, const std::function<int32_t(int)>& argmax_row) {
+template <class ArgmaxFn>
+inline VerifyResult verify_tree_greedy(const DraftTree& tree, ArgmaxFn&& argmax_row) {
   VerifyResult res;
+  res.accepted_nodes.reserve(16);
+  res.emitted_tokens.reserve(16);
   res.accepted_nodes.push_back(0);
   int cur = 0;
   while (true) {
@@ -692,11 +777,14 @@ inline VerifyResult verify_tree_greedy(const DraftTree& tree, const std::functio
 //   - Prob(all rejected & draw y not in children) = (1 - S_m) * (P(y) / (1 - S_m)) = P(y)  EXACTLY!
 // This holds regardless of how children x_1..x_m were proposed (DFlash-2, MTP, Suffix, or any hybrid mix!).
 // `dist_row(node_idx)` returns the target Dist at `node_idx` (and `lazy_logits(node_idx)` returns full row if dense).
+template <class DistRowFn, class LazyLogitsFn>
 inline VerifyResult verify_tree_sampled(const DraftTree& tree,
-                                        const std::function<hive::spec::Dist(int)>& dist_row,
-                                        const std::function<const float*(int)>& lazy_logits,
+                                        DistRowFn&& dist_row,
+                                        LazyLogitsFn&& lazy_logits,
                                         std::mt19937_64& rng) {
   VerifyResult res;
+  res.accepted_nodes.reserve(16);
+  res.emitted_tokens.reserve(16);
   res.accepted_nodes.push_back(0);
   std::uniform_real_distribution<double> uni(0.0, 1.0);
   int cur = 0;
@@ -754,8 +842,12 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
       }
       double rem_mass = Z1;
       int chosen_child = -1;
-      std::vector<int32_t> rejected;
-      rejected.reserve(ch.size());
+      int32_t rejected[kMaxTreeNodes];
+      int n_rej = 0;
+      auto is_rej = [&](int32_t t) {
+        for (int r = 0; r < n_rej; ++r) if (rejected[r] == t) return true;
+        return false;
+      };
       for (size_t idx = 1; idx < ch.size(); ++idx) {
         const int16_t c = ch[idx];
         const int32_t tok_c = tree.tok[c];
@@ -767,7 +859,7 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
           chosen_child = c;
           break;
         }
-        rejected.push_back(tok_c);
+        rejected[n_rej++] = tok_c;
         rem_mass = std::max(0.0, rem_mass - rc);
       }
       if (chosen_child >= 0) {
@@ -781,7 +873,7 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
       if (!p.dense) {
         double sum_keep = 0.0;
         for (const auto& kv : p.kept) {
-          if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+          if (is_rej(kv.first)) continue;
           const double r_w = std::max(0.0, (double)kv.second / p.total - q0.prob(kv.first));
           sum_keep += r_w;
         }
@@ -789,7 +881,7 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
           double u = uni(rng) * sum_keep;
           int32_t picked = p.kept.back().first;
           for (const auto& kv : p.kept) {
-            if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+            if (is_rej(kv.first)) continue;
             const double r_w = std::max(0.0, (double)kv.second / p.total - q0.prob(kv.first));
             if (r_w <= 0.0) continue;
             picked = kv.first;
@@ -805,20 +897,29 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
         if (lg && p.V > 0) {
           if (!p.logits()) p.row = lg;
           double sum_keep = 0.0;
-          std::vector<double> w(p.V, 0.0);
+          static thread_local std::vector<double> w;
+          w.resize((size_t)p.V);
+          size_t qj = 0;
           for (int i = 0; i < p.V; ++i) {
-            if (std::find(rejected.begin(), rejected.end(), i) != rejected.end()) continue;
-            const double r_w = std::max(0.0, p.e_dense(i) / p.total - q0.prob(i));
-            w[i] = r_w;
+            if (is_rej(i)) { w[(size_t)i] = 0.0; continue; }
+            double qi;
+            if (!q0.dense) {
+              while (qj < q0.kept.size() && q0.kept[qj].first < i) ++qj;
+              qi = (qj < q0.kept.size() && q0.kept[qj].first == i) ? (q0.kept[qj].second / q0.total) : 0.0;
+            } else {
+              qi = q0.prob(i);
+            }
+            const double r_w = std::max(0.0, p.e_dense(i) / p.total - qi);
+            w[(size_t)i] = r_w;
             sum_keep += r_w;
           }
           if (sum_keep > 1e-12) {
             double u = uni(rng) * sum_keep;
             int32_t picked = 0;
             for (int i = 0; i < p.V; ++i) {
-              if (w[i] <= 0.0) continue;
+              if (w[(size_t)i] <= 0.0) continue;
               picked = i;
-              u -= w[i];
+              u -= w[(size_t)i];
               if (u <= 0.0) break;
             }
             res.bonus_tok = picked;
@@ -837,8 +938,12 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
     // Evaluate each distinct child sequentially against the remaining unrejected probability mass.
     double rem_mass = 1.0;
     int chosen_child = -1;
-    std::vector<int32_t> rejected;
-    rejected.reserve(ch.size());
+    int32_t rejected[kMaxTreeNodes];
+    int n_rej = 0;
+    auto is_rej = [&](int32_t t) {
+      for (int r = 0; r < n_rej; ++r) if (rejected[r] == t) return true;
+      return false;
+    };
 
     for (int16_t c : ch) {
       const int32_t tok_c = tree.tok[c];
@@ -848,7 +953,7 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
         chosen_child = c;
         break;
       }
-      rejected.push_back(tok_c);
+      rejected[n_rej++] = tok_c;
       rem_mass = std::max(0.0, rem_mass - pc);
     }
 
@@ -862,13 +967,13 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
       if (!p.dense) {
         double sum_keep = 0.0;
         for (const auto& kv : p.kept) {
-          if (std::find(rejected.begin(), rejected.end(), kv.first) == rejected.end()) sum_keep += kv.second;
+          if (!is_rej(kv.first)) sum_keep += kv.second;
         }
         if (sum_keep > 1e-12) {
           double u = uni(rng) * sum_keep;
           int32_t picked = p.kept.back().first;
           for (const auto& kv : p.kept) {
-            if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+            if (is_rej(kv.first)) continue;
             picked = kv.first;
             u -= kv.second;
             if (u <= 0.0) break;
@@ -883,20 +988,21 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
         if (lg && p.V > 0) {
           if (!p.logits()) p.row = lg;
           double sum_keep = 0.0;
-          std::vector<double> w(p.V, 0.0);
+          static thread_local std::vector<double> w;
+          w.resize((size_t)p.V);
           for (int i = 0; i < p.V; ++i) {
-            if (std::find(rejected.begin(), rejected.end(), i) != rejected.end()) continue;
+            if (is_rej(i)) { w[(size_t)i] = 0.0; continue; }
             const double v = p.e_dense(i);
-            w[i] = v;
+            w[(size_t)i] = v;
             sum_keep += v;
           }
           if (sum_keep > 1e-12) {
             double u = uni(rng) * sum_keep;
             int32_t picked = 0;
             for (int i = 0; i < p.V; ++i) {
-              if (w[i] <= 0.0) continue;
+              if (w[(size_t)i] <= 0.0) continue;
               picked = i;
-              u -= w[i];
+              u -= w[(size_t)i];
               if (u <= 0.0) break;
             }
             res.bonus_tok = picked;
@@ -922,41 +1028,45 @@ inline VerifyResult verify_tree_sampled(const DraftTree& tree,
 // Exactness: Sun et al. Theorem 1 guarantees P(accepted prefix = x_1..x_tau, next token ~ R_tau) matches P_target
 // identically, and Sequoia Theorem 1 over distinct siblings preserves R_tau identically, followed by exact P_target
 // recursion down any accepted side subtree.
+template <class DistRowFn, class LazyLogitsFn>
 inline VerifyResult verify_tree_traversal(const DraftTree& tree,
-                                          const std::function<hive::spec::Dist(int)>& dist_row,
-                                          const std::function<const float*(int)>& lazy_logits,
+                                          DistRowFn&& dist_row,
+                                          LazyLogitsFn&& lazy_logits,
                                           std::mt19937_64& rng) {
   // Collect the sampled primary spine: 0 = v_0 -> v_1 -> ... -> v_k where each v_{i-1} has valid sparse node_q.
-  std::vector<int16_t> spine;
-  spine.push_back(0);
+  int16_t spine[kMaxTreeNodes + 1];
+  int spine_len = 0;
+  spine[spine_len++] = 0;
   {
     int cur = 0;
     while (cur < (int)tree.node_q.size() && tree.node_q[cur].valid() && !tree.node_q[cur].dense &&
-           !tree.children[cur].empty()) {
+           !tree.children[cur].empty() && spine_len <= kMaxTreeNodes) {
       const int16_t c0 = tree.children[cur][0];
-      spine.push_back(c0);
+      spine[spine_len++] = c0;
       cur = c0;
     }
   }
-  const int k = (int)spine.size() - 1;
+  const int k = spine_len - 1;
   if (k <= 0) {
     return verify_tree_sampled(tree, dist_row, lazy_logits, rng);
   }
 
   // Fetch target Dist along the spine nodes v_0 .. v_k (lazy candidate-only, zero full-vocab copy unless dense fallback).
-  std::vector<hive::spec::Dist> sp_p((size_t)(k + 1));
-  std::vector<hive::spec::Dist> sp_q((size_t)k);
-  std::vector<int32_t> sp_x((size_t)k);
+  static thread_local std::vector<hive::spec::Dist> sp_p;
+  static thread_local std::vector<hive::spec::Dist> sp_q;
+  if ((int)sp_p.size() < k + 1) sp_p.resize((size_t)(k + 1));
+  if ((int)sp_q.size() < k) sp_q.resize((size_t)k);
+  int32_t sp_x[kMaxTreeNodes];
   bool all_block_ok = true;
   for (int i = 0; i <= k; ++i) {
-    const int ni = spine[(size_t)i];
+    const int ni = spine[i];
     sp_p[(size_t)i] = dist_row(ni);
     if (sp_p[(size_t)i].dense && !sp_p[(size_t)i].logits() && !sp_p[(size_t)i].cands.valid) {
       sp_p[(size_t)i].row = lazy_logits(ni);
     }
     if (i < k) {
       sp_q[(size_t)i] = tree.node_q[(size_t)ni];
-      sp_x[(size_t)i] = tree.tok[(size_t)spine[(size_t)(i + 1)]];
+      sp_x[i] = tree.tok[(size_t)spine[i + 1]];
       if (!hive::spec::block_ok_pair(sp_p[(size_t)i], sp_q[(size_t)i])) all_block_ok = false;
     }
   }
@@ -967,19 +1077,21 @@ inline VerifyResult verify_tree_traversal(const DraftTree& tree,
   // Step 1: Joint Block Verification on the sampled spine (keeps longest surviving prefix tau in [0..k]).
   double w_tau = 1.0;
   const int tau = hive::spec::block_accept_lazy(
-      sp_p.data(), sp_q.data(), sp_x.data(), k, rng, w_tau,
-      [&](int idx) { return lazy_logits((int)spine[(size_t)idx]); });
+      sp_p.data(), sp_q.data(), sp_x, k, rng, w_tau,
+      [&](int idx) { return lazy_logits((int)spine[idx]); });
 
   VerifyResult res;
+  res.accepted_nodes.reserve(16);
+  res.emitted_tokens.reserve(16);
   res.accepted_nodes.push_back(0);
   for (int i = 1; i <= tau; ++i) {
-    res.accepted_nodes.push_back(spine[(size_t)i]);
-    res.emitted_tokens.push_back(sp_x[(size_t)(i - 1)]);
+    res.accepted_nodes.push_back(spine[i]);
+    res.emitted_tokens.push_back(sp_x[i - 1]);
     ++res.n_accepted_drafts;
   }
 
   std::uniform_real_distribution<double> uni(0.0, 1.0);
-  int cur = spine[(size_t)tau];
+  int cur = spine[tau];
 
   // Step 2: If tau < k, sample from exact residual r_tau(x) = norm(max(0, w_tau * p_tau(x) - q_tau(x)))
   // using exact Sequoia without-replacement over ALL children ch[0..m-1] before falling back to residual bonus draw.
@@ -1002,8 +1114,12 @@ inline VerifyResult verify_tree_traversal(const DraftTree& tree,
     }
     double rem_mass = Z_tau;
     int chosen_child = -1;
-    std::vector<int32_t> rejected;
-    rejected.reserve(ch.size());
+    int32_t rejected[kMaxTreeNodes];
+    int n_rej = 0;
+    auto is_rej = [&](int32_t t) {
+      for (int r = 0; r < n_rej; ++r) if (rejected[r] == t) return true;
+      return false;
+    };
     for (size_t idx = 0; idx < ch.size(); ++idx) {
       const int16_t c = ch[idx];
       const int32_t tok_c = tree.tok[(size_t)c];
@@ -1015,7 +1131,7 @@ inline VerifyResult verify_tree_traversal(const DraftTree& tree,
         chosen_child = c;
         break;
       }
-      rejected.push_back(tok_c);
+      rejected[n_rej++] = tok_c;
       rem_mass = std::max(0.0, rem_mass - rc);
     }
     if (chosen_child >= 0) {
@@ -1028,14 +1144,14 @@ inline VerifyResult verify_tree_traversal(const DraftTree& tree,
       if (!p_tau.dense) {
         double sum_keep = 0.0;
         for (const auto& kv : p_tau.kept) {
-          if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+          if (is_rej(kv.first)) continue;
           sum_keep += std::max(0.0, w_tau * ((double)kv.second / p_tau.total) - q_tau.prob(kv.first));
         }
         if (sum_keep > 1e-12) {
           double u = uni(rng) * sum_keep;
           int32_t picked = p_tau.kept.back().first;
           for (const auto& kv : p_tau.kept) {
-            if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+            if (is_rej(kv.first)) continue;
             const double r_w = std::max(0.0, w_tau * ((double)kv.second / p_tau.total) - q_tau.prob(kv.first));
             if (r_w <= 0.0) continue;
             picked = kv.first;
@@ -1051,20 +1167,29 @@ inline VerifyResult verify_tree_traversal(const DraftTree& tree,
         if (lg && p_tau.V > 0) {
           if (!p_tau.logits()) p_tau.row = lg;
           double sum_keep = 0.0;
-          std::vector<double> wv(p_tau.V, 0.0);
+          static thread_local std::vector<double> wv;
+          wv.resize((size_t)p_tau.V);
+          size_t qj = 0;
           for (int i = 0; i < p_tau.V; ++i) {
-            if (std::find(rejected.begin(), rejected.end(), i) != rejected.end()) continue;
-            const double r_w = std::max(0.0, w_tau * (p_tau.e_dense(i) / p_tau.total) - q_tau.prob(i));
-            wv[i] = r_w;
+            if (is_rej(i)) { wv[(size_t)i] = 0.0; continue; }
+            double qi;
+            if (!q_tau.dense) {
+              while (qj < q_tau.kept.size() && q_tau.kept[qj].first < i) ++qj;
+              qi = (qj < q_tau.kept.size() && q_tau.kept[qj].first == i) ? (q_tau.kept[qj].second / q_tau.total) : 0.0;
+            } else {
+              qi = q_tau.prob(i);
+            }
+            const double r_w = std::max(0.0, w_tau * (p_tau.e_dense(i) / p_tau.total) - qi);
+            wv[(size_t)i] = r_w;
             sum_keep += r_w;
           }
           if (sum_keep > 1e-12) {
             double u = uni(rng) * sum_keep;
             int32_t picked = 0;
             for (int i = 0; i < p_tau.V; ++i) {
-              if (wv[i] <= 0.0) continue;
+              if (wv[(size_t)i] <= 0.0) continue;
               picked = i;
-              u -= wv[i];
+              u -= wv[(size_t)i];
               if (u <= 0.0) break;
             }
             res.bonus_tok = picked;
@@ -1082,7 +1207,7 @@ inline VerifyResult verify_tree_traversal(const DraftTree& tree,
 
   // Step 3: Exact Sequoia Theorem 1 continuation down the remaining subtree rooted at `cur` (either v_k or chosen side child).
   while (true) {
-    hive::spec::Dist p = (cur == spine[(size_t)k]) ? sp_p[(size_t)k] : dist_row(cur);
+    hive::spec::Dist p = (cur == spine[k]) ? sp_p[(size_t)k] : dist_row(cur);
     if (p.dense && !p.logits() && !p.cands.valid) p.row = lazy_logits(cur);
     const auto& ch = tree.children[(size_t)cur];
     if (ch.empty()) {
@@ -1092,8 +1217,12 @@ inline VerifyResult verify_tree_traversal(const DraftTree& tree,
     }
     double rem_mass = 1.0;
     int chosen_child = -1;
-    std::vector<int32_t> rejected;
-    rejected.reserve(ch.size());
+    int32_t rejected[kMaxTreeNodes];
+    int n_rej = 0;
+    auto is_rej = [&](int32_t t) {
+      for (int r = 0; r < n_rej; ++r) if (rejected[r] == t) return true;
+      return false;
+    };
     for (int16_t c : ch) {
       const int32_t tok_c = tree.tok[(size_t)c];
       const double pc = p.prob_lazy(tok_c, [&] { return lazy_logits(cur); });
@@ -1102,7 +1231,7 @@ inline VerifyResult verify_tree_traversal(const DraftTree& tree,
         chosen_child = c;
         break;
       }
-      rejected.push_back(tok_c);
+      rejected[n_rej++] = tok_c;
       rem_mass = std::max(0.0, rem_mass - pc);
     }
     if (chosen_child >= 0) {
@@ -1114,13 +1243,13 @@ inline VerifyResult verify_tree_traversal(const DraftTree& tree,
       if (!p.dense) {
         double sum_keep = 0.0;
         for (const auto& kv : p.kept) {
-          if (std::find(rejected.begin(), rejected.end(), kv.first) == rejected.end()) sum_keep += kv.second;
+          if (!is_rej(kv.first)) sum_keep += kv.second;
         }
         if (sum_keep > 1e-12) {
           double u = uni(rng) * sum_keep;
           int32_t picked = p.kept.back().first;
           for (const auto& kv : p.kept) {
-            if (std::find(rejected.begin(), rejected.end(), kv.first) != rejected.end()) continue;
+            if (is_rej(kv.first)) continue;
             picked = kv.first;
             u -= kv.second;
             if (u <= 0.0) break;
@@ -1134,20 +1263,21 @@ inline VerifyResult verify_tree_traversal(const DraftTree& tree,
         if (lg && p.V > 0) {
           if (!p.logits()) p.row = lg;
           double sum_keep = 0.0;
-          std::vector<double> wv(p.V, 0.0);
+          static thread_local std::vector<double> wv;
+          wv.resize((size_t)p.V);
           for (int i = 0; i < p.V; ++i) {
-            if (std::find(rejected.begin(), rejected.end(), i) != rejected.end()) continue;
+            if (is_rej(i)) { wv[(size_t)i] = 0.0; continue; }
             const double v = p.e_dense(i);
-            wv[i] = v;
+            wv[(size_t)i] = v;
             sum_keep += v;
           }
           if (sum_keep > 1e-12) {
             double u = uni(rng) * sum_keep;
             int32_t picked = 0;
             for (int i = 0; i < p.V; ++i) {
-              if (wv[i] <= 0.0) continue;
+              if (wv[(size_t)i] <= 0.0) continue;
               picked = i;
-              u -= wv[i];
+              u -= wv[(size_t)i];
               if (u <= 0.0) break;
             }
             res.bonus_tok = picked;

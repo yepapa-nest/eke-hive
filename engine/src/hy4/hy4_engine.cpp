@@ -136,10 +136,14 @@ void Hy4Engine::WorkBufs::alloc(int max_rows, const Hy4Config& c) {
     rope_sparse_d.alloc((size_t)cap * row_bytes);
     rope_groups_d.alloc((size_t)(cap / c.index_kpool + kBatchMetaStride) * row_bytes);
   }
-  batch_meta_h = alloc_pinned<BatchMeta>(c.n_layers);
-  for (int l = 0; l < c.n_layers; ++l) new (batch_meta_h + l) BatchMeta{};
+  for (int s = 0; s < 2; ++s) {
+    batch_meta_h[s] = alloc_pinned<BatchMeta>(c.n_layers);
+    for (int l = 0; l < c.n_layers; ++l) new (batch_meta_h[s] + l) BatchMeta{};
+    CUDA_CHECK(cudaEventCreateWithFlags(&batch_meta_copied[s], cudaEventDisableTiming));
+  }
+  batch_meta_cur_h = batch_meta_h[0];
+  batch_meta_slot = 0;
   batch_meta_d.alloc((size_t)c.n_layers * sizeof(BatchMeta));
-  CUDA_CHECK(cudaEventCreateWithFlags(&batch_meta_copied, cudaEventDisableTiming));
 
   // Fused iHC needs no flat_f32 scratch; keep 32 rows for cuBLAS warmup & unaligned fallback only.
   hc_flat_d.alloc((size_t)std::min(cap, 32) * c.hc_mult * H * sizeof(float));
@@ -281,12 +285,12 @@ void Hy4Engine::WorkBufs::alloc(int max_rows, const Hy4Config& c) {
     eng_all_gathered_h = alloc_pinned<bf16>(n_eng * kBatchMetaStride * c.engram_size);
     eng_all_mask_h = alloc_pinned<uint8_t>(n_eng * kBatchMetaStride);
     CUDA_CHECK(cudaEventCreateWithFlags(&eng_all_copied, cudaEventDisableTiming));
-    eng_t0_d.alloc((size_t)kBatchMetaStride * sizeof(int32_t));
-    eng_t1_d.alloc((size_t)kBatchMetaStride * sizeof(int32_t));
-    eng_t2_d.alloc((size_t)kBatchMetaStride * sizeof(int32_t));
-    eng_t0_h = alloc_pinned<int32_t>(kBatchMetaStride);
-    eng_t1_h = alloc_pinned<int32_t>(kBatchMetaStride);
-    eng_t2_h = alloc_pinned<int32_t>(kBatchMetaStride);
+    eng_t_slab_d.alloc(3 * (size_t)kBatchMetaStride * sizeof(int32_t));
+    for (int s = 0; s < 2; ++s) {
+      eng_t_slab_h[s] = alloc_pinned<int32_t>(3 * (size_t)kBatchMetaStride);
+      CUDA_CHECK(cudaEventCreateWithFlags(&eng_t_copied[s], cudaEventDisableTiming));
+    }
+    eng_t_slot = 0;
   }
   topk_ids_h = alloc_pinned<int32_t>((size_t)cap * c.n_act);
   topk_w_h = alloc_pinned<float>((size_t)cap * c.n_act);
@@ -316,16 +320,29 @@ void Hy4Engine::WorkBufs::free_host() {
   if (eng_all_mask_h) cudaFreeHost(eng_all_mask_h);
   eng_all_gathered_h = nullptr;
   eng_all_mask_h = nullptr;
-  for (int32_t*& p : {std::ref(eng_t0_h), std::ref(eng_t1_h), std::ref(eng_t2_h)}) {
-    if (p) { cudaFreeHost(p); p = nullptr; }
+  for (int s = 0; s < 2; ++s) {
+    if (eng_t_copied[s]) {
+      cudaEventSynchronize(eng_t_copied[s]);
+      cudaEventDestroy(eng_t_copied[s]);
+      eng_t_copied[s] = nullptr;
+    }
+    if (eng_t_slab_h[s]) {
+      cudaFreeHost(eng_t_slab_h[s]);
+      eng_t_slab_h[s] = nullptr;
+    }
   }
-  if (batch_meta_copied) {
-    cudaEventSynchronize(batch_meta_copied);
-    cudaEventDestroy(batch_meta_copied);
-    batch_meta_copied = nullptr;
+  for (int s = 0; s < 2; ++s) {
+    if (batch_meta_copied[s]) {
+      cudaEventSynchronize(batch_meta_copied[s]);
+      cudaEventDestroy(batch_meta_copied[s]);
+      batch_meta_copied[s] = nullptr;
+    }
+    if (batch_meta_h[s]) {
+      cudaFreeHost(batch_meta_h[s]);
+      batch_meta_h[s] = nullptr;
+    }
   }
-  if (batch_meta_h) cudaFreeHost(batch_meta_h);
-  batch_meta_h = nullptr;
+  batch_meta_cur_h = nullptr;
   for (void* p : {(void*)topk_ids_h, (void*)topk_w_h, (void*)moe_lat_in_h,
                   (void*)pos3d_h, (void*)ids_h, (void*)idx_qslots_h}) {
     if (p) cudaFreeHost(p);
@@ -367,6 +384,12 @@ Hy4Engine::Hy4Engine(Hy4Model& model, Hy4Experts& experts, int max_chunk)
   for (int l = 0; l < c.n_layers; ++l) {
     if (!model_.layer(l).attn.is_swa) sparse_layers_.push_back(l);
   }
+  dec_graph_seg_stride_ = static_cast<int>(sparse_layers_.size()) + 1;
+  dec_graphs_.assign(static_cast<size_t>(2 * dec_graph_seg_stride_) * (kBatchMetaStride + 1) * 2u, DecGraphEntry{});
+  active_dec_graphs_.reserve(256);
+  last_vb_seqs_.reserve(kBatchMetaStride);
+  last_vb_row0_.reserve(kBatchMetaStride);
+  last_vb_ms_.reserve(kBatchMetaStride);
   verify_h_d_.alloc((size_t)kBatchMetaStride * c.hidden * 2);
   if (model_.has_dfly()) {
     dfly_ = std::make_unique<Hy4Dfly>(model_, kv_fmt_);
@@ -683,19 +706,18 @@ void Hy4Engine::compute_o_v(const bf16* o_lat, int M, int n_heads, const bf16* w
   hy4_transpose_hm_to_mh(W.q_b_d.as<bf16>(), attn_out, n_heads, M, c.v_head, st_);
 }
 
-void Hy4Engine::prepare_rope(WorkBufs& W, int rows, const std::vector<Hy4Seq*>& seqs,
+void Hy4Engine::prepare_rope(WorkBufs& W, int rows, Hy4Seq* const* seqs, int n_seqs,
                               const int* pos0, const int* counts) {
   if (!rope_cache_on()) return;
+  HIVE_CHECK(n_seqs >= 0 && n_seqs <= kBatchMetaStride, "Hy4Engine::prepare_rope n_seqs out of range");
   const auto& c = model_.cfg();
   const int half = c.qk_rope / 2;
   hy4_mrope_coefficients(W.pos3d_d.as<int32_t>(), rows, 3, c.swa_rope_theta,
                          c.mrope_section[0], c.mrope_section[1], c.mrope_section[2], W.rope_swa_d.as<float2>(), st_);
   hy4_mrope_coefficients(W.pos3d_d.as<int32_t>(), rows, 3, c.sparse_rope_theta,
                          c.mrope_section[0], c.mrope_section[1], c.mrope_section[2], W.rope_sparse_d.as<float2>(), st_);
-  W.rope_group0.resize(seqs.size());
-  W.rope_group_off.resize(seqs.size());
   int off = 0;
-  for (size_t s = 0; s < seqs.size(); ++s) {
+  for (int s = 0; s < n_seqs; ++s) {
     const auto& seq = *seqs[s];
     const int g0 = (int)*std::min_element(seq.sp_grp_done.begin(), seq.sp_grp_done.end());
     const int end = (pos0[s] + counts[s]) / c.index_kpool;
@@ -712,23 +734,39 @@ void Hy4Engine::prepare_rope(WorkBufs& W, int rows, const std::vector<Hy4Seq*>& 
   }
 }
 
-void Hy4Engine::prepare_batch_meta(WorkBufs& W, const std::vector<Hy4Seq*>& rows, const int32_t* pos) {
+void Hy4Engine::prepare_batch_meta(WorkBufs& W, Hy4Seq* const* rows, int n_rows, const int32_t* pos) {
+  HIVE_CHECK(n_rows >= 0 && n_rows <= kBatchMetaStride, "Hy4Engine::prepare_batch_meta n_rows out of range");
   const auto& c = model_.cfg();
-  CUDA_CHECK(cudaEventSynchronize(W.batch_meta_copied));
+  const int slot = W.batch_meta_slot;
+  W.batch_meta_slot ^= 1;
+  CUDA_CHECK(cudaEventSynchronize(W.batch_meta_copied[slot]));
+  BatchMeta* cur_h = W.batch_meta_h[slot];
+  W.batch_meta_cur_h = cur_h;
   for (int l = 0; l < c.n_layers; ++l) {
-    auto& meta = W.batch_meta_h[l];
-    for (size_t r = 0; r < rows.size(); ++r) {
-      auto& seq = *rows[r];
-      const bool swa = model_.layer(l).attn.is_swa;
-      const int i = swa ? c.swa_idx[l] : c.sparse_idx[l];
-      meta.kv_c[r] = swa ? seq.swa_kv_c[i].p : seq.sp_kv_c[i].p;
-      meta.k_pe[r] = swa ? seq.swa_k_pe[i].as<bf16>() : seq.sp_k_pe[i].as<bf16>();
-      meta.pos[r] = pos[r];
-      meta.topk_used[r] = !swa && pos[r] + 1 > c.index_topk;
+    auto& meta = cur_h[l];
+    const bool swa = model_.layer(l).attn.is_swa;
+    if (swa) {
+      const int wi = c.swa_idx[l];
+      for (int r = 0; r < n_rows; ++r) {
+        auto& seq = *rows[r];
+        meta.kv_c[r] = seq.swa_kv_c[wi].p;
+        meta.k_pe[r] = seq.swa_k_pe[wi].as<bf16>();
+        meta.pos[r] = pos[r];
+        meta.topk_used[r] = 0;
+      }
+    } else {
+      const int si = c.sparse_idx[l];
+      for (int r = 0; r < n_rows; ++r) {
+        auto& seq = *rows[r];
+        meta.kv_c[r] = seq.sp_kv_c[si].p;
+        meta.k_pe[r] = seq.sp_k_pe[si].as<bf16>();
+        meta.pos[r] = pos[r];
+        meta.topk_used[r] = static_cast<uint8_t>(pos[r] + 1 > c.index_topk);
+      }
     }
   }
-  CUDA_CHECK(cudaMemcpyAsync(W.batch_meta_d.p, W.batch_meta_h, (size_t)c.n_layers * sizeof(BatchMeta), cudaMemcpyHostToDevice, st_));
-  CUDA_CHECK(cudaEventRecord(W.batch_meta_copied, st_));
+  CUDA_CHECK(cudaMemcpyAsync(W.batch_meta_d.p, cur_h, (size_t)c.n_layers * sizeof(BatchMeta), cudaMemcpyHostToDevice, st_));
+  CUDA_CHECK(cudaEventRecord(W.batch_meta_copied[slot], st_));
 }
 
 void Hy4Engine::gather_engram(WorkBufs& W, int ei, int M, const int32_t* t0,
@@ -802,16 +840,19 @@ void Hy4Engine::run_engram_layer(int ei, int M, const int32_t* t0, const int32_t
   // Per-head RMSNorm (eps = FLT_EPSILON) -> [M, 1536]
   hy4_engram_per_head_norm(W.eng_gathered_d.as<bf16>(), ew.per_head_norms.as<bf16>(), W.eng_normed_d.as<bf16>(), M, st_);
 
-  // Value projection + fused bias: [M, 1536] -> [M, 3072]
-  hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), ew.value_proj_w.as<bf16>(), W.eng_val_d.as<bf16>(), M, H, c.engram_size,
-                *blas_, st_, ew.value_proj_b.as<bf16>());
-
-  // 4 Key projections + fused biases: [4, M, 3072]
-  for (int s = 0; s < c.hc_mult; ++s) {
-    bf16* ks = W.eng_keys_d.as<bf16>() + (size_t)s * M * H;
-    const bf16* kw = ew.key_proj_w.as<bf16>() + (size_t)s * H * c.engram_size;
-    const bf16* kb = ew.key_proj_b.as<bf16>() + (size_t)s * H;
-    hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), kw, ks, M, H, c.engram_size, *blas_, st_, kb);
+  // Fused Value + 4 Key projections (+ biases): [M, 1536] -> [M, 3072] + [4, M, 3072]
+  if (c.hc_mult == 4) {
+    hy4_engram_kv_proj(W.eng_normed_d.as<bf16>(), ew, W.eng_val_d.as<bf16>(), W.eng_keys_d.as<bf16>(),
+                       M, H, c.engram_size, *blas_, st_);
+  } else {
+    hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), ew.value_proj_w.as<bf16>(), W.eng_val_d.as<bf16>(), M, H, c.engram_size,
+                  *blas_, st_, ew.value_proj_b.as<bf16>());
+    for (int s = 0; s < c.hc_mult; ++s) {
+      bf16* ks = W.eng_keys_d.as<bf16>() + (size_t)s * M * H;
+      const bf16* kw = ew.key_proj_w.as<bf16>() + (size_t)s * H * c.engram_size;
+      const bf16* kb = ew.key_proj_b.as<bf16>() + (size_t)s * H;
+      hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), kw, ks, M, H, c.engram_size, *blas_, st_, kb);
+    }
   }
 
   // Gate + unified_rmsnorm + masked add to streams_d [M, 4, H]
@@ -831,17 +872,20 @@ void Hy4Engine::prepare_engram_batch(WorkBufs& W, int rows, const int32_t* t0, c
     all_uva = (ew.host_table_dev != nullptr && ew.token_map_d.p != nullptr);
   }
   W.eng_uva_active = all_uva;
-  CUDA_CHECK(cudaEventSynchronize(W.eng_all_copied));
   if (all_uva) {
-    std::memcpy(W.eng_t0_h, t0, (size_t)rows * sizeof(int32_t));
-    std::memcpy(W.eng_t1_h, t1, (size_t)rows * sizeof(int32_t));
-    std::memcpy(W.eng_t2_h, t2, (size_t)rows * sizeof(int32_t));
-    CUDA_CHECK(cudaMemcpyAsync(W.eng_t0_d.p, W.eng_t0_h, (size_t)rows * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
-    CUDA_CHECK(cudaMemcpyAsync(W.eng_t1_d.p, W.eng_t1_h, (size_t)rows * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
-    CUDA_CHECK(cudaMemcpyAsync(W.eng_t2_d.p, W.eng_t2_h, (size_t)rows * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
-    CUDA_CHECK(cudaEventRecord(W.eng_all_copied, st_));
+    const int slot = W.eng_t_slot;
+    W.eng_t_slot ^= 1;
+    CUDA_CHECK(cudaEventSynchronize(W.eng_t_copied[slot]));
+    int32_t* slab_h = W.eng_t_slab_h[slot];
+    std::memcpy(slab_h, t0, (size_t)rows * sizeof(int32_t));
+    std::memcpy(slab_h + kBatchMetaStride, t1, (size_t)rows * sizeof(int32_t));
+    std::memcpy(slab_h + 2 * kBatchMetaStride, t2, (size_t)rows * sizeof(int32_t));
+    const size_t copy_ints = (size_t)(2 * kBatchMetaStride + rows);
+    CUDA_CHECK(cudaMemcpyAsync(W.eng_t_slab_d.p, slab_h, copy_ints * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaEventRecord(W.eng_t_copied[slot], st_));
     return;
   }
+  CUDA_CHECK(cudaEventSynchronize(W.eng_all_copied));
   for (int ei = 0; ei < n_eng; ++ei) {
     const auto& ew = model_.engram(ei);
     const int hd = ew.hash.head_dim;
@@ -860,11 +904,11 @@ void Hy4Engine::prepare_engram_batch(WorkBufs& W, int rows, const int32_t* t0, c
         }
       }
     }
-    CUDA_CHECK(cudaMemcpyAsync(W.eng_all_gathered_d.as<bf16>() + (size_t)ei * kBatchMetaStride * c.engram_size,
-                               dst_base, (size_t)rows * c.engram_size * sizeof(bf16), cudaMemcpyHostToDevice, st_));
-    CUDA_CHECK(cudaMemcpyAsync(W.eng_all_mask_d.as<uint8_t>() + (size_t)ei * kBatchMetaStride,
-                               mask_base, (size_t)rows, cudaMemcpyHostToDevice, st_));
   }
+  const size_t span_rows = (size_t)(n_eng - 1) * kBatchMetaStride + (size_t)rows;
+  CUDA_CHECK(cudaMemcpyAsync(W.eng_all_gathered_d.p, W.eng_all_gathered_h,
+                             span_rows * c.engram_size * sizeof(bf16), cudaMemcpyHostToDevice, st_));
+  CUDA_CHECK(cudaMemcpyAsync(W.eng_all_mask_d.p, W.eng_all_mask_h, span_rows, cudaMemcpyHostToDevice, st_));
   CUDA_CHECK(cudaEventRecord(W.eng_all_copied, st_));
 }
 
@@ -875,7 +919,7 @@ void Hy4Engine::run_engram_layer_preloaded(int ei, int R, WorkBufs& W) {
   const int H = c.hidden;
   const uint8_t* mask = nullptr;
   if (W.eng_uva_active && ew.host_table_dev != nullptr && ew.token_map_d.p != nullptr) {
-    hy4_engram_uva_gather_norm(ew, W.eng_t0_d.as<int32_t>(), W.eng_t1_d.as<int32_t>(), W.eng_t2_d.as<int32_t>(),
+    hy4_engram_uva_gather_norm(ew, W.eng_t0_d(), W.eng_t1_d(), W.eng_t2_d(),
                                R, c.vocab, W.eng_normed_d.as<bf16>(), W.eng_mask_d.as<uint8_t>(), st_);
     mask = W.eng_mask_d.as<uint8_t>();
   } else {
@@ -883,13 +927,18 @@ void Hy4Engine::run_engram_layer_preloaded(int ei, int R, WorkBufs& W) {
     mask = W.eng_all_mask_d.as<uint8_t>() + (size_t)ei * kBatchMetaStride;
     hy4_engram_per_head_norm(gathered, ew.per_head_norms.as<bf16>(), W.eng_normed_d.as<bf16>(), R, st_);
   }
-  hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), ew.value_proj_w.as<bf16>(), W.eng_val_d.as<bf16>(), R, H, c.engram_size,
-                *blas_, st_, ew.value_proj_b.as<bf16>());
-  for (int s = 0; s < c.hc_mult; ++s) {
-    bf16* ks = W.eng_keys_d.as<bf16>() + (size_t)s * R * H;
-    const bf16* kw = ew.key_proj_w.as<bf16>() + (size_t)s * H * c.engram_size;
-    const bf16* kb = ew.key_proj_b.as<bf16>() + (size_t)s * H;
-    hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), kw, ks, R, H, c.engram_size, *blas_, st_, kb);
+  if (c.hc_mult == 4) {
+    hy4_engram_kv_proj(W.eng_normed_d.as<bf16>(), ew, W.eng_val_d.as<bf16>(), W.eng_keys_d.as<bf16>(),
+                       R, H, c.engram_size, *blas_, st_);
+  } else {
+    hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), ew.value_proj_w.as<bf16>(), W.eng_val_d.as<bf16>(), R, H, c.engram_size,
+                  *blas_, st_, ew.value_proj_b.as<bf16>());
+    for (int s = 0; s < c.hc_mult; ++s) {
+      bf16* ks = W.eng_keys_d.as<bf16>() + (size_t)s * R * H;
+      const bf16* kw = ew.key_proj_w.as<bf16>() + (size_t)s * H * c.engram_size;
+      const bf16* kb = ew.key_proj_b.as<bf16>() + (size_t)s * H;
+      hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), kw, ks, R, H, c.engram_size, *blas_, st_, kb);
+    }
   }
   hy4_engram_gate_add(W.streams(), W.eng_keys_d.as<bf16>(), W.eng_val_d.as<bf16>(), ew, mask, R, H, st_);
 }
@@ -1066,7 +1115,7 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
     const bool direct_gpu     = direct_gpu_dec || direct_gpu_pf;
     {
       ProfTick pt(g_prof().router, st_);
-      if (M <= 16) {
+      if (M <= 32) {
         hy4_router_gemv(W.ln_d.as<bf16>(), lw.router_w.as<float>(), W.router_logits_d.as<float>(), M, c.n_routed, H, st_);
       } else {
         hy4_bf16_to_f32(W.ln_d.as<bf16>(), W.router_in_f32_d.as<float>(), M * H, st_);
@@ -1087,7 +1136,7 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
         if (!panel) CUDA_CHECK(cudaMemsetAsync(W.moe_lat_out_f32_d.p, 0, (size_t)M * c.moe_hidden * sizeof(float), st_));
         // Signal host immediately when routing + latent x D2H finish, BEFORE GPU runs Shared Expert!
         CUDA_CHECK(cudaEventRecord(router_ready_ev_, st_));
-      } else {
+      } else if (direct_gpu_pf) {
         CUDA_CHECK(cudaMemsetAsync(W.moe_lat_out_f32_d.p, 0, (size_t)M * c.moe_hidden * sizeof(float), st_));
       }
     }
@@ -1119,6 +1168,7 @@ void Hy4Engine::run_layer_single(Hy4Seq& seq, int l, int M, int pos0, bool recor
     {
       ProfTick pt(g_prof().experts, st_);
       if (direct_gpu_dec) {
+        Hy4DirectZeroScope zero_scope;
         experts_.decode_layer_gpu_direct(moe_li, M, route_ids_d, route_w_d, latent_in,
                                          W.moe_lat_out_f32_d.as<float>(), st_, true);
       } else if (direct_gpu_pf) {
@@ -1259,8 +1309,8 @@ void Hy4Engine::prefill_layer_major(Hy4Seq& seq, const int32_t* ids_h, int T, in
           // Each sparse layer progresses independently in layer-major order.
           // min(sp_grp_done) would include layers that have not reached this panel.
           const int g0 = (int)seq.sp_grp_done[c.sparse_idx[l]], g1 = (block_pos + n) / c.index_kpool;
-          W.rope_group0.assign(1, g0);
-          W.rope_group_off.assign(1, 0);
+          W.rope_group0[0] = g0;
+          W.rope_group_off[0] = 0;
           HIVE_CHECK(g1 >= g0 && (size_t)(g1 - g0) * (c.qk_rope / 2) * sizeof(float2) <= W.rope_groups_d.n,
                      "Hy4 panel group RoPE workspace exceeded");
           hy4_mrope_coefficients(seq.pos_3d_d.as<int32_t>() + (size_t)g0 * c.index_kpool * 3,
@@ -1293,9 +1343,8 @@ void Hy4Engine::prefill_layer_major(Hy4Seq& seq, const int32_t* ids_h, int T, in
     if (on_layer) on_layer(l, c.n_layers);  // Lent remains active throughout decode yields
   }
   if (want_logits) {
-    hy4_ihc_head(streams + (size_t)(T - 1) * HC, model_.hc_head(), 1, H, c.rms_eps, c.hc_eps,
-        W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.sub_out_d.as<bf16>(), *blas_, st_);
-    hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), 1, H, c.rms_eps, st_);
+    hy4_ihc_head_rmsnorm(streams + (size_t)(T - 1) * HC, model_.hc_head(), model_.norm().as<bf16>(), 1, H,
+                         c.rms_eps, c.hc_eps, W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
     if (seq.h_last.p) {
       CUDA_CHECK(cudaMemcpyAsync(seq.h_last.p, W.ln_d.p, (size_t)H * sizeof(bf16), cudaMemcpyDeviceToDevice, st_));
       seq.h_last_valid = true;
@@ -1424,7 +1473,8 @@ void Hy4Engine::prefill(Hy4Seq& seq, const int32_t* ids_h, int M, const std::vec
     CUDA_CHECK(cudaMemcpyAsync(W.pos3d_d.p, W.pos3d_h, (size_t)n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaMemcpyAsync(W.idx_qslots_d.p, W.idx_qslots_h, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
 
-    prepare_rope(W, n, {&seq}, &pos0, &n);
+    Hy4Seq* one_seq = &seq;
+    prepare_rope(W, n, &one_seq, 1, &pos0, &n);
 
     // Embed tokens & scatter any overlapping image features
     hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), n, c.hidden, st_);
@@ -1483,9 +1533,8 @@ void Hy4Engine::prefill(Hy4Seq& seq, const int32_t* ids_h, int M, const std::vec
     // Final hc_head + norm for last row (if want_logits && is_last)
     if (is_last && want_logits) {
       const bf16* last_stream = W.streams() + (size_t)(n - 1) * c.hc_mult * c.hidden;
-      hy4_ihc_head(last_stream, model_.hc_head(), 1, c.hidden, c.rms_eps, c.hc_eps,
-                   W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.sub_out_d.as<bf16>(), *blas_, st_);
-      hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), 1, c.hidden, c.rms_eps, st_);
+      hy4_ihc_head_rmsnorm(last_stream, model_.hc_head(), model_.norm().as<bf16>(), 1, c.hidden, c.rms_eps, c.hc_eps,
+                           W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
       if (seq.h_last.p) {
         CUDA_CHECK(cudaMemcpyAsync(seq.h_last.p, W.ln_d.p, (size_t)c.hidden * 2, cudaMemcpyDeviceToDevice, st_));
         seq.h_last_valid = true;
@@ -1517,9 +1566,8 @@ void Hy4Engine::capture_prefill(Hy4Seq& seq, const int32_t* ids_h, int M, std::v
   reset_seq(seq);
   prefill(seq, ids_h, M, nullptr, nullptr, false);
   // Collapse 4-stream iHC + final norm for ALL M rows
-  hy4_ihc_head(W.streams(), model_.hc_head(), M, c.hidden, c.rms_eps, c.hc_eps,
-               W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.sub_out_d.as<bf16>(), *blas_, st_);
-  hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), M, c.hidden, c.rms_eps, st_);
+  hy4_ihc_head_rmsnorm(W.streams(), model_.hc_head(), model_.norm().as<bf16>(), M, c.hidden, c.rms_eps, c.hc_eps,
+                       W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
   h_out.resize((size_t)M * c.hidden);
   CUDA_CHECK(cudaMemcpyAsync(h_out.data(), W.ln_d.p, h_out.size() * sizeof(bf16), cudaMemcpyDeviceToHost, st_));
   const int n_df = c.dfly_layers;
@@ -1559,11 +1607,10 @@ void Hy4Engine::run_batch_layer_pre_attn(int l, int R, WorkBufs& W) {
 
   {
     ProfTick pt(g_prof().attn_proj, st_);
-    hy4_linear(lw.attn.linear_gate, W.ln_d.as<bf16>(), R, W.attn_gate_d.as<bf16>(), *blas_, dequant_tmp_, st_);
-    hy4_linear(lw.attn.q_a, W.ln_d.as<bf16>(), R, W.q_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
+    hy4_linear_triple(lw.attn.linear_gate, lw.attn.q_a, lw.attn.kv_a, W.ln_d.as<bf16>(), R,
+                      W.attn_gate_d.as<bf16>(), W.q_a_d.as<bf16>(), W.kv_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     hy4_rmsnorm(W.q_a_d.as<bf16>(), lw.attn.q_a_norm.as<bf16>(), W.q_a_d.as<bf16>(), R, c.q_lora, c.rms_eps, st_);
     hy4_linear(lw.attn.q_b, W.q_a_d.as<bf16>(), R, W.q_b_d.as<bf16>(), *blas_, dequant_tmp_, st_);
-    hy4_linear(lw.attn.kv_a, W.ln_d.as<bf16>(), R, W.kv_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     hy4_split_kv_a_norm(W.kv_a_d.as<bf16>(), lw.attn.kv_a_norm.as<bf16>(), W.kv_c_d.as<bf16>(), W.k_pe_d.as<bf16>(), R, c.rms_eps, st_);
 
     compute_q_abs(W.q_b_d.as<bf16>(), R, nh, lw.attn.w_uk.as<bf16>(), W.q_nope_d.as<bf16>(), W.q_pe_d.as<bf16>(), W.q_abs_d.as<bf16>());
@@ -1591,18 +1638,18 @@ void Hy4Engine::run_batch_layer_pre_attn(int l, int R, WorkBufs& W) {
 }
 
 void Hy4Engine::run_batch_layer_sparse_mid(int l, int R, const int32_t* row_pos,
-                                           const std::vector<Hy4Seq*>& uniq_seqs, const int* seq_row0, const int* seq_ms,
+                                           Hy4Seq* const* uniq_seqs, int n_seqs, const int* seq_row0, const int* seq_ms,
                                            bool record_verify_topk, WorkBufs& W) {
   const Hy4Config& c = model_.cfg();
   const Hy4LayerWeights& lw = model_.layer(l);
   const int H = c.hidden;
-  const int S = (int)uniq_seqs.size();
+  const int S = n_seqs;
   const int nh = lw.attn.n_heads;
   const float scale = 1.0f / std::sqrt((float)c.qk_head);
   const int si = c.sparse_idx[l];
   const Hy4IndexerWeights& iw = *lw.attn.indexer;
   const BatchMeta* meta = W.batch_meta_d.as<BatchMeta>() + l;
-  const uint8_t* btu = W.batch_meta_h[l].topk_used;
+  const uint8_t* btu = W.batch_meta_cur_h[l].topk_used;
   bool any_sparse = false;
   for (int r = 0; r < R; ++r) any_sparse |= btu[r] != 0;
 
@@ -1692,11 +1739,12 @@ void Hy4Engine::run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct
     if (R <= 8) {
       hy4_o_v_gated_gemv(W.o_lat_d.as<bf16>(), lw.attn.w_uv.as<bf16>(), W.attn_gate_d.as<bf16>(),
                          R, nh, W.attn_out_d.as<bf16>(), st_);
+      hy4_linear(lw.attn.o_proj, W.attn_out_d.as<bf16>(), R, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     } else {
       compute_o_v(W.o_lat_d.as<bf16>(), R, nh, lw.attn.w_uv.as<bf16>(), W.attn_out_d.as<bf16>());
-      hy4_sigmoid_gate_mul(W.attn_out_d.as<bf16>(), W.attn_gate_d.as<bf16>(), R, nh * c.v_head, st_);
+      hy4_linear_gated_sigmoid(lw.attn.o_proj, W.attn_out_d.as<bf16>(), W.attn_gate_d.as<bf16>(), R,
+                               W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     }
-    hy4_linear(lw.attn.o_proj, W.attn_out_d.as<bf16>(), R, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
   }
   {
     ProfTick pt(g_prof().ihc, st_);
@@ -1721,7 +1769,7 @@ void Hy4Engine::run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct
     const float cp = experts_.all_resident() ? 0.f : g_cache_prior();
     {
       ProfTick pt(g_prof().router, st_);
-      if (R <= 16) {
+      if (R <= 32) {
         hy4_router_gemv(W.ln_d.as<bf16>(), lw.router_w.as<float>(), W.router_logits_d.as<float>(), R, c.n_routed, H, st_);
       } else {
         hy4_bf16_to_f32(W.ln_d.as<bf16>(), W.router_in_f32_d.as<float>(), R * H, st_);
@@ -1733,22 +1781,26 @@ void Hy4Engine::run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct
       if (!direct_gpu_moe) {
         CUDA_CHECK(cudaMemcpyAsync(W.topk_ids_h, W.topk_ids_d.p, (size_t)R * c.n_act * sizeof(int32_t), cudaMemcpyDeviceToHost, st_));
         CUDA_CHECK(cudaMemcpyAsync(W.topk_w_h, W.topk_w_d.p, (size_t)R * c.n_act * sizeof(float), cudaMemcpyDeviceToHost, st_));
-      }
-
-      hy4_linear(lw.routed_down, W.ln_d.as<bf16>(), R, W.moe_lat_in_d.as<bf16>(), *blas_, dequant_tmp_, st_);
-      if (!direct_gpu_moe) {
+        hy4_linear(lw.routed_down, W.ln_d.as<bf16>(), R, W.moe_lat_in_d.as<bf16>(), *blas_, dequant_tmp_, st_);
         CUDA_CHECK(cudaMemcpyAsync(W.moe_lat_in_h, W.moe_lat_in_d.p, (size_t)R * c.moe_hidden * sizeof(bf16),
                                    cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemsetAsync(W.moe_lat_out_f32_d.p, 0, (size_t)R * c.moe_hidden * sizeof(float), st_));
+        CUDA_CHECK(cudaEventRecord(router_ready_ev_, st_));
       }
-      CUDA_CHECK(cudaMemsetAsync(W.moe_lat_out_f32_d.p, 0, (size_t)R * c.moe_hidden * sizeof(float), st_));
-      if (!direct_gpu_moe) CUDA_CHECK(cudaEventRecord(router_ready_ev_, st_));
     }
 
     {
       ProfTick pt(g_prof().shared, st_);
-      hy4_fp8_gu_silu_gemv(W.ln_d.as<bf16>(), lw.sh_gate, lw.sh_up,
-                           W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
-                           R, *blas_, dequant_tmp_, st_);
+      if (direct_gpu_moe) {
+        hy4_fp8_routed_down_and_shared_gu(lw.routed_down, lw.sh_gate, lw.sh_up, W.ln_d.as<bf16>(), R,
+                                          W.moe_lat_in_d.as<bf16>(), W.mlp_mid_d.as<bf16>(),
+                                          W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
+                                          *blas_, dequant_tmp_, st_);
+      } else {
+        hy4_fp8_gu_silu_gemv(W.ln_d.as<bf16>(), lw.sh_gate, lw.sh_up,
+                             W.mlp_mid_d.as<bf16>(), W.mlp_g_d.as<bf16>(), W.mlp_u_d.as<bf16>(),
+                             R, *blas_, dequant_tmp_, st_);
+      }
       hy4_linear(lw.sh_down, W.mlp_mid_d.as<bf16>(), R, W.sub_out_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     }
 
@@ -1757,6 +1809,7 @@ void Hy4Engine::run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct
     {
       ProfTick pt(g_prof().experts, st_);
       if (direct_gpu_moe) {
+        Hy4DirectZeroScope zero_scope;
         experts_.decode_layer_gpu_direct(moe_li, R, W.topk_ids_d.as<int32_t>(), W.topk_w_d.as<float>(),
                                          W.moe_lat_in_d.as<bf16>(), W.moe_lat_out_f32_d.as<float>(), st_,
                                          record_moe_stats);
@@ -1780,11 +1833,11 @@ void Hy4Engine::run_batch_layer_post_attn(int l, int R, WorkBufs& W, bool direct
 }
 
 void Hy4Engine::run_layer_batch(const int32_t* row_pos,
-                                const std::vector<Hy4Seq*>& uniq_seqs, const int* seq_row0, const int* seq_ms,
+                                Hy4Seq* const* uniq_seqs, int n_seqs, const int* seq_row0, const int* seq_ms,
                                 int l, int R, bool record_verify_topk, WorkBufs& W) {
   run_batch_layer_pre_attn(l, R, W);
   if (!model_.layer(l).attn.is_swa) {
-    run_batch_layer_sparse_mid(l, R, row_pos, uniq_seqs, seq_row0, seq_ms, record_verify_topk, W);
+    run_batch_layer_sparse_mid(l, R, row_pos, uniq_seqs, n_seqs, seq_row0, seq_ms, record_verify_topk, W);
   }
   const bool direct_gpu = experts_.can_direct_gpu_decode(R);
   run_batch_layer_post_attn(l, R, W, direct_gpu, true);
@@ -1799,13 +1852,15 @@ bool Hy4Engine::can_decode_graph(int R) const {
 }
 
 void Hy4Engine::invalidate_dec_graphs() {
-  for (auto& kv : dec_graphs_) {
-    if (kv.second.exec) {
-      cudaGraphExecDestroy(kv.second.exec);
-      kv.second.exec = nullptr;
+  for (uint32_t idx : active_dec_graphs_) {
+    auto& e = dec_graphs_[idx];
+    if (e.exec) {
+      cudaGraphExecDestroy(e.exec);
+      e.exec = nullptr;
     }
+    e = {};
   }
-  dec_graphs_.clear();
+  active_dec_graphs_.clear();
 }
 
 void Hy4Engine::check_dec_graph_ptrs() {
@@ -1813,7 +1868,7 @@ void Hy4Engine::check_dec_graph_ptrs() {
   const void* dp = dequant_tmp_.p;
   const void* lp = logits_d_.p;
   if (sp != graph_slots_ptr_ || dp != graph_dequant_ptr_ || lp != graph_logits_ptr_ || kv_fmt_ != graph_kv_fmt_) {
-    if (!dec_graphs_.empty()) {
+    if (!active_dec_graphs_.empty()) {
       CUDA_CHECK(cudaStreamSynchronize(st_));
       invalidate_dec_graphs();
     }
@@ -1824,14 +1879,21 @@ void Hy4Engine::check_dec_graph_ptrs() {
   }
 }
 
-void Hy4Engine::run_dec_graph_seg(int seg, int R, bool copy_verify_h, int n_moe_layers, const std::function<void()>& body) {
-  check_dec_graph_ptrs();
-  const bool vh = (seg == (int)sparse_layers_.size()) && copy_verify_h;
-  const uint64_t key = (static_cast<uint64_t>(seg) << 16) | (static_cast<uint64_t>(R) << 4) |
-                       (static_cast<uint64_t>(rope_cache_on() ? 1u : 0u) << 2) | (vh ? 1ull : 0ull);
-  auto& g = dec_graphs_[key];
+template <class Fn>
+void Hy4Engine::run_dec_graph_seg(int seg, int R, bool copy_verify_h, int n_moe_layers, Fn&& body) {
+  const bool is_tree = (seg >= 256);
+  const int seg_local = is_tree ? (seg - 256) : seg;
+  HIVE_CHECK(seg_local >= 0 && seg_local < dec_graph_seg_stride_ && R >= 0 && R <= kBatchMetaStride,
+             "Hy4Engine::run_dec_graph_seg key out of range");
+  const int seg_slot = (is_tree ? dec_graph_seg_stride_ : 0) + seg_local;
+  const bool vh = (!is_tree && seg_local == static_cast<int>(sparse_layers_.size())) && copy_verify_h;
+  const size_t idx = (static_cast<size_t>(seg_slot) * (kBatchMetaStride + 1) + static_cast<size_t>(R)) * 2u + (vh ? 1u : 0u);
+  auto& g = dec_graphs_[idx];
   if (!g.seen || g.disabled) {
-    g.seen = true;
+    if (!g.seen) {
+      g.seen = true;
+      active_dec_graphs_.push_back(static_cast<uint32_t>(idx));
+    }
     g.n_moe_layers = n_moe_layers;
     ++dec_graph_eager_;
     body();
@@ -1871,8 +1933,9 @@ void Hy4Engine::run_dec_graph_seg(int seg, int R, bool copy_verify_h, int n_moe_
 }
 
 void Hy4Engine::run_forward_batch_graphed(const int32_t* row_pos,
-                                          const std::vector<Hy4Seq*>& uniq_seqs, const int* seq_row0, const int* seq_ms,
+                                          Hy4Seq* const* uniq_seqs, int n_seqs, const int* seq_row0, const int* seq_ms,
                                           int R, bool record_verify_topk, bool copy_verify_h, WorkBufs& W) {
+  check_dec_graph_ptrs();
   const Hy4Config& c = model_.cfg();
   const int n_sp = (int)sparse_layers_.size();
 
@@ -1922,7 +1985,7 @@ void Hy4Engine::run_forward_batch_graphed(const int32_t* row_pos,
   // Segments 1 .. n_sp: dynamic sparse mid -> post-attention + intermediate SWA/Engram -> next sparse pre-attn or head
   for (int si = 0; si < n_sp; ++si) {
     const int cur_sp = sparse_layers_[si];
-    run_batch_layer_sparse_mid(cur_sp, R, row_pos, uniq_seqs, seq_row0, seq_ms, record_verify_topk, W);
+    run_batch_layer_sparse_mid(cur_sp, R, row_pos, uniq_seqs, n_seqs, seq_row0, seq_ms, record_verify_topk, W);
 
     const bool last_seg = (si + 1 == n_sp);
     const int next_sp = last_seg ? c.n_layers : sparse_layers_[si + 1];
@@ -1951,14 +2014,15 @@ void Hy4Engine::decode_batch(std::vector<Hy4Seq*>& seqs, const int32_t* ids_h) {
   const Hy4Config& c = model_.cfg();
   WorkBufs& W = wb();
 
-  std::vector<int32_t> t0(B), t1(B), t2(B), row_pos(B);
-  std::vector<int> seq_row0(B), seq_ms(B, 1);
+  int32_t t0[32], t1[32], t2[32], row_pos[32];
+  int seq_row0[32], seq_ms[32];
   for (int m = 0; m < B; ++m) {
     Hy4Seq& s = *seqs[m];
     kv_reserve(s, s.pos + 1);
     W.ids_h[m] = ids_h[m];
     row_pos[m] = (int32_t)s.pos;
     seq_row0[m] = m;
+    seq_ms[m] = 1;
     const int32_t rp = (int32_t)(s.pos + s.rope_delta);
     W.pos3d_h[3 * m + 0] = rp;
     W.pos3d_h[3 * m + 1] = rp;
@@ -1975,12 +2039,12 @@ void Hy4Engine::decode_batch(std::vector<Hy4Seq*>& seqs, const int32_t* ids_h) {
   CUDA_CHECK(cudaMemcpyAsync(W.ids_d.p, W.ids_h, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
   CUDA_CHECK(cudaMemcpyAsync(W.pos3d_d.p, W.pos3d_h, (size_t)B * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
 
-  prepare_rope(W, B, seqs, row_pos.data(), seq_ms.data());
-  prepare_batch_meta(W, seqs, row_pos.data());
+  prepare_rope(W, B, seqs.data(), B, row_pos, seq_ms);
+  prepare_batch_meta(W, seqs.data(), B, row_pos);
   if (can_decode_graph(B)) {
-    prepare_engram_batch(W, B, t0.data(), t1.data(), t2.data());
+    prepare_engram_batch(W, B, t0, t1, t2);
     ensure_logits_buf(B);
-    run_forward_batch_graphed(row_pos.data(), seqs, seq_row0.data(), seq_ms.data(), B, false, false, W);
+    run_forward_batch_graphed(row_pos, seqs.data(), B, seq_row0, seq_ms, B, false, false, W);
     for (int m = 0; m < B; ++m) {
       Hy4Seq& s = *seqs[m];
       if (s.h_last.p) {
@@ -1992,21 +2056,20 @@ void Hy4Engine::decode_batch(std::vector<Hy4Seq*>& seqs, const int32_t* ids_h) {
   } else {
     hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), B, c.hidden, st_);
     hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), B, c.hidden, st_);
-    prepare_engram_batch(W, B, t0.data(), t1.data(), t2.data());
+    prepare_engram_batch(W, B, t0, t1, t2);
 
     for (int l = 0; l < c.n_layers; ++l) {
       if (c.engram_idx[l] >= 0) {
         run_engram_layer_preloaded(c.engram_idx[l], B, W);
       }
-      run_layer_batch(row_pos.data(), seqs, seq_row0.data(), seq_ms.data(), l, B, false, W);
+      run_layer_batch(row_pos, seqs.data(), B, seq_row0, seq_ms, l, B, false, W);
     }
 
     // Final hc_head + norm + lm_head for all B rows
     {
       ProfTick pt(g_prof().head, st_);
-      hy4_ihc_head(W.streams(), model_.hc_head(), B, c.hidden, c.rms_eps, c.hc_eps,
-                   W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.sub_out_d.as<bf16>(), *blas_, st_);
-      hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), B, c.hidden, c.rms_eps, st_);
+      hy4_ihc_head_rmsnorm(W.streams(), model_.hc_head(), model_.norm().as<bf16>(), B, c.hidden, c.rms_eps, c.hc_eps,
+                           W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
       for (int m = 0; m < B; ++m) {
         Hy4Seq& s = *seqs[m];
         if (s.h_last.p) {
@@ -2040,10 +2103,13 @@ void Hy4Engine::verify(Hy4Seq& seq, const int32_t* ids_h, int M) {
   seq.pre_verify_rope_delta = seq.rope_delta;
   const int pos0 = (int)seq.pos;
 
-  std::vector<int32_t> t0(M), t1(M), t2(M);
+  int32_t t0[8], t1[8], t2[8], row_pos[8];
+  Hy4Seq* row_seqs[8];
   for (int m = 0; m < M; ++m) {
     W.ids_h[m] = ids_h[m];
     W.idx_qslots_h[m] = pos0 + m;
+    row_pos[m] = pos0 + m;
+    row_seqs[m] = &seq;
     const int32_t rp = (int32_t)(seq.pos + m + seq.rope_delta);
     W.pos3d_h[3 * m + 0] = rp;
     W.pos3d_h[3 * m + 1] = rp;
@@ -2063,22 +2129,19 @@ void Hy4Engine::verify(Hy4Seq& seq, const int32_t* ids_h, int M) {
   CUDA_CHECK(cudaMemcpyAsync(W.pos3d_d.p, W.pos3d_h, (size_t)M * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
   CUDA_CHECK(cudaMemcpyAsync(W.idx_qslots_d.p, W.idx_qslots_h, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
 
-  prepare_rope(W, M, {&seq}, &pos0, &M);
+  Hy4Seq* one_seq = &seq;
+  prepare_rope(W, M, &one_seq, 1, &pos0, &M);
   if (can_decode_graph(M)) {
-    std::vector<Hy4Seq*> uniq_seqs{&seq};
-    std::vector<Hy4Seq*> row_seqs((size_t)M, &seq);
-    std::vector<int32_t> row_pos(M);
-    for (int m = 0; m < M; ++m) row_pos[m] = pos0 + m;
     const int seq_row0 = 0;
     const int seq_ms = M;
-    prepare_batch_meta(W, row_seqs, row_pos.data());
-    prepare_engram_batch(W, M, t0.data(), t1.data(), t2.data());
+    prepare_batch_meta(W, row_seqs, M, row_pos);
+    prepare_engram_batch(W, M, t0, t1, t2);
     ensure_logits_buf(M);
-    run_forward_batch_graphed(row_pos.data(), uniq_seqs, &seq_row0, &seq_ms, M, true, true, W);
+    run_forward_batch_graphed(row_pos, &one_seq, 1, &seq_row0, &seq_ms, M, true, true, W);
   } else {
     hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), M, c.hidden, st_);
     hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), M, c.hidden, st_);
-    prepare_engram_batch(W, M, t0.data(), t1.data(), t2.data());
+    prepare_engram_batch(W, M, t0, t1, t2);
 
     for (int l = 0; l < c.n_layers; ++l) {
       if (c.engram_idx[l] >= 0) {
@@ -2090,9 +2153,8 @@ void Hy4Engine::verify(Hy4Seq& seq, const int32_t* ids_h, int M) {
     // Final hc_head + norm + lm_head for all M verify rows
     {
       ProfTick pt(g_prof().head, st_);
-      hy4_ihc_head(W.streams(), model_.hc_head(), M, c.hidden, c.rms_eps, c.hc_eps,
-                   W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.sub_out_d.as<bf16>(), *blas_, st_);
-      hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), M, c.hidden, c.rms_eps, st_);
+      hy4_ihc_head_rmsnorm(W.streams(), model_.hc_head(), model_.norm().as<bf16>(), M, c.hidden, c.rms_eps, c.hc_eps,
+                           W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
       CUDA_CHECK(cudaMemcpyAsync(verify_h_d_.p, W.ln_d.p, (size_t)M * c.hidden * 2, cudaMemcpyDeviceToDevice, st_));
       ensure_logits_buf(M);
       hy4_linear_f32out(model_.lm_head(), W.ln_d.as<bf16>(), M, logits_d_.as<float>(), *blas_, dequant_tmp_, st_);
@@ -2154,10 +2216,12 @@ void Hy4Engine::verify_batch(const std::vector<VerifySeqPart>& parts) {
   const Hy4Config& c = model_.cfg();
   WorkBufs& W = wb();
 
-  std::vector<Hy4Seq*> uniq_seqs(S);
-  std::vector<int> seq_row0(S), seq_ms(S);
-  std::vector<Hy4Seq*> row_seqs(R);
-  std::vector<int32_t> row_pos(R), t0(R), t1(R), t2(R);
+  last_vb_seqs_.resize(S);
+  last_vb_row0_.resize(S);
+  last_vb_ms_.resize(S);
+  Hy4Seq* row_seqs[kBatchMetaStride];
+  int32_t row_pos[kBatchMetaStride], t0[kBatchMetaStride], t1[kBatchMetaStride], t2[kBatchMetaStride];
+  int seq_pos0[kBatchMetaStride];
 
   int r = 0;
   for (int s = 0; s < S; ++s) {
@@ -2167,10 +2231,11 @@ void Hy4Engine::verify_batch(const std::vector<VerifySeqPart>& parts) {
     seq.pre_verify_pos = seq.pos;
     seq.pre_verify_rope_delta = seq.rope_delta;
 
-    uniq_seqs[s] = &seq;
-    seq_row0[s] = r;
-    seq_ms[s] = ms;
+    last_vb_seqs_[s] = &seq;
+    last_vb_row0_[s] = r;
+    last_vb_ms_[s] = ms;
     const int64_t pos0 = seq.pos;
+    seq_pos0[s] = (int)pos0;
 
     for (int j = 0; j < ms; ++j) {
       const int row = r + j;
@@ -2200,31 +2265,28 @@ void Hy4Engine::verify_batch(const std::vector<VerifySeqPart>& parts) {
   CUDA_CHECK(cudaMemcpyAsync(W.ids_d.p, W.ids_h, (size_t)R * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
   CUDA_CHECK(cudaMemcpyAsync(W.pos3d_d.p, W.pos3d_h, (size_t)R * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, st_));
 
-  std::vector<int> seq_pos0(S);
-  for (int s = 0; s < S; ++s) seq_pos0[s] = row_pos[seq_row0[s]];
-  prepare_rope(W, R, uniq_seqs, seq_pos0.data(), seq_ms.data());
-  prepare_batch_meta(W, row_seqs, row_pos.data());
+  prepare_rope(W, R, last_vb_seqs_.data(), S, seq_pos0, last_vb_ms_.data());
+  prepare_batch_meta(W, row_seqs, R, row_pos);
   if (can_decode_graph(R)) {
-    prepare_engram_batch(W, R, t0.data(), t1.data(), t2.data());
+    prepare_engram_batch(W, R, t0, t1, t2);
     ensure_logits_buf(R);
-    run_forward_batch_graphed(row_pos.data(), uniq_seqs, seq_row0.data(), seq_ms.data(), R, true, true, W);
+    run_forward_batch_graphed(row_pos, last_vb_seqs_.data(), S, last_vb_row0_.data(), last_vb_ms_.data(), R, true, true, W);
   } else {
     hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), R, c.hidden, st_);
     hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), R, c.hidden, st_);
-    prepare_engram_batch(W, R, t0.data(), t1.data(), t2.data());
+    prepare_engram_batch(W, R, t0, t1, t2);
 
     for (int l = 0; l < c.n_layers; ++l) {
       if (c.engram_idx[l] >= 0) {
         run_engram_layer_preloaded(c.engram_idx[l], R, W);
       }
-      run_layer_batch(row_pos.data(), uniq_seqs, seq_row0.data(), seq_ms.data(), l, R, true, W);
+      run_layer_batch(row_pos, last_vb_seqs_.data(), S, last_vb_row0_.data(), last_vb_ms_.data(), l, R, true, W);
     }
 
     {
       ProfTick pt(g_prof().head, st_);
-      hy4_ihc_head(W.streams(), model_.hc_head(), R, c.hidden, c.rms_eps, c.hc_eps,
-                   W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.sub_out_d.as<bf16>(), *blas_, st_);
-      hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), R, c.hidden, c.rms_eps, st_);
+      hy4_ihc_head_rmsnorm(W.streams(), model_.hc_head(), model_.norm().as<bf16>(), R, c.hidden, c.rms_eps, c.hc_eps,
+                           W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
       CUDA_CHECK(cudaMemcpyAsync(verify_h_d_.p, W.ln_d.p, (size_t)R * c.hidden * 2, cudaMemcpyDeviceToDevice, st_));
       ensure_logits_buf(R);
       hy4_linear_f32out(model_.lm_head(), W.ln_d.as<bf16>(), R, logits_d_.as<float>(), *blas_, dequant_tmp_, st_);
@@ -2232,11 +2294,8 @@ void Hy4Engine::verify_batch(const std::vector<VerifySeqPart>& parts) {
   }
 
   for (int s = 0; s < S; ++s) {
-    uniq_seqs[s]->pos = uniq_seqs[s]->pre_verify_pos + seq_ms[s];
+    last_vb_seqs_[s]->pos = last_vb_seqs_[s]->pre_verify_pos + last_vb_ms_[s];
   }
-  last_vb_seqs_ = std::move(uniq_seqs);
-  last_vb_row0_ = std::move(seq_row0);
-  last_vb_ms_ = std::move(seq_ms);
 
   experts_.after_step(R, st_);
   if (g_prof().on) {
@@ -2459,6 +2518,7 @@ void Hy4Engine::run_tree_layer_sparse_mid(Hy4Seq& seq, int l, int B, int pos0, i
 }
 
 void Hy4Engine::run_verify_tree_graphed(Hy4Seq& seq, int B, int pos0, int max_depth, WorkBufs& W) {
+  check_dec_graph_ptrs();
   const Hy4Config& c = model_.cfg();
   const int n_sp = static_cast<int>(sparse_layers_.size());
   constexpr int kTreeSegBase = 256;  // disjoint segment namespace in `dec_graphs_`
@@ -2543,15 +2603,17 @@ void Hy4Engine::run_layer_tree(Hy4Seq& seq, int l, int B, int pos0, int max_dept
   const float scale = 1.0f / std::sqrt((float)c.qk_head);
   const float theta = lw.attn.is_swa ? c.swa_rope_theta : c.sparse_rope_theta;
 
+  bf16* dst_kvc = lw.attn.is_swa ? tree_swa_kvc_d_[c.swa_idx[l]].as<bf16>() : tree_sp_kvc_d_[c.sparse_idx[l]].as<bf16>();
+  bf16* dst_kpe = lw.attn.is_swa ? tree_swa_kpe_d_[c.swa_idx[l]].as<bf16>() : tree_sp_kpe_d_[c.sparse_idx[l]].as<bf16>();
   {
     ProfTick pt(g_prof().attn_proj, st_);
     hy4_linear_triple(lw.attn.linear_gate, lw.attn.q_a, lw.attn.kv_a, W.ln_d.as<bf16>(), B,
                       W.attn_gate_d.as<bf16>(), W.q_a_d.as<bf16>(), W.kv_a_d.as<bf16>(), *blas_, dequant_tmp_, st_);
     hy4_rmsnorm(W.q_a_d.as<bf16>(), lw.attn.q_a_norm.as<bf16>(), W.q_a_d.as<bf16>(), B, c.q_lora, c.rms_eps, st_);
     hy4_linear(lw.attn.q_b, W.q_a_d.as<bf16>(), B, W.q_b_d.as<bf16>(), *blas_, dequant_tmp_, st_);
-    hy4_split_kv_a_norm(W.kv_a_d.as<bf16>(), lw.attn.kv_a_norm.as<bf16>(), W.kv_c_d.as<bf16>(), W.k_pe_d.as<bf16>(), B, c.rms_eps, st_);
+    hy4_split_kv_a_norm(W.kv_a_d.as<bf16>(), lw.attn.kv_a_norm.as<bf16>(), dst_kvc, dst_kpe, B, c.rms_eps, st_);
     compute_q_abs(W.q_b_d.as<bf16>(), B, nh, lw.attn.w_uk.as<bf16>(), W.q_nope_d.as<bf16>(), W.q_pe_d.as<bf16>(), W.q_abs_d.as<bf16>());
-    hy4_mrope_inplace(W.q_pe_d.as<bf16>(), nh, c.qk_rope, 0, W.k_pe_d.as<bf16>(), c.qk_rope, 0,
+    hy4_mrope_inplace(W.q_pe_d.as<bf16>(), nh, c.qk_rope, 0, dst_kpe, c.qk_rope, 0,
                       W.pos3d_d.as<int32_t>(), B, theta, c.mrope_section[0], c.mrope_section[1], c.mrope_section[2], st_,
                       rope_cache_on() ? (lw.attn.is_swa ? W.rope_swa_d : W.rope_sparse_d).as<float2>() : nullptr);
   }
@@ -2559,18 +2621,14 @@ void Hy4Engine::run_layer_tree(Hy4Seq& seq, int l, int B, int pos0, int max_dept
   if (lw.attn.is_swa) {
     ProfTick pt(g_prof().attn_core, st_);
     const int wi = c.swa_idx[l];
-    CUDA_CHECK(cudaMemcpyAsync(tree_swa_kvc_d_[wi].p, W.kv_c_d.p, (size_t)B * c.kv_lora * sizeof(bf16), cudaMemcpyDeviceToDevice, st_));
-    CUDA_CHECK(cudaMemcpyAsync(tree_swa_kpe_d_[wi].p, W.k_pe_d.p, (size_t)B * c.qk_rope * sizeof(bf16), cudaMemcpyDeviceToDevice, st_));
     hy4_mla_swa_tree_attn(W.q_abs_d.as<bf16>(), W.q_pe_d.as<bf16>(),
                           seq.swa_kv_c[wi].as<bf16>(), seq.swa_k_pe[wi].as<bf16>(),
-                          tree_swa_kvc_d_[wi].as<bf16>(), tree_swa_kpe_d_[wi].as<bf16>(),
+                          dst_kvc, dst_kpe,
                           tree_depth_d_.as<int16_t>(), tree_anc_mask_d_.as<uint64_t>(),
                           lw.attn.sinks.as<float>(), B, pos0, Hy4Seq::kSwaRing, c.sliding_window,
                           nh, scale, W.o_lat_d.as<bf16>(), st_);
   } else {
     const int si = c.sparse_idx[l];
-    CUDA_CHECK(cudaMemcpyAsync(tree_sp_kvc_d_[si].p, W.kv_c_d.p, (size_t)B * c.kv_lora * sizeof(bf16), cudaMemcpyDeviceToDevice, st_));
-    CUDA_CHECK(cudaMemcpyAsync(tree_sp_kpe_d_[si].p, W.k_pe_d.p, (size_t)B * c.qk_rope * sizeof(bf16), cudaMemcpyDeviceToDevice, st_));
 
     const int g_hist = static_cast<int>(seq.sp_grp_done[si]);
     const int hist_grouped_end = g_hist * c.index_kpool;
@@ -2579,10 +2637,9 @@ void Hy4Engine::run_layer_tree(Hy4Seq& seq, int l, int B, int pos0, int max_dept
     {
       ProfTick pt(g_prof().indexer, st_);
       const Hy4IndexerWeights& iw = *lw.attn.indexer;
-      hy4_bf16_gemv(W.ln_d.as<bf16>(), iw.tok_k_proj.as<bf16>(), W.idx_tok_k_d.as<bf16>(), B, c.index_dim, H, *blas_, st_);
-      hy4_rmsnorm(W.idx_tok_k_d.as<bf16>(), iw.tok_k_norm.as<bf16>(), W.idx_tok_k_d.as<bf16>(), B, c.index_dim, c.rms_eps, st_);
-      CUDA_CHECK(cudaMemcpyAsync(tree_sp_idx_tok_d_[si].p, W.idx_tok_k_d.p,
-                                 (size_t)B * c.index_dim * sizeof(bf16), cudaMemcpyDeviceToDevice, st_));
+      bf16* dst_idx_tok = tree_sp_idx_tok_d_[si].as<bf16>();
+      hy4_bf16_gemv(W.ln_d.as<bf16>(), iw.tok_k_proj.as<bf16>(), dst_idx_tok, B, c.index_dim, H, *blas_, st_);
+      hy4_rmsnorm(dst_idx_tok, iw.tok_k_norm.as<bf16>(), dst_idx_tok, B, c.index_dim, c.rms_eps, st_);
 
       if (max_kv_len > c.index_topk && g_hist > 0) {
         hy4_bf16_gemv(W.q_a_d.as<bf16>(), iw.q_proj.as<bf16>(), W.idx_q_d.as<bf16>(), B, c.index_heads * c.index_dim, c.q_lora, *blas_, st_);
@@ -2672,8 +2729,6 @@ void Hy4Engine::run_layer_tree(Hy4Seq& seq, int l, int B, int pos0, int max_dept
         }
         CUDA_CHECK(cudaMemsetAsync(W.moe_lat_out_f32_d.p, 0, (size_t)B * c.moe_hidden * sizeof(float), st_));
         CUDA_CHECK(cudaEventRecord(router_ready_ev_, st_));
-      } else {
-        CUDA_CHECK(cudaMemsetAsync(W.moe_lat_out_f32_d.p, 0, (size_t)B * c.moe_hidden * sizeof(float), st_));
       }
     }
     {
@@ -2693,6 +2748,7 @@ void Hy4Engine::run_layer_tree(Hy4Seq& seq, int l, int B, int pos0, int max_dept
     {
       ProfTick pt(g_prof().experts, st_);
       if (direct_gpu_dec) {
+        Hy4DirectZeroScope zero_scope;
         experts_.decode_layer_gpu_direct(moe_li, B, route_ids_d, route_w_d, latent_in,
                                          W.moe_lat_out_f32_d.as<float>(), st_, true);
       } else if (B <= 16) {
@@ -2730,7 +2786,7 @@ void Hy4Engine::verify_tree(Hy4Seq& seq, const hive::tree::DraftTree& tree) {
   const int pos0 = static_cast<int>(seq.pos);
   const int max_d = tree.max_depth();
 
-  std::vector<int32_t> t0(B), t1(B), t2(B);
+  int32_t t0[kBatchMetaStride], t1[kBatchMetaStride], t2[kBatchMetaStride];
   for (int q = 0; q < B; ++q) {
     const int d = static_cast<int>(tree.depth[q]);
     W.ids_h[q] = tree.tok[q];
@@ -2770,16 +2826,16 @@ void Hy4Engine::verify_tree(Hy4Seq& seq, const hive::tree::DraftTree& tree) {
   }
 
   if (can_decode_graph(B)) {
-    std::vector<Hy4Seq*> one_seq{&seq};
+    Hy4Seq* one_seq = &seq;
     const int32_t one_pos = pos0;
-    prepare_batch_meta(W, one_seq, &one_pos);
-    prepare_engram_batch(W, B, t0.data(), t1.data(), t2.data());
+    prepare_batch_meta(W, &one_seq, 1, &one_pos);
+    prepare_engram_batch(W, B, t0, t1, t2);
     ensure_logits_buf(B);
     run_verify_tree_graphed(seq, B, pos0, max_d, W);
   } else {
     hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), B, c.hidden, st_);
     hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), B, c.hidden, st_);
-    prepare_engram_batch(W, B, t0.data(), t1.data(), t2.data());
+    prepare_engram_batch(W, B, t0, t1, t2);
 
     for (int l = 0; l < c.n_layers; ++l) {
       if (c.engram_idx[l] >= 0) {
@@ -2790,9 +2846,8 @@ void Hy4Engine::verify_tree(Hy4Seq& seq, const hive::tree::DraftTree& tree) {
 
     {
       ProfTick pt(g_prof().head, st_);
-      hy4_ihc_head(W.streams(), model_.hc_head(), B, c.hidden, c.rms_eps, c.hc_eps,
-                   W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.sub_out_d.as<bf16>(), *blas_, st_);
-      hy4_rmsnorm(W.sub_out_d.as<bf16>(), model_.norm().as<bf16>(), W.ln_d.as<bf16>(), B, c.hidden, c.rms_eps, st_);
+      hy4_ihc_head_rmsnorm(W.streams(), model_.hc_head(), model_.norm().as<bf16>(), B, c.hidden, c.rms_eps, c.hc_eps,
+                           W.hc_flat_d.as<float>(), W.hc_mix_d.as<float>(), W.ln_d.as<bf16>(), *blas_, st_);
       CUDA_CHECK(cudaMemcpyAsync(verify_h_d_.p, W.ln_d.p, (size_t)B * c.hidden * sizeof(bf16), cudaMemcpyDeviceToDevice, st_));
       ensure_logits_buf(B);
       hy4_linear_f32out(model_.lm_head(), W.ln_d.as<bf16>(), B, logits_d_.as<float>(), *blas_, dequant_tmp_, st_);

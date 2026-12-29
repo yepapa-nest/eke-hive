@@ -516,6 +516,7 @@ inline bool accepts_token(const Parser& p, const CompiledSchema& sc, const Vocab
   }
   // O(1) fast paths covering >90% of vocabulary tokens in hot states:
   if (p.phase == Phase::kString && (f & kTokSafeStr)) return true;
+  if (p.phase == Phase::kObjKeyStr && (f & kTokSafeStr) && !(p.depth == 1 && p.stack[0] == 1)) return true;
   if ((p.phase == Phase::kNumInt || p.phase == Phase::kNumFrac || p.phase == Phase::kNumExp) && (f & kTokDigits)) return true;
   if (f & kTokWsOnly) {
     if (p.phase == Phase::kExpectValue || p.phase == Phase::kObjKeyOrEnd || p.phase == Phase::kObjKey ||
@@ -525,6 +526,54 @@ inline bool accepts_token(const Parser& p, const CompiledSchema& sc, const Vocab
   }
   std::string_view s = v.tok(tid);
   if (s.empty()) return false;
+  // O(1) first-byte pre-rejection BEFORE copying Parser (avoids up to 262K std::string/std::vector copies on fallback scans):
+  const unsigned char c0 = (unsigned char)s[0];
+  switch (p.phase) {
+    case Phase::kExpectValue:
+      if (!Parser::is_ws(c0)) {
+        const uint8_t m = p.expect_mask;
+        if (c0 == '{') { if (!(m & kValObj) || p.depth >= Parser::kMaxDepth) return false; }
+        else if (c0 == '[') { if (!(m & kValArr) || p.depth >= Parser::kMaxDepth) return false; }
+        else if (c0 == '"') { if (!(m & kValStr)) return false; }
+        else if (c0 == 't' || c0 == 'f') { if (!(m & kValBool)) return false; }
+        else if (c0 == 'n') { if (!(m & kValNull)) return false; }
+        else if (c0 == '-' || (c0 >= '0' && c0 <= '9')) { if (!(m & (kValNum | kValInt))) return false; }
+        else return false;
+      }
+      break;
+    case Phase::kObjKeyOrEnd:
+      if (!Parser::is_ws(c0) && c0 != '}' && c0 != '"') return false;
+      break;
+    case Phase::kObjKey:
+      if (!Parser::is_ws(c0) && c0 != '"') return false;
+      break;
+    case Phase::kObjColon:
+      if (!Parser::is_ws(c0) && c0 != ':') return false;
+      break;
+    case Phase::kObjCommaOrEnd:
+      if (!Parser::is_ws(c0) && c0 != ',' && c0 != '}') return false;
+      break;
+    case Phase::kArrValOrEnd:
+      if (!Parser::is_ws(c0) && c0 != ']' && c0 != '{' && c0 != '[' && c0 != '"' &&
+          c0 != 't' && c0 != 'f' && c0 != 'n' && c0 != '-' && !(c0 >= '0' && c0 <= '9'))
+        return false;
+      break;
+    case Phase::kArrCommaOrEnd:
+      if (!Parser::is_ws(c0) && c0 != ',' && c0 != ']') return false;
+      break;
+    case Phase::kNumNeg:
+    case Phase::kNumDot:
+    case Phase::kNumExpFirst:
+      if (!(c0 >= '0' && c0 <= '9')) return false;
+      break;
+    case Phase::kLit: {
+      static const char* const lits[3] = {"true", "false", "null"};
+      if ((char)c0 != lits[p.lit_kind][p.lit_pos]) return false;
+      break;
+    }
+    default:
+      break;
+  }
   Parser tmp = p;
   for (unsigned char c : s) if (!step_byte(tmp, sc, c)) return false;
   return true;
@@ -640,18 +689,18 @@ struct State {
       return cand_ids[sampling::sample(cand_lg, temperature, top_p, top_k, min_p, rng)];
     }
 
-    // Full fallback when top-M had no dominant valid token (e.g., forcing '{' right after </think>).
-    static thread_local std::vector<float> masked;
-    masked.assign((size_t)n, -INFINITY);
-    int valid_cnt = 0;
+    // Full fallback when top-M had no dominant valid token (e.g., forcing '{' right after </think>):
+    // sample directly over the compact valid subset instead of scanning 262K -INFINITY entries.
+    cand_ids.clear();
+    cand_lg.clear();
     for (int32_t id = 0; id < n; ++id) {
       if (accepts_token(parser, schema, *vocab, eos_ids, id)) {
-        masked[id] = row[id];
-        ++valid_cnt;
+        cand_ids.push_back(id);
+        cand_lg.push_back(row[id]);
       }
     }
-    if (valid_cnt == 0) return eos_ids.front();
-    return sampling::sample(masked, temperature, top_p, top_k, min_p, rng);
+    if (cand_ids.empty()) return eos_ids.front();
+    return cand_ids[sampling::sample(cand_lg, temperature, top_p, top_k, min_p, rng)];
   }
 };
 

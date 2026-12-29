@@ -749,6 +749,21 @@ int main() {
     gd.observe_step(4, 24.8);
     EXPECT(gd.vcost(2) >= 21.5, "vcost(2) %.2f must not extrapolate below T(1)=21.5", gd.vcost(2));
   }
+  // (R10) max_m-bounded cost/vcost/probe scans must be bit-identical to full 1..kMaxRows scans across all query sizes.
+  {
+    Gate gm;
+    gm.observe_step(1, 3.2);
+    gm.observe_step(4, 4.1);
+    gm.observe_step(16, 5.4);
+    EXPECT(gm.max_m == 16, "max_m tracks highest observed row count (%d)", gm.max_m);
+    Gate gfull = gm;
+    gfull.max_m = kMaxRows;
+    for (int m : {1, 2, 3, 4, 8, 16, 17, 32, 128, 1024}) {
+      EXPECT(gm.cost(m) == gfull.cost(m) && gm.vcost(m) == gfull.vcost(m), "max_m parity at M=%d", m);
+    }
+    EXPECT(gm.probe_due() == gfull.probe_due() && gm.small_probe_due() == gfull.small_probe_due(), "probe parity");
+    EXPECT(batch_probe_due(gm, 4, 64) == batch_probe_due(gfull, 4, 64), "batch_probe_due parity");
+  }
   if (fails) { fprintf(stderr, "test_mtp_gate_cpu: %d FAILED\n", fails); return 1; }
   fprintf(stderr, "test_mtp_gate_cpu: all passed\n");
   return 0;

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace hive::loopguard {
 
@@ -12,6 +13,7 @@ namespace hive::loopguard {
 // generated tokens (>= 16 full repetitions at p = 32, 256 at p = 2) so legitimate structured output
 // is never falsely flagged while degenerate loops are caught within ~1.5 s instead of running to max_tokens.
 constexpr int kWindow = 512;
+static_assert((kWindow & (kWindow - 1)) == 0, "kWindow must be a power of 2");
 constexpr int kMaxPeriod = 32;
 constexpr int kCheckInterval = 64;
 
@@ -21,15 +23,10 @@ inline int detect_period(const int32_t* tokens, size_t n, int window = kWindow, 
   if (!tokens || window <= 1 || max_period < 1 || n < (size_t)window) return 0;
   const int32_t* w = tokens + (n - (size_t)window);
   const int lim = max_period < window ? max_period : window - 1;
+  const int last = window - 1;
   for (int p = 1; p <= lim; ++p) {
-    bool ok = true;
-    for (int i = p; i < window; ++i) {
-      if (w[i] != w[i - p]) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) return p;
+    if (w[last] != w[last - p]) continue;
+    if (std::memcmp(w + p, w, (size_t)(window - p) * sizeof(int32_t)) == 0) return p;
   }
   return 0;
 }
@@ -60,14 +57,14 @@ struct State {
   //   2 = loop detected outside thinking span (or a second loop after escaping thinking: caller stops)
   int feed(int32_t tok, int generated_n, bool in_think, bool has_think_end) {
     ring[head] = tok;
-    head = (head + 1) % kWindow;
+    head = (head + 1) & (kWindow - 1);
     ++count;
     if (count < kWindow || count < next_check) return 0;
     // Linearize the ring into a contiguous stack buffer for period scanning (2 KB).
     int32_t lin[kWindow];
     const int tail = kWindow - head;
-    for (int i = 0; i < tail; ++i) lin[i] = ring[head + i];
-    for (int i = 0; i < head; ++i) lin[tail + i] = ring[i];
+    std::memcpy(lin, ring + head, (size_t)tail * sizeof(int32_t));
+    if (head > 0) std::memcpy(lin + tail, ring, (size_t)head * sizeof(int32_t));
     next_check = count + kCheckInterval;
     const int p = detect_period(lin, kWindow, kWindow, kMaxPeriod);
     if (p == 0) return 0;

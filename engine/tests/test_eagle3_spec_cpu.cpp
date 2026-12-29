@@ -120,6 +120,34 @@ int main() {
     assert(r_true.match_len >= 22 && r_true.burst && d_short.size() == 10 && d_short[0] == 91022);
   }
 
+  // 6. V5Drafter high-degree state cloning (inline k0/k1 + overflow arena + >1024 root vocabulary rehash) & SmallChildren::erase
+  {
+    std::vector<int32_t> h;
+    h.reserve(4096);
+    for (int i = 0; i < 1500; ++i) h.push_back(2000 + i);  // forces root_ht_ rehash past initial 512 capacity
+    // Repeat prefix [10, 11, 12, 13, 14, 15] followed by 6 distinct continuations so internal SAM states spill to ov_ and clone!
+    for (int br = 0; br < 6; ++br) {
+      for (int j = 0; j < 6; ++j) h.push_back(10 + j);
+      for (int j = 0; j < 5; ++j) h.push_back(500 + br * 20 + j);
+    }
+    for (int j = 0; j < 5; ++j) h.push_back(10 + j);
+    hive::suffix::V5Drafter v5_ov;
+    std::vector<int32_t> dp;
+    std::vector<float> cp;
+    const auto rp = v5_ov.draft(h, /*cur_tok=*/15, /*max_k=*/4, dp, cp, /*min_m=*/6);
+    assert(rp.match_len >= 6 && dp.size() == 4 && dp[0] == 600);
+    std::vector<std::vector<int32_t>> mbs;
+    v5_ov.draft_multi(h, /*cur_tok=*/15, /*max_k=*/4, /*max_branches=*/2, dp[0], mbs, /*min_m=*/6);
+    assert(mbs.size() == 2 && mbs[0][0] == 580 && mbs[1][0] == 560);
+
+    hive::tree::DraftTree tr;
+    tr.reset(15);
+    for (int c = 0; c < 6; ++c) tr.add_child(0, 700 + c, 16);
+    assert(tr.size() == 7 && tr.children[0].size() == 6);
+    tr.truncate(4);
+    assert(tr.size() == 4 && tr.children[0].size() == 3);
+  }
+
   std::printf("eagle3_spec & multi-branch suffix: ok\n");
   return 0;
 }

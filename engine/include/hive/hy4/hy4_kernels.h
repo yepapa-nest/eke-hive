@@ -108,10 +108,27 @@ void hy4_engram_uva_gather_norm(const Hy4EngramLayerWeights& ew, const int32_t* 
 // Add bias [N] to every row of [M, N] BF16 in-place.
 void hy4_add_bias_inplace(bf16* x, const bf16* bias, int M, int N, cudaStream_t st);
 
+// Fused 5-projection Engram value + 4-stream key projection with biases (`M <= 8` single GEMV launch, fallback otherwise).
+// `normed_in` is [M, E_dim], `val_out` is [M, H], `keys4_out` is [4, M, H].
+void hy4_engram_kv_proj(const bf16* normed_in, const Hy4EngramLayerWeights& ew,
+                        bf16* val_out, bf16* keys4_out, int M, int H, int E_dim,
+                        Blas& blas, cudaStream_t st);
+
 // Compute Engram gates per stream c=0..3, unified_rmsnorm(v) * pre_gamma, and add masked output to `streams [M, 4, H]`.
 // `keys_4` is [4, M, H] (output of key_projs[c] + bias), `val` is [M, H] (output of value_proj + bias).
 void hy4_engram_gate_add(bf16* streams, const bf16* keys_4, const bf16* val, const Hy4EngramLayerWeights& ew,
                          const uint8_t* engram_mask_d, int M, int H, cudaStream_t st);
+
+// Scoped opt-in for fusing `out_f32_dev` zeroing directly into `Hy4Experts::decode_layer_gpu_direct`'s grouping kernel
+// (eliminating 41 separate `cudaMemsetAsync` nodes per decode/verify step while keeping `Hy4Experts::decode_layer` additive).
+struct Hy4DirectZeroScope {
+  bool prev;
+  explicit Hy4DirectZeroScope(bool enable = true) noexcept;
+  ~Hy4DirectZeroScope() noexcept;
+  Hy4DirectZeroScope(const Hy4DirectZeroScope&) = delete;
+  Hy4DirectZeroScope& operator=(const Hy4DirectZeroScope&) = delete;
+};
+bool hy4_direct_zero_active() noexcept;
 
 // ---- 3D Interleaved M-RoPE (mrope_section = [12, 10, 10], FP64 trig rounded to FP32) ----
 // Exactly the original coefficients, [M, sec0+sec1+sec2] float2(cos, sin).

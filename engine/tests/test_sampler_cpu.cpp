@@ -174,6 +174,22 @@ static void test_sample_paths() {
            "argmax-only candidates must work without logits or top-k arrays");
     EXPECT(rng == before, "greedy candidate sampling must not consume random numbers");
   }
+  // Two-stage rest pass at high temperature with small NC (NC=8, V=256, T=2.5): >85% of mass lies outside the candidates,
+  // directly exercising temperature scaling in the rest pass on every standard library implementation.
+  {
+    const int Vt = 256, NCt = 8;
+    const float Tt = 2.5f;
+    const auto lt = logits_peaked(Vt, 20261230ULL, 2.2f);
+    const auto th = theory(lt, Tt, 1.0f, 0, 0.f);
+    const Cands ct = make_cands(lt, NCt, Tt);
+    std::mt19937_64 rng(12345);
+    std::map<int, long> bt;
+    const long Nt = 30000;
+    for (long i = 0; i < Nt; ++i) ++bt[sample_cands(ct, lt, Tt, 1.0f, 0, 0.f, rng)];
+    long obt = 0;
+    const double dbt = tv_binned(th, bt, Nt, &obt);
+    EXPECT(obt == 0 && dbt < 0.035, "two-stage high-T rest pass TV %.4f >= 0.035", dbt);
+  }
 }
 
 // (3) Speculative acceptance rule — target model: a small-vocabulary (V=7) distribution determined by the context (preceding tokens). Draft model: a deterministic function (context-dependent, sometimes right).
@@ -669,6 +685,41 @@ static void test_candidate_prefix() {
         sort_candidate_prefix(p, n);
         EXPECT(std::equal(ref.begin(), ref.begin() + n, p.begin()), "candidate order size=%d k=%d case=%d", size, k, i);
       }
+    }
+  }
+  // Verify sort_nucleus_prefix bit-identical prefix extraction and tie/flat fallback
+  for (int trial = 0; trial < 24; ++trial) {
+    std::vector<std::pair<float, int>> p(1024);
+    double s = 0;
+    for (int j = 0; j < 1024; ++j) {
+      float w = (trial % 3 == 0) ? std::exp(-0.22f * j) : ((trial % 3 == 1) ? 1.0f : (j < 40 ? 10.0f : 0.01f));
+      p[j] = {w, j};
+      s += w;
+    }
+    for (auto& kv : p) kv.first = (float)(kv.first / s);
+    std::shuffle(p.begin(), p.end(), rng);
+    auto ref = p;
+    std::sort(ref.begin(), ref.end(), ByProbDesc{});
+    const float tp = 0.92f;
+    const int cgot = sort_nucleus_prefix(p, (int)p.size(), tp);
+    if (cgot < (int)p.size()) {
+      EXPECT(std::equal(ref.begin(), ref.begin() + cgot, p.begin()), "nucleus fast prefix mismatch trial=%d", trial);
+    }
+  }
+  // Verify large-V (32768) block-max SIMD heap parity on dist_full (both no-nucleus top-k and nucleus top-p, with ties across 64-element blocks)
+  {
+    constexpr int VL = 32768;
+    auto lg = logits_peaked(VL, 20261229ULL, 2.4f);
+    lg[13] = 11.5f; lg[200] = 11.5f; lg[4099] = 11.5f; lg[32001] = 11.2f;
+    const auto th_k = theory(lg, 0.8f, 1.0f, 32, 0.05f);
+    const auto dk = hive::spec::dist_full(lg.data(), VL, 0.8f, 1.0f, 32, 0.05f);
+    for (int i = 0; i < VL; ++i) {
+      if (th_k[i] > 0 || dk.prob(i) > 0) EXPECT(std::fabs(th_k[i] - dk.prob(i)) < 1e-5, "large-V top_k dist_full mismatch at %d", i);
+    }
+    const auto th_p = theory(lg, 0.8f, 0.90f, 0, 0.f);
+    const auto dp = hive::spec::dist_full(lg.data(), VL, 0.8f, 0.90f, 0, 0.f);
+    for (int i = 0; i < VL; ++i) {
+      if (th_p[i] > 0 || dp.prob(i) > 0) EXPECT(std::fabs(th_p[i] - dp.prob(i)) < 1e-5, "large-V top_p dist_full mismatch at %d", i);
     }
   }
 }

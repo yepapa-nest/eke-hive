@@ -16,6 +16,11 @@
 #include <random>
 #include <utility>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "hive/clock.h"
 
@@ -26,6 +31,66 @@ namespace sampling {
 struct ByProbDesc {
   template <class P> bool operator()(const P& a, const P& b) const { return a.first > b.first; }
 };
+
+struct TopItem {
+  float v;
+  int id;
+};
+inline bool top_better(const TopItem& a, const TopItem& b) {
+  return a.v > b.v || (a.v == b.v && a.id < b.id);
+}
+inline void top_sift_down(TopItem* h, int n, int i) {
+  const TopItem x = h[i];
+  for (;;) {
+    const int l = 2 * i + 1;
+    if (l >= n) break;
+    const int r = l + 1;
+    const int w = (r < n && top_better(h[l], h[r])) ? r : l;
+    if (!top_better(x, h[w])) break;
+    h[i] = h[w];
+    i = w;
+  }
+  h[i] = x;
+}
+inline void top_heapify(TopItem* h, int n) {
+  for (int i = n / 2 - 1; i >= 0; --i) top_sift_down(h, n, i);
+}
+// Vectorized 16-float SIMD `>` filter feeding the L1-resident min-heap of top `cand` items.
+// Exact IEEE-754 `>` semantics (including Inf/NaN/-0.0f) without -ffast-math; skips >99.5% of 64-byte blocks in ~5 instructions.
+inline void top_scan_array(const float* v, int V, TopItem* h, int cand) {
+  for (int i = 0; i < cand; ++i) h[i] = {v[i], i};
+  top_heapify(h, cand);
+  int i = cand;
+#if defined(__AVX2__)
+  for (; i + 16 <= V; i += 16) {
+    const __m256 thr = _mm256_set1_ps(h[0].v);
+    const __m256 m0 = _mm256_cmp_ps(_mm256_loadu_ps(v + i), thr, _CMP_GT_OQ);
+    const __m256 m1 = _mm256_cmp_ps(_mm256_loadu_ps(v + i + 8), thr, _CMP_GT_OQ);
+    if (_mm256_movemask_ps(_mm256_or_ps(m0, m1)) == 0) continue;
+    for (int j = 0; j < 16; ++j) {
+      const float lv = v[i + j];
+      if (lv > h[0].v) { h[0] = {lv, i + j}; top_sift_down(h, cand, 0); }
+    }
+  }
+#elif defined(__ARM_NEON)
+  for (; i + 16 <= V; i += 16) {
+    const float32x4_t thr = vdupq_n_f32(h[0].v);
+    const uint32x4_t m0 = vcgtq_f32(vld1q_f32(v + i), thr);
+    const uint32x4_t m1 = vcgtq_f32(vld1q_f32(v + i + 4), thr);
+    const uint32x4_t m2 = vcgtq_f32(vld1q_f32(v + i + 8), thr);
+    const uint32x4_t m3 = vcgtq_f32(vld1q_f32(v + i + 12), thr);
+    if (vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3))) == 0) continue;
+    for (int j = 0; j < 16; ++j) {
+      const float lv = v[i + j];
+      if (lv > h[0].v) { h[0] = {lv, i + j}; top_sift_down(h, cand, 0); }
+    }
+  }
+#endif
+  for (; i < V; ++i) {
+    const float lv = v[i];
+    if (lv > h[0].v) { h[0] = {lv, i}; top_sift_down(h, cand, 0); }
+  }
+}
 
 // Common small top-k case. ByProbDesc leaves ties unordered. If even one
 // tie touches the selected prefix, use the original sort on the untouched
@@ -43,6 +108,29 @@ inline void sort_candidate_prefix(std::vector<std::pair<float, int>>& p, int cou
     }
   }
   std::sort(p.begin(), p.end(), ByProbDesc{});
+}
+
+// Fast nucleus prefix extraction when top_k <= 0 and 0 < top_p < 1: if the top 32 candidates
+// are strictly tie-free and already cover >= top_p mass, avoid sorting all NC (256..1024) pairs
+// while guaranteeing bit-identical order and RNG draws.
+inline int sort_nucleus_prefix(std::vector<std::pair<float, int>>& p, int cand, float top_p) {
+  constexpr int kFast = 32;
+  if (top_p > 0.f && top_p < 1.f && cand == (int)p.size() && p.size() >= 128) {
+    std::pair<float, int> best[kFast + 1];
+    std::partial_sort_copy(p.begin(), p.end(), best, best + kFast + 1, ByProbDesc{});
+    bool unique = true;
+    double fmass = 0;
+    for (int i = 0; i < kFast; ++i) {
+      unique &= best[i].first > best[i + 1].first;
+      fmass += best[i].first;
+    }
+    if (unique && fmass >= (double)top_p) {
+      std::copy_n(best, kFast, p.begin());
+      return kFast;
+    }
+  }
+  sort_candidate_prefix(p, cand);
+  return cand;
 }
 
 // Host sampling: temperature → top_k → top_p → min_p → multinomial
@@ -74,20 +162,57 @@ inline int32_t sample(const float* logits, int V, float temperature, float top_p
     for (int i = 0; i < V; ++i) if (e[i] > 0.f) { c += e[i]; last = i; if (r <= c) return i; }
     return last;
   }
-  std::vector<std::pair<float, int>> p(V);
-  double sum = 0;
-  for (int i = 0; i < V; ++i) { float e = expf((logits[i] - mx) / temperature); p[i] = {e, i}; sum += e; }
-  for (auto& x : p) x.first = (float)(x.first / sum);
-  // Partial sort of the top candidates instead of a full sort (vocabulary 129K, ~10 ms per token): top_k of them if set, else 1024 (falls back to a full sort if their mass falls short of top_p)
-  {
-    int cand = top_k > 0 ? std::min(V, top_k) : std::min(V, 1024);
-    std::partial_sort(p.begin(), p.begin() + cand, p.end(), ByProbDesc{});
-    double mass = 0;
-    for (int i = 0; i < cand; ++i) mass += p[i].first;
-    const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;
-    if (top_k <= 0 && mass < need && cand < V) std::sort(p.begin(), p.end(), ByProbDesc{});
-    else if (top_k <= 0) p.resize(cand);
-    else p.resize(cand);
+  static thread_local std::vector<std::pair<float, int>> p;
+  if (std::isfinite(mx) && top_k > 0 && !(top_p > 0.f && top_p < 1.f) && top_k <= 1024 && V > top_k * 2) {
+    // No-nucleus top-k: full-vocab Z cancels identically in min_p and multinomial renormalization.
+    // Select top_k raw logits in one SIMD block-max + L1 min-heap pass and evaluate expf only top_k times.
+    const int cand = std::min(V, top_k);
+    TopItem h[1024];
+    top_scan_array(logits, V, h, cand);
+    std::sort(h, h + cand, top_better);
+    p.resize(cand);
+    const float it = 1.f / temperature;
+    for (int i = 0; i < cand; ++i) p[i] = {expf((h[i].v - mx) * it), h[i].id};
+  } else {
+    const int cand = top_k > 0 ? std::min(V, top_k) : std::min(V, 1024);
+    if (std::isfinite(mx) && cand > 0 && cand <= 1024 && V > cand * 2) {
+      static thread_local std::vector<float> e_buf;
+      e_buf.resize(V);
+      const float it = 1.f / temperature;
+      double esum = 0;
+      for (int i = 0; i < V; ++i) {
+        const float ev = expf((logits[i] - mx) * it);
+        e_buf[i] = ev;
+        esum += ev;
+      }
+      TopItem h[1024];
+      top_scan_array(e_buf.data(), V, h, cand);
+      std::sort(h, h + cand, top_better);
+      p.resize(cand);
+      double mass = 0;
+      for (int i = 0; i < cand; ++i) {
+        const float pr = (float)(h[i].v / esum);
+        p[i] = {pr, h[i].id};
+        mass += pr;
+      }
+      const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;
+      if (top_k <= 0 && cand < V && mass < need) {
+        p.resize(V);
+        for (int i = 0; i < V; ++i) p[i] = {(float)(e_buf[i] / esum), i};
+        std::sort(p.begin(), p.end(), ByProbDesc{});
+      }
+    } else {
+      p.resize(V);
+      double esum = 0;
+      for (int i = 0; i < V; ++i) { float ev = expf((logits[i] - mx) / temperature); p[i] = {ev, i}; esum += ev; }
+      for (auto& x : p) x.first = (float)(x.first / esum);
+      std::partial_sort(p.begin(), p.begin() + cand, p.end(), ByProbDesc{});
+      double mass = 0;
+      for (int i = 0; i < cand; ++i) mass += p[i].first;
+      const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;
+      if (top_k <= 0 && mass < need && cand < V) std::sort(p.begin(), p.end(), ByProbDesc{});
+      else p.resize(cand);
+    }
   }
   int keep = (int)p.size();
   if (top_k > 0) keep = std::min(keep, top_k);
@@ -129,20 +254,38 @@ inline int32_t sample_cands(const Cands& c, const float* full_logits, int V, flo
     //   the full pass. Measured 2026-10-24 (DeepSeek production deployment, temperature 1.0 · top_p 1.0, HIVE_PROFILE step-host): after the
     //   order-free full pass the verify steps still spent 2.27 ms per step sampling their rows (0.70 ms per row at V 129,280).
     const float it = 1.f / temperature;
+    float ce[1024];
+    const bool use_ce = (NC <= 1024);
     double ec = 0, emin = INFINITY;
     int nvalid = 0;
-    for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { const double e = expf((c.val[i] - c.mx) * it); ec += e; emin = std::min(emin, e); ++nvalid; }
+    for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) {
+      const float ev = expf((c.val[i] - c.mx) * it);
+      if (use_ce) ce[i] = ev;
+      const double ed = ev;
+      ec += ed;
+      emin = std::min(emin, ed);
+      ++nvalid;
+    }
     const bool all_in = nvalid >= V;
     if (min_p > 0.f) {
       if (!(all_in || emin < (double)min_p)) return sample(full_logits, V, temperature, top_p, top_k, min_p, rng);
       double tot = 0;
-      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { const double e = expf((c.val[i] - c.mx) * it); if (e >= (double)min_p) tot += e; }
+      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) {
+        const double ed = use_ce ? (double)ce[i] : (double)expf((c.val[i] - c.mx) * it);
+        if (ed >= (double)min_p) tot += ed;
+      }
       if (!(tot > 0)) return c.argmax;
       std::uniform_real_distribution<double> U(0.0, tot);
       const double r = U(rng);
       double cum = 0;
       int last = c.argmax;
-      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { const double e = expf((c.val[i] - c.mx) * it); if (e < (double)min_p) continue; cum += e; last = c.idx[i]; if (r <= cum) return c.idx[i]; }
+      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) {
+        const double ed = use_ce ? (double)ce[i] : (double)expf((c.val[i] - c.mx) * it);
+        if (ed < (double)min_p) continue;
+        cum += ed;
+        last = c.idx[i];
+        if (r <= cum) return c.idx[i];
+      }
       return last;
     }
     if (!(ec > 0) || !std::isfinite(c.sum) || nvalid == 0) return sample(full_logits, V, temperature, top_p, top_k, min_p, rng);
@@ -152,7 +295,11 @@ inline int32_t sample_cands(const Cands& c, const float* full_logits, int V, flo
     if (u < ec || all_in || V == 0) {
       double cum = 0;
       int last = c.argmax;
-      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) { cum += expf((c.val[i] - c.mx) * it); last = c.idx[i]; if (u <= cum) return c.idx[i]; }
+      for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) {
+        cum += use_ce ? (double)ce[i] : (double)expf((c.val[i] - c.mx) * it);
+        last = c.idx[i];
+        if (u <= cum) return c.idx[i];
+      }
       return last;
     }
     static thread_local std::vector<float> e;
@@ -172,12 +319,13 @@ inline int32_t sample_cands(const Cands& c, const float* full_logits, int V, flo
     for (int i = 0; i < V; ++i) if (e[i] > 0.f) { cum += e[i]; last = i; if (r <= cum) return i; }
     return last >= 0 ? last : c.argmax;
   }
-  std::vector<std::pair<float, int>> p;
+  static thread_local std::vector<std::pair<float, int>> p;
+  p.clear();
   p.reserve(NC);
   const float it = 1.f / temperature;
   for (int i = 0; i < NC; ++i) if (c.idx[i] >= 0) p.push_back({(float)(expf((c.val[i] - c.mx) * it) / (double)c.sum), c.idx[i]});
   int cand = top_k > 0 ? std::min((int)p.size(), top_k) : (int)p.size();
-  hive::sampling::sort_candidate_prefix(p, cand);
+  cand = (top_k <= 0) ? hive::sampling::sort_nucleus_prefix(p, cand, top_p) : (hive::sampling::sort_candidate_prefix(p, cand), cand);
   double mass = 0;
   for (int i = 0; i < cand; ++i) mass += p[i].first;
   const double need = (top_p > 0.f && top_p < 1.f) ? top_p : 1.0;

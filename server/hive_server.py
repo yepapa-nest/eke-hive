@@ -277,7 +277,11 @@ def _find_think_end_recip(text: str) -> tuple[int, int, str]:
     if adapter_family():
         rx = getattr(ENC, "THINK_END_FULL_RE", None)
         if rx is not None:
-            m = rx.search(text)
+            pfx = getattr(ENC, "THINK_END_PREFIX", "")
+            pos = text.find(pfx) if pfx else 0
+            if pos < 0:
+                return (-1, -1, "")
+            m = rx.search(text, pos)
             if not m:
                 return (-1, -1, "")
             recip = m.group(1) if m.lastindex else ""
@@ -1246,6 +1250,9 @@ def _encode_prompt_full(messages: list[dict], tools, thinking_mode: str, effort)
     return prompt, images
 
 
+_SYNTH_SYS_MSG = {"role": "system", "content": ""}
+
+
 class TemplateCache:
     """HIVE_TEMPLATE_CACHE (default on; "0" = off): incremental prefix render cache for DeepSeek's reference encoding.py.
     On long tool-call conversations (300K-700K tokens, hundreds of messages), each turn re-rendered the entire history once for the
@@ -1446,6 +1453,12 @@ class TemplateCache:
         txt, media = ENC.encode_messages(t_msgs, **kwargs)
         return txt, (media or {}).get("images") or []
 
+    @staticmethod
+    def _effective_messages(messages: list[dict], tools) -> list[dict]:
+        if tools and messages and isinstance(messages[0], dict) and messages[0].get("role") != "system":
+            return [_SYNTH_SYS_MSG, *messages]
+        return messages
+
     def _find_split(self, messages: list[dict], has_tools: bool, thinking_mode: str) -> tuple[int, bool] | None:
         """Deepest clean split point (P, next_must_be_asst) in messages with 1 <= P < len(messages), or None."""
         n = len(messages)
@@ -1455,7 +1468,10 @@ class TemplateCache:
         glim = self._is_glimmer()
         eff_drop = thinking_mode == "thinking" and not has_tools and (not hf or self._is_hy4())
         last_u = self._last_user_idx(messages) if eff_drop else n
-        for P in range(n - 1, max(0, n - 96), -1):
+        cand_Ps = list(range(n - 1, max(0, n - 96), -1))
+        if n > 97:
+            cand_Ps.extend(p for p in (4, 3, 2, 1) if p <= n - 96)
+        for P in cand_Ps:
             if eff_drop and P > last_u:
                 continue
             prev, nxt = messages[P - 1], messages[P]
@@ -1499,14 +1515,17 @@ class TemplateCache:
             return
         prefix_str = prompt[:-len(tail_str)]
         key = (P, self._msg_sig(messages[P - 1]), self._msg_sig(messages[0]), self._tools_sig(tools), thinking_mode, effort, has_tools)
-        import copy as _copy
         import sys as _sys
-        if base_msgs is not None and 0 < base_P <= P:
-            msgs_snap = base_msgs + _copy.deepcopy(messages[base_P:P])
-            tools_snap = base_tools
-        else:
-            msgs_snap = _copy.deepcopy(messages[:P])
-            tools_snap = _copy.deepcopy(tools) if tools is not None else None
+        try:
+            if base_msgs is not None and 0 < base_P <= P:
+                ext = tuple(_prep_freeze_msg_pair(messages[i]) for i in range(base_P, P))
+                msgs_snap = base_msgs + ext
+                tools_snap = base_tools if base_tools is not None else _prep_freeze_tools_pair(tools)
+            else:
+                msgs_snap = tuple(_prep_freeze_msg_pair(messages[i]) for i in range(P))
+                tools_snap = _prep_freeze_tools_pair(tools)
+        except Exception:  # noqa: BLE001 — non-JSON-like message or tools: skip caching
+            return
         sz = 2 * _sys.getsizeof(prefix_str) + 256 * P
         try:
             budget = float(os.environ.get("HIVE_TEMPLATE_CACHE_MB") or 256) * 1024 * 1024
@@ -1530,7 +1549,11 @@ class TemplateCache:
         hf = self._is_hf_adapter()
         glim = self._is_glimmer()
         eff_drop = thinking_mode == "thinking" and not has_tools and (not hf or self._is_hy4())
-        for P in range(n - 1, max(0, n - 96), -1):
+        tools_pair = None
+        cand_Ps = list(range(n - 1, max(0, n - 96), -1))
+        if n > 97:
+            cand_Ps.extend(p for p in (4, 3, 2, 1) if p <= n - 96)
+        for P in cand_Ps:
             key = (P, self._msg_sig(messages[P - 1]), m0_sig, t_sig, thinking_mode, effort, has_tools)
             with self.lock:
                 entry = self.entries.get(key)
@@ -1551,56 +1574,92 @@ class TemplateCache:
             if hf and any(m.get("role") in ("system", "developer") or m.get("tools") for m in tail):
                 continue
             if glim:
-                prev_m = msgs_snap[-1]
+                prev_m = messages[P - 1]
                 if prev_m.get("role") == "assistant" and prev_m.get("tool_calls") and tail[0].get("role") == "assistant":
                     continue
                 if not self._glimmer_tail_tool_names_ok(tail):
                     continue
             if eff_drop and not any(m.get("role") in ("user", "tool", "system") for m in tail):
                 continue
-            if tools == tools_snap and messages[:P] == msgs_snap:
-                return P, prefix_str, msgs_snap, tools_snap
+            if tools_pair is None:
+                try:
+                    tools_pair = _prep_freeze_tools_pair(tools)
+                except Exception:  # noqa: BLE001
+                    return None
+            if tools_pair[0] != tools_snap[0] or tools_pair[1] != tools_snap[1]:
+                continue
+            if tools_pair[1] is not tools_snap[1]:
+                _prep_intern_tools(tools, tools_snap)
+                tools_pair = tools_snap
+            try:
+                ok = True
+                for idx in range(P - 1, -1, -1):
+                    mp = _prep_freeze_msg_pair(messages[idx])
+                    sp = msgs_snap[idx]
+                    if mp[0] != sp[0] or mp[1] != sp[1]:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+            except Exception:  # noqa: BLE001
+                return None
+            _prep_intern_msgs(messages, P, msgs_snap)
+            return P, prefix_str, msgs_snap, tools_snap
         return None
 
     def can_hit_jobs(self, messages: list[dict], jobs: list, tools, thinking_mode: str, effort) -> bool:
         """True when every probe render in `jobs` (cut, suffix) is expected to hit this cache inline (no RenderPool needed)."""
-        if not self.usable() or not jobs or len(messages) < 2:
+        if not self.usable() or not jobs:
             return False
-        has_tools = bool(tools) or any(isinstance(m, dict) and m.get("tools") for m in messages)
-        m0_sig = self._msg_sig(messages[0])
+        synth = bool(tools and (not messages or (isinstance(messages[0], dict) and messages[0].get("role") != "system")))
+        eff_msgs = ([_SYNTH_SYS_MSG, *messages] if messages else [_SYNTH_SYS_MSG]) if synth else messages
+        if len(eff_msgs) < 2 and not synth:
+            return False
+        has_tools = bool(tools) or any(isinstance(m, dict) and m.get("tools") for m in eff_msgs)
         t_sig = self._tools_sig(tools)
         hf = self._is_hf_adapter()
         glim = self._is_glimmer()
         eff_drop = thinking_mode == "thinking" and not has_tools and (not hf or self._is_hy4())
         with self.lock:
             for cut, suffix in jobs:
-                n = cut + len(suffix)
+                use_synth = bool(tools) and (
+                    (cut > 0 and isinstance(messages[0], dict) and messages[0].get("role") != "system")
+                    or (cut == 0 and suffix and isinstance(suffix[0], dict) and suffix[0].get("role") != "system")
+                )
+                ecut = cut + 1 if use_synth else cut
+                em = ([_SYNTH_SYS_MSG, *messages[:cut]] if use_synth else messages[:cut])
+                n = ecut + len(suffix)
                 if n < 2:
                     return False
+                m0 = em[0] if ecut > 0 else suffix[0]
+                m0_sig = self._msg_sig(m0)
                 found = False
-                for P in range(min(cut, n - 1), max(0, n - 96), -1):
-                    key = (P, self._msg_sig(messages[P - 1]), m0_sig, t_sig, thinking_mode, effort, has_tools)
+                cand_Ps = list(range(min(ecut, n - 1), max(0, n - 96), -1))
+                if n > 97:
+                    cand_Ps.extend(p for p in (4, 3, 2, 1) if p <= min(ecut, n - 96))
+                for P in cand_Ps:
+                    key = (P, self._msg_sig(em[P - 1]), m0_sig, t_sig, thinking_mode, effort, has_tools)
                     entry = self.entries.get(key)
                     if entry is None:
                         continue
                     next_asst = entry[3]
-                    first_tail = messages[P] if P < cut else suffix[P - cut]
+                    first_tail = em[P] if P < ecut else suffix[P - ecut]
                     if next_asst and first_tail.get("role") != "assistant":
                         continue
                     if not next_asst and first_tail.get("role") == "tool":
                         continue
                     if hf:
-                        tail_msgs = messages[P:cut] + list(suffix)
+                        tail_msgs = em[P:ecut] + list(suffix)
                         if any(m.get("role") in ("system", "developer") or m.get("tools") for m in tail_msgs):
                             continue
                         if glim:
-                            prev_m = messages[P - 1]
+                            prev_m = em[P - 1]
                             if prev_m.get("role") == "assistant" and prev_m.get("tool_calls") and first_tail.get("role") == "assistant":
                                 continue
                             if not self._glimmer_tail_tool_names_ok(tail_msgs):
                                 continue
                     if eff_drop:
-                        tail_roles = [messages[i].get("role") for i in range(P, cut)] + [m.get("role") for m in suffix]
+                        tail_roles = [em[i].get("role") for i in range(P, ecut)] + [m.get("role") for m in suffix]
                         if not any(r in ("user", "tool", "system") for r in tail_roles):
                             continue
                     found = True
@@ -1625,14 +1684,17 @@ class TemplateCache:
         threading.Thread(target=check, daemon=True).start()
 
     def render(self, messages: list[dict], tools, thinking_mode: str, effort, store: bool = True) -> tuple[str, list[dict]] | None:
-        if not self.usable() or len(messages) < 2:
+        if not self.usable() or not messages:
             return None
-        has_tools = bool(tools) or any(isinstance(m, dict) and m.get("tools") for m in messages)
-        hit = self._lookup(messages, tools, thinking_mode, effort, has_tools)
+        eff_messages = self._effective_messages(messages, tools)
+        if len(eff_messages) < 2:
+            return None
+        has_tools = bool(tools) or any(isinstance(m, dict) and m.get("tools") for m in eff_messages)
+        hit = self._lookup(eff_messages, tools, thinking_mode, effort, has_tools)
         if hit is not None:
             P, prefix_str, msgs_snap, tools_snap = hit
             try:
-                tail_str, t_media = self._render_tail(messages[P:], has_tools, thinking_mode, effort)
+                tail_str, t_media = self._render_tail(eff_messages[P:], has_tools, thinking_mode, effort)
             except Exception:  # noqa: BLE001
                 return None
             if t_media:
@@ -1642,20 +1704,23 @@ class TemplateCache:
             n = int(os.environ.get("HIVE_TEMPLATE_CACHE_VERIFY", "32") or 0)
             if n > 0 and self.hits % n == 0:
                 self._verify_later(messages, tools, thinking_mode, effort, prompt)
-            if store and len(messages) - P >= 2:
-                self._store_from_prompt(messages, tools, thinking_mode, effort, has_tools, prompt,
+            if store and len(eff_messages) - P >= 2:
+                self._store_from_prompt(eff_messages, tools, thinking_mode, effort, has_tools, prompt,
                                         base_P=P, base_msgs=msgs_snap, base_tools=tools_snap)
             return prompt, []
         self.misses += 1
         return None
 
     def observe(self, messages: list[dict], tools, thinking_mode: str, effort, prompt: str, media: list) -> None:
-        if media or not self.usable() or len(messages) < 2:
+        if media or not self.usable() or not messages:
             return
-        if not all(self._is_plain_msg(m) for m in messages):
+        eff_messages = self._effective_messages(messages, tools)
+        if len(eff_messages) < 2:
             return
-        has_tools = bool(tools) or any(m.get("tools") for m in messages)
-        self._store_from_prompt(messages, tools, thinking_mode, effort, has_tools, prompt)
+        if not all(self._is_plain_msg(m) for m in eff_messages):
+            return
+        has_tools = bool(tools) or any(m.get("tools") for m in eff_messages)
+        self._store_from_prompt(eff_messages, tools, thinking_mode, effort, has_tools, prompt)
 
 
 TEMPLATE_CACHE = TemplateCache()
@@ -1703,19 +1768,106 @@ def env_on(name: str) -> bool:
 
 
 def _common_prefix_len(a: str, b: str) -> int:
+    # Fast C memcmp exact-prefix check when one string starts with the other (common for boundary probes & append-only turns).
+    la, lb = len(a), len(b)
+    if la <= lb:
+        if b.startswith(a):
+            return la
+        n = la
+    else:
+        if a.startswith(b):
+            return lb
+        n = lb
     # Equal 64K-character blocks are skipped with one slice compare each (C speed); the first unequal block is narrowed by
-    #   binary search. Copies about the prefix length once instead of ~log2(n) times (the former whole-range binary search).
-    n, step, i = min(len(a), len(b)), 1 << 16, 0
+    #   binary search over narrow [lo:mid] slices (~64 KB total copied instead of ~16 x 64 KB).
+    step, i = 1 << 16, 0
     while i + step <= n and a[i:i + step] == b[i:i + step]:
         i += step
     lo, hi = i, min(i + step, n)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if a[i:mid] == b[i:mid]:
+        if a[lo:mid] == b[lo:mid]:
             lo = mid
         else:
             hi = mid - 1
     return lo
+
+
+_I32_NATIVE = (sys.byteorder == "little" and array("i").itemsize == 4)
+_MONO_ENDS_RING: deque = deque(maxlen=16)  # recently verified monotonic int64 `ends` arrays from TokenCache
+_MONO_ENDS_LOCK = threading.Lock()
+
+
+def _mark_ends_monotonic(ends) -> None:
+    with _MONO_ENDS_LOCK:
+        _MONO_ENDS_RING.append(ends)
+
+
+def _is_marked_monotonic(ends) -> bool:
+    with _MONO_ENDS_LOCK:
+        return any(x is ends for x in _MONO_ENDS_RING)
+
+
+def _make_id_array(ids) -> array:
+    if _I32_NATIVE:
+        try:
+            return array("i", ids)
+        except OverflowError:
+            pass
+    return array("l", ids)
+
+
+class TokenIds(list):
+    """list[int] subclass carrying a contiguous int32/int64 buffer (_i32) and reuse provenance (_reused_from)
+    for zero-copy PrefixHashes blake2b hashing and zero-copy Daemon.generate binary IPC framing.
+    Any mutating list operation invalidates the attached metadata so callers that mutate ids stay 100% safe."""
+
+    __slots__ = ("_i32", "_reused_from")
+
+    def __init__(self, seq=(), i32=None, reused_from=None):
+        super().__init__(seq)
+        self._i32 = i32
+        self._reused_from = reused_from
+
+    def _dirty(self) -> None:
+        self._i32 = None
+        self._reused_from = None
+
+    def append(self, x) -> None:
+        self._dirty(); super().append(x)
+
+    def extend(self, it) -> None:
+        self._dirty(); super().extend(it)
+
+    def insert(self, i, x) -> None:
+        self._dirty(); super().insert(i, x)
+
+    def pop(self, i=-1):
+        self._dirty(); return super().pop(i)
+
+    def remove(self, x) -> None:
+        self._dirty(); super().remove(x)
+
+    def clear(self) -> None:
+        self._dirty(); super().clear()
+
+    def reverse(self) -> None:
+        self._dirty(); super().reverse()
+
+    def sort(self, *a, **kw) -> None:
+        self._dirty(); super().sort(*a, **kw)
+
+    def __setitem__(self, k, v) -> None:
+        self._dirty(); super().__setitem__(k, v)
+
+    def __delitem__(self, k) -> None:
+        self._dirty(); super().__delitem__(k)
+
+    def __iadd__(self, it):
+        self._dirty(); return super().__iadd__(it)
+
+    def __imul__(self, n):
+        self._dirty(); return super().__imul__(n)
 
 
 class TokenCache:
@@ -1751,6 +1903,9 @@ class TokenCache:
         # per conversation key: the length of the ids its previous request sent to the daemon — a request with images sends more ids
         #   than its prompt has tokens (each image placeholder becomes the image's span), so prev_prompt_tokens comes from here
         self.sent_len: dict = {}
+        # bounded LRU of private list[int] mirrors for active sessions (avoids 200K-int PyLong allocation on .tolist() per turn)
+        self._priv_lists: OrderedDict = OrderedDict()  # key -> (ids_arr, private_list)
+        self._priv_tokens: int = 0
 
     @staticmethod
     def enabled() -> bool:
@@ -1773,9 +1928,25 @@ class TokenCache:
                 if not s:
                     del self.head_buckets[h]
 
+    def _priv_put(self, key: str, ids_arr: array, priv: list[int]) -> None:  # under self.lock
+        old = self._priv_lists.pop(key, None)
+        if old is not None:
+            self._priv_tokens -= len(old[1])
+        self._priv_lists[key] = (ids_arr, priv)
+        self._priv_tokens += len(priv)
+        while len(self._priv_lists) > 1 and (len(self._priv_lists) > 32 or self._priv_tokens > 8_000_000):
+            _, gone = self._priv_lists.popitem(last=False)
+            self._priv_tokens -= len(gone[1])
+
+    def _priv_del(self, key: str) -> None:  # under self.lock
+        old = self._priv_lists.pop(key, None)
+        if old is not None:
+            self._priv_tokens -= len(old[1])
+
     def _bind(self, tok) -> None:
         """Per tokenizer: cut-point ids, the leading added tokens, and whether the template appends anything at the end."""
         self.tok, self.entries, self.head_buckets, self.kept_tokens = tok, type(self.entries)(), {}, 0
+        self._priv_lists, self._priv_tokens = OrderedDict(), 0
         self.cut_markers = []
         try:
             full = list(tok("x")["input_ids"])
@@ -2011,9 +2182,8 @@ class TokenCache:
         self.parallel_splits += 1
         return ids, ends, starts
 
-    def _reuse(self, e, c: int, prompt: str):
-        """(ids, ends, starts, cuts) of prompt from the kept entry e, whose prompt shares the first c characters with it — the tokens
-        before a cut point reused, the rest tokenized — or None when there is no cut point to reuse from. Changes nothing."""
+    def _reuse_tail(self, e, c: int, prompt: str):
+        """Locate cut point (p, t) and tokenize only prompt[p:]. Returns (t, ids_old, tail, ends, starts, cuts) or None."""
         from array import array
         import bisect
         p_old, ids_old, ends_old, starts_old, cuts = e
@@ -2033,27 +2203,29 @@ class TokenCache:
             if not (t < len(ids_old) and starts_old[t] == p and ids_old[t] in self.cut_ids):
                 break
             if ends_old[t] <= c:
-                cut = (p, t, ids_old, ends_old, starts_old, cuts)
+                cut = (p, t)
                 break
             j -= 1  # this marker reaches past the common prefix: the one before it ends at or before this one's start
         if cut is None:
             return None
-        p, t = cut[0], cut[1]
+        p, t = cut
         tail_str = prompt[p:]
+        cut_ids = self.cut_ids
         if not self.disabled and self.supported and self.parallel_enabled() and len(tail_str) >= 16_384:
             par = self._encode_headless_parallel(tail_str, base_offset=p)
             if par is not None:
                 tail, tail_ends, tail_starts = par
                 if not tail or tail[0] != ids_old[t] or tail_ends[0] != ends_old[t]:
                     return None
-                ids = ids_old[:t].tolist() + tail
                 ends = ends_old[:t] + tail_ends
                 starts = starts_old[:t] + tail_starts
-                cut_ids = self.cut_ids
-                cuts = cuts[:bisect.bisect_left(cuts, p)] + array(
+                cuts_new = cuts[:bisect.bisect_left(cuts, p)] + array(
                     "l", [s_pos for s_pos, v in zip(tail_starts, tail) if v in cut_ids]
                 )
-                return ids, ends, starts, cuts
+                if _is_marked_monotonic(ends_old) and (t == 0 or ends_old[t - 1] <= tail_ends[0]):
+                    if all(tail_ends[k] <= tail_ends[k + 1] for k in range(len(tail_ends) - 1)):
+                        _mark_ends_monotonic(ends)
+                return t, ids_old, tail, ends, starts, cuts_new
         enc = TOK(tail_str, add_special_tokens=False, return_offsets_mapping=True)
         tail = list(enc["input_ids"])
         offs = enc["offset_mapping"]
@@ -2062,11 +2234,23 @@ class TokenCache:
         #   there even though the marker's own characters are shared — then nothing is reused.
         if not tail or tail[0] != ids_old[t] or offs[0][1] + p != ends_old[t]:
             return None
-        ids = ids_old[:t].tolist() + tail
-        ends = ends_old[:t] + array("l", [x + p for _, x in offs])
+        tail_ends = array("l", [x + p for _, x in offs])
+        ends = ends_old[:t] + tail_ends
         starts = starts_old[:t] + array("l", [x + p for x, _ in offs])
-        cuts = cuts[:bisect.bisect_left(cuts, p)] + array("l", [x + p for (x, _), v in zip(offs, tail) if v in self.cut_ids])
-        return ids, ends, starts, cuts
+        cuts_new = cuts[:bisect.bisect_left(cuts, p)] + array("l", [x + p for (x, _), v in zip(offs, tail) if v in cut_ids])
+        if _is_marked_monotonic(ends_old) and (t == 0 or ends_old[t - 1] <= tail_ends[0]):
+            if all(tail_ends[k] <= tail_ends[k + 1] for k in range(len(tail_ends) - 1)):
+                _mark_ends_monotonic(ends)
+        return t, ids_old, tail, ends, starts, cuts_new
+
+    def _reuse(self, e, c: int, prompt: str):
+        """(ids, ends, starts, cuts) of prompt from the kept entry e, whose prompt shares the first c characters with it — the tokens
+        before a cut point reused, the rest tokenized — or None when there is no cut point to reuse from. Changes nothing."""
+        rt = self._reuse_tail(e, c, prompt)
+        if rt is None:
+            return None
+        t, ids_old, tail, ends, starts, cuts_new = rt
+        return ids_old[:t].tolist() + tail, ends, starts, cuts_new
 
     def peek(self, key: str, prompt: str):
         """(ids, token end offsets) of prompt — the same values as a whole tokenization with offsets — computed from the entry kept
@@ -2105,13 +2289,19 @@ class TokenCache:
                 while len(self.last_diverge) > 4096:
                     self.last_diverge.pop(next(iter(self.last_diverge)))
                 self.hits += 1
-                return e[1].tolist(), e[2]
+                pm = self._priv_lists.get(key)
+                if pm is not None and pm[0] is e[1]:
+                    self._priv_lists.move_to_end(key)
+                    return TokenIds(pm[1], i32=e[1], reused_from=(e[1], len(e[1]))), e[2]
+                lst = e[1].tolist()
+                self._priv_put(key, e[1], lst)
+                return TokenIds(lst, i32=e[1], reused_from=(e[1], len(e[1]))), e[2]
             # O(1) cross-session lookup by the first 4,096 characters (also consulted below if the same key diverged early).
             head = prompt[:4096] if len(prompt) >= 4096 else None
             cand_keys = self.head_buckets.get(head) if head is not None else None
-            others = [self.entries[k] for k in cand_keys if k != key and k in self.entries] if cand_keys else []
+            others = [(k, self.entries[k]) for k in cand_keys if k != key and k in self.entries] if cand_keys else []
         c = None
-        same_key = e is not None
+        src_key = key if e is not None else None
         if e is not None:
             c = _common_prefix_len(e[0], prompt)
             with self.lock:
@@ -2122,40 +2312,76 @@ class TokenCache:
             # Content first, like the engine's prefix reuse: a conversation whose key is new (a client began sending a conversation
             #   key, a recent-message window moved its first message, a new conversation with the same system prompt) or whose own
             #   history diverged early still reuses the kept prompt with the longest common prefix (>= 4,096 chars).
-            best = max(((_common_prefix_len(x[0], prompt), x) for x in others), key=lambda t: t[0])
-            if best[0] >= 4096 and (c is None or best[0] > c):
-                c, e = best
-                same_key = False
-        got = None
+            best_c, best_k, best_e = max(((_common_prefix_len(x[0], prompt), ok, x) for ok, x in others), key=lambda t: t[0])
+            if best_c >= 4096 and (c is None or best_c > c):
+                c, src_key, e = best_c, best_k, best_e
+        rt = None
+        exact_other = False
         if e is not None:
             if e[0] == prompt:
-                ids = e[1].tolist()
-                ends, starts, cuts = e[2], e[3], e[4]
-                got = (ids, ends, starts, cuts)
+                exact_other = True
             else:
-                got = self._reuse(e, c, prompt)
-        if got is None:
-            ids, ends, starts = self._whole(prompt)
-            cuts = array("l", [starts[i] for i, v in enumerate(ids) if v in self.cut_ids])
-        else:
-            ids, ends, starts, cuts = got
+                rt = self._reuse_tail(e, c, prompt)
+        reused_from = None
+        if exact_other:
+            ids_arr = e[1]
+            ends, starts, cuts = e[2], e[3], e[4]
+            with self.lock:
+                pm = self._priv_lists.get(src_key) if src_key is not None else None
+                priv = list(pm[1]) if (pm is not None and pm[0] is ids_arr) else ids_arr.tolist()
+            ids = TokenIds(priv, i32=ids_arr, reused_from=(ids_arr, len(ids_arr)))
+            self.hits += 1
+        elif rt is not None:
+            t, ids_old, tail, ends, starts, cuts = rt
+            tail_arr = _make_id_array(tail)
+            if tail_arr.typecode == ids_old.typecode:
+                ids_arr = ids_old[:t] + tail_arr
+            else:
+                ids_arr = array("l", ids_old[:t].tolist() + tail)
+            reused_from = (ids_old, t)
+            with self.lock:
+                if src_key == key:
+                    pm = self._priv_lists.pop(key, None)
+                    if pm is not None and pm[0] is ids_old:
+                        self._priv_tokens -= len(pm[1])
+                        priv = pm[1]
+                        del priv[t:]
+                        priv.extend(tail)
+                    else:
+                        if pm is not None:
+                            self._priv_tokens -= len(pm[1])
+                        priv = ids_old[:t].tolist() + tail
+                else:
+                    pm = self._priv_lists.get(src_key) if src_key is not None else None
+                    priv = (pm[1][:t] + tail) if (pm is not None and pm[0] is ids_old) else (ids_old[:t].tolist() + tail)
+            ids = TokenIds(priv, i32=ids_arr, reused_from=reused_from)
             self.hits += 1
             n = int(os.environ.get("HIVE_TOKEN_CACHE_VERIFY", "32") or 0)
             if n > 0 and self.hits % n == 0:
                 self._verify_later(prompt, list(ids))
+        else:
+            raw_ids, ends, starts = self._whole(prompt)
+            cuts = array("l", [starts[i] for i, v in enumerate(raw_ids) if v in self.cut_ids])
+            ids_arr = _make_id_array(raw_ids)
+            priv = list(raw_ids)
+            if _ends_monotonic(ends) is True:
+                _mark_ends_monotonic(ends)
+            ids = TokenIds(priv, i32=ids_arr, reused_from=None)
         with self.lock:
             old = self.entries.get(key)
             if old is not None:
                 self._bucket_del(key, old[0])
                 self.kept_tokens -= len(old[1])
-            self.entries[key] = (prompt, array("l", ids), ends, starts, cuts)
+            self.entries[key] = (prompt, ids_arr, ends, starts, cuts)
+            self._priv_put(key, ids_arr, priv)
             self._bucket_add(key, prompt)
             self.entries.move_to_end(key)
-            self.kept_tokens += len(ids)
+            self.kept_tokens += len(ids_arr)
             cap, budget = self.limits()
             while len(self.entries) > 1 and (len(self.entries) > cap or self.kept_tokens > budget):
                 k, gone = self.entries.popitem(last=False)
                 self._bucket_del(k, gone[0])
+                self._priv_del(k)
                 self.kept_tokens -= len(gone[1])
                 self.sent_len.pop(k, None)
         return ids, ends
@@ -2507,13 +2733,26 @@ class MessageTrail:
     @staticmethod
     def _items(messages):
         out = []
+        ctx = getattr(_PREP_TLS, "ctx", None)
+        use_ctx = ctx is not None and ctx.freeze_fn is _freeze
         for m in messages:
+            if use_ctx:
+                hit = ctx.trail_by_id.get(id(m))
+                if hit is not None and hit[0] is m:
+                    out.append(hit[1])
+                    continue
             try:
-                h = hash(_freeze(m))
+                if use_ctx:
+                    h = _prep_freeze_msg_pair(m)[0]
+                else:
+                    h = hash(_freeze(m))
             except Exception:  # noqa: BLE001 — not JSON-like: its JSON text decides
                 h = hash(json.dumps(m, ensure_ascii=False, sort_keys=True, default=str))
             role = m.get("role") if isinstance(m, dict) else None
-            out.append((h, role if isinstance(role, str) else None, _short_hash(_message_text(m)[: MessageTrail.PREFIX_CHARS])))
+            item = (h, role if isinstance(role, str) else None, _short_hash(_message_text(m)[: MessageTrail.PREFIX_CHARS]))
+            if use_ctx:
+                ctx.trail_by_id[id(m)] = (m, item)
+            out.append(item)
         return out
 
     def observe(self, session: str, conv: str | None, messages, media_ids=None) -> dict:
@@ -2563,6 +2802,10 @@ class MessageTrail:
 MSGTRAIL = MessageTrail()
 
 
+_PREFIX_HASH_MEMO: OrderedDict = OrderedDict()  # id(i32_arr) -> (i32_arr, at_list, state_list, digests_dict)
+_PREFIX_HASH_LOCK = threading.Lock()
+
+
 class PrefixHashes:
     """blake2b-128 of a request's ids (as int32 bytes) up to any token count, for the three trackers below (TailChangeTracker,
     SeenPrefixes, FirstTurnTails), which a request runs one after another over the same ids and mostly the same boundaries.
@@ -2575,16 +2818,51 @@ class PrefixHashes:
     def __init__(self, ids):
         self.ids = ids
         self.view = None
+        self._i32_ref = None
         self.at: list[int] = []      # token counts hashed so far, ascending
         self.state: list = []        # the hash object after that many tokens
         self.digests: dict = {}
+
+    def _init_view(self) -> None:
+        import bisect
+        i32 = getattr(self.ids, "_i32", None)
+        if isinstance(i32, array) and i32.typecode == "i" and i32.itemsize == 4 and len(i32) == len(self.ids):
+            self._i32_ref = i32
+            self.view = memoryview(i32).cast("B")
+            self.w = 4
+            reused = getattr(self.ids, "_reused_from", None)
+            if reused is not None:
+                prev_arr, reused_t = reused
+                if reused_t > 0:
+                    with _PREFIX_HASH_LOCK:
+                        memo = _PREFIX_HASH_MEMO.get(id(prev_arr))
+                        if memo is not None and memo[0] is prev_arr:
+                            _PREFIX_HASH_MEMO.move_to_end(id(prev_arr))
+                            m_at, m_st, m_dg = memo[1], memo[2], memo[3]
+                            k = bisect.bisect_right(m_at, reused_t)
+                            if k > 0:
+                                self.at = list(m_at[:k])
+                                self.state = [s.copy() for s in m_st[:k]]
+                                self.digests = {p: m_dg[p] for p in self.at}
+        else:
+            self.view = memoryview(array("i", self.ids)).cast("B")
+            self.w = array("i").itemsize
+
+    def _save_memo(self) -> None:
+        i32 = self._i32_ref
+        if i32 is None or not self.at:
+            return
+        with _PREFIX_HASH_LOCK:
+            _PREFIX_HASH_MEMO[id(i32)] = (i32, list(self.at), [s.copy() for s in self.state], dict(self.digests))
+            _PREFIX_HASH_MEMO.move_to_end(id(i32))
+            while len(_PREFIX_HASH_MEMO) > 64:
+                _PREFIX_HASH_MEMO.popitem(last=False)
 
     def get(self, n: int) -> bytes:
         """The digest of the first n tokens."""
         import bisect
         if self.view is None:
-            self.view = memoryview(array("i", self.ids)).cast("B")
-            self.w = array("i").itemsize
+            self._init_view()
         if n < 0 or n * self.w > len(self.view):  # not a plain prefix: hashed as the slice is, like the trackers did
             return hashlib.blake2b(self.view[: n * self.w], digest_size=16).digest()
         d = self.digests.get(n)
@@ -2595,6 +2873,7 @@ class PrefixHashes:
             self.at.insert(i, n)
             self.state.insert(i, h)
             d = self.digests[n] = h.digest()
+            self._save_memo()
         return d
 
 
@@ -2773,11 +3052,28 @@ HINT_TURNS = 4  # only the last few completed assistant-turn ends (the daemon on
 GEN_TAIL_MAX = 16  # a generation-suffix hint is sent only when at most this many tokens follow it (the daemon cuts such a tail for free)
 
 
+def _freeze_fast(x):
+    t = type(x)
+    if t is str:
+        return x
+    if t is dict:
+        return (dict, tuple([(_freeze_fast(k), _freeze_fast(v)) for k, v in x.items()]))
+    if t is list or t is tuple:
+        return (t, tuple([_freeze_fast(v) for v in x]))
+    if t is float:
+        return (float, repr(x))
+    if t is int or t is bool or x is None:
+        return (t, x)
+    raise TypeError(f"not cacheable: {t.__name__}")
+
+
 def _freeze(x):
     """An immutable, type-exact snapshot of a JSON-like value: two snapshots compare equal only when the values are the same
     structure with the same types, the same dict key order and the same strings — 1, 1.0 and True stay distinct (plain `==`
     would merge them, yet a template renders them differently), floats compare by repr (-0.0 ≠ 0.0). Strings are kept by
     reference (immutable). Anything else (bytes, custom classes, str subclasses) raises TypeError: the caller then does not cache."""
+    if _freeze is _ORIG_FREEZE:
+        return _freeze_fast(x)
     t = type(x)
     if t is str:
         return x
@@ -2790,6 +3086,80 @@ def _freeze(x):
     if t is int or t is bool or x is None:
         return (t, x)
     raise TypeError(f"not cacheable: {t.__name__}")
+
+
+_ORIG_FREEZE = _freeze
+_PREP_TLS = threading.local()
+
+
+class _PrepFreezeCtx:
+    """Per-request memoization & canonical interning of frozen messages/tools within a single `prepare()` scope."""
+
+    __slots__ = ("freeze_fn", "msgs_by_id", "tools_by_id", "trail_by_id")
+
+    def __init__(self, freeze_fn):
+        self.freeze_fn = freeze_fn
+        self.msgs_by_id: dict[int, tuple] = {}   # id(m) -> (m, (hash(fm), fm))
+        self.tools_by_id: dict[int, tuple] = {}  # id(tools) -> (tools, (hash(ft), ft))
+        self.trail_by_id: dict[int, tuple] = {}  # id(m) -> (m, (h, role, prefix_sha1))
+
+
+class _PrepFreezeScope:
+    __slots__ = ("prev",)
+
+    def __enter__(self):
+        self.prev = getattr(_PREP_TLS, "ctx", None)
+        _PREP_TLS.ctx = _PrepFreezeCtx(_freeze)
+        return _PREP_TLS.ctx
+
+    def __exit__(self, exc_type, exc, tb):
+        _PREP_TLS.ctx = self.prev
+        return False
+
+
+def _prep_freeze_msg_pair(m) -> tuple[int, Any]:
+    ctx = getattr(_PREP_TLS, "ctx", None)
+    if ctx is not None and ctx.freeze_fn is _freeze:
+        mid = id(m)
+        hit = ctx.msgs_by_id.get(mid)
+        if hit is not None and hit[0] is m:
+            return hit[1]
+        fm = _freeze(m)
+        pair = (hash(fm), fm)
+        ctx.msgs_by_id[mid] = (m, pair)
+        return pair
+    fm = _freeze(m)
+    return (hash(fm), fm)
+
+
+def _prep_freeze_tools_pair(tools) -> tuple[int, Any]:
+    ctx = getattr(_PREP_TLS, "ctx", None)
+    if ctx is not None and ctx.freeze_fn is _freeze:
+        tid = id(tools)
+        hit = ctx.tools_by_id.get(tid)
+        if hit is not None and hit[0] is tools:
+            return hit[1]
+        ft = _freeze(tools)
+        pair = (hash(ft), ft)
+        ctx.tools_by_id[tid] = (tools, pair)
+        return pair
+    ft = _freeze(tools)
+    return (hash(ft), ft)
+
+
+def _prep_intern_tools(tools, tools_snap: tuple[int, Any]) -> None:
+    ctx = getattr(_PREP_TLS, "ctx", None)
+    if ctx is not None and ctx.freeze_fn is _freeze:
+        ctx.tools_by_id[id(tools)] = (tools, tools_snap)
+
+
+def _prep_intern_msgs(messages: list, P: int, msgs_snap: tuple) -> None:
+    ctx = getattr(_PREP_TLS, "ctx", None)
+    if ctx is not None and ctx.freeze_fn is _freeze:
+        by_id = ctx.msgs_by_id
+        for i in range(P):
+            m = messages[i]
+            by_id[id(m)] = (m, msgs_snap[i])
 
 
 class HintProbeCache:
@@ -2868,6 +3238,8 @@ def _ends_monotonic(ends):
     (a list, another item type, no numpy) and the caller checks element by element."""
     if not isinstance(ends, array) or ends.typecode not in ("l", "q") or ends.itemsize != 8:
         return None
+    if _is_marked_monotonic(ends):
+        return True
     try:
         import numpy as np
         a = np.frombuffer(ends, dtype=np.int64)
@@ -3044,7 +3416,8 @@ def render_probes_start(messages: list, prompt: str, jobs: list, tools, thinking
         for i, (cut, suffix) in enumerate(jobs):
             try:
                 probe_msgs = list(messages[:cut]) + suffix
-                got = TEMPLATE_CACHE.render(probe_msgs, tools, thinking_mode, effort, store=True)
+                keep_probe = len(suffix) == 1 and cut < len(messages)
+                got = TEMPLATE_CACHE.render(probe_msgs, tools, thinking_mode, effort, store=keep_probe)
                 if got is not None:
                     pre_out[i] = _probe_result(got[0], got[1], prompt)
                     pre_done[i] = True
@@ -3109,12 +3482,13 @@ def render_probes_finish(pending) -> list:
         if not done[i]:
             try:
                 probe_msgs = list(messages[:cut]) + suffix
-                got = TEMPLATE_CACHE.render(probe_msgs, tools, thinking_mode, effort, store=True) if encode_prompt is _ENCODE_PROMPT else None
+                keep_probe = len(suffix) == 1 and cut < len(messages)
+                got = TEMPLATE_CACHE.render(probe_msgs, tools, thinking_mode, effort, store=keep_probe) if encode_prompt is _ENCODE_PROMPT else None
                 if got is not None:
                     text, media = got
                 else:
                     text, media = encode_prompt(probe_msgs, tools, thinking_mode, effort)
-                    if encode_prompt is _ENCODE_PROMPT:
+                    if encode_prompt is _ENCODE_PROMPT and keep_probe:
                         TEMPLATE_CACHE.observe(probe_msgs, tools, thinking_mode, effort, text, media)
             except Exception:  # noqa: BLE001
                 out[i] = None
@@ -3200,8 +3574,8 @@ def boundary_hints_start(messages: list[dict], tools, thinking_mode: str, effort
     ftools = None
     if cache is not None:
         try:
-            fmsgs = [_freeze(m) for m in messages[: max(len(p) for p in probes)]]
-            ftools, fmode, feff = _freeze(tools), _freeze(thinking_mode), _freeze(effort)
+            fmsgs = [_prep_freeze_msg_pair(m)[1] for m in messages[: max(len(p) for p in probes)]]
+            ftools, fmode, feff = _prep_freeze_tools_pair(tools)[1], _freeze(thinking_mode), _freeze(effort)
         except Exception:  # noqa: BLE001 — not JSON-like (or too deep): this request renders every probe
             cache = None
     plan = []  # per probe: ("hit", kept text) or (cache key, frozen messages, index of its first render in jobs)
@@ -3391,14 +3765,19 @@ class Daemon:
 
     async def generate(self, session: str, ids: list[int], images: list[dict], blob: bytes, rid: str = "", boundaries=None, **sampling):
         """Send a request to hived and yield token ids asynchronously; the last item is a done dict."""
-        ids_blob = b""
+        ids_blob: bytes | memoryview = b""
         if ids and os.environ.get("HIVE_IPC_BIN_IDS", "1") != "0" and sys.byteorder == "little" and array("i").itemsize == 4:
-            try:
-                ids_blob = array("i", ids).tobytes()
-            except (TypeError, OverflowError):
-                ids_blob = b""
+            i32 = getattr(ids, "_i32", None)
+            if isinstance(i32, array) and i32.typecode == "i" and i32.itemsize == 4 and len(i32) == len(ids):
+                ids_blob = memoryview(i32).cast("B")
+            else:
+                try:
+                    ids_blob = array("i", ids).tobytes()
+                except (TypeError, OverflowError):
+                    ids_blob = b""
+        has_ids_blob = len(ids_blob) > 0
         req = {"op": "generate", "session": session, "images": images, "bin": len(ids_blob) + len(blob), **sampling}
-        if ids_blob:
+        if has_ids_blob:
             req["ids_n"] = len(ids)
         else:
             req["ids"] = ids
@@ -3410,7 +3789,7 @@ class Daemon:
             def send():
                 s.connect(self.sock_path)
                 s.sendall(head)
-                if ids_blob:
+                if has_ids_blob:
                     s.sendall(ids_blob)
                 if blob:
                     s.sendall(blob)
@@ -3425,12 +3804,13 @@ class Daemon:
                 raise
             reader, writer = await asyncio.open_unix_connection(sock=s)
             head = ids_blob = blob = b""  # already sent
+            has_ids_blob = False
         else:
             reader, writer = await asyncio.open_unix_connection(self.sock_path)
         try:
             if head:
                 writer.write(head)
-            if ids_blob:
+            if has_ids_blob:
                 writer.write(ids_blob)
             if blob:
                 writer.write(blob)
@@ -3442,6 +3822,11 @@ class Daemon:
                     # length completion. EOF is not a terminal message.
                     yield {"error": "daemon connection ended before completion"}
                     break
+                if line.startswith(b'{"id":') and line.endswith(b"}\n"):
+                    mid_b = line[7:-2] if line[6:7] == b" " else line[6:-2]
+                    if mid_b.isdigit() or (mid_b.startswith(b"-") and mid_b[1:].isdigit()):
+                        yield {"id": int(mid_b)}
+                        continue
                 msg = json.loads(line)
                 yield msg
                 if msg.get("done") or msg.get("error"):
@@ -3753,6 +4138,10 @@ class DsmlToolStream:
     (">\n" between tags, the value ends at the first "</｜DSML｜ parameter"). Any deviation stops streaming (`broken`); the caller then
     falls back to the reference parse at the end — calls already streamed are kept, and the final comparison is recorded."""
 
+    _HEADER_RE = re.compile(r'^\s*name="(.*?)">\n$', flags=re.DOTALL)
+    _PARAM_RE = re.compile(r' name="(.*?)" string="(true|false)">', flags=re.DOTALL)
+    _JSON_UTF8 = json.JSONEncoder(ensure_ascii=False).encode
+
     def __init__(self, enc):
         dsml = getattr(enc, "dsml_token", "｜DSML｜")
         blk = getattr(enc, "tool_calls_block_name", " calls")
@@ -3773,10 +4162,10 @@ class DsmlToolStream:
         self.is_str = False
         self.broken = False
 
-    @staticmethod
-    def _escape(piece: str) -> str:
+    @classmethod
+    def _escape(cls, piece: str) -> str:
         try:
-            return json.dumps(piece, ensure_ascii=False)[1:-1]
+            return cls._JSON_UTF8(piece)[1:-1]
         except Exception:
             return json.dumps(piece, ensure_ascii=True)[1:-1]
 
@@ -3789,8 +4178,15 @@ class DsmlToolStream:
         return best
 
     def _hold(self, token: str) -> int:
-        tail = self.text[self.pos:]
-        return max((k for k in range(1, min(len(token), len(tail)) + 1) if tail.endswith(token[:k])), default=0)
+        n = len(self.text)
+        if not token or self.pos >= n:
+            return 0
+        pos = self.text.find(token[0], max(self.pos, n - len(token)))
+        while pos >= 0:
+            if token.startswith(self.text[pos:]):
+                return n - pos
+            pos = self.text.find(token[0], pos + 1)
+        return 0
 
     def feed(self, piece: str) -> list[dict]:
         """Add generated text of the tool block; returns OpenAI tool_call delta objects to send now (possibly empty)."""
@@ -3837,7 +4233,7 @@ class DsmlToolStream:
                 if nxt is None:
                     break
                 i, tok = nxt
-                found = re.findall(r'^\s*name="(.*?)">\n$', self.text[self.pos:i], flags=re.DOTALL)  # the reference pattern and test, verbatim
+                found = self._HEADER_RE.findall(self.text[self.pos:i])  # the reference pattern and test, verbatim
                 if len(found) != 1:
                     self.broken = True
                     break
@@ -3860,15 +4256,15 @@ class DsmlToolStream:
                     self.calls[k]["done"] = True
                     self.state = "between"
             elif self.state == "param":
-                m = re.match(r' name="(.*?)" string="(true|false)">', self.text[self.pos:], flags=re.DOTALL)
+                m = self._PARAM_RE.match(self.text, self.pos)
                 if not m:
                     if self.text.find(self.PAR_END, self.pos) >= 0 or self.text.find(self.INV_END, self.pos) >= 0:
                         self.broken = True  # the header never became valid
                     break
                 key, self.is_str = m.group(1), m.group(2) == "true"
-                add_args(len(self.calls) - 1, ("{" if self.first_param else ", ") + json.dumps(key, ensure_ascii=False) + ": " + ('"' if self.is_str else ""))
+                add_args(len(self.calls) - 1, ("{" if self.first_param else ", ") + self._JSON_UTF8(key) + ": " + ('"' if self.is_str else ""))
                 self.first_param = False
-                self.pos += m.end()
+                self.pos = m.end()
                 self.state = "value"
             elif self.state == "value":
                 i = self.text.find(self.PAR_END, self.pos)
@@ -3884,6 +4280,9 @@ class DsmlToolStream:
                 self.state = "after_param"
             else:  # end: nothing more is expected inside the block
                 break
+        if self.pos >= 16384 and self.state != "start":
+            self.text = self.text[self.pos:]
+            self.pos = 0
         return [out[k] for k in sorted(out)]
 
     def result(self) -> list[tuple]:
@@ -3895,26 +4294,44 @@ class DsmlToolStream:
 
 class Detok:
     """Receive tokens one at a time and emit only the safe text prefix (protects partial multi-byte sequences).
-    vLLM-style incremental decoding: only the last few tokens (the prefix window) are decoded twice and the difference is
-    emitted — same output text as re-decoding the whole id sequence per token, which is O(n^2) and kept a CPU core busy on
-    long responses."""
+    vLLM-style incremental decoding: only the last few tokens (the prefix window) are decoded and cached across a small
+    sliding span (WINDOW..MAX_WINDOW) so each normal step runs 1 decode instead of 2 — 100% bit-identical output text."""
 
-    WINDOW = 6  # prefix window (tokens) protecting multi-byte sequences and merges
+    WINDOW = 6      # minimum prefix window (tokens) protecting multi-byte sequences and merges
+    MAX_WINDOW = 24
 
     def __init__(self):
         self.ids: list[int] = []
         self.prefix_offset = 0
         self.read_offset = 0
+        self._tok_ref = None
+        self._prefix_text: str | None = None
+        self._prefix_span: tuple[int, int] = (-1, -1)
 
     def push(self, tid: int) -> str:
         self.ids.append(tid)
-        prefix_text = TOK.decode(self.ids[self.prefix_offset:self.read_offset], skip_special_tokens=False)
-        new_text = TOK.decode(self.ids[self.prefix_offset:], skip_special_tokens=False)
+        tok = TOK
+        if self._tok_ref is not tok:
+            self._tok_ref = tok
+            self._prefix_text = None
+        span = (self.prefix_offset, self.read_offset)
+        if self._prefix_text is None or self._prefix_span != span:
+            prefix_text = tok.decode(self.ids[self.prefix_offset:self.read_offset], skip_special_tokens=False)
+            self._prefix_text = prefix_text
+            self._prefix_span = span
+        else:
+            prefix_text = self._prefix_text
+        new_text = tok.decode(self.ids[self.prefix_offset:], skip_special_tokens=False)
         if new_text.endswith("�"):
             return ""
         out = new_text[len(prefix_text):]
         self.read_offset = len(self.ids)
-        self.prefix_offset = max(0, self.read_offset - self.WINDOW)
+        if self.read_offset - self.prefix_offset >= self.MAX_WINDOW:
+            self.prefix_offset = max(0, self.read_offset - self.WINDOW)
+            self._prefix_text = None
+        else:
+            self._prefix_text = new_text
+            self._prefix_span = (self.prefix_offset, self.read_offset)
         return out
 
 
@@ -4050,7 +4467,16 @@ def tool_retry_cut(cum: list, cut: int, raw: str = "") -> int:
 
 def _tag_hold(buf: str, tag: str) -> int:
     """If buf ends with a prefix of tag, return its length (undecidable until the next piece arrives)."""
-    return max((k for k in range(1, len(tag)) if buf.endswith(tag[:k])), default=0)
+    n = len(buf)
+    tlen = len(tag)
+    if n == 0 or tlen <= 1:
+        return 0
+    pos = buf.find(tag[0], max(0, n - tlen + 1))
+    while pos >= 0:
+        if tag.startswith(buf[pos:]):
+            return n - pos
+        pos = buf.find(tag[0], pos + 1)
+    return 0
 
 
 class VisibleStop:
@@ -4343,7 +4769,8 @@ def prefill_rate_load(path: str) -> None:
     global PREFILL_RATE_FILE
     PREFILL_RATE_FILE = path
     try:
-        d = json.load(open(path))
+        with open(path) as _f:
+            d = json.load(_f)
         chunks = [tuple(float(x) for x in c) for c in d.get("chunks") or []]
         if all(len(c) == 3 and c[0] > 0 and c[2] > 0 for c in chunks) and prefill_cost_ok(d.get("a"), d.get("b"), chunks):
             PREFILL_COST.update(a=float(d["a"]), b=float(d["b"]), chunks=chunks)
@@ -5107,6 +5534,66 @@ class _SubRequest:
 
 
 _RAG_DOWN_UNTIL: float = 0.0
+_RAG_HTTP_TLS = threading.local()
+_RAG_JSON_UTF8 = json.JSONEncoder(ensure_ascii=False).encode
+
+
+class _RagKeepAliveConn:
+    """Persistent HTTP/1.1 connection with TCP_NODELAY for sub-millisecond local RAG RPCs."""
+
+    __slots__ = ("scheme", "host", "port", "timeout", "conn")
+
+    def __init__(self, scheme: str, host: str, port: int, timeout: float):
+        import http.client
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        if scheme == "https":
+            self.conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+        else:
+            self.conn = http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def post_json(self, path: str, body: bytes, timeout: float) -> bytes:
+        if self.conn.sock is not None and self.timeout != timeout:
+            self.conn.sock.settimeout(timeout)
+            self.timeout = timeout
+        else:
+            self.conn.timeout = timeout
+            self.timeout = timeout
+        self.conn.request(
+            "POST",
+            path,
+            body=body,
+            headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+        )
+        if self.conn.sock is not None:
+            try:
+                self.conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        resp = self.conn.getresponse()
+        raw = resp.read()
+        if resp.status >= 400:
+            raise OSError(f"RAG HTTP {resp.status}")
+        return raw
+
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+
+def _msg_has_static_rag(m) -> bool:
+    if not isinstance(m, dict):
+        return False
+    c = m.get("content")
+    if isinstance(c, str):
+        return "[Static Local Reference Context" in c
+    if isinstance(c, list):
+        return any(isinstance(p, dict) and "[Static Local Reference Context" in str(p.get("text") or "") for p in c)
+    return False
 
 
 def _local_rag_search_sync(
@@ -5117,6 +5604,7 @@ def _local_rag_search_sync(
     timeout: float = 2.5,
 ) -> tuple[list[dict], float]:
     global _RAG_DOWN_UNTIL
+    import urllib.parse
     import urllib.request
     now_m = time.monotonic()
     if now_m < _RAG_DOWN_UNTIL:
@@ -5126,18 +5614,51 @@ def _local_rag_search_sync(
     payload: dict = {"query": query, "top_k": top_k}
     if min_score > 0.0:
         payload["min_score"] = min_score
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            out = json.loads(resp.read().decode("utf-8"))
-        return list(out.get("hits") or []), (time.perf_counter() - t0) * 1000.0
-    except OSError as exc:
-        # Fast fail-open backoff when no local RAG server is listening on the target port
-        if getattr(exc, "errno", None) in (61, 111) or "Connection refused" in str(exc):
-            _RAG_DOWN_UNTIL = time.monotonic() + 30.0
-            return [], (time.perf_counter() - t0) * 1000.0
-        raise
+    data = _RAG_JSON_UTF8(payload).encode("utf-8")
+    # Respect monkeypatched urllib.request.urlopen in tests; otherwise reuse persistent HTTP/1.1 keep-alive sockets.
+    if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                out = json.loads(resp.read().decode("utf-8"))
+            return list(out.get("hits") or []), (time.perf_counter() - t0) * 1000.0
+        except OSError as exc:
+            if getattr(exc, "errno", None) in (61, 111) or "Connection refused" in str(exc):
+                _RAG_DOWN_UNTIL = time.monotonic() + 30.0
+                return [], (time.perf_counter() - t0) * 1000.0
+            raise
+
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "http").lower()
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = (parsed.path or "/search") + (f"?{parsed.query}" if parsed.query else "")
+    pool: dict = getattr(_RAG_HTTP_TLS, "pool", None)
+    if pool is None:
+        pool = {}
+        _RAG_HTTP_TLS.pool = pool
+    ck = (scheme, host, port)
+    for attempt in range(2):
+        kc = pool.get(ck)
+        if kc is None:
+            kc = _RagKeepAliveConn(scheme, host, port, timeout)
+            pool[ck] = kc
+        try:
+            raw = kc.post_json(path, data, timeout)
+            out = json.loads(raw)
+            return list(out.get("hits") or []), (time.perf_counter() - t0) * 1000.0
+        except Exception as exc:
+            kc.close()
+            pool.pop(ck, None)
+            if getattr(exc, "errno", None) in (61, 111) or "Connection refused" in str(exc):
+                _RAG_DOWN_UNTIL = time.monotonic() + 30.0
+                return [], (time.perf_counter() - t0) * 1000.0
+            if attempt == 0 and not isinstance(exc, TimeoutError | socket.timeout):
+                continue
+            if isinstance(exc, OSError):
+                raise
+            raise OSError(str(exc)) from exc
+    return [], (time.perf_counter() - t0) * 1000.0
 
 
 _RAG_LEAD_TAG_RE = re.compile(r"^(?:\[[^\]\n]{2,140}\]\s*)+")
@@ -6073,11 +6594,7 @@ async def chat(request: Request):
             return await _run_rag_assist_completion(body, request, rag_cfg)
         _cur_msgs = list(body.get("messages") or [])
         last_u_idx, rag_q = _extract_rag_query(_cur_msgs)
-        _already_aug = (
-            0 <= last_u_idx < len(_cur_msgs)
-            and isinstance(_cur_msgs[last_u_idx], dict)
-            and "[Static Local Reference Context" in json.dumps(_cur_msgs[last_u_idx].get("content") or "", ensure_ascii=False)
-        )
+        _already_aug = 0 <= last_u_idx < len(_cur_msgs) and _msg_has_static_rag(_cur_msgs[last_u_idx])
         if _already_aug:
             rag_pre_meta = {"mode": rag_cfg["mode"], "triggered": False, "skipped": "memo_replayed"}
         elif last_u_idx >= 0 and rag_q and (rag_cfg.get("explicit") or not _should_skip_static_rag(rag_q)):
@@ -6113,20 +6630,22 @@ async def chat(request: Request):
         prep_ms = {}  # request record "prep_ms": where the server's time before the engine goes (lock wait, chat template, tokenizer, boundary hints)
         ephemeral = is_ephemeral_request(body, request)
         conv_key = "" if ephemeral else conversation_key(body, request)
+        _s_head = session_head(messages)
         session = ("eph-" + uuid.uuid4().hex[:12] if ephemeral
                    else hashlib.sha256(str(body['hive_session_id']).encode()).hexdigest()[:32]
-                   if body.get('hive_session_id') else session_id_for(messages, conv_key))
+                   if body.get('hive_session_id')
+                   else hashlib.sha1(((conv_key or "") + "\x00" + _s_head).encode()).hexdigest()[:16])
         has_turns = any(m.get("role") == "assistant" for m in messages)
         # conversation identity for the record (MessageTrail): the client's conversation key hashed, so requests of one conversation can be
         #   followed when its session key changes (a new head or key); "head" = the hashed head the session key is derived from
         conv = (_short_hash("hive:" + str(body["hive_session_id"])) if body.get("hive_session_id")
                 else _short_hash("key:" + conv_key) if conv_key else None)
-        head = _short_hash(session_head(messages))
+        head = _short_hash(_s_head)
         diverge: dict = {"head": head, **({"conv": conv} if conv else {})}  # request record: divergence fields (TokenCache, MessageTrail)
         image_keys: list = []  # content keys of the images when MediaTokens prepared them (DaemonImages), else empty
         def prepare():
             t0 = time.perf_counter()
-            with ENCODE_LOCK:
+            with ENCODE_LOCK, _PrepFreezeScope():
                 t1 = time.perf_counter()
                 prompt, media = encode_prompt(messages, tools, thinking_mode, effort)
                 t2 = time.perf_counter()
@@ -6834,16 +7353,20 @@ async def chat(request: Request):
         # Streaming: text inside <think> goes out as reasoning_content, outside as content. DSML tool calls stream as tool_call deltas
         #   while they are generated (DsmlToolStream; HIVE_TOOL_STREAM=0 = parse at the end and send them in one piece).
         buf = ""
-        ts = getattr(ENC, "THINK_START", "") if adapter_family() else ""
+        is_af = adapter_family()
+        ts = getattr(ENC, "THINK_START", "") if is_af else ""
         te = think_end()
-        wait_think = bool(ts and adapter_family() and getattr(ENC, "THINK_OPENED_BY_MODEL", False)) and not tok_think
+        open_rx = getattr(ENC, "OPEN_HEADER_RE", None) if is_af else None
+        may_open_hdr = getattr(ENC, "may_be_open_header", None) if is_af else None
+        has_chan_rx = bool(is_af and getattr(ENC, "THINK_END_FULL_RE", None) is not None)
+        wait_think = bool(ts and is_af and getattr(ENC, "THINK_OPENED_BY_MODEL", False)) and not tok_think
         in_think = (thinking_mode == "thinking") and not wait_think and not tok_think
         emitted_content = False
         tool_buf = ""
         in_tool = False
         tstream = None
         if os.environ.get("HIVE_TOOL_STREAM", "1") != "0":   # an adapter family streams its calls if it has a ToolStream (Gemma)
-            tstream = DsmlToolStream(ENC) if not adapter_family() else (ENC.ToolStream(ENC) if hasattr(ENC, "ToolStream") else None)
+            tstream = DsmlToolStream(ENC) if not is_af else (ENC.ToolStream(ENC) if hasattr(ENC, "ToolStream") else None)
         done = {}
         gen_text = ""  # the generated text as one string (HIVE_TURN_PRERENDER parses it like the non-streaming path)
         # 2026-11-11 (DeepSeek): only DSML at a block head (tool_block_head_at) is held as a tool block; any other "<｜DSML｜" is content
@@ -6851,24 +7374,34 @@ async def chat(request: Request):
         #   end ("</｜DSML｜ calls>" + anything but whitespace): it was an example in an answer, not the response's tool block. A block
         #   without a block end stays held to the end of the response (that is where a real one ends, broken or not). Calls already sent
         #   as tool_call deltas are never taken back, as before. Adapter families: unchanged (their marker anywhere starts the block).
-        narrow = not adapter_family()
+        narrow = not is_af
         calls_end = dsml_calls_end() if narrow else ""
         body_at = 0      # where the content starts in gen_text (after the reasoning)
         not_before = 0   # DSML before this offset of gen_text was found to be content
         held_nl = ""     # the newlines between the content and the held block (not content when it is a tool block)
+        _j_ascii = json.dumps
+        _j_utf8 = _RAG_JSON_UTF8
+        _chunk_head = f'data: {{"id": {_j_ascii(rid)}, "object": "chat.completion.chunk", "created": {_j_ascii(created)}, "model": "hive", "choices": [{{"index": 0, "delta": {{'
+        _chunk_tail = '}, "finish_reason": null}]}\n\n'
+
+        def _content_chunk(txt: str) -> str:
+            return f'{_chunk_head}"content": {_j_ascii(txt)}{_chunk_tail}'
+
+        def _reason_chunk(txt: str) -> str:
+            return f'{_chunk_head}"reasoning_content": {_j_ascii(txt)}{_chunk_tail}'
 
         def tool_chunks(piece):
             if tstream is None or tstream.broken:
                 return []
             deltas = tstream.feed(piece)
-            return [f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'tool_calls': deltas}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"] if deltas else []
+            return [f'{_chunk_head}"tool_calls": {_j_utf8(deltas)}{_chunk_tail}'] if deltas else []
         rag_conf_win = deque(maxlen=64) if rag_stream_conf is not None else None
         rag_conf_checked = False
         rag_conf_seen = 0
         rag_conf_min = 1e9
         rag_retry_hits: list[dict] | None = None
         try:
-            yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
+            yield f'{_chunk_head}"role": "assistant"{_chunk_tail}'
             source = run()
             async for kind, val in source:
                 if kind == "logprob":
@@ -6940,7 +7473,7 @@ async def chat(request: Request):
                     gen_text += val
                     if not in_think and not in_tool:
                         if buf and (emitted_content or buf.strip()):
-                            yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'content': buf}, 'finish_reason': None}]})}\n\n"
+                            yield _content_chunk(buf)
                             emitted_content = True
                         buf = ""
                         wait_think = False
@@ -6950,7 +7483,7 @@ async def chat(request: Request):
                     gen_text += val
                     if in_think:
                         if buf:
-                            yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'reasoning_content': buf}, 'finish_reason': None}]})}\n\n"
+                            yield _reason_chunk(buf)
                             buf = ""
                         in_think = False
                         body_at = len(gen_text)
@@ -6960,7 +7493,6 @@ async def chat(request: Request):
                     buf += val
                     while buf:
                         if wait_think:
-                            open_rx = getattr(ENC, "OPEN_HEADER_RE", None) if adapter_family() else None
                             if open_rx is not None:
                                 om = open_rx.match(buf)
                                 if om:
@@ -6971,7 +7503,7 @@ async def chat(request: Request):
                                     if not in_think:
                                         body_at = len(gen_text) - len(buf)
                                     continue
-                                if getattr(ENC, "may_be_open_header", None) and ENC.may_be_open_header(buf):
+                                if may_open_hdr is not None and may_open_hdr(buf):
                                     break
                                 wait_think = False
                                 body_at = len(gen_text) - len(buf)
@@ -6997,7 +7529,7 @@ async def chat(request: Request):
                                 body_at = len(gen_text) - len(buf)
                         if in_think:
                             if tok_think:
-                                yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'reasoning_content': buf}, 'finish_reason': None}]})}\n\n"
+                                yield _reason_chunk(buf)
                                 buf = ""
                                 break
                             j, end, recip = _find_think_end_recip(buf)
@@ -7006,11 +7538,11 @@ async def chat(request: Request):
                                 h = _think_end_hold(buf)
                                 safe = buf[:-h] if h else buf
                                 if safe:
-                                    yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'reasoning_content': safe}, 'finish_reason': None}]})}\n\n"
+                                    yield _reason_chunk(safe)
                                     buf = buf[len(safe):]
                                 break
                             if j > 0:
-                                yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'reasoning_content': buf[:j]}, 'finish_reason': None}]})}\n\n"
+                                yield _reason_chunk(buf[:j])
                             buf = buf[end:]
                             if recip == "self":
                                 continue
@@ -7041,12 +7573,11 @@ async def chat(request: Request):
                                 j = buf.find(DSML_START, j + 1)  # DSML that does not start a block: content
                         else:
                             j, _ = _find_tool_start(buf)
-                        has_chan_rx = bool(adapter_family() and getattr(ENC, "THINK_END_FULL_RE", None) is not None)
                         if has_chan_rx:
                             cj, cend, crecip = _find_think_end_recip(buf)
                             if cj >= 0 and (j < 0 or cj < j):
                                 if cj > 0:
-                                    yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'content': buf[:cj]}, 'finish_reason': None}]})}\n\n"
+                                    yield _content_chunk(buf[:cj])
                                 buf = buf[cend:]
                                 if crecip == "self":
                                     in_think = True
@@ -7057,7 +7588,7 @@ async def chat(request: Request):
                             # the reference format puts "\n\n" before the tool block ("{content}\n\n<｜DSML｜ calls>...") — those newlines are not content
                             pre = buf[:j].rstrip("\n")
                             if pre:
-                                yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'content': pre}, 'finish_reason': None}]})}\n\n"
+                                yield _content_chunk(pre)
                             held_nl, buf, in_tool = buf[len(pre):j], buf[j:], True
                             continue  # the block's text goes through the in_tool branch above (tool_call deltas, the block-end check)
                         if tok_think and not emitted_content and not buf.strip():
@@ -7069,7 +7600,7 @@ async def chat(request: Request):
                         safe = safe[: len(safe.rstrip("\n"))]  # hold trailing newlines — they may start a "\n\n<｜DSML｜" tool block (emitted with the next piece or the final flush)
                         if safe:
                             emitted_content = True
-                            yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {'content': safe}, 'finish_reason': None}]})}\n\n"
+                            yield _content_chunk(safe)
                             buf = buf[len(safe):]
                         break
                 elif kind == "done":
@@ -7112,11 +7643,10 @@ async def chat(request: Request):
             return
         finish = "stop" if done.get("finish") == "stop" else "length"
         if buf:
-            if adapter_family() and hasattr(ENC, "strip_stream_tail"):
+            if is_af and hasattr(ENC, "strip_stream_tail"):
                 buf = ENC.strip_stream_tail(buf)
         if buf:
-            key = "reasoning_content" if in_think else "content"
-            yield f"data: {json.dumps({'id': rid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'hive', 'choices': [{'index': 0, 'delta': {key: buf}, 'finish_reason': None}]})}\n\n"
+            yield (_reason_chunk(buf) if in_think else _content_chunk(buf))
         sent = []
         if tool_buf:
             try:
@@ -7160,8 +7690,9 @@ async def chat(request: Request):
 
 async def anthropic_stream(response):
     """Translate the live OpenAI event stream; never collect the full completion."""
+    _j_utf8 = _RAG_JSON_UTF8
     def event(kind, **data):
-        return f'event: {kind}\ndata: {json.dumps({"type": kind, **data}, ensure_ascii=False)}\n\n'
+        return f'event: {kind}\ndata: {_j_utf8({"type": kind, **data})}\n\n'
     mid = 'msg_' + uuid.uuid4().hex[:24]
     index = -1
     current = None
@@ -7174,7 +7705,8 @@ async def anthropic_stream(response):
                     'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': getattr(response,'prompt_tokens',0), 'output_tokens': 0}})
         async for chunk in source:
             if isinstance(chunk, bytes): chunk = chunk.decode()
-            for line in chunk.splitlines():
+            lines = (chunk[:-2],) if (chunk.startswith('data: ') and chunk.endswith('\n\n') and '\n' not in chunk[:-2]) else chunk.splitlines()
+            for line in lines:
                 if not line.startswith('data: '): continue
                 payload = line[6:]
                 if payload == '[DONE]': continue
@@ -7184,26 +7716,32 @@ async def anthropic_stream(response):
                     yield event('error', error={'type': 'api_error', 'message': str(err.get('message', err) if isinstance(err, dict) else err)})
                     return
                 usage = data.get('usage') or usage
-                for choice in data.get('choices', []):
+                for choice in data.get('choices', ()):
                     delta = choice.get('delta', {})
                     finish = choice.get('finish_reason') or finish
                     stop_seq = choice.get('stop_reason') if isinstance(choice.get('stop_reason'), str) else stop_seq
-                    for field, kind in [('reasoning_content', 'thinking'), ('content', 'text')]:
-                        text = delta.get(field)
-                        if not text: continue
-                        if current != kind:
+                    rc_text = delta.get('reasoning_content')
+                    if rc_text:
+                        if current != 'thinking':
                             if current: yield event('content_block_stop', index=index)
-                            index += 1; current = kind
-                            yield event('content_block_start', index=index, content_block={'type': kind, kind: ''})
-                        yield event('content_block_delta', index=index, delta={'type': kind + '_delta', kind: text})
-                    for call in delta.get('tool_calls') or []:
+                            index += 1; current = 'thinking'
+                            yield event('content_block_start', index=index, content_block={'type': 'thinking', 'thinking': ''})
+                        yield f'event: content_block_delta\ndata: {{"type": "content_block_delta", "index": {index}, "delta": {{"type": "thinking_delta", "thinking": {_j_utf8(rc_text)}}}}}\n\n'
+                    c_text = delta.get('content')
+                    if c_text:
+                        if current != 'text':
+                            if current: yield event('content_block_stop', index=index)
+                            index += 1; current = 'text'
+                            yield event('content_block_start', index=index, content_block={'type': 'text', 'text': ''})
+                        yield f'event: content_block_delta\ndata: {{"type": "content_block_delta", "index": {index}, "delta": {{"type": "text_delta", "text": {_j_utf8(c_text)}}}}}\n\n'
+                    for call in delta.get('tool_calls') or ():
                         fn = call.get('function') or {}
                         if call.get('id'):  # a new call (the first piece carries id and name; later pieces only arguments)
                             if current: yield event('content_block_stop', index=index)
                             index += 1; current = 'tool_use'
                             yield event('content_block_start', index=index, content_block={'type': 'tool_use', 'id': call['id'], 'name': fn.get('name'), 'input': {}})
                         if fn.get('arguments') and current == 'tool_use':
-                            yield event('content_block_delta', index=index, delta={'type': 'input_json_delta', 'partial_json': fn['arguments']})
+                            yield f'event: content_block_delta\ndata: {{"type": "content_block_delta", "index": {index}, "delta": {{"type": "input_json_delta", "partial_json": {_j_utf8(fn["arguments"])}}}}}\n\n'
         if current: yield event('content_block_stop', index=index)
         if finish is None:
             yield event('error', error={'type': 'api_error', 'message': 'stream ended before completion'})
@@ -7406,7 +7944,8 @@ def main():
     cfg_path = os.path.join(a.ckpt, "config.json")
     if not os.path.isfile(cfg_path) and os.path.isfile(os.path.join(a.ckpt, "params.json")):
         cfg_path = os.path.join(a.ckpt, "params.json")
-    CFG = json.load(open(cfg_path))
+    with open(cfg_path) as _cf:
+        CFG = json.load(_cf)
     ARGS = VisionArgs(CFG)
     load_modules(a.ckpt)
     DAEMON = Daemon(a.sock)
