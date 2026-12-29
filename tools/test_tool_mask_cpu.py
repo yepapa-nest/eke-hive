@@ -144,8 +144,8 @@ MUTANTS = [
      'if (A.tool.in_span()) {\n            if (!rp && lazy_rows) rp = rt_verify_row(rt, i);',
      'if (false) {\n            if (!rp && lazy_rows) rp = rt_verify_row(rt, i);', 'mtp'),
     ('batch verify path samples unconstrained',
-     'if (A.tool.in_span() && rp) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);',
-     'if (false) return A.tool.sample(rp, V, A.temperature, A.top_p, A.top_k, A.min_p, A.rng);', 'batch'),
+     'if (A.tool.in_span()) {\n              if (!rp && candidates_only) rp = ensure_brow(r);',
+     'if (false) {\n              if (!rp && candidates_only) rp = ensure_brow(r);', 'batch'),
     ('the state never sees the emitted tokens', '    A.tool.feed(tok);\n', '', 'plain'),
     ('every field accepted without validation', 't.trie.valid(c.vocab) &&', 'true &&', 'plain'),
 ]

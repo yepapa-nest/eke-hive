@@ -233,6 +233,11 @@ template <class R> double rt_batch_prior_slope(const R& r) {
   if constexpr (RtHasBatchPriorSlope<R>) return r.batch_prior_slope();
   else return hive::mtpg::kPriorSlope;
 }
+template <class R> concept RtHasSinglePriorSlope = requires(const R& r) { { r.single_prior_slope() } -> std::convertible_to<double>; };
+template <class R> double rt_single_prior_slope(const R& r) {
+  if constexpr (RtHasSinglePriorSlope<R>) return r.single_prior_slope();
+  else return rt_batch_prior_slope(r);
+}
 template <class R> concept RtHasDefaultMtpPrior = requires(const R& r) { { r.default_mtp_prior() } -> std::convertible_to<const double*>; };
 template <class R> const double* rt_default_mtp_prior(const R& r) {
   if constexpr (RtHasDefaultMtpPrior<R>) return r.default_mtp_prior();
@@ -4465,11 +4470,17 @@ int main(int argc, char** argv) {
     //   front end a graph too, so this happens; the size of the inflation is not measured on GPU). Decision rules and table semantics are
     //   those of GATE2 (only samples are filtered).
   static const bool mtp_gate3 = env_on("HIVE_MTP_GATE3");
-  static mtpg::Gate gate2;
-  static const bool gate2_prior = mtpg::parse_prior(getenv("HIVE_MTP_PRIOR"), gate2.prior);  // HIVE_MTP_PRIOR: the family's acceptance prior (hive/mtp_gate.h)
-  (void)gate2_prior;
+  static mtpg::TieredGate gate2_pool;
+  static const bool gate2_init = [&] {
+    double env_p[mtpg::kBuckets] = {};
+    const bool has_env = mtpg::parse_prior(getenv("HIVE_MTP_PRIOR"), env_p);
+    gate2_pool.init_family(nullptr, has_env ? env_p : rt_default_mtp_prior(rt), rt_single_prior_slope(rt));
+    return true;
+  }();
+  (void)gate2_init;
   static long gate2_epoch = -1;   // prefill_epoch the gate last saw — a change starts its warm-up (Gate::mark_cold)
-  if (mtp_gate2 && gate2_epoch != prefill_epoch) { gate2_epoch = prefill_epoch; gate2.mark_cold(); }
+  if (mtp_gate2 && gate2_epoch != prefill_epoch) { gate2_epoch = prefill_epoch; gate2_pool.mark_cold(); }
+  mtpg::Gate& gate2 = gate2_pool.at(stepping.size() == 1 ? stepping[0]->S->seq->pos : 0);
   if (mtp_gate2 && stepping.size() == 1) gate2.tick();
   // ---- DSpark speculation (one active sequence that has the target-layer hidden state) ----
     //   Of B drafts, the leading k above the confidence threshold are verified as [tok, d1..dk] -> a sample t' is drawn from row i's logits and
@@ -4511,7 +4522,8 @@ int main(int argc, char** argv) {
             std::vector<int32_t> sfx_toks;
             std::vector<float> sfx_conf;
             hive::suffix::V5Result sfx_res{};
-            if (hive::suffix::enabled()) {
+            const bool allow_long_sfx = A.S->tokens.size() < 32768 || !sfx_adapt_t || !use_v5 || A.sfx_v5.is_locked() || A.sfx_adapt.should_try();
+            if (hive::suffix::enabled() && allow_long_sfx) {
               if (use_v5) {
                 const int smax = hive::suffix::burst_enabled() ? std::max(max_d, max_burst) : max_d;
                 sfx_res = A.sfx_v5.draft(A.S->tokens, tok, smax, sfx_toks, sfx_conf);
@@ -4701,12 +4713,14 @@ int main(int argc, char** argv) {
               rt_t.commit_tree(seq, dtree, vr.accepted_nodes);
               for (int i = 0; i < n_keep; ++i) A.S->tokens.push_back(dtree.tok[vr.accepted_nodes[i]]);
               if (use_v5) {
-                A.sfx_v5.on_commit(A.S->tokens, sfx_res.match_pos, n_keep - 1, vr.bonus_tok, did_sfx_burst);
+                A.sfx_v5.on_commit(A.S->tokens, sfx_res.match_pos, n_keep - 1, vr.bonus_tok, did_sfx_burst, sfx_res.match_len);
               }
               if (did_sfx_burst) {
                 const int bd = std::max(1, dtree.size() - 1);
                 ++A.sfx_steps; A.sfx_drafted += bd; A.sfx_accepted += n_keep - 1;
                 if (sfx_adapt_t) A.sfx_adapt.observe(bd, n_keep - 1);
+              } else if (sfx_adapt_t && !sfx_toks.empty() && A.S->tokens.size() >= 32768 && n_keep == 1) {
+                A.sfx_adapt.observe((int)sfx_toks.size(), 0);
               }
               A.S->last_used = now_ms();
               A.pending_tok = cont ? vr.bonus_tok : -1;
@@ -4996,7 +5010,7 @@ int main(int argc, char** argv) {
         if (mtp_gate2) {  // verify step cost = forward_verify + row samples + rollback (regular step T(1) is forward_batch only — its sample is one row at the start of the next step)
           const double tvr = now_ms() - tv;
           if (!mtp_gate3 || (rt.graph_captures() == cap_v && rt.graph_eager_runs() == eag_v && rt_warmup_samples(rt) == warm_v)) gate2.observe_step(k + 1, tvr);  // HIVE_MTP_GATE3: drop samples that included an eager/capture run
-          if (!suffix_hit) gate2.observe_accept(A.temperature > 0.f, conf.data(), n_cmp, n_keep - 1);
+          if (!suffix_hit) gate2_pool.observe_accept(A.temperature > 0.f, conf.data(), n_cmp, n_keep - 1);
           A.g2.on_spec(g2_e, g2_ms, tv - td, gate2.cost(1));
           if (trace_mtp) fprintf(stderr, "[mtp] gate2 k %d · expect %.2f tok / %.1f ms (T1 %.1f) · got %d tok / %.1f ms · net %.1f ms\n", k, g2_e, g2_ms, gate2.cost(1), n_keep, tvr, A.g2.net);
         }

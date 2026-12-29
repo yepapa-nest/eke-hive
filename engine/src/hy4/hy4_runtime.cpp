@@ -218,6 +218,29 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
           }
         }
       }
+      if (V > 0 && V <= 0x00FFFFFF) {
+        constexpr int kSlots = 1 + hive::tmask::kCtxLists;
+        std::vector<uint8_t> bits((size_t)V, 0);
+        for (int32_t id : mask_ids_h_) if (id >= 0 && id < V) bits[(size_t)id] |= 1u;
+        for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+          for (int32_t id : cond_host_[k]) if (id >= 0 && id < V) bits[(size_t)id] |= static_cast<uint8_t>(1u << (1 + k));
+        }
+        std::vector<uint32_t> packed;
+        packed.reserve(mask_ids_h_.size() + cond_host_[0].size() + cond_host_[1].size() + cond_host_[2].size() + cond_host_[3].size());
+        for (int id = 0; id < V; ++id) {
+          if (bits[(size_t)id]) packed.push_back((static_cast<uint32_t>(bits[(size_t)id]) << 24) | static_cast<uint32_t>(id));
+        }
+        if (!packed.empty()) {
+          mask_packed_n_ = static_cast<int>(packed.size());
+          mask_packed_d_.alloc(packed.size() * sizeof(uint32_t));
+          CUDA_CHECK(cudaMemcpy(mask_packed_d_.p, packed.data(), mask_packed_d_.n, cudaMemcpyHostToDevice));
+          const size_t pen_cnt = static_cast<size_t>(rows_cap_) * kSlots;
+          mask_pen_pin_ = pinned<float>(pen_cnt);
+          std::fill_n(mask_pen_pin_, pen_cnt, 0.f);
+          mask_pen_shadow_.assign(pen_cnt, -1.f);
+          eng_->alloc_dev(mask_pen_d_, pen_cnt * sizeof(float));
+        }
+      }
     }
     fprintf(stderr,
             "[hy4] answer-span mask: %zu unconditional · %zu kor · %zu other · %zu glue · %zu eng\n",
@@ -225,7 +248,15 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
   }
 
   if (ly::parse_period(getenv("HIVE_LAYER_YIELD")) > 0) {
-    eng_->alloc_yield_rows(std::max(opt_.prefill_threshold, rows_cap_));
+    auto env_pos = [](const char* name) -> int {
+      const char* ev = getenv(name);
+      return (ev && *ev) ? std::max(0, atoi(ev)) : 0;
+    };
+    const int max_c = std::max(opt_.max_chunk, 64);
+    const int ycap = std::max({opt_.prefill_threshold, rows_cap_,
+                               std::min(max_c, env_pos("HIVE_LAYER_YIELD_MAX")),
+                               std::min(max_c, env_pos("HIVE_LAYER_YIELD_SLICE"))});
+    eng_->alloc_yield_rows(ycap);
     const char* v = getenv("HIVE_LAYER_YIELD_SMALL");
     ly_small_ = v && *v && strcmp(v, "0") != 0;
   }
@@ -242,7 +273,7 @@ Runtime::Runtime(Model& model, ExpertStore& store, const void*, const RuntimeOpt
 
 Runtime::~Runtime() {
   if (eng_) cudaStreamSynchronize(eng_->stream());
-  for (void* p : {(void*)cand_it_h_, (void*)next_h_, (void*)logits_pin_}) {
+  for (void* p : {(void*)cand_it_h_, (void*)next_h_, (void*)logits_pin_, (void*)mask_pen_pin_}) {
     if (p) cudaFreeHost(p);
   }
 }
@@ -522,37 +553,57 @@ void Runtime::apply_penalties_dev(int M) {
 void Runtime::apply_mask_dev(int M) {
   if (!mask_ids_h_.empty() && M > 0) {
     constexpr int kSlots = 1 + hive::tmask::kCtxLists;
-    bool active[kSlots] = {};
-    bool any = false;
+    uint32_t active_mask = 0u;
     auto check_v = [&](const std::vector<float>& v, size_t n_ids) -> bool {
       if (n_ids == 0 || v.empty()) return false;
       const int hi = std::min(M, (int)v.size());
       for (int r = 0; r < hi; ++r) if (v[r] > 0.f) return true;
       return false;
     };
-    if (check_v(row_mask_, mask_ids_h_.size())) { active[0] = true; any = true; }
+    if (check_v(row_mask_, mask_ids_h_.size())) active_mask |= 1u;
     for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
-      if (check_v(row_ctx_[k], cond_host_[k].size())) { active[1 + k] = true; any = true; }
+      if (check_v(row_ctx_[k], cond_host_[k].size())) active_mask |= (1u << (1 + k));
     }
-    if (any) {
-      std::vector<float> flat((size_t)kSlots * M, 0.f);
-      for (int r = 0; r < M && r < (int)row_mask_.size(); ++r) flat[r] = row_mask_[r] > 0.f ? row_mask_[r] : 0.f;
-      for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
-        for (int r = 0; r < M && r < (int)row_ctx_[k].size(); ++r) {
-          flat[(size_t)(1 + k) * M + r] = row_ctx_[k][r] > 0.f ? row_ctx_[k][r] : 0.f;
-        }
-      }
-      const size_t fb = flat.size() * sizeof(float);
-      if (mask_pen_d_.n < fb) eng_->alloc_dev(mask_pen_d_, std::max(fb, (size_t)rows_cap_ * kSlots * sizeof(float)));
+    if (active_mask != 0u) {
+      const size_t cnt = (size_t)kSlots * M;
+      const size_t fb = cnt * sizeof(float);
       cudaStream_t st = eng_->stream();
-      CUDA_CHECK(cudaMemcpyAsync(mask_pen_d_.p, flat.data(), fb, cudaMemcpyHostToDevice, st));
       const int V = model_.hy4().cfg().vocab;
       float* lg = eng_->logits_dev_mut();
-      const float* pd = mask_pen_d_.as<float>();
-      if (active[0]) hy4_mask_logits(lg, M, V, pd, mask_ids_d_.as<int32_t>(), (int)mask_ids_h_.size(), st);
-      for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
-        if (active[1 + k]) {
-          hy4_mask_logits(lg, M, V, pd + (size_t)(1 + k) * M, cond_ids_d_[k].as<int32_t>(), (int)cond_host_[k].size(), st);
+      if (mask_packed_n_ > 0 && mask_pen_pin_ != nullptr && cnt <= mask_pen_shadow_.size()) {
+        std::fill_n(mask_pen_pin_, cnt, 0.f);
+        for (int r = 0; r < M && r < (int)row_mask_.size(); ++r) {
+          mask_pen_pin_[r] = row_mask_[r] > 0.f ? row_mask_[r] : 0.f;
+        }
+        for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+          float* dst = mask_pen_pin_ + (size_t)(1 + k) * M;
+          for (int r = 0; r < M && r < (int)row_ctx_[k].size(); ++r) {
+            dst[r] = row_ctx_[k][r] > 0.f ? row_ctx_[k][r] : 0.f;
+          }
+        }
+        if (mask_pen_d_.n < fb) eng_->alloc_dev(mask_pen_d_, std::max(fb, mask_pen_shadow_.size() * sizeof(float)));
+        if (std::memcmp(mask_pen_shadow_.data(), mask_pen_pin_, fb) != 0) {
+          std::memcpy(mask_pen_shadow_.data(), mask_pen_pin_, fb);
+          CUDA_CHECK(cudaMemcpyAsync(mask_pen_d_.p, mask_pen_pin_, fb, cudaMemcpyHostToDevice, st));
+        }
+        hy4_mask_logits_packed(lg, M, V, mask_pen_d_.as<float>(), mask_packed_d_.as<uint32_t>(),
+                               mask_packed_n_, active_mask, st);
+      } else {
+        std::vector<float> flat(cnt, 0.f);
+        for (int r = 0; r < M && r < (int)row_mask_.size(); ++r) flat[r] = row_mask_[r] > 0.f ? row_mask_[r] : 0.f;
+        for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+          for (int r = 0; r < M && r < (int)row_ctx_[k].size(); ++r) {
+            flat[(size_t)(1 + k) * M + r] = row_ctx_[k][r] > 0.f ? row_ctx_[k][r] : 0.f;
+          }
+        }
+        if (mask_pen_d_.n < fb) eng_->alloc_dev(mask_pen_d_, std::max(fb, (size_t)rows_cap_ * kSlots * sizeof(float)));
+        CUDA_CHECK(cudaMemcpyAsync(mask_pen_d_.p, flat.data(), fb, cudaMemcpyHostToDevice, st));
+        const float* pd = mask_pen_d_.as<float>();
+        if (active_mask & 1u) hy4_mask_logits(lg, M, V, pd, mask_ids_d_.as<int32_t>(), (int)mask_ids_h_.size(), st);
+        for (int k = 0; k < hive::tmask::kCtxLists; ++k) {
+          if (active_mask & (1u << (1 + k))) {
+            hy4_mask_logits(lg, M, V, pd + (size_t)(1 + k) * M, cond_ids_d_[k].as<int32_t>(), (int)cond_host_[k].size(), st);
+          }
         }
       }
     }

@@ -129,6 +129,10 @@ void hy4_mrope_inplace(bf16* q, int q_heads, int q_head_stride, int q_rot_off,
 // Answer-span penalty, called only for requests with a nonzero row penalty.
 void hy4_mask_logits(float* logits, int rows, int vocab, const float* penalties,
                       const int32_t* ids, int n_ids, cudaStream_t st);
+// Fused 5-list answer-span penalty: each `packed_ids[i]` encodes `(slot_bits_5 << 24) | token_id_24`
+// over unique token IDs across slots 0..4; `penalties` has shape `[5, rows]`.
+void hy4_mask_logits_packed(float* logits, int rows, int vocab, const float* penalties,
+                            const uint32_t* packed_ids, int n_packed, uint32_t active_mask, cudaStream_t st);
 // Sparse per-row presence/frequency penalty directly on device logits (`RtHasRowPenalty`).
 void hy4_apply_penalties(float* logits, int rows, int vocab,
                          const int32_t* row_off_d, const int32_t* tok_ids_d, const float* pen_vals_d,

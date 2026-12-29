@@ -334,6 +334,11 @@ class Runtime {
   void set_mtp_batch(bool on) { mtp_batch_on_ = on; }
   int mtp_batch_rows() const { return eng_->mtp_on() ? 128 : 0; }
   double batch_prior_slope() const { return 0.008; }
+  double single_prior_slope() const { return store_.experts().is_int4() ? 0.022 : 0.151; }
+  const double* default_mtp_prior() const {
+    static constexpr double kPrior[8] = {0.35, 0.55, 0.72, 0.85, 0.92, 0.96, 0.98, 0.99};
+    return kPrior;
+  }
   long graph_captures() const { return eng_->graph_captures(); }
   long graph_eager_runs() const { return eng_->graph_eager_runs(); }
   long graph_replays() const { return eng_->graph_replays(); }
@@ -382,7 +387,10 @@ class Runtime {
   std::vector<int32_t> mask_ids_h_, cond_host_[hive::tmask::kCtxLists];
   std::vector<uint8_t> ctx_host_;
   std::vector<float> row_mask_, row_ctx_[hive::tmask::kCtxLists];
-  DevBuf mask_ids_d_, cond_ids_d_[hive::tmask::kCtxLists], mask_pen_d_;
+  DevBuf mask_ids_d_, cond_ids_d_[hive::tmask::kCtxLists], mask_pen_d_, mask_packed_d_;
+  int mask_packed_n_ = 0;
+  float* mask_pen_pin_ = nullptr;
+  std::vector<float> mask_pen_shadow_;
   float eng_cap_ = hive::tmask::kCtxMaxShift;
   float para_cap_ = hive::tmask::kCtxParaShift;
 

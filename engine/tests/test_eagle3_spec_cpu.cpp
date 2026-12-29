@@ -92,6 +92,34 @@ int main() {
     assert(dtree.children[0].size() == 3);
   }
 
+  // 5. Long-context dynamic min_match & burst threshold scaling (`effective_min_match`, `effective_burst_match`)
+  {
+    assert(hive::suffix::effective_min_match(4096, 6) == 6);
+    assert(hive::suffix::effective_min_match(40960, 6) == 8);
+    assert(hive::suffix::effective_min_match(96000, 6) == 10);
+    assert(hive::suffix::effective_min_match(180000, 6) == 12);
+    assert(hive::suffix::effective_burst_match(4096, 12) == 12);
+    assert(hive::suffix::effective_burst_match(180000, 12) == 20);
+
+    // Build a 140K history with both an incidental 8-token collision and a genuine 22-token repeated block.
+    std::vector<int32_t> long_hist(140000);
+    for (size_t i = 0; i < long_hist.size(); ++i) long_hist[i] = static_cast<int32_t>(1000 + ((i * 7919 + (i >> 5) * 131) % 50000));
+    for (int j = 0; j < 8; ++j) long_hist[120000 + j] = 90000 + j;
+    for (int j = 0; j < 35; ++j) long_hist[125000 + j] = 91000 + j;
+    // Tail matches only 8 tokens (90000..90007) -> must be ignored at 140K (mm = 12).
+    for (int j = 0; j < 7; ++j) long_hist[long_hist.size() - 7 + j] = 90000 + j;
+    hive::suffix::V5Drafter v5_long;
+    std::vector<int32_t> d_short;
+    std::vector<float> c_short;
+    const auto r_inc = v5_long.draft(long_hist, /*cur_tok=*/90007, /*max_k=*/23, d_short, c_short);
+    assert(r_inc.match_len == 0 && d_short.empty());
+
+    // Append a genuine 22-token repeated span (91000..91021) -> must match AND trigger burst at 140K (burst_mm = 20).
+    for (int j = 0; j < 21; ++j) long_hist.push_back(91000 + j);
+    const auto r_true = v5_long.draft(long_hist, /*cur_tok=*/91021, /*max_k=*/10, d_short, c_short);
+    assert(r_true.match_len >= 22 && r_true.burst && d_short.size() == 10 && d_short[0] == 91022);
+  }
+
   std::printf("eagle3_spec & multi-branch suffix: ok\n");
   return 0;
 }

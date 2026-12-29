@@ -1553,8 +1553,52 @@ bool test_answer_mask(cudaStream_t st) {
     if (output[r * V + t] != expected) return false;
   }
   const bool ok = std::memcmp(output.data(), input.data(), V * sizeof(float)) == 0;
-  printf("test_answer_mask: off row bitwise, finite/infinite penalties %s\n", ok ? "PASS" : "FAIL");
-  return ok;
+
+  // Verify fused 5-list `hy4_mask_logits_packed` matches 5 sequential `hy4_mask_logits` launches bit-for-bit
+  // across overlapping/disjoint token lists, inactive slot masks, finite deltas, and INFINITY.
+  constexpr int R2 = 4, V2 = 16;
+  std::vector<float> in2(R2 * V2), ref2(R2 * V2), got2(R2 * V2);
+  for (int i = 0; i < R2 * V2; ++i) in2[i] = 0.25f * (float)(i - 17);
+  const int32_t l0[] = {1, 5, 11};
+  const int32_t l1[] = {3, 5};
+  const int32_t l2[] = {7};
+  const int32_t l3[] = {11, 14};
+  const int32_t l4[] = {2, 14, 15};
+  const int32_t* lists[5] = {l0, l1, l2, l3, l4};
+  const int lens[5] = {3, 2, 1, 2, 3};
+  // Slot 2 is intentionally inactive (all 0.f -> omitted from active_mask) to test active_mask filtering.
+  const float pen5[5 * R2] = {
+      0.f, 5.f, 2.5f, INFINITY,  // slot 0
+      1.5f, 0.f, 3.0f, 4.0f,     // slot 1
+      0.f, 0.f, 0.f, 0.f,        // slot 2 (inactive)
+      0.f, 1.25f, 0.f, 2.0f,     // slot 3
+      0.5f, 0.f, INFINITY, 1.0f  // slot 4
+  };
+  const uint32_t active_mask = (1u << 0) | (1u << 1) | (1u << 3) | (1u << 4);
+  std::vector<uint8_t> bits(V2, 0);
+  for (int s = 0; s < 5; ++s) for (int j = 0; j < lens[s]; ++j) bits[lists[s][j]] |= static_cast<uint8_t>(1u << s);
+  std::vector<uint32_t> packed;
+  for (int id_i = 0; id_i < V2; ++id_i) if (bits[id_i]) packed.push_back((static_cast<uint32_t>(bits[id_i]) << 24) | static_cast<uint32_t>(id_i));
+
+  DevBuf lg_ref(in2.size() * 4), lg_got(in2.size() * 4), pen5_d(sizeof(pen5)), pk_d(packed.size() * sizeof(uint32_t));
+  CUDA_CHECK(cudaMemcpy(lg_ref.p, in2.data(), lg_ref.n, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(lg_got.p, in2.data(), lg_got.n, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(pen5_d.p, pen5, pen5_d.n, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(pk_d.p, packed.data(), pk_d.n, cudaMemcpyHostToDevice));
+  for (int s = 0; s < 5; ++s) {
+    if (!(active_mask & (1u << s))) continue;
+    DevBuf ids_s(lens[s] * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpy(ids_s.p, lists[s], ids_s.n, cudaMemcpyHostToDevice));
+    hy4_mask_logits(lg_ref.as<float>(), R2, V2, pen5_d.as<float>() + s * R2, ids_s.as<int32_t>(), lens[s], st);
+  }
+  hy4_mask_logits_packed(lg_got.as<float>(), R2, V2, pen5_d.as<float>(), pk_d.as<uint32_t>(), (int)packed.size(), active_mask, st);
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  CUDA_CHECK(cudaMemcpy(ref2.data(), lg_ref.p, lg_ref.n, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(got2.data(), lg_got.p, lg_got.n, cudaMemcpyDeviceToHost));
+  const bool ok_packed = (std::memcmp(ref2.data(), got2.data(), ref2.size() * sizeof(float)) == 0);
+  const bool all_ok = ok && ok_packed;
+  printf("test_answer_mask: off row bitwise, finite/infinite & 5-list packed parity %s\n", all_ok ? "PASS" : "FAIL");
+  return all_ok;
 }
 
 // Independent format oracle: neither the encoder nor the shared dequantizer

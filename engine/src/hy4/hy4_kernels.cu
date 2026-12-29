@@ -2091,6 +2091,38 @@ __global__ void mask_logits_k(float* logits, int vocab, const float* penalties, 
   }
 }
 
+__global__ void mask_logits_packed_k(float* logits, int rows, int vocab,
+                                     const float* __restrict__ penalties,
+                                     const uint32_t* __restrict__ packed_ids,
+                                     int n, uint32_t active_mask) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const uint32_t pk = packed_ids[i];
+  const uint32_t bits = (pk >> 24) & active_mask;
+  if (!bits) return;
+  const int r = blockIdx.y;
+  const int32_t id = static_cast<int32_t>(pk & 0x00FFFFFFu);
+  bool any = false;
+  #pragma unroll
+  for (int s = 0; s < 5; ++s) {
+    if ((bits & (1u << s)) && penalties[(size_t)s * rows + r] != 0.f) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) return;
+  float* dst = logits + (size_t)r * vocab + id;
+  float v = *dst;
+  #pragma unroll
+  for (int s = 0; s < 5; ++s) {
+    if (bits & (1u << s)) {
+      const float p = penalties[(size_t)s * rows + r];
+      if (p != 0.f) v = isinf(p) ? -INFINITY : (v - p);
+    }
+  }
+  *dst = v;
+}
+
 __global__ void apply_penalties_k(float* __restrict__ logits, int vocab,
                                   const int32_t* __restrict__ row_off,
                                   const int32_t* __restrict__ tok_ids,
@@ -3892,6 +3924,14 @@ void hy4_mask_logits(float* logits, int rows, int vocab, const float* penalties,
                       const int32_t* ids, int n_ids, cudaStream_t st) {
   if (rows <= 0 || n_ids <= 0) return;
   mask_logits_k<<<dim3((n_ids + 255) / 256, rows), 256, 0, st>>>(logits, vocab, penalties, ids, n_ids);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void hy4_mask_logits_packed(float* logits, int rows, int vocab, const float* penalties,
+                            const uint32_t* packed_ids, int n_packed, uint32_t active_mask, cudaStream_t st) {
+  if (rows <= 0 || n_packed <= 0 || active_mask == 0u) return;
+  mask_logits_packed_k<<<dim3((n_packed + 255) / 256, rows), 256, 0, st>>>(
+      logits, rows, vocab, penalties, packed_ids, n_packed, active_mask);
   CUDA_CHECK(cudaGetLastError());
 }
 

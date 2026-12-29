@@ -707,6 +707,48 @@ int main() {
     g_bat.observe_draft(6.0);  // 1-pass batched total draft: 6 ms total for all 64 parts
     EXPECT(can_profit_batch(g_bat, 64, false, 15, 1024), "batched 6ms total draft at S=64 must stay profitable");
   }
+  // (R9) Context-length-tiered single-stream gate (TieredGate): short 2K requests (T1 = 11.0 ms) must not overwrite
+  //   a 215K long-context tier's T1 = 15.2 ms (which previously caused T4 = 16.2 ms to look unprofitable against 11.0 ms
+  //   and decline k = 0 on mid-confidence steps), while confidence->acceptance observations stay shared across tiers.
+  {
+    static constexpr double kHy4Prior[kBuckets] = {0.35, 0.55, 0.72, 0.85, 0.92, 0.96, 0.98, 0.99};
+    TieredGate tg;
+    tg.init_family(nullptr, kHy4Prior, 0.022);
+    EXPECT(ctx_tier(2048) == 0 && ctx_tier(32768) == 1 && ctx_tier(96000) == 2 && ctx_tier(215000) == 3, "ctx_tier buckets");
+
+    // 180 short requests populate Tier 0 at T1 = 11.0 ms, T4 = 12.2 ms, and record acceptance observations.
+    const float mid3[3] = {0.6f, 0.5f, 0.4f};
+    for (int i = 0; i < 64; ++i) {
+      tg.at(2048).tick();
+      tg.at(2048).observe_step(1, 11.0);
+      tg.at(2048).observe_step(4, 12.2);
+      tg.observe_accept(true, mid3, 3, 2);
+    }
+    // 215K long-context tier measures its own T1 = 15.2 ms and T4 = 16.2 ms.
+    tg.at(215000).tick();
+    tg.at(215000).observe_step(1, 15.2);
+    tg.at(215000).observe_step(4, 16.2);
+
+    // A single polluted global gate (T1=11.0 from short traffic, T4=16.2 from 215K) would decline or compute negative net gain;
+    // TieredGate keeps Tier 3's T1=15.2 ms and picks k=3 with positive net gain while inheriting Tier 0's acceptance learning.
+    EXPECT(near(tg.at(2048).cost(1), 11.0, 1e-6) && near(tg.at(215000).cost(1), 15.2, 1e-6), "isolated tier T(1)");
+    EXPECT(tg.at(215000).tried[1][bucket(0.6f)] > 30.0, "acceptance table shared across tiers");
+    double e_long = 0, ms_long = 0;
+    const int k_long = tg.at(215000).choose_k(true, mid3, 3, 7, -1.f, 100, &e_long, &ms_long);
+    EXPECT(k_long == 3, "215K tier must verify all 3 stage0 drafts (got k=%d, E=%.2f, tv=%.2f)", k_long, e_long, ms_long);
+    Backoff bo;
+    bo.on_spec(e_long, ms_long, 1.8, tg.at(215000).cost(1));
+    EXPECT(bo.net > 0.0 && bo.skip == 0, "215K tier net gain must stay positive (net=%.2f, skip=%d)", bo.net, bo.skip);
+
+    // Downward vcost extrapolation from noisy (T3=22.5, T4=24.8) must not dip below T1=21.5 and trap choose_k at k=1.
+    Gate gd;
+    gd.prior_slope_val = 0.022;
+    for (int b = 0; b < kBuckets; ++b) gd.prior[b] = kHy4Prior[b];
+    gd.observe_step(1, 21.5);
+    gd.observe_step(3, 22.5);
+    gd.observe_step(4, 24.8);
+    EXPECT(gd.vcost(2) >= 21.5, "vcost(2) %.2f must not extrapolate below T(1)=21.5", gd.vcost(2));
+  }
   if (fails) { fprintf(stderr, "test_mtp_gate_cpu: %d FAILED\n", fails); return 1; }
   fprintf(stderr, "test_mtp_gate_cpu: all passed\n");
   return 0;

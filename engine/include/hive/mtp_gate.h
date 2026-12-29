@@ -12,6 +12,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -166,7 +167,9 @@ struct Gate {
     }
     if (hi > 0) {
       const double s = hi2 > 0 ? std::max(0.0, (t[hi2] - t[hi]) / (hi2 - hi)) : prior_slope(hi);
-      return std::max(0.25 * t[hi], t[hi] - s * (hi - M));
+      const double t1 = cost(1);
+      const double floor_v = t1 > 0 ? std::min(t[hi], t1 * (1.0 + 0.25 * prior_slope_val * (M - 1))) : 0.25 * t[hi];
+      return std::max(floor_v, t[hi] - s * (hi - M));
     }
     const double t1 = cost(1);
     return t1 > 0 ? t1 * (1.0 + prior_slope_val * (M - 1)) : -1;
@@ -435,5 +438,53 @@ inline bool can_profit_batch(const Gate& g, int S, bool sampled, int max_k, int 
   }
   return false;
 }
+
+// Context-length-bucketed single-stream gate pool (HIVE_MTP_TIERED_GATE, default on):
+//   Short requests (1K-4K tokens) and ultra-long requests (150K-250K tokens) have distinct baseline T(1) and T(M)
+//   latencies due to sparse indexer scoring and sliding-window attention span. Isolating cost tables by context tier
+//   prevents short-context T(1) samples from falsely making long-context verify steps appear unprofitable, while
+//   sharing learned confidence->acceptance statistics across all tiers.
+constexpr int kCtxTiers = 4;
+inline bool tiered_gate_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("HIVE_MTP_TIERED_GATE");
+    return !(v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
+}
+inline int ctx_tier(int64_t pos) {
+  if (!tiered_gate_enabled() || pos < 16384) return 0;
+  if (pos < 65536) return 1;
+  if (pos < 147456) return 2;
+  return 3;
+}
+
+struct TieredGate {
+  Gate tiers[kCtxTiers];
+
+  Gate& at(int64_t pos) { return tiers[ctx_tier(pos)]; }
+  const Gate& at(int64_t pos) const { return tiers[ctx_tier(pos)]; }
+
+  void init_family(const char* env_prior, const double* fam_prior, double slope) {
+    double parsed[kBuckets] = {};
+    const bool has_env = parse_prior(env_prior, parsed);
+    for (int t = 0; t < kCtxTiers; ++t) {
+      if (has_env) {
+        for (int b = 0; b < kBuckets; ++b) tiers[t].prior[b] = parsed[b];
+      } else if (fam_prior) {
+        for (int b = 0; b < kBuckets; ++b) tiers[t].prior[b] = fam_prior[b];
+      }
+      if (slope > 0.0 && std::isfinite(slope)) tiers[t].prior_slope_val = slope;
+    }
+  }
+
+  void mark_cold() {
+    for (int t = 0; t < kCtxTiers; ++t) tiers[t].mark_cold();
+  }
+
+  void observe_accept(bool sampled, const float* conf, int n_cmp, int n_acc) {
+    for (int t = 0; t < kCtxTiers; ++t) tiers[t].observe_accept(sampled, conf, n_cmp, n_acc);
+  }
+};
 
 }  // namespace hive::mtpg

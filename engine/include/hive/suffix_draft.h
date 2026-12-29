@@ -62,6 +62,33 @@ inline int min_match() {
   return m;
 }
 
+inline bool ctx_scale_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("HIVE_SUFFIX_CTX_SCALE");
+    return !(v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
+}
+
+// Logarithmic minimum match length scaling with token history length `hlen` (HIVE_SUFFIX_CTX_SCALE, default on):
+//   Keeps incidental short-phrase collision probability bounded on 64K-256K long contexts while leaving
+//   short/medium (<16K) code, table, and citation matching completely unchanged.
+inline int effective_min_match(int64_t hlen, int base_mm) {
+  if (!ctx_scale_enabled() || hlen < 16384) return base_mm;
+  int bump = 2;                      // 16K..64K
+  if (hlen >= 131072) bump = 6;      // 128K+
+  else if (hlen >= 65536) bump = 4;  // 64K..128K
+  return std::min(32, base_mm + bump);
+}
+
+inline int effective_burst_match(int64_t hlen, int base_burst = 12) {
+  if (!ctx_scale_enabled() || hlen < 16384) return base_burst;
+  int bump = 2;                      // 16K..64K -> 14
+  if (hlen >= 131072) bump = 8;      // 128K+ -> 20
+  else if (hlen >= 65536) bump = 4;  // 64K..128K -> 16
+  return std::min(40, base_burst + bump);
+}
+
 // Find continuation tokens after the longest exact match of the current suffix [...hist, cur_tok].
 // Breaks ties in favor of the most recent occurrence. Returns number of draft tokens written (0 on miss).
 inline int draft(const std::vector<int32_t>& hist, int32_t cur_tok, int max_k,
@@ -70,8 +97,8 @@ inline int draft(const std::vector<int32_t>& hist, int32_t cur_tok, int max_k,
   out_drafts.clear();
   out_conf.clear();
   if (max_k <= 0) return 0;
-  const int mm = min_m > 0 ? min_m : min_match();
   const int64_t hlen = (int64_t)hist.size();
+  const int mm = min_m > 0 ? min_m : effective_min_match(hlen, min_match());
   // Need at least mm tokens in the suffix (mm - 1 from hist + cur_tok) plus at least 1 earlier position.
   if (hlen < mm) return 0;
 
@@ -236,6 +263,7 @@ class V5Drafter {
     tail_tok_ = -1;
     lock_pos_ = -1;
     lock_streak_ = 0;
+    lock_mlen_ = 0;
   }
 
   // Synchronize incremental SAM with committed token history `tokens[0..L-1]`.
@@ -262,26 +290,27 @@ class V5Drafter {
   // Update cursor lock-on state after verification commits accepted tokens and selects next bonus token.
   // `new_len` is `tokens.size()` AFTER pushing accepted tokens; `bonus_tok` is the pending token for the next step.
   void on_commit(const std::vector<int32_t>& tokens, int64_t prev_match_pos, int n_accepted_drafts,
-                 int32_t bonus_tok, bool was_suffix_burst) {
+                 int32_t bonus_tok, bool was_suffix_burst, int prev_match_len = 0) {
     if (prev_match_pos >= 0 && n_accepted_drafts > 0) {
       const int64_t next_pos = prev_match_pos + n_accepted_drafts + 1;
       if (next_pos >= 0 && next_pos < (int64_t)tokens.size() && tokens[(size_t)next_pos] == bonus_tok) {
         lock_pos_ = next_pos;
         lock_streak_ = std::min(64, lock_streak_ + 1);
+        const int base_len = prev_match_len > 0 ? prev_match_len : lock_mlen_;
+        lock_mlen_ = std::min(4096, std::max(base_len, 6) + n_accepted_drafts + 1);
         return;
       }
     }
     if (was_suffix_burst && n_accepted_drafts == 0) {
-      lock_pos_ = -1;
-      lock_streak_ = 0;
+      clear_lock();
     } else if (lock_pos_ >= 0) {
       const int64_t cand = lock_pos_ + n_accepted_drafts + 1;
       if (cand >= 0 && cand < (int64_t)tokens.size() && tokens[(size_t)cand] == bonus_tok) {
         lock_pos_ = cand;
         lock_streak_ = std::min(64, lock_streak_ + 1);
+        lock_mlen_ = std::min(4096, std::max(lock_mlen_, 6) + n_accepted_drafts + 1);
       } else {
-        lock_pos_ = -1;
-        lock_streak_ = 0;
+        clear_lock();
       }
     }
   }
@@ -289,7 +318,10 @@ class V5Drafter {
   void clear_lock() {
     lock_pos_ = -1;
     lock_streak_ = 0;
+    lock_mlen_ = 0;
   }
+
+  bool is_locked() const { return lock_pos_ >= 0; }
 
   // Propose up to `max_k` continuation tokens after `[...tokens, cur_tok]`.
   V5Result draft(const std::vector<int32_t>& tokens, int32_t cur_tok, int max_k,
@@ -300,7 +332,9 @@ class V5Drafter {
     V5Result res;
     if (max_k <= 0) return res;
     const int64_t hlen = (int64_t)tokens.size();
-    const int mm = (min_m > 0) ? min_m : std::min(min_match(), 6);
+    const int base_mm = (min_m > 0) ? min_m : std::min(min_match(), 6);
+    const int mm = (min_m > 0) ? min_m : effective_min_match(hlen, base_mm);
+    const int burst_mm = effective_burst_match(hlen, kMinBurstMatch);
     if (hlen < mm) return res;
 
     sync(tokens);
@@ -314,10 +348,10 @@ class V5Drafter {
           out_drafts.resize(avail);
           out_conf.resize(avail, 4.5f);
           for (int i = 0; i < avail; ++i) out_drafts[i] = tokens[(size_t)(lock_pos_ + 1 + i)];
-          res.match_len = std::max(kMinBurstMatch, mm + lock_streak_ * 4);
+          res.match_len = std::max(lock_mlen_, mm + lock_streak_ * 4);
           res.match_pos = lock_pos_;
           res.locked = true;
-          res.burst = (avail >= kMinBurstAvail);
+          res.burst = (avail >= kMinBurstAvail && (lock_streak_ >= 2 || res.match_len >= burst_mm));
           return res;
         }
       }
@@ -336,8 +370,8 @@ class V5Drafter {
     if (prev_end < 0 || prev_end >= hlen - 1) return res;
     if (tokens[(size_t)prev_end] != cur_tok) return res;
 
-    // Verify at least min(mlen, 8) trailing tokens match exactly (guards against stale last_pos edge cases).
-    const int chk = std::min<int>({mlen - 1, 8, (int)prev_end, (int)hlen});
+    // Verify at least max(8, mm - 1) trailing tokens match exactly (guards against stale last_pos edge cases).
+    const int chk = std::min<int>({mlen - 1, std::max(8, mm - 1), (int)prev_end, (int)hlen});
     for (int j = 1; j <= chk; ++j) {
       if (tokens[(size_t)(prev_end - j)] != tokens[(size_t)(hlen - j)]) return res;
     }
@@ -353,7 +387,7 @@ class V5Drafter {
     res.match_len = mlen;
     res.match_pos = prev_end;
     res.locked = false;
-    res.burst = (mlen >= kMinBurstMatch && avail >= kMinBurstAvail);
+    res.burst = (mlen >= burst_mm && avail >= kMinBurstAvail);
     return res;
   }
 
@@ -366,7 +400,8 @@ class V5Drafter {
     out_branches.clear();
     if (max_k <= 0 || max_branches <= 0) return;
     const int64_t hlen = (int64_t)tokens.size();
-    const int mm = (min_m > 0) ? min_m : std::min(min_match(), 6);
+    const int base_mm = (min_m > 0) ? min_m : std::min(min_match(), 6);
+    const int mm = (min_m > 0) ? min_m : effective_min_match(hlen, base_mm);
     if (hlen < mm) return;
 
     sync(tokens);
@@ -389,7 +424,7 @@ class V5Drafter {
       for (const auto& b : out_branches) {
         if (!b.empty() && b[0] == first_tok) return;
       }
-      const int chk = std::min<int>({mlen - 1, 8, (int)prev_end, (int)hlen});
+      const int chk = std::min<int>({mlen - 1, std::max(8, mm - 1), (int)prev_end, (int)hlen});
       for (int j = 1; j <= chk; ++j) {
         if (tokens[(size_t)(prev_end - j)] != tokens[(size_t)(hlen - j)]) return;
       }
@@ -449,6 +484,7 @@ class V5Drafter {
   int32_t tail_tok_ = -1;
   int64_t lock_pos_ = -1;
   int lock_streak_ = 0;
+  int lock_mlen_ = 0;
 };
 
 }  // namespace hive::suffix
