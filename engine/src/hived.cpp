@@ -438,7 +438,8 @@ bool suffix_adaptive_on() {
   return ov < 0 ? env : ov > 0;
 }
 // {"op":"set","loop_guard":0|1|-1}: HIVE_LOOP_GUARD (env_on, default off) — escape unbroken exact periodic repetition loops
-//   (period 1..32 across 512 generated tokens): force </think> once inside a thinking span, or stop outside thinking (hive/loop_guard.h).
+//   (period 1..64 across 512 tokens, period 1..256 across 1024 tokens, or <=4 distinct tokens across 1024): force </think> once
+//   inside a thinking span, or stop immediately outside thinking (hive/loop_guard.h).
 std::atomic<int> g_loop_guard_override{-1};
 bool loop_guard_on() {
   static const bool env = env_on("HIVE_LOOP_GUARD");
@@ -2373,6 +2374,7 @@ int main(int argc, char** argv) {
     long mtp_steps = 0, mtp_drafted = 0, mtp_accepted = 0;
     std::vector<int32_t> stop_ids;
     std::string finish = "length";
+    bool emit_stopped = false;  // set by emit() on EOS stop, conf_stop, or loop_guard stop so every done sweep terminates immediately
     bool client_ok = true;
     bool stages = false;  // the request asked for stage lines ("stages": true) — also gets read progress inside a forward (pg_targets)
     bool ephemeral = false;  // one-shot request ("ephemeral": true): skip checkpoints and drop the session immediately on completion
@@ -2507,6 +2509,7 @@ int main(int argc, char** argv) {
         lg["stop_period"] = A.lguard.stop_period;
         lg["stop_at"] = A.lguard.stop_at;
       }
+      if (A.lguard.low_diversity) lg["low_diversity"] = true;
       done["loop_guard"] = std::move(lg);
     }
     // A long output's last tokens, without their content: how many distinct tokens the last 512 hold and the smallest period (<= 128) the
@@ -3810,10 +3813,14 @@ int main(int argc, char** argv) {
   // Between chunks: give running decoders their decode_share (tc = wall clock of the forward just run)
   // HIVE_PREFILL_PRIORITY_HOLD: true = every decoder is of a worse class than the prefill (pclass = the best class being prefilled) — they wait
     //   for it. A cancelled, disconnected or finished decoder still needs a decode_step to be answered, so any of those lets the step run.
+  auto active_done = [](const Active& X) {
+    return !X.client_ok || X.cancel->load() || X.emit_stopped || X.finish == "stop" ||
+           X.finish == "conf_stop" || X.lguard.stop_period > 0 || X.n >= X.max_tokens;
+  };
   auto held_by_prefill = [&](int pclass) {
     if (!prefill_prio_hold || active.empty()) return false;
     for (auto& A : active)
-      if (!A->client_ok || A->cancel->load() || A->n >= A->max_tokens || prio_class(A->prio) <= pclass) return false;
+      if (active_done(*A) || prio_class(A->prio) <= pclass) return false;
     return true;
   };
   auto decode_between = [&](double tc, int pclass) {
@@ -4369,15 +4376,18 @@ int main(int argc, char** argv) {
       sent_ok = send_json(A.r.fd, ev);
     }
     if (!sent_ok) { A.client_ok = false; return false; }
-    if (stop) { A.finish = "stop"; return false; }
-    if (conf_stopped) { A.finish = "conf_stop"; return false; }
+    if (stop) { A.finish = "stop"; A.emit_stopped = true; return false; }
+    if (conf_stopped) { A.finish = "conf_stop"; A.emit_stopped = true; return false; }
     if (loop_guard_on()) {
       const int lg_act = A.lguard.feed(tok, A.n, A.in_think, A.think_end >= 0);
       if (lg_act == 1) {
-        fprintf(stderr, "[hived] %s: repetition loop (period=%d, n=%d) inside thinking — forcing </think>\n", A.sid.c_str(), A.lguard.think_escaped_period, A.n);
+        fprintf(stderr, "[hived] %s: repetition loop (%s=%d, n=%d) inside thinking — forcing </think>\n",
+                A.sid.c_str(), A.lguard.low_diversity ? "distinct" : "period", A.lguard.think_escaped_period, A.n);
       } else if (lg_act == 2) {
-        fprintf(stderr, "[hived] %s: repetition loop (period=%d, n=%d) — stopping\n", A.sid.c_str(), A.lguard.stop_period, A.n);
+        fprintf(stderr, "[hived] %s: repetition loop (%s=%d, n=%d) — stopping\n",
+                A.sid.c_str(), A.lguard.low_diversity ? "distinct" : "period", A.lguard.stop_period, A.n);
         A.finish = "length";
+        A.emit_stopped = true;
         return false;
       }
     }
@@ -4408,9 +4418,9 @@ int main(int argc, char** argv) {
     //   runs without speculation) — a background request halved a conversation. Requests without the field are all 0: unchanged.
     //   HIVE_PRIORITY_SHARED: priorities compare by class (prio_class) — the requests of one class all step.
     int best_prio = INT_MAX;
-    for (auto& A : active) if (A->client_ok && !A->cancel->load() && A->n < A->max_tokens) best_prio = std::min(best_prio, prio_class(A->prio));
+    for (auto& A : active) if (!active_done(*A)) best_prio = std::min(best_prio, prio_class(A->prio));
     for (auto& A : active) {
-      if (!A->client_ok || A->cancel->load() || A->n >= A->max_tokens) { if (A->cancel->load()) A->finish = "cancel"; continue; }
+      if (active_done(*A)) { if (A->cancel->load()) A->finish = "cancel"; continue; }
       if (prio_class(A->prio) > best_prio) { ++A->held_steps; continue; }
       int32_t tok;
       hive::conf::TokenStats cur_ts;
@@ -4731,6 +4741,7 @@ int main(int argc, char** argv) {
                 }
                 cont = emit(A, vr.emitted_tokens[i], dts.valid ? &dts : nullptr);
                 if (!cont) break;
+                if (A.lguard.force_think_end && A.in_think) break;
                 if (A.tool.in_span()) break;
               }
               if ((int)vr.accepted_nodes.size() > n_keep) vr.accepted_nodes.resize(n_keep);
@@ -4754,6 +4765,7 @@ int main(int argc, char** argv) {
                 A.sfx_adapt.observe((int)sfx_toks.size(), 0);
               }
               A.S->last_used = now_ms();
+              if (cont && A.lguard.force_think_end && A.in_think && A.think_end >= 0) vr.bonus_tok = A.think_end;
               A.pending_tok = cont ? vr.bonus_tok : -1;
               A.pending_ts.valid = false;
               if (cont && A.conf.on && !vr.accepted_nodes.empty()) {
@@ -4778,8 +4790,7 @@ int main(int argc, char** argv) {
               }
               for (size_t i = 0; i < active.size();) {
                 Active& X = *active[i];
-                const bool done = !X.client_ok || X.cancel->load() || X.finish == "stop" || X.n >= X.max_tokens;
-                if (done) { if (X.cancel->load()) X.finish = "cancel"; finish_active(X); active.erase(active.begin() + i); }
+                if (active_done(X)) { if (X.cancel->load()) X.finish = "cancel"; finish_active(X); active.erase(active.begin() + i); }
                 else ++i;
               }
               return true;
@@ -5018,9 +5029,14 @@ int main(int argc, char** argv) {
             double w = 1.0;
             const int tau = hive::spec::block_accept_lazy(pd.data(), qd.data(), drafts.data(), k, A.rng, w,
                                                           [&](int idx) -> const float* { return ensure_row(idx); });
-            for (int i = 0; i < tau && cont; ++i) { ++n_keep; cont = emit(A, drafts[i]); }
-            n_cmp = cont ? std::min(k, tau + 1) : n_keep - 1;
-            if (cont && tau < k) {
+            bool escaped_think = false;
+            for (int i = 0; i < tau && cont; ++i) {
+              ++n_keep;
+              cont = emit(A, drafts[i]);
+              if (cont && A.lguard.force_think_end && A.in_think) { escaped_think = true; break; }
+            }
+            n_cmp = (cont && !escaped_think) ? std::min(k, tau + 1) : n_keep - 1;
+            if (cont && !escaped_think && tau < k) {
               nxt = hive::spec::block_residual_draw_lazy(pd[tau], qd[tau], w, A.rng,
                                                          [&]() -> const float* { return ensure_row(tau); });
             }
@@ -5050,8 +5066,9 @@ int main(int argc, char** argv) {
           }
           ++n_keep;
           cont = emit(A, t);
-          if (!cont) break;
+          if (!cont || (A.lguard.force_think_end && A.in_think)) break;
         }
+        if (nxt < 0 && cont && A.lguard.force_think_end && A.in_think && A.think_end >= 0) nxt = A.think_end;
         if (nxt < 0 && cont && n_keep == k + 1) nxt = sample_row(k);  // all accepted: row k's sample is the bonus
         rt.rollback(seq, n_keep);
         if (mtp_gate2) {  // verify step cost = forward_verify + row samples + rollback (regular step T(1) is forward_batch only — its sample is one row at the start of the next step)
@@ -5083,8 +5100,7 @@ int main(int argc, char** argv) {
         }
         for (size_t i = 0; i < active.size();) {
           Active& X = *active[i];
-          const bool done = !X.client_ok || X.cancel->load() || X.finish == "stop" || X.n >= X.max_tokens;
-          if (done) { if (X.cancel->load()) X.finish = "cancel"; finish_active(X); active.erase(active.begin() + i); }
+          if (active_done(X)) { if (X.cancel->load()) X.finish = "cancel"; finish_active(X); active.erase(active.begin() + i); }
           else ++i;
         }
         return;
@@ -5365,9 +5381,14 @@ int main(int argc, char** argv) {
               double w = 1.0;
               const int tau = hive::spec::block_accept_lazy(pd.data(), bqd[s].data(), bdr[s].data(), kb, A.rng, w,
                                                             [&](int idx) -> const float* { return ensure_brow(brow0[s] + idx); });
-              for (int i = 0; i < tau && bcont[s]; ++i) { ++bkeep[s]; bcont[s] = emit(A, bdr[s][i]); }
-              bcmp[s] = bcont[s] ? std::min(kb, tau + 1) : bkeep[s] - 1;
-              if (bcont[s] && tau < kb) {
+              bool escaped_think = false;
+              for (int i = 0; i < tau && bcont[s]; ++i) {
+                ++bkeep[s];
+                bcont[s] = emit(A, bdr[s][i]);
+                if (bcont[s] && A.lguard.force_think_end && A.in_think) { escaped_think = true; break; }
+              }
+              bcmp[s] = (bcont[s] && !escaped_think) ? std::min(kb, tau + 1) : bkeep[s] - 1;
+              if (bcont[s] && !escaped_think && tau < kb) {
                 bnxt[s] = hive::spec::block_residual_draw_lazy(pd[tau], bqd[s][tau], w, A.rng,
                                                                [&]() -> const float* { return ensure_brow(brow0[s] + tau); });
               }
@@ -5398,8 +5419,9 @@ int main(int argc, char** argv) {
             }
             ++bkeep[s];
             bcont[s] = emit(A, t);
-            if (!bcont[s]) break;
+            if (!bcont[s] || (A.lguard.force_think_end && A.in_think)) break;
           }
+          if (bnxt[s] < 0 && bcont[s] && A.lguard.force_think_end && A.in_think && A.think_end >= 0) bnxt[s] = A.think_end;
           if (bnxt[s] < 0 && bcont[s] && bkeep[s] == ch.k[s] + 1) bnxt[s] = sample_at(brow0[s] + ch.k[s]);  // all accepted (or k = 0): sample of the last row
         }
         rt.rollback_batch(bkeep);
@@ -5439,8 +5461,7 @@ int main(int argc, char** argv) {
         decode_dma_rows += ds.n_dma_rows;
         for (size_t i = 0; i < active.size();) {
           Active& X = *active[i];
-          const bool done = !X.client_ok || X.cancel->load() || X.finish == "stop" || X.n >= X.max_tokens;
-          if (done) { if (X.cancel->load()) X.finish = "cancel"; finish_active(X); active.erase(active.begin() + i); }
+          if (active_done(X)) { if (X.cancel->load()) X.finish = "cancel"; finish_active(X); active.erase(active.begin() + i); }
           else ++i;
         }
         return;
@@ -5535,8 +5556,7 @@ int main(int argc, char** argv) {
     }
     for (size_t i = 0; i < active.size();) {
       Active& A = *active[i];
-      const bool done = !A.client_ok || A.cancel->load() || A.finish == "stop" || A.n >= A.max_tokens;
-      if (done) { if (A.cancel->load()) A.finish = "cancel"; finish_active(A); active.erase(active.begin() + i); }
+      if (active_done(A)) { if (A.cancel->load()) A.finish = "cancel"; finish_active(A); active.erase(active.begin() + i); }
       else ++i;
     }
   };

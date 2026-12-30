@@ -145,6 +145,53 @@ int main(int argc, char** argv) {
     std::cout << "SCHEMA:" << out << "\n";
   }
 
+  // 3. Structural whitespace runaway cap: adversarial +50 logit on ' ' / '\n' cannot loop forever
+  {
+    Schema sc;
+    sc.root_mask = kValObj;
+    State st;
+    st.init(vocab, sc, {kEos}, kThinkStart, kThinkEnd, /*start_in_think=*/false);
+    std::mt19937_64 rng(777);
+    auto pick_ws_adv = [&](int32_t fallback_tok) {
+      std::vector<float> lg(V, -20.0f);
+      lg[9] = 50.0f;   // ' '
+      lg[22] = 49.0f;  // '\n'
+      lg[23] = 48.0f;  // "    " (4 spaces)
+      lg[fallback_tok] = 1.0f;
+      int32_t tok = st.sample(lg.data(), V, 0.0f, 1.0f, 0, 0.0f, rng);
+      st.feed(tok);
+      return tok;
+    };
+    int ws_toks = 0;
+    int32_t got = -1;
+    for (int step = 0; step < 40; ++step) {
+      got = pick_ws_adv(kBraceL);
+      if (got == kBraceL) break;
+      assert(got == 9 || got == 22 || got == 23);
+      ++ws_toks;
+    }
+    assert(got == kBraceL);
+    assert(ws_toks <= Parser::kMaxStructuralWs);
+    assert(st.parser.ws_run == 0);  // reset after '{'
+    // Inside object before '}', structural ws is again bounded by kMaxStructuralWs
+    int ws_in_obj = 0;
+    for (int step = 0; step < 40; ++step) {
+      got = pick_ws_adv(5);  // '}'
+      if (got == 5) break;
+      ++ws_in_obj;
+    }
+    assert(got == 5);
+    assert(ws_in_obj <= Parser::kMaxStructuralWs);
+    // Inside a JSON string literal, > kMaxStructuralWs spaces remain permitted
+    State st2;
+    st2.init(vocab, sc, {kEos}, kThinkStart, kThinkEnd, false);
+    for (int32_t t : {4, 6, 21, 6, 7, 6}) st2.feed(t);  // {"name":"
+    for (int i = 0; i < 40; ++i) {
+      assert(accepts_token(st2.parser, st2.schema, *vocab, st2.eos_ids, 9));
+      st2.feed(9);
+    }
+  }
+
   return 0;
 }
 '''
@@ -190,6 +237,8 @@ def main():
         (b'0', False),           # 19
         (b'\\n', False),         # 20
         (b'name', False),        # 21
+        (b'\n', False),          # 22 real newline
+        (b'    ', False),        # 23 4-space indent
     ]
     with tempfile.TemporaryDirectory(prefix='hive-jmask-') as td:
         hvoc = Path(td) / 'vocab.bin'

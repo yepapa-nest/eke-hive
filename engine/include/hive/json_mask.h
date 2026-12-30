@@ -149,6 +149,7 @@ enum class Phase : uint8_t {
 
 struct Parser {
   static constexpr int kMaxDepth = 32;
+  static constexpr uint8_t kMaxStructuralWs = 24;  // prevents degenerate whitespace loops between JSON tokens while preserving pretty-printing
   Phase phase = Phase::kExpectValue;
   uint8_t stack[kMaxDepth] = {};   // 0 = array, 1 = object
   int depth = 0;
@@ -157,6 +158,7 @@ struct Parser {
   uint8_t lit_kind = 0;            // 0 = true, 1 = false, 2 = null
   uint8_t lit_pos = 0;
   uint8_t trailing_ws = 0;
+  uint8_t ws_run = 0;              // consecutive structural whitespace bytes in the current phase
   // Top-level object schema tracking (active when depth == 1 && stack[0] == 1)
   std::string cur_key;
   uint64_t seen_props_mask = 0;    // bit i = schema prop i already emitted (for <= 64 properties)
@@ -174,6 +176,7 @@ struct Parser {
     num_int_only = false;
     lit_kind = 0; lit_pos = 0;
     trailing_ws = 0;
+    ws_run = 0;
     cur_key.clear();
     seen_props_mask = 0;
     seen_extra.clear();
@@ -251,6 +254,7 @@ struct CompiledSchema {
 };
 
 inline bool after_value(Parser& p) {
+  p.ws_run = 0;
   if (p.depth == 0) { p.phase = Phase::kDone; return true; }
   p.phase = p.stack[p.depth - 1] ? Phase::kObjCommaOrEnd : Phase::kArrCommaOrEnd;
   return true;
@@ -263,6 +267,7 @@ inline bool start_value(Parser& p, unsigned char c) {
     p.stack[p.depth++] = 1;
     p.phase = Phase::kObjKeyOrEnd;
     p.expect_mask = kValAny;
+    p.ws_run = 0;
     return true;
   }
   if (c == '[') {
@@ -270,30 +275,35 @@ inline bool start_value(Parser& p, unsigned char c) {
     p.stack[p.depth++] = 0;
     p.phase = Phase::kArrValOrEnd;
     p.expect_mask = kValAny;
+    p.ws_run = 0;
     return true;
   }
   if (c == '"') {
     if (!(m & kValStr)) return false;
     p.phase = Phase::kString;
     p.expect_mask = kValAny;
+    p.ws_run = 0;
     return true;
   }
   if (c == 't') {
     if (!(m & kValBool)) return false;
     p.phase = Phase::kLit; p.lit_kind = 0; p.lit_pos = 1;
     p.expect_mask = kValAny;
+    p.ws_run = 0;
     return true;
   }
   if (c == 'f') {
     if (!(m & kValBool)) return false;
     p.phase = Phase::kLit; p.lit_kind = 1; p.lit_pos = 1;
     p.expect_mask = kValAny;
+    p.ws_run = 0;
     return true;
   }
   if (c == 'n') {
     if (!(m & kValNull)) return false;
     p.phase = Phase::kLit; p.lit_kind = 2; p.lit_pos = 1;
     p.expect_mask = kValAny;
+    p.ws_run = 0;
     return true;
   }
   if (c == '-' || (c >= '0' && c <= '9')) {
@@ -301,6 +311,7 @@ inline bool start_value(Parser& p, unsigned char c) {
     p.num_int_only = (m & kValInt) != 0 && (m & kValNum) == 0;
     p.phase = (c == '-') ? Phase::kNumNeg : (c == '0' ? Phase::kNumZero : Phase::kNumInt);
     p.expect_mask = kValAny;
+    p.ws_run = 0;
     return true;
   }
   return false;
@@ -311,11 +322,11 @@ inline bool step_byte(Parser& p, const CompiledSchema& sc, unsigned char c) {
   for (int rep = 0; rep < 2; ++rep) {
     switch (p.phase) {
       case Phase::kExpectValue:
-        if (Parser::is_ws(c)) return true;
+        if (Parser::is_ws(c)) { if (p.ws_run < Parser::kMaxStructuralWs) { ++p.ws_run; return true; } return false; }
         return start_value(p, c);
 
       case Phase::kObjKeyOrEnd:
-        if (Parser::is_ws(c)) return true;
+        if (Parser::is_ws(c)) { if (p.ws_run < Parser::kMaxStructuralWs) { ++p.ws_run; return true; } return false; }
         if (c == '}') {
           if (root_obj && !sc.all_required_seen(p)) return false;
           --p.depth;
@@ -324,16 +335,18 @@ inline bool step_byte(Parser& p, const CompiledSchema& sc, unsigned char c) {
         if (c == '"') {
           if (root_obj && !sc.has_remaining_prop(p)) return false;
           p.cur_key.clear();
+          p.ws_run = 0;
           p.phase = Phase::kObjKeyStr;
           return true;
         }
         return false;
 
       case Phase::kObjKey:
-        if (Parser::is_ws(c)) return true;
+        if (Parser::is_ws(c)) { if (p.ws_run < Parser::kMaxStructuralWs) { ++p.ws_run; return true; } return false; }
         if (c == '"') {
           if (root_obj && !sc.has_remaining_prop(p)) return false;
           p.cur_key.clear();
+          p.ws_run = 0;
           p.phase = Phase::kObjKeyStr;
           return true;
         }
@@ -347,6 +360,7 @@ inline bool step_byte(Parser& p, const CompiledSchema& sc, unsigned char c) {
             if (sc.raw.strict_props && sc.is_seen(p, idx, p.cur_key)) return false;
             if (idx >= 0 || !sc.req_extra.empty()) sc.mark_seen(p, idx, p.cur_key);
           }
+          p.ws_run = 0;
           p.phase = Phase::kObjColon;
           return true;
         }
@@ -375,8 +389,9 @@ inline bool step_byte(Parser& p, const CompiledSchema& sc, unsigned char c) {
         return true;
 
       case Phase::kObjColon:
-        if (Parser::is_ws(c)) return true;
+        if (Parser::is_ws(c)) { if (p.ws_run < Parser::kMaxStructuralWs) { ++p.ws_run; return true; } return false; }
         if (c == ':') {
+          p.ws_run = 0;
           p.phase = Phase::kExpectValue;
           p.expect_mask = kValAny;
           if (root_obj) {
@@ -388,9 +403,10 @@ inline bool step_byte(Parser& p, const CompiledSchema& sc, unsigned char c) {
         return false;
 
       case Phase::kObjCommaOrEnd:
-        if (Parser::is_ws(c)) return true;
+        if (Parser::is_ws(c)) { if (p.ws_run < Parser::kMaxStructuralWs) { ++p.ws_run; return true; } return false; }
         if (c == ',') {
           if (root_obj && !sc.has_remaining_prop(p)) return false;
+          p.ws_run = 0;
           p.phase = Phase::kObjKey;
           return true;
         }
@@ -402,14 +418,14 @@ inline bool step_byte(Parser& p, const CompiledSchema& sc, unsigned char c) {
         return false;
 
       case Phase::kArrValOrEnd:
-        if (Parser::is_ws(c)) return true;
+        if (Parser::is_ws(c)) { if (p.ws_run < Parser::kMaxStructuralWs) { ++p.ws_run; return true; } return false; }
         if (c == ']') { --p.depth; return after_value(p); }
         p.expect_mask = kValAny;
         return start_value(p, c);
 
       case Phase::kArrCommaOrEnd:
-        if (Parser::is_ws(c)) return true;
-        if (c == ',') { p.phase = Phase::kExpectValue; p.expect_mask = kValAny; return true; }
+        if (Parser::is_ws(c)) { if (p.ws_run < Parser::kMaxStructuralWs) { ++p.ws_run; return true; } return false; }
+        if (c == ',') { p.ws_run = 0; p.phase = Phase::kExpectValue; p.expect_mask = kValAny; return true; }
         if (c == ']') { --p.depth; return after_value(p); }
         return false;
 
@@ -519,10 +535,12 @@ inline bool accepts_token(const Parser& p, const CompiledSchema& sc, const Vocab
   if (p.phase == Phase::kObjKeyStr && (f & kTokSafeStr) && !(p.depth == 1 && p.stack[0] == 1)) return true;
   if ((p.phase == Phase::kNumInt || p.phase == Phase::kNumFrac || p.phase == Phase::kNumExp) && (f & kTokDigits)) return true;
   if (f & kTokWsOnly) {
+    if (p.phase == Phase::kString) return true;
     if (p.phase == Phase::kExpectValue || p.phase == Phase::kObjKeyOrEnd || p.phase == Phase::kObjKey ||
         p.phase == Phase::kObjColon || p.phase == Phase::kObjCommaOrEnd || p.phase == Phase::kArrValOrEnd ||
-        p.phase == Phase::kArrCommaOrEnd || p.phase == Phase::kString)
-      return true;
+        p.phase == Phase::kArrCommaOrEnd) {
+      return (size_t)p.ws_run + v.tok(tid).size() <= Parser::kMaxStructuralWs;
+    }
   }
   std::string_view s = v.tok(tid);
   if (s.empty()) return false;
@@ -530,7 +548,8 @@ inline bool accepts_token(const Parser& p, const CompiledSchema& sc, const Vocab
   const unsigned char c0 = (unsigned char)s[0];
   switch (p.phase) {
     case Phase::kExpectValue:
-      if (!Parser::is_ws(c0)) {
+      if (Parser::is_ws(c0)) { if (p.ws_run >= Parser::kMaxStructuralWs) return false; }
+      else {
         const uint8_t m = p.expect_mask;
         if (c0 == '{') { if (!(m & kValObj) || p.depth >= Parser::kMaxDepth) return false; }
         else if (c0 == '[') { if (!(m & kValArr) || p.depth >= Parser::kMaxDepth) return false; }
@@ -542,24 +561,30 @@ inline bool accepts_token(const Parser& p, const CompiledSchema& sc, const Vocab
       }
       break;
     case Phase::kObjKeyOrEnd:
-      if (!Parser::is_ws(c0) && c0 != '}' && c0 != '"') return false;
+      if (Parser::is_ws(c0)) { if (p.ws_run >= Parser::kMaxStructuralWs) return false; }
+      else if (c0 != '}' && c0 != '"') return false;
       break;
     case Phase::kObjKey:
-      if (!Parser::is_ws(c0) && c0 != '"') return false;
+      if (Parser::is_ws(c0)) { if (p.ws_run >= Parser::kMaxStructuralWs) return false; }
+      else if (c0 != '"') return false;
       break;
     case Phase::kObjColon:
-      if (!Parser::is_ws(c0) && c0 != ':') return false;
+      if (Parser::is_ws(c0)) { if (p.ws_run >= Parser::kMaxStructuralWs) return false; }
+      else if (c0 != ':') return false;
       break;
     case Phase::kObjCommaOrEnd:
-      if (!Parser::is_ws(c0) && c0 != ',' && c0 != '}') return false;
+      if (Parser::is_ws(c0)) { if (p.ws_run >= Parser::kMaxStructuralWs) return false; }
+      else if (c0 != ',' && c0 != '}') return false;
       break;
     case Phase::kArrValOrEnd:
-      if (!Parser::is_ws(c0) && c0 != ']' && c0 != '{' && c0 != '[' && c0 != '"' &&
+      if (Parser::is_ws(c0)) { if (p.ws_run >= Parser::kMaxStructuralWs) return false; }
+      else if (c0 != ']' && c0 != '{' && c0 != '[' && c0 != '"' &&
           c0 != 't' && c0 != 'f' && c0 != 'n' && c0 != '-' && !(c0 >= '0' && c0 <= '9'))
         return false;
       break;
     case Phase::kArrCommaOrEnd:
-      if (!Parser::is_ws(c0) && c0 != ',' && c0 != ']') return false;
+      if (Parser::is_ws(c0)) { if (p.ws_run >= Parser::kMaxStructuralWs) return false; }
+      else if (c0 != ',' && c0 != ']') return false;
       break;
     case Phase::kNumNeg:
     case Phase::kNumDot:
