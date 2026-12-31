@@ -136,6 +136,7 @@ class Hy4Engine {
   bool mtp_on() const { return dfly_ && dfly_->enabled(); }
   int mtp_k() const { return dfly_ && dfly_->enabled() ? dfly_->max_drafts() : 0; }
   int prefill_tiles() const { return tiles_; }
+  bool experts_all_resident() const { return experts_.all_resident(); }
   void dfly_draft(const Hy4Seq& seq, int32_t anchor_tok, int n_drafts,
                   std::vector<int32_t>& out_tokens, std::vector<float>& out_conf,
                   const Hy4DraftSampling* sd = nullptr, std::vector<hive::spec::Dist>* out_qd = nullptr);

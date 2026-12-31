@@ -226,8 +226,8 @@ class Runtime {
   void ensure_vision();
   void release_vision_if_idle() {}
   int max_batch() const { return opt_.max_batch; }
-  int prefill_tile() const { return eng_->prefill_tiles(); }
-  int prefill_slots() const { return eng_->prefill_tiles(); }
+  int prefill_tile() const { return eng_->experts_all_resident() ? 1 : eng_->prefill_tiles(); }
+  int prefill_slots() const { return eng_->experts_all_resident() ? 1 : eng_->prefill_tiles(); }
   int host_slots() const { return 0; }
   bool batch_prefill() const { return false; }
   int slots_for(int M) const { const int c = std::max(opt_.max_chunk, 64); return std::max(1, (M + c - 1) / c); }

@@ -716,8 +716,10 @@ __global__ void __launch_bounds__(kSelThreads) indexer_select_split_k(
     int32_t* __restrict__ sel_len, int32_t* __restrict__ sel_cnt) {
   pdl_wait();
   using Scan = cub::BlockScan<int, kSelThreads>;
+  constexpr int kSelSmemMax = 4096;
   __shared__ typename Scan::TempStorage scan_tmp;
   __shared__ uint32_t hist[256];
+  __shared__ uint32_t s_keys[kSelSmemMax];
   __shared__ uint32_t s_prefix, s_krem, s_zero_total;
   __shared__ int s_done, s_base_sel, s_base_eq, s_is_last;
   __shared__ int s_clen[kMaxSelChunksPerRow];
@@ -789,6 +791,7 @@ __global__ void __launch_bounds__(kSelThreads) indexer_select_split_k(
     uint32_t prefix = 0;
     uint32_t mask = 0;
     uint32_t krem = static_cast<uint32_t>(budget);
+    const bool use_smem = (c_len <= kSelSmemMax);
     if (tid == 0) s_zero_total = 0u;
 
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -796,22 +799,32 @@ __global__ void __launch_bounds__(kSelThreads) indexer_select_split_k(
       __syncthreads();
       const bool zero_matches = ((kZeroKey & mask) == prefix);
       uint32_t zero_cnt = 0u;
-      auto accum_val = [&](float v) {
-        const uint32_t k = float_order_key(v);
-        const bool is_z = (k == kZeroKey);
-        if (shift == 24 && is_z) ++zero_cnt;
-        const bool matched = (!is_z) && ((k & mask) == prefix);
-        warp_hist_add(hist, matched, (k >> shift) & 255u, tid);
-      };
-      if (tid < head) accum_val(__ldg(row_c + tid));
-      for (int i4 = tid; i4 < body_n4; i4 += kSelThreads) {
-        const float4 v4 = __ldg(row4 + i4);
-        accum_val(v4.x);
-        accum_val(v4.y);
-        accum_val(v4.z);
-        accum_val(v4.w);
+      if (use_smem && shift < 24) {
+        for (int i = tid; i < c_len; i += kSelThreads) {
+          const uint32_t k = s_keys[i];
+          const bool matched = (k != kZeroKey) && ((k & mask) == prefix);
+          warp_hist_add(hist, matched, (k >> shift) & 255u, tid);
+        }
+      } else {
+        auto accum_val = [&](float v, int idx) {
+          const uint32_t k = float_order_key(v);
+          if (use_smem) s_keys[idx] = k;
+          const bool is_z = (k == kZeroKey);
+          if (shift == 24 && is_z) ++zero_cnt;
+          const bool matched = (!is_z) && ((k & mask) == prefix);
+          warp_hist_add(hist, matched, (k >> shift) & 255u, tid);
+        };
+        if (tid < head) accum_val(__ldg(row_c + tid), tid);
+        for (int i4 = tid; i4 < body_n4; i4 += kSelThreads) {
+          const float4 v4 = __ldg(row4 + i4);
+          const int b4 = head + (i4 << 2);
+          accum_val(v4.x, b4 + 0);
+          accum_val(v4.y, b4 + 1);
+          accum_val(v4.z, b4 + 2);
+          accum_val(v4.w, b4 + 3);
+        }
+        if (tail_start + tid < c_len) accum_val(__ldg(row_c + tail_start + tid), tail_start + tid);
       }
-      if (tail_start + tid < c_len) accum_val(__ldg(row_c + tail_start + tid));
       if (shift == 24) {
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) zero_cnt += __shfl_down_sync(0xffffffffu, zero_cnt, off);
@@ -838,7 +851,16 @@ __global__ void __launch_bounds__(kSelThreads) indexer_select_split_k(
       uint32_t kv[4] = {0u, 0u, 0u, 0u};
       int gt[4] = {0, 0, 0, 0};
       int eq[4] = {0, 0, 0, 0};
-      if (e0 + 3 < c_len && (((row_addr + static_cast<size_t>(e0) * sizeof(float)) & 15u) == 0u)) {
+      if (use_smem) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          if (e0 + i < c_len) {
+            kv[i] = s_keys[e0 + i];
+            gt[i] = (kv[i] > prefix);
+            eq[i] = (kv[i] == prefix);
+          }
+        }
+      } else if (e0 + 3 < c_len && (((row_addr + static_cast<size_t>(e0) * sizeof(float)) & 15u) == 0u)) {
         const float4 v4 = __ldg(reinterpret_cast<const float4*>(row_c + e0));
         kv[0] = float_order_key(v4.x); kv[1] = float_order_key(v4.y);
         kv[2] = float_order_key(v4.z); kv[3] = float_order_key(v4.w);
@@ -2435,11 +2457,11 @@ void hy4_indexer_select_only(const float* scores_d, const int32_t* q_slots_d, in
                              int index_topk, int32_t* topk_idx_d, int32_t* topk_cnt_d, cudaStream_t st) {
   if (M <= 0 || index_topk <= 0) return;
   const int budget = (group_topk > 1) ? (group_topk - 1) : 0;
-  if (M <= kMaxSelRows && num_groups >= 8192 && budget >= 1 && budget <= kMaxSelBudget) {
+  if (M <= kMaxSelRows && num_groups >= 4096 && budget >= 1 && budget <= kMaxSelBudget) {
     auto& sc = splitk_scratch_raw();
     if (sc.ready() || !stream_capturing(st)) {
       sc.ensure();
-      const int ch_min = std::max(2048, 2 * budget);
+      const int ch_min = std::max(num_groups <= 32768 ? 1024 : 2048, 2 * budget);
       const int by_len = num_groups / ch_min;
       const int by_sm = std::max(1, hy4_sm_count() / M);
       const int by_buf = kMaxSelChunkSlots / M;

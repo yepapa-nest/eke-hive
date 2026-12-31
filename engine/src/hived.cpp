@@ -1262,6 +1262,14 @@ int main(int argc, char** argv) {
     return v && *v && end && *end == 0 ? (int)std::max(-1000L, std::min(1000L, x)) : INT_MIN;
   }();
   auto prio_class = [](int p) { return prio_shared != INT_MIN && p <= prio_shared ? prio_shared : p; };
+  // HIVE_PRIORITY_AGING_MS (optional; default 0 = off): when > 0, a queued lower-priority request that has waited at least
+  //   this many ms is promoted to best_active so interactive bursts keep exclusive priority while background jobs never starve.
+  static const double prio_aging_ms = [] {
+    const char* v = getenv("HIVE_PRIORITY_AGING_MS");
+    char* end = nullptr;
+    const double x = v && *v ? strtod(v, &end) : 0.0;
+    return v && *v && end && *end == 0 && std::isfinite(x) && x > 0.0 ? x : 0.0;
+  }();
   // HIVE_PREFILL_PRIORITY_HOLD (optional, env_on, default off): while a request prefills, decoders of a worse priority class get no time from it —
     //   no decode_share between its chunks or rounds and no decode share at its layer yields. Decoders of its class or better keep their share
     //   as before. It extends the decode_step rule (a better request steps alone) to a better request that is still prefilling.
@@ -3690,12 +3698,13 @@ int main(int argc, char** argv) {
     // Keep the one-time lead snapshot even for sliding-window rewinding families (e.g. Glimmer), because once a
     // conversation grows past its sliding-window rewind horizon, live rewind can no longer reach back to lead on
     // compaction or deep mid-prompt edits. hint_ok() ensures an already-saved lead is never re-cut on subsequent turns.
-    // Ephemeral one-shot requests never undergo compaction or follow-up turns, so they must not force kept lead snapshots.
-    if (prefix_share && !A->ephemeral && !fake_head && (!has_images || image_ckpt) && q.contains("lead") && q["lead"].is_number_integer()) {
+    // Ephemeral requests may still cache a repeated leading system/tools block in RAM (lead_keep = 0 so it is never pinned on disk).
+    if (prefix_share && !fake_head && (!has_images || image_ckpt) && q.contains("lead") && q["lead"].is_number_integer()) {
       const int64_t ld = q["lead"].get<int64_t>();
       if (ld > (int64_t)common && ld < (int64_t)ids.size() - 16 && ld >= (hint_min_tokens >= 0 ? hint_min_tokens : ckpt_min_tokens)) {
         if (!std::binary_search(hints.begin(), hints.end(), (size_t)ld)) hints.insert(std::lower_bound(hints.begin(), hints.end(), (size_t)ld), (size_t)ld);
-        J.lead_at = J.lead_keep = (size_t)ld;
+        J.lead_at = (size_t)ld;
+        J.lead_keep = A->ephemeral ? 0 : (size_t)ld;
       }
     }
     // HIVE_PREFIX_INTERVAL: the same requests that may take boundary snapshots (a rewinding family continues a changed history from its
@@ -3727,6 +3736,14 @@ int main(int argc, char** argv) {
     const size_t chunk_now = std::min(cap_now(), lim);  // lim = this round's slots x max_chunk (unlimited on the single path)
     int M = (int)chunk_rows_j(J, i, chunk_now);
     M = hint_cut(i, M, chunk_now);
+    // Honor HIVE_PREFIX_INTERVAL even when chunk_now exceeds prefix_interval (e.g. 32K multi-tile cap with 8K interval).
+    if (J.interval_ok && prefix_interval > 0) {
+      const size_t next_snap = J.last_snap_at + prefix_interval;
+      if (next_snap > i && next_snap < i + (size_t)M && ids.size() - next_snap > 16 &&
+          hint_ok_j(J, next_snap) && (!J.last_upper_skipped || rt.tail_mode_for((int)(next_snap - i)))) {
+        M = (int)(next_snap - i);
+      }
+    }
     for (auto& x : all_images) {  // if the chunk splits a span, cut before the span (error if the span is longer than a chunk)
       size_t s0 = (size_t)x.start, s1 = s0 + x.types.size();
       if (s1 <= i || s0 >= i + M) continue;
@@ -6664,7 +6681,17 @@ int main(int argc, char** argv) {
         // by class, like every other comparison here: with HIVE_PRIORITY_SHARED the raw values -1 / 0 / 1 are one class, and comparing
         //   them raw took a later -1 before an earlier 0 (and could keep a 1 waiting behind a stream of 0s) — not the order of arrival
         for (auto it = std::next(queue.begin()); it != queue.end(); ++it) { const int p = req_prio(*it); if (prio_class(p) < prio_class(pick_prio)) { pick = it; pick_prio = p; } }
-        if (prio_class(pick_prio) <= best_active && prio_class(pick_prio) < sk_prio) { r = std::move(*pick); queue.erase(pick); got = true; }
+        bool aged_promote = false;
+        if (prio_aging_ms > 0.0 && best_active < INT_MAX && prio_class(pick_prio) > best_active &&
+            pick->t_recv > 0.0 && (now_ms() - pick->t_recv) >= prio_aging_ms) {
+          aged_promote = true;
+        }
+        if ((prio_class(pick_prio) <= best_active || aged_promote) && prio_class(pick_prio) < sk_prio) {
+          r = std::move(*pick);
+          queue.erase(pick);
+          if (aged_promote) r.req["priority"] = best_active;
+          got = true;
+        }
       }
       if (!got && sk >= 0 && sk_prio <= best_active) cont = sk;
       lk.unlock();

@@ -1335,8 +1335,8 @@ void Hy4Engine::prefill_layer_major(Hy4Seq& seq, const int32_t* ids_h, int T, in
         const int n = std::min(C, T - r);
         hy4_f32_to_bf16(latent_out + (size_t)r * L, W.moe_lat_out_bf16_d.as<bf16>(), n * L, st_);
         hy4_linear_acc(lw.routed_up, W.moe_lat_out_bf16_d.as<bf16>(), n, shared + (size_t)r * H, *blas_, dequant_tmp_, st_);
-        hy4_rmsnorm(shared + (size_t)r * H, lw.combine_norm.as<bf16>(), shared + (size_t)r * H, n, H, c.rms_eps, st_);
-        hy4_ihc_post_add(streams + (size_t)r * HC, post + (size_t)r * c.hc_mult, shared + (size_t)r * H, n, H, st_);
+        hy4_rmsnorm_ihc_post_add(streams + (size_t)r * HC, post + (size_t)r * c.hc_mult, shared + (size_t)r * H,
+                                 lw.combine_norm.as<bf16>(), n, H, c.rms_eps, st_);
       }
     }
     W.streams_view = nullptr;

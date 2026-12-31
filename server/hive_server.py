@@ -5287,7 +5287,8 @@ async def delete_session(session_id: str, request: Request):
 #   Only when the turn had reasoning (otherwise the next request continues the live state as it is) and the prefix is >= PRERENDER_MIN.
 #   A client that renders the answer differently (e.g. trims it) only loses this snapshot; nothing else changes.
 TURN_PRERENDER = env_on("HIVE_TURN_PRERENDER")
-PRERENDER_MIN = 4096
+PRERENDER_MIN = max(128, int(os.environ.get("HIVE_TURN_PRERENDER_MIN", "4096") or "4096"))
+PRERENDER_MAX_NEW = max(0, int(os.environ.get("HIVE_TURN_PRERENDER_MAX_NEW", "0") or "0"))
 PRERENDERING: set = set()
 # Strong references to the read-ahead tasks: the event loop keeps only weak ones, so an unreferenced task waiting on the daemon was
 #   garbage-collected mid-request (measured 2026-10-15/16 GLM server.log: 13 of 59 read-aheads "Task was destroyed but it is pending",
@@ -5414,6 +5415,8 @@ def prerender_plan(messages: list[dict], tools, thinking_mode: str, effort, raw_
     import bisect
     held = min(b, bisect.bisect_right(ends, kept_chars))
     if b - held < PRERENDER_MIN:
+        return None
+    if PRERENDER_MAX_NEW > 0 and (b - held) > PRERENDER_MAX_NEW:
         return None
     hints = boundary_hints(hist + [{"role": "user", "content": "x"}], tools, thinking_mode, effort, pa, ids, ends) if env_on("HIVE_PREFIX_SHARE") else []
     return ids[: b + 1], sorted({h for h in hints if 0 < h < b} | {b}), pa[:c]
@@ -6792,6 +6795,7 @@ async def chat(request: Request):
     # HIVE_FIRST_TAIL (FirstTurnTails): this kind of request sends its prompt again with another last block — keep the deepest boundary below
     first_tail = ((await asyncio.to_thread(FIRST_TAILS.observe, session, client_kind(client_tags(request, body)), ids, hints, None, prefix_hashes))
                   if hints and env_on("HIVE_FIRST_TAIL") else False)
+    seen_at = None
     if hints and not prefix_extra and env_on("HIVE_PREFIX_FIRST_TURN") and not any(m.get("role") == "assistant" for m in messages if isinstance(m, dict)):
         if first_turn != "seen":
             prefix_extra = True
@@ -6837,7 +6841,8 @@ async def chat(request: Request):
         # the conversation already has a turn: the daemon keeps a boundary snapshot on a long re-read (hived "history")
         **({"history": True} if hints and has_turns else {}),
         # HIVE_PREFIX_LEAD: the end of the fixed leading block (HintList.lead) — hived saves a kept snapshot there when this read passes it
-        **({"lead": lead_at} if not ephemeral and hints and lead_at and env_on("HIVE_PREFIX_LEAD") else {}),
+        #   (for ephemeral workers, pass lead only when SEEN confirmed a repeated leading block; hived stores it in RAM LRU without disk pin)
+        **({"lead": lead_at} if hints and lead_at and env_on("HIVE_PREFIX_LEAD") and (not ephemeral or (seen_at is not None and seen_at >= lead_at)) else {}),
         **({"ephemeral": True} if ephemeral else {}),
         **({"priority": prio} if (prio := request_priority(body, request)) else {}),
     }
@@ -6864,6 +6869,10 @@ async def chat(request: Request):
         if conf_min_tok > 0:
             sampling["conf_min_tokens"] = max(1, min(8192, conf_min_tok))
     think_cap = think_cap_from_request(body) if thinking_mode == "thinking" else None
+    if think_cap is None and thinking_mode == "thinking" and ephemeral:
+        _eph_cap = os.environ.get("HIVE_EPH_THINK_CAP", "").strip()
+        if _eph_cap.isdigit() and int(_eph_cap) > 0:
+            think_cap = int(_eph_cap)
     if think_cap is not None:
         t_start, t_end = think_token_ids()
         if t_end is None:
