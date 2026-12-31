@@ -3736,14 +3736,6 @@ int main(int argc, char** argv) {
     const size_t chunk_now = std::min(cap_now(), lim);  // lim = this round's slots x max_chunk (unlimited on the single path)
     int M = (int)chunk_rows_j(J, i, chunk_now);
     M = hint_cut(i, M, chunk_now);
-    // Honor HIVE_PREFIX_INTERVAL even when chunk_now exceeds prefix_interval (e.g. 32K multi-tile cap with 8K interval).
-    if (J.interval_ok && prefix_interval > 0) {
-      const size_t next_snap = J.last_snap_at + prefix_interval;
-      if (next_snap > i && next_snap < i + (size_t)M && ids.size() - next_snap > 16 &&
-          hint_ok_j(J, next_snap) && (!J.last_upper_skipped || rt.tail_mode_for((int)(next_snap - i)))) {
-        M = (int)(next_snap - i);
-      }
-    }
     for (auto& x : all_images) {  // if the chunk splits a span, cut before the span (error if the span is longer than a chunk)
       size_t s0 = (size_t)x.start, s1 = s0 + x.types.size();
       if (s1 <= i || s0 >= i + M) continue;

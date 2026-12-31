@@ -153,15 +153,15 @@ class SessionDropServerTests(unittest.TestCase):
     def test_ephemeral_skips_lead_snapshot_contract(self):
         hived_src = (ROOT / "engine" / "src" / "hived.cpp").read_text(encoding="utf-8")
         self.assertIn(
-            'if (prefix_share && !A->ephemeral && !fake_head && (!has_images || image_ckpt) && q.contains("lead")',
+            "J.lead_keep = A->ephemeral ? 0 : (size_t)ld;",
             hived_src,
-            "hived.cpp must guard lead boundary snapshots with !A->ephemeral",
+            "hived.cpp must never pin ephemeral lead snapshots on disk",
         )
         srv_src = (ROOT / "server" / "hive_server.py").read_text(encoding="utf-8")
         self.assertIn(
-            '**({"lead": lead_at} if not ephemeral and hints and lead_at and env_on("HIVE_PREFIX_LEAD") else {})',
+            '(not ephemeral or (seen_at is not None and seen_at >= lead_at))',
             srv_src,
-            "hive_server.py must not send lead on ephemeral requests",
+            "hive_server.py must only send lead on ephemeral requests when SEEN confirmed a repeated prefix",
         )
 
     def test_session_store_drop_ckpt_cpp(self):
