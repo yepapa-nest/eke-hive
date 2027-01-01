@@ -4874,6 +4874,20 @@ int main(int argc, char** argv) {
                 if (survival < min_prefix) return false;
               }
 #endif
+              // AdaptiveSpec confidence early-stop (`HIVE_MTP_CONF_STOP` in (0, 1), default 0 = off):
+              // halt staged draft extension once online-calibrated acceptance drops below threshold.
+              static const double conf_stop_p = [] {
+                const char* s = getenv("HIVE_MTP_CONF_STOP");
+                if (!s || !*s) return 0.0;
+                char* end = nullptr;
+                const double p = std::strtod(s, &end);
+                return (end != s && p > 0.0 && p < 1.0) ? p : 0.0;
+              }();
+              if (conf_stop_p > 0.0 && nd > 0) {
+                for (int i = 0; i < nd; ++i) {
+                  if (gate2.p_accept(A.temperature > 0.f, conf[i]) < conf_stop_p) return false;
+                }
+              }
               if (ext_from <= 0 || nd < ext_from) return true;
               for (int i = 0; i < nd; ++i) if (conf[i] < ext_logit) return false;
               return true;
@@ -4912,6 +4926,18 @@ int main(int argc, char** argv) {
         if (k == 0) A.sfx_adapt.skip = std::max(A.sfx_adapt.skip, 4);
       } else if (mtp_gate2) {
         k = gate2.choose_k(A.temperature > 0.f, conf.data(), (int)std::min(drafts.size(), conf.size()), mtp_max, mtp_conf, A.max_tokens - A.n, &g2_e, &g2_ms, incl_draft);
+        static const double conf_stop_p = [] {
+          const char* s = getenv("HIVE_MTP_CONF_STOP");
+          if (!s || !*s) return 0.0;
+          char* end = nullptr;
+          const double p = std::strtod(s, &end);
+          return (end != s && p > 0.0 && p < 1.0) ? p : 0.0;
+        }();
+        if (conf_stop_p > 0.0 && k > 1) {
+          for (int i = 1; i < k; ++i) {
+            if (gate2.p_accept(A.temperature > 0.f, conf[i]) < conf_stop_p) { k = i; break; }
+          }
+        }
       } else {
         double best_rate = 1.0 / ema_single_ms, chain = 1.0, expect = 1.0;
         for (int i = 0; i < (int)drafts.size() && i < mtp_max && A.n + i < A.max_tokens; ++i) {
@@ -5268,6 +5294,50 @@ int main(int argc, char** argv) {
           ch.k[s] = k; K += k; e += k > 0 ? 1.0 : 0.0;
         }
         if (K > 0) { ch.K = K; ch.e = e; ch.ms = gate_b.cost(S + K); }
+      }
+      // D-cut adaptive batched verification depth pruning (`HIVE_MTP_BATCH_DCUT` in (0, 1), default 0 = off) and
+      // AdaptiveSpec confidence early-stop (`HIVE_MTP_CONF_STOP` in (0, 1), default 0 = off):
+      // prune tail draft rows (i >= 1) once per-token acceptance or cumulative chain survival drops below threshold
+      // so low-confidence stragglers never inflate batched verification rows. Lossless: target distribution unchanged.
+      static const double dcut_thresh = [] {
+        const char* s = getenv("HIVE_MTP_BATCH_DCUT");
+        if (!s || !*s) return 0.0;
+        char* end = nullptr;
+        const double p = std::strtod(s, &end);
+        return (end != s && p > 0.0 && p < 1.0) ? p : 0.0;
+      }();
+      static const double batch_conf_stop = [] {
+        const char* s = getenv("HIVE_MTP_CONF_STOP");
+        if (!s || !*s) return 0.0;
+        char* end = nullptr;
+        const double p = std::strtod(s, &end);
+        return (end != s && p > 0.0 && p < 1.0) ? p : 0.0;
+      }();
+      if (!batch_full && ch.K > 0 && (dcut_thresh > 0.0 || batch_conf_stop > 0.0)) {
+        int K_new = 0;
+        double e_new = S;
+        for (int s = 0; s < S; ++s) {
+          const int ks = ch.k[s];
+          double chain = 1.0;
+          int keep = 0;
+          for (int i = 0; i < ks; ++i) {
+            const double p = gate_b.p_accept(smp[s], cfp[s][i]);
+            chain *= p;
+            if (i >= 1 && ((batch_conf_stop > 0.0 && p < batch_conf_stop) ||
+                           (dcut_thresh > 0.0 && chain < dcut_thresh))) {
+              break;
+            }
+            e_new += chain;
+            keep = i + 1;
+          }
+          ch.k[s] = keep;
+          K_new += keep;
+        }
+        if (K_new != ch.K) {
+          ch.K = K_new;
+          ch.e = e_new;
+          ch.ms = gate_b.cost(S + K_new);
+        }
       }
       if (ch.K == 0) {
         back_b.on_decline(tv - td, !mtpg::can_profit_batch(gate_b, S, any_sampled, mtp_max, rt.mtp_batch_rows()));

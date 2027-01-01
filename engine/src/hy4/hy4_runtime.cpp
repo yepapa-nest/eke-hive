@@ -791,12 +791,22 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
   const Hy4CacheStats before = store_.experts().stats();
   store_.experts().reset_row_stats();
 
-  spans_scratch_.clear();
+  std::vector<Hy4ImageSpan> spans;
+  std::vector<DevBuf> host_patch_bufs;
   if (images && !images->empty()) {
     ensure_vision();
-    spans_scratch_.reserve(images->size());
+    spans.reserve(images->size());
+    host_patch_bufs.reserve(images->size());
     for (const auto& im : *images) {
-      spans_scratch_.push_back({im.start, im.n_vit_h, im.n_vit_w, im.patches_dev});
+      const bf16* pdev = im.patches_dev;
+      if (!pdev && im.patches_host && im.patch_bytes > 0) {
+        DevBuf buf;
+        eng_->alloc_dev(buf, im.patch_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(buf.p, im.patches_host, im.patch_bytes, cudaMemcpyHostToDevice, eng_->stream()));
+        pdev = buf.as<bf16>();
+        host_patch_bufs.push_back(std::move(buf));
+      }
+      spans.push_back({im.start, im.n_vit_h, im.n_vit_w, pdev});
     }
   }
 
@@ -807,7 +817,7 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
     if (allow_yield) layer_yield_point();
   };
 
-  eng_->prefill(seq, ids, M, spans_scratch_.empty() ? nullptr : &spans_scratch_, vision_.get(), upper_needed, on_layer);
+  eng_->prefill(seq, ids, M, spans.empty() ? nullptr : &spans, vision_.get(), upper_needed, on_layer);
   seq.mtp_hidden_valid = seq.h_last_valid && eng_->mtp_on();
   since_prefill_ = 0;
 

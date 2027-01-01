@@ -358,6 +358,11 @@ void Hy4Engine::WorkBufs::free_host() {
 Hy4Engine::Hy4Engine(Hy4Model& model, Hy4Experts& experts, int max_chunk)
     : kv_fmt_(kv_fmt_from_env()), model_(model), experts_(experts), max_chunk_(std::max(max_chunk, 64)) {
   CUDA_CHECK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&eng_uva_st_, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaEventCreateWithFlags(&eng_uva_start_, cudaEventDisableTiming));
+  for (int i = 0; i < kMaxEngramEvents; ++i) {
+    CUDA_CHECK(cudaEventCreateWithFlags(&eng_uva_done_[i], cudaEventDisableTiming));
+  }
   CUDA_CHECK(cudaEventCreateWithFlags(&router_ready_ev_, cudaEventDisableTiming));
   blas_ = std::make_unique<Blas>(st_);
   const Hy4Config& c = model_.cfg();
@@ -414,9 +419,15 @@ Hy4Engine::Hy4Engine(Hy4Model& model, Hy4Experts& experts, int max_chunk)
 
 Hy4Engine::~Hy4Engine() {
   if (st_) cudaStreamSynchronize(st_);
+  if (eng_uva_st_) cudaStreamSynchronize(eng_uva_st_);
   invalidate_dec_graphs();
   if (panel_ids_h_) cudaFreeHost(panel_ids_h_);
   if (panel_w_h_) cudaFreeHost(panel_w_h_);
+  for (int i = 0; i < kMaxEngramEvents; ++i) {
+    if (eng_uva_done_[i]) cudaEventDestroy(eng_uva_done_[i]);
+  }
+  if (eng_uva_start_) cudaEventDestroy(eng_uva_start_);
+  if (eng_uva_st_) cudaStreamDestroy(eng_uva_st_);
   if (router_ready_ev_) cudaEventDestroy(router_ready_ev_);
   if (st_) cudaStreamDestroy(st_);
 }
@@ -912,13 +923,52 @@ void Hy4Engine::prepare_engram_batch(WorkBufs& W, int rows, const int32_t* t0, c
   CUDA_CHECK(cudaEventRecord(W.eng_all_copied, st_));
 }
 
-void Hy4Engine::run_engram_layer_preloaded(int ei, int R, WorkBufs& W) {
+bool Hy4Engine::launch_engram_uva_seg(int l_start, int l_end_incl, int R, WorkBufs& W) {
+  static const bool async_uva = !(getenv("HIVE_HY4_ENGRAM_ASYNC_UVA") && strcmp(getenv("HIVE_HY4_ENGRAM_ASYNC_UVA"), "0") == 0);
+  if (!async_uva || !W.eng_uva_active || !eng_uva_st_ || R <= 0) return false;
+  const Hy4Config& c = model_.cfg();
+  const int lo = std::max(0, l_start);
+  const int hi = std::min(c.n_layers - 1, l_end_incl);
+  if (lo > hi) return false;
+  int n_found = 0;
+  int eis[kMaxEngramEvents];
+  for (int l = lo; l <= hi; ++l) {
+    const int ei = c.engram_idx[l];
+    if (ei < 0) continue;
+    if (ei >= kMaxEngramEvents) return false;
+    const Hy4EngramLayerWeights& ew = model_.engram(ei);
+    if (ew.host_table_dev == nullptr || ew.token_map_d.p == nullptr) return false;
+    eis[n_found++] = ei;
+  }
+  if (n_found == 0) return false;
+  // Fork eng_uva_st_ from st_ (CUDA-Graph capture-safe fork-join DAG) and gather+norm into
+  // the already-allocated unused W.eng_all_gathered_d / W.eng_all_mask_d slots (0 B extra VRAM).
+  CUDA_CHECK(cudaEventRecord(eng_uva_start_, st_));
+  CUDA_CHECK(cudaStreamWaitEvent(eng_uva_st_, eng_uva_start_, 0));
+  for (int i = 0; i < n_found; ++i) {
+    const int ei = eis[i];
+    const Hy4EngramLayerWeights& ew = model_.engram(ei);
+    bf16* dst_normed = W.eng_all_gathered_d.as<bf16>() + (size_t)ei * kBatchMetaStride * c.engram_size;
+    uint8_t* dst_mask = W.eng_all_mask_d.as<uint8_t>() + (size_t)ei * kBatchMetaStride;
+    hy4_engram_uva_gather_norm(ew, W.eng_t0_d(), W.eng_t1_d(), W.eng_t2_d(),
+                               R, c.vocab, dst_normed, dst_mask, eng_uva_st_);
+    CUDA_CHECK(cudaEventRecord(eng_uva_done_[ei], eng_uva_st_));
+  }
+  return true;
+}
+
+void Hy4Engine::run_engram_layer_preloaded(int ei, int R, WorkBufs& W, bool pre_normed) {
   ProfTick pt(g_prof().engram, st_);
   const Hy4Config& c = model_.cfg();
   const Hy4EngramLayerWeights& ew = model_.engram(ei);
   const int H = c.hidden;
+  const bf16* normed = W.eng_normed_d.as<bf16>();
   const uint8_t* mask = nullptr;
-  if (W.eng_uva_active && ew.host_table_dev != nullptr && ew.token_map_d.p != nullptr) {
+  if (pre_normed && ei >= 0 && ei < kMaxEngramEvents) {
+    CUDA_CHECK(cudaStreamWaitEvent(st_, eng_uva_done_[ei], 0));
+    normed = W.eng_all_gathered_d.as<bf16>() + (size_t)ei * kBatchMetaStride * c.engram_size;
+    mask = W.eng_all_mask_d.as<uint8_t>() + (size_t)ei * kBatchMetaStride;
+  } else if (W.eng_uva_active && ew.host_table_dev != nullptr && ew.token_map_d.p != nullptr) {
     hy4_engram_uva_gather_norm(ew, W.eng_t0_d(), W.eng_t1_d(), W.eng_t2_d(),
                                R, c.vocab, W.eng_normed_d.as<bf16>(), W.eng_mask_d.as<uint8_t>(), st_);
     mask = W.eng_mask_d.as<uint8_t>();
@@ -928,16 +978,16 @@ void Hy4Engine::run_engram_layer_preloaded(int ei, int R, WorkBufs& W) {
     hy4_engram_per_head_norm(gathered, ew.per_head_norms.as<bf16>(), W.eng_normed_d.as<bf16>(), R, st_);
   }
   if (c.hc_mult == 4) {
-    hy4_engram_kv_proj(W.eng_normed_d.as<bf16>(), ew, W.eng_val_d.as<bf16>(), W.eng_keys_d.as<bf16>(),
+    hy4_engram_kv_proj(normed, ew, W.eng_val_d.as<bf16>(), W.eng_keys_d.as<bf16>(),
                        R, H, c.engram_size, *blas_, st_);
   } else {
-    hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), ew.value_proj_w.as<bf16>(), W.eng_val_d.as<bf16>(), R, H, c.engram_size,
+    hy4_bf16_gemv(normed, ew.value_proj_w.as<bf16>(), W.eng_val_d.as<bf16>(), R, H, c.engram_size,
                   *blas_, st_, ew.value_proj_b.as<bf16>());
     for (int s = 0; s < c.hc_mult; ++s) {
       bf16* ks = W.eng_keys_d.as<bf16>() + (size_t)s * R * H;
       const bf16* kw = ew.key_proj_w.as<bf16>() + (size_t)s * H * c.engram_size;
       const bf16* kb = ew.key_proj_b.as<bf16>() + (size_t)s * H;
-      hy4_bf16_gemv(W.eng_normed_d.as<bf16>(), kw, ks, R, H, c.engram_size, *blas_, st_, kb);
+      hy4_bf16_gemv(normed, kw, ks, R, H, c.engram_size, *blas_, st_, kb);
     }
   }
   hy4_engram_gate_add(W.streams(), W.eng_keys_d.as<bf16>(), W.eng_val_d.as<bf16>(), ew, mask, R, H, st_);
@@ -1952,10 +2002,11 @@ void Hy4Engine::run_forward_batch_graphed(const int32_t* row_pos,
     int n_moe = 0;
     for (int l = 0; l < c.n_layers; ++l) if (model_.layer(l).is_moe) ++n_moe;
     run_dec_graph_seg(0, R, copy_verify_h, n_moe, [&] {
+      const bool async_eng = launch_engram_uva_seg(0, c.n_layers - 1, R, W);
       hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), R, c.hidden, st_);
       hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), R, c.hidden, st_);
       for (int l = 0; l < c.n_layers; ++l) {
-        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], R, W);
+        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], R, W, async_eng);
         run_batch_layer_pre_attn(l, R, W);
         run_batch_layer_post_attn(l, R, W, true, false);
       }
@@ -1970,14 +2021,15 @@ void Hy4Engine::run_forward_batch_graphed(const int32_t* row_pos,
     int n_moe = 0;
     for (int l = 0; l < sp0; ++l) if (model_.layer(l).is_moe) ++n_moe;
     run_dec_graph_seg(0, R, copy_verify_h, n_moe, [&] {
+      const bool async_eng = launch_engram_uva_seg(0, sp0, R, W);
       hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), R, c.hidden, st_);
       hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), R, c.hidden, st_);
       for (int l = 0; l < sp0; ++l) {
-        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], R, W);
+        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], R, W, async_eng);
         run_batch_layer_pre_attn(l, R, W);
         run_batch_layer_post_attn(l, R, W, true, false);
       }
-      if (c.engram_idx[sp0] >= 0) run_engram_layer_preloaded(c.engram_idx[sp0], R, W);
+      if (c.engram_idx[sp0] >= 0) run_engram_layer_preloaded(c.engram_idx[sp0], R, W, async_eng);
       run_batch_layer_pre_attn(sp0, R, W);
     });
   }
@@ -1992,14 +2044,15 @@ void Hy4Engine::run_forward_batch_graphed(const int32_t* row_pos,
     int n_moe = model_.layer(cur_sp).is_moe ? 1 : 0;
     for (int l = cur_sp + 1; l < next_sp; ++l) if (model_.layer(l).is_moe) ++n_moe;
     run_dec_graph_seg(si + 1, R, copy_verify_h, n_moe, [&] {
+      const bool async_eng = launch_engram_uva_seg(cur_sp + 1, last_seg ? (c.n_layers - 1) : next_sp, R, W);
       run_batch_layer_post_attn(cur_sp, R, W, true, false);
       for (int l = cur_sp + 1; l < next_sp; ++l) {
-        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], R, W);
+        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], R, W, async_eng);
         run_batch_layer_pre_attn(l, R, W);
         run_batch_layer_post_attn(l, R, W, true, false);
       }
       if (!last_seg) {
-        if (c.engram_idx[next_sp] >= 0) run_engram_layer_preloaded(c.engram_idx[next_sp], R, W);
+        if (c.engram_idx[next_sp] >= 0) run_engram_layer_preloaded(c.engram_idx[next_sp], R, W, async_eng);
         run_batch_layer_pre_attn(next_sp, R, W);
       } else {
         run_head();
@@ -2057,10 +2110,11 @@ void Hy4Engine::decode_batch(std::vector<Hy4Seq*>& seqs, const int32_t* ids_h) {
     hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), B, c.hidden, st_);
     hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), B, c.hidden, st_);
     prepare_engram_batch(W, B, t0, t1, t2);
+    const bool async_eng = launch_engram_uva_seg(0, c.n_layers - 1, B, W);
 
     for (int l = 0; l < c.n_layers; ++l) {
       if (c.engram_idx[l] >= 0) {
-        run_engram_layer_preloaded(c.engram_idx[l], B, W);
+        run_engram_layer_preloaded(c.engram_idx[l], B, W, async_eng);
       }
       run_layer_batch(row_pos, seqs.data(), B, seq_row0, seq_ms, l, B, false, W);
     }
@@ -2142,10 +2196,11 @@ void Hy4Engine::verify(Hy4Seq& seq, const int32_t* ids_h, int M) {
     hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), M, c.hidden, st_);
     hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), M, c.hidden, st_);
     prepare_engram_batch(W, M, t0, t1, t2);
+    const bool async_eng = launch_engram_uva_seg(0, c.n_layers - 1, M, W);
 
     for (int l = 0; l < c.n_layers; ++l) {
       if (c.engram_idx[l] >= 0) {
-        run_engram_layer_preloaded(c.engram_idx[l], M, W);
+        run_engram_layer_preloaded(c.engram_idx[l], M, W, async_eng);
       }
       run_layer_single(seq, l, M, pos0, true, true, W);
     }
@@ -2275,10 +2330,11 @@ void Hy4Engine::verify_batch(const std::vector<VerifySeqPart>& parts) {
     hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), R, c.hidden, st_);
     hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), R, c.hidden, st_);
     prepare_engram_batch(W, R, t0, t1, t2);
+    const bool async_eng = launch_engram_uva_seg(0, c.n_layers - 1, R, W);
 
     for (int l = 0; l < c.n_layers; ++l) {
       if (c.engram_idx[l] >= 0) {
-        run_engram_layer_preloaded(c.engram_idx[l], R, W);
+        run_engram_layer_preloaded(c.engram_idx[l], R, W, async_eng);
       }
       run_layer_batch(row_pos, last_vb_seqs_.data(), S, last_vb_row0_.data(), last_vb_ms_.data(), l, R, true, W);
     }
@@ -2534,10 +2590,11 @@ void Hy4Engine::run_verify_tree_graphed(Hy4Seq& seq, int B, int pos0, int max_de
     int n_moe = 0;
     for (int l = 0; l < c.n_layers; ++l) if (model_.layer(l).is_moe) ++n_moe;
     run_dec_graph_seg(kTreeSegBase, B, false, n_moe, [&] {
+      const bool async_eng = launch_engram_uva_seg(0, c.n_layers - 1, B, W);
       hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), B, c.hidden, st_);
       hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), B, c.hidden, st_);
       for (int l = 0; l < c.n_layers; ++l) {
-        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], B, W);
+        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], B, W, async_eng);
         run_tree_layer_pre_attn(l, B, W);
         run_batch_layer_post_attn(l, B, W, true, false);
       }
@@ -2551,14 +2608,15 @@ void Hy4Engine::run_verify_tree_graphed(Hy4Seq& seq, int B, int pos0, int max_de
     int n_moe = 0;
     for (int l = 0; l < sp0; ++l) if (model_.layer(l).is_moe) ++n_moe;
     run_dec_graph_seg(kTreeSegBase, B, false, n_moe, [&] {
+      const bool async_eng = launch_engram_uva_seg(0, sp0, B, W);
       hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), B, c.hidden, st_);
       hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), B, c.hidden, st_);
       for (int l = 0; l < sp0; ++l) {
-        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], B, W);
+        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], B, W, async_eng);
         run_tree_layer_pre_attn(l, B, W);
         run_batch_layer_post_attn(l, B, W, true, false);
       }
-      if (c.engram_idx[sp0] >= 0) run_engram_layer_preloaded(c.engram_idx[sp0], B, W);
+      if (c.engram_idx[sp0] >= 0) run_engram_layer_preloaded(c.engram_idx[sp0], B, W, async_eng);
       run_tree_layer_pre_attn(sp0, B, W);
     });
   }
@@ -2572,14 +2630,15 @@ void Hy4Engine::run_verify_tree_graphed(Hy4Seq& seq, int B, int pos0, int max_de
     int n_moe = model_.layer(cur_sp).is_moe ? 1 : 0;
     for (int l = cur_sp + 1; l < next_sp; ++l) if (model_.layer(l).is_moe) ++n_moe;
     run_dec_graph_seg(kTreeSegBase + si + 1, B, false, n_moe, [&] {
+      const bool async_eng = launch_engram_uva_seg(cur_sp + 1, last_seg ? (c.n_layers - 1) : next_sp, B, W);
       run_batch_layer_post_attn(cur_sp, B, W, true, false);
       for (int l = cur_sp + 1; l < next_sp; ++l) {
-        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], B, W);
+        if (c.engram_idx[l] >= 0) run_engram_layer_preloaded(c.engram_idx[l], B, W, async_eng);
         run_tree_layer_pre_attn(l, B, W);
         run_batch_layer_post_attn(l, B, W, true, false);
       }
       if (!last_seg) {
-        if (c.engram_idx[next_sp] >= 0) run_engram_layer_preloaded(c.engram_idx[next_sp], B, W);
+        if (c.engram_idx[next_sp] >= 0) run_engram_layer_preloaded(c.engram_idx[next_sp], B, W, async_eng);
         run_tree_layer_pre_attn(next_sp, B, W);
       } else {
         run_head();
@@ -2836,10 +2895,11 @@ void Hy4Engine::verify_tree(Hy4Seq& seq, const hive::tree::DraftTree& tree) {
     hy4_embed_lookup(model_.embed_tokens().as<bf16>(), W.ids_d.as<int32_t>(), W.emb_d.as<bf16>(), B, c.hidden, st_);
     hy4_ihc_expand(W.emb_d.as<bf16>(), W.streams(), B, c.hidden, st_);
     prepare_engram_batch(W, B, t0, t1, t2);
+    const bool async_eng = launch_engram_uva_seg(0, c.n_layers - 1, B, W);
 
     for (int l = 0; l < c.n_layers; ++l) {
       if (c.engram_idx[l] >= 0) {
-        run_engram_layer_preloaded(c.engram_idx[l], B, W);
+        run_engram_layer_preloaded(c.engram_idx[l], B, W, async_eng);
       }
       run_layer_tree(seq, l, B, pos0, max_d, W);
     }

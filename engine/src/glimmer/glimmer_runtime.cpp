@@ -1003,10 +1003,20 @@ int32_t Runtime::forward(Seq& seq, const int32_t* ids, int M, const std::vector<
   const double t0 = hive::mono_ms();
   const int V = model_.eng().cfg().vocab;
   std::vector<GlimmerImage> g_imgs;
+  std::vector<DevBuf> host_patch_bufs;
   if (images && !images->empty()) {
     g_imgs.reserve(images->size());
+    host_patch_bufs.reserve(images->size());
     for (const auto& im : *images) {
-      g_imgs.push_back({im.start, im.n_vit_h, im.n_vit_w, im.patches_dev});
+      const bf16* pdev = im.patches_dev;
+      if (!pdev && im.patches_host && im.patch_bytes > 0) {
+        DevBuf buf;
+        buf.alloc(im.patch_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(buf.p, im.patches_host, im.patch_bytes, cudaMemcpyHostToDevice, model_.eng().stream()));
+        pdev = buf.as<bf16>();
+        host_patch_bufs.push_back(std::move(buf));
+      }
+      g_imgs.push_back({im.start, im.n_vit_h, im.n_vit_w, pdev});
     }
   }
   const int nl = std::max(1, model_.eng().cfg().n_layers);

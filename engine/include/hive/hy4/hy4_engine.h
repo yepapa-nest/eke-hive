@@ -271,7 +271,8 @@ class Hy4Engine {
   void prefetch_engram(WorkBufs& W, int ei, int rows);
   void run_engram_layer(int ei, int M, const int32_t* hist_t0, const int32_t* hist_t1, const int32_t* hist_t2, WorkBufs& W);
   void prepare_engram_batch(WorkBufs& W, int rows, const int32_t* t0, const int32_t* t1, const int32_t* t2);
-  void run_engram_layer_preloaded(int ei, int R, WorkBufs& W);
+  bool launch_engram_uva_seg(int l_start, int l_end_incl, int R, WorkBufs& W);
+  void run_engram_layer_preloaded(int ei, int R, WorkBufs& W, bool pre_normed = false);
   void run_batch_layer_pre_attn(int l, int R, WorkBufs& W);
   void run_batch_layer_sparse_mid(int l, int R, const int32_t* row_pos,
                                   Hy4Seq* const* uniq_seqs, int n_seqs, const int* seq_row0, const int* seq_ms,
@@ -322,6 +323,10 @@ class Hy4Engine {
   std::unique_ptr<Hy4Dfly> dfly_;
   hive::VisionEmbedCache vis_cache_;
   cudaStream_t st_ = nullptr;
+  cudaStream_t eng_uva_st_ = nullptr;      // auxiliary stream for CUDA-Graph fork-join async UVA Engram gather
+  cudaEvent_t eng_uva_start_ = nullptr;
+  static constexpr int kMaxEngramEvents = 8;
+  cudaEvent_t eng_uva_done_[kMaxEngramEvents]{};
   cudaEvent_t router_ready_ev_ = nullptr;  // signals topk+latent_x D2H ready BEFORE Shared Expert finishes
   std::unique_ptr<Blas> blas_;
 

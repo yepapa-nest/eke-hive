@@ -145,6 +145,8 @@ struct ImageInput {
   int start = 0, n_vit_h = 0, n_vit_w = 0;
   std::vector<int8_t> types;
   const bf16* patches_dev = nullptr;
+  const uint8_t* patches_host = nullptr;
+  size_t patch_bytes = 0;
 };
 
 struct Seq;

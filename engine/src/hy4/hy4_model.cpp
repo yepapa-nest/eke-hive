@@ -571,6 +571,44 @@ void Hy4Model::load_engrams(int load_threads) {
   const char* numa_env = getenv("HIVE_HY4_NUMA");
   const bool use_numa = !(numa_env && std::string(numa_env) == "local") && numa_available() >= 0;
 
+  const char* pin_env = getenv("HIVE_HY4_ENGRAM_PIN");
+  const bool want_pin = !(pin_env && std::strcmp(pin_env, "0") == 0);
+  const char* pin_par_env = getenv("HIVE_HY4_ENGRAM_PIN_PAR");
+  const bool want_pin_par = want_pin && !(pin_par_env && std::strcmp(pin_par_env, "0") == 0);
+  int cur_dev = 0;
+  if (want_pin_par) CUDA_CHECK(cudaGetDevice(&cur_dev));
+  std::thread pin_thr;
+  struct PinJoinGuard {
+    std::thread& t;
+    ~PinJoinGuard() {
+      if (t.joinable()) t.join();
+    }
+  } pin_guard{pin_thr};
+  int prev_pin_ei = -1;
+  cudaError_t prev_pin_err = cudaSuccess;
+  auto finish_prev_pin = [&]() {
+    if (pin_thr.joinable()) pin_thr.join();
+    if (prev_pin_ei < 0) return;
+    Hy4EngramLayerWeights& pew = engrams_[prev_pin_ei];
+    const int pl = pew.layer_idx;
+    if (prev_pin_err == cudaSuccess) {
+      void* dev_p = nullptr;
+      if (cudaHostGetDevicePointer(&dev_p, pew.host_table, 0) == cudaSuccess && dev_p) {
+        pew.host_pinned = true;
+        pew.host_table_dev = static_cast<const bf16*>(dev_p);
+      } else {
+        (void)cudaHostUnregister(pew.host_table);
+        (void)cudaGetLastError();
+      }
+    } else {
+      fprintf(stderr, "[hy4] warning: cudaHostRegister(%.2f GiB) for engram layer %d failed (%s); falling back to host gather\n",
+              pew.host_bytes / 1073741824.0, pl, cudaGetErrorString(prev_pin_err));
+      (void)cudaGetLastError();
+    }
+    prev_pin_ei = -1;
+    prev_pin_err = cudaSuccess;
+  };
+
   for (size_t ei = 0; ei < cfg_.engram_layer_ids.size(); ++ei) {
     const double t0 = now_ms();
     const int layer_id = cfg_.engram_layer_ids[ei];  // 1-based: 2, 12, 22, 32
@@ -675,10 +713,18 @@ void Hy4Model::load_engrams(int load_threads) {
     sf.drop_cache();
     ckpt_->close_shard(emb_name);
 
-    // Pin host table into CUDA UVA mapped memory for zero-sync GPU decode gather + fast DMA
-    const char* pin_env = getenv("HIVE_HY4_ENGRAM_PIN");
-    const bool want_pin = !(pin_env && std::strcmp(pin_env, "0") == 0);
-    if (want_pin) {
+    // Pin host table into CUDA UVA mapped memory for zero-sync GPU decode gather + fast DMA.
+    // With HIVE_HY4_ENGRAM_PIN_PAR != 0 (default), overlap cudaHostRegister(29.5 GiB) of layer ei
+    // with tiny device weight uploads and NVMe read+memcpy of layer ei+1 (0 extra peak RAM).
+    if (want_pin_par) {
+      finish_prev_pin();
+      prev_pin_ei = static_cast<int>(ei);
+      prev_pin_err = cudaSuccess;
+      pin_thr = std::thread([cur_dev, ptr = ew.host_table, bytes = ew.host_bytes, &prev_pin_err] {
+        (void)cudaSetDevice(cur_dev);
+        prev_pin_err = cudaHostRegister(ptr, bytes, cudaHostRegisterMapped);
+      });
+    } else if (want_pin) {
       const cudaError_t reg_err = cudaHostRegister(ew.host_table, ew.host_bytes, cudaHostRegisterMapped);
       if (reg_err == cudaSuccess) {
         void* dev_p = nullptr;
@@ -738,7 +784,15 @@ void Hy4Model::load_engrams(int load_threads) {
     fprintf(stderr, "[hy4] engram layer %d (id=%d): %lld rows (%.2f GiB %s%s) loaded in %.2f s\n", l, layer_id,
             static_cast<long long>(ew.total_rows), ew.host_bytes / 1073741824.0,
             ew.numa_interleaved ? "NUMA-interleaved" : "host",
-            ew.host_pinned ? "+pinned-UVA" : "", (now_ms() - t0) / 1000.0);
+            ew.host_pinned ? "+pinned-UVA" : (want_pin_par ? "+pin-pipelined" : ""), (now_ms() - t0) / 1000.0);
+  }
+  if (want_pin_par) {
+    const double t_fin = now_ms();
+    finish_prev_pin();
+    int n_pinned = 0;
+    for (const auto& ew : engrams_) if (ew.host_pinned) ++n_pinned;
+    fprintf(stderr, "[hy4] engram pipelined UVA pin finalized: %d/%zu layers ready (tail %.2f s)\n",
+            n_pinned, engrams_.size(), (now_ms() - t_fin) / 1000.0);
   }
 }
 
